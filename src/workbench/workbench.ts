@@ -38,6 +38,8 @@ import { basename, busy, el, icon, notify, quickInput, quickPick, relativeTo, ty
 import { FilePickSource, pickedFilePosition, scoreSequence } from '../features/quickOpen';
 import { ExtensionTreeView } from '../features/extensions';
 import { extFileDataUrl } from '../platform/extAssets';
+import { imageMime, mediaMime } from '../platform/markdown';
+import { isCanLog, isDumpFile, isElfImage } from '../platform/fileIcons';
 
 import type { MenuDefinition } from './titlebar';
 
@@ -321,7 +323,14 @@ export class Workbench {
 				void this.editors.openFile(path, line !== undefined ? { line, column: character } : undefined);
 			}
 		});
-		this.extensionHost.onOpenFile = (path, line, column, placement) => void this.editors.openFile(path, line !== undefined ? { line, column } : undefined, placement);
+		this.extensionHost.onOpenFile = (path, line, column, placement, extId) => {
+			const claudeId = this.extensionHost.claudeExtId();
+			if (claudeId !== null && extId === claudeId && !this.shouldOpenInEditorDirectly(path)) {
+				this.previewExtensionFileInDefinition(path, line);
+				return;
+			}
+			void this.editors.openFile(path, line !== undefined ? { line, column } : undefined, placement);
+		};
 		this.extensionHost.activeText = () => this.editors.activeText();
 		// `openTextDocument` reads an open editor's buffer, `TextDocument.save()` saves it,
 		// and edits / closes reach the extensions as document events.
@@ -756,6 +765,50 @@ export class Workbench {
 	declare keepRunningHidden: () => Promise<boolean> ;
 
 	contextTimer: number | null = null;
+
+	/** Pending coalesced Definition preview for Claude Code file link clicks: `showTextDocument`
+	 *  arrives without a line number first, immediately followed by `revealRange` with the target
+	 *  line — deferring a line-less open briefly lets the line-carrying call land directly. */
+	claudeDefTimer: number | null = null;
+
+	claudeDefPendingPath: string | null = null;
+
+	shouldOpenInEditorDirectly(path: string): boolean {
+		const name = basename(path);
+		return Boolean(imageMime(name) || mediaMime(name) || isCanLog(name) || isDumpFile(name) || isElfImage(name));
+	}
+
+	previewExtensionFileInDefinition(path: string, line?: number): void {
+		const norm = (p: string) => p.replaceAll('\\', '/').toLowerCase();
+		const show = (targetLine?: number): void => {
+			const rel = this.repoPath ? relativeTo(this.repoPath, path).replaceAll('\\', '/') : path;
+			const displayPath = rel && !rel.startsWith('..') ? rel : path;
+			this.panel.definition.setPinned(true);
+			this.panel.show('definition');
+			this.panel.definition.setDefinition({
+				kind: 'file',
+				name: basename(path),
+				path: displayPath,
+				line: targetLine !== undefined ? Math.max(0, targetLine - 1) : 0
+			});
+		};
+		if (line !== undefined) {
+			if (this.claudeDefTimer !== null && this.claudeDefPendingPath !== null && norm(this.claudeDefPendingPath) === norm(path)) {
+				window.clearTimeout(this.claudeDefTimer);
+				this.claudeDefTimer = null;
+				this.claudeDefPendingPath = null;
+			}
+			show(line);
+			return;
+		}
+		if (this.claudeDefTimer !== null) window.clearTimeout(this.claudeDefTimer);
+		this.claudeDefPendingPath = path;
+		this.claudeDefTimer = window.setTimeout(() => {
+			this.claudeDefTimer = null;
+			this.claudeDefPendingPath = null;
+			show(undefined);
+		}, 50);
+	}
 
 	/** The Definition page's follow: the same debounce/generation discipline the Context
 	 *  Window keeps, over its own subject (never the context view's). */

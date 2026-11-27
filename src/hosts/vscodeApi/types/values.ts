@@ -541,6 +541,12 @@ export class TabInputCustom {
 	constructor(readonly uri: Uri, readonly viewType: string) {}
 }
 export class TabInputTerminal {}
+export class TabInputNotebook {
+	constructor(readonly uri: Uri, readonly notebookType: string) {}
+}
+export class TabInputNotebookDiff {
+	constructor(readonly original: Uri, readonly modified: Uri, readonly notebookType: string) {}
+}
 export class NotebookCellData {
 	outputs?: unknown[];
 	metadata?: Record<string, unknown>;

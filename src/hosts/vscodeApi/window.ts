@@ -563,7 +563,7 @@ export function buildWindow(s: ShimState) {
 				const path = typeof documentOrUri === 'string' ? documentOrUri : uri !== undefined ? s.hostPathOf(uri) : String(target.fileName ?? '');
 				const selection = options.selection;
 				await s.bridge.request('workspace.openFile', selection ? [path, selection.start.line + 1, selection.start.character + 1, placement] : [path, undefined, undefined, placement]);
-				return s.makeTextEditorProxy(path);
+				return s.makeTextEditorProxy(path, placement);
 			},
 			createTreeView: (viewId: string, options: { treeDataProvider: TreeDataProvider<unknown>; showCollapseAll?: boolean; canSelectMany?: boolean }) => {
 				const registration = s.registerTree(viewId, options.treeDataProvider);

@@ -443,7 +443,7 @@ export const hostRequestsMethods: ThisType<ExtensionHost> = {
 				// `showTextDocument` / `revealRange`: the file, at a 1-based line/column when
 				// given, in the group the caller's ViewColumn picks.
 				const [path, line, column, placement] = args as [string, number?, number?, EditorPlacement?];
-				this.onOpenFile?.(path, line, column, placement);
+				this.onOpenFile?.(path, line, column, placement, extId);
 				return Promise.resolve(undefined);
 			}
 			case 'workspace.openContentTab': {

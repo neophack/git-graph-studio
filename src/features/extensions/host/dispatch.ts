@@ -45,9 +45,10 @@ export const dispatchMethods: ThisType<ExtensionHost> = {
 			// detached: the immediate response unblocks the very thread the provide call
 			// needs. A frame caller has no such re-entry; its await keeps the old contract
 			// (errors reach the extension, the result lands before the promise settles).
+			const callerExtId = caller ? this.extIdForHandle(caller) : undefined;
 			const open = id === 'vscode.diff'
 				? this.openVscodeDiff(args[0], args[1], args[2], args[3])
-				: this.openVscodeDocument(args[0], args[1]);
+				: this.openVscodeDocument(args[0], args[1], callerExtId);
 			const done = open.then(() => undefined);
 			if (caller?.remote === true) {
 				void done.catch((error) => notify('error', `${t('extensions.openFailed')}: ${String(error)}`));

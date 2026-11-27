@@ -202,7 +202,7 @@ export class ExtensionHost {
 
 	decorTypesByExt = new Map<string, Set<string>>();
 
-	onOpenFile: ((path: string, line?: number, column?: number, placement?: EditorPlacement) => void) | null = null;
+	onOpenFile: ((path: string, line?: number, column?: number, placement?: EditorPlacement, extId?: string) => void) | null = null;
 
 	documentText: ((path: string) => string | null) | null = null;
 
@@ -426,7 +426,7 @@ export class ExtensionHost {
 
 	declare openVscodeDiff: (left: unknown, right: unknown, title: unknown, column: unknown) => Promise<void> ;
 
-	declare openVscodeDocument: (uri: unknown, column: unknown) => Promise<void> ;
+	declare openVscodeDocument: (uri: unknown, column: unknown, extId?: string) => Promise<void> ;
 
 	declare runProcessCommand: (extId: string, command: string, args?: unknown[]) => Promise<void>;
 

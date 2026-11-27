@@ -80,19 +80,108 @@ pub fn confine_to_roots(roots: &[String], path: &str) -> Result<PathBuf, String>
     ))
 }
 
-/// A tiny glob matcher (`find` / `findFiles`): `**` crosses directory boundaries, `*` within
-/// one segment, `?` one character. Classic backtracking, no regex dependency.
+/// A glob matcher (`find` / `findFiles`): `**` crosses directory boundaries, `*` within one
+/// segment, `?` one character, `[...]` character classes (with `[!...]`/`[^...]` negation and
+/// `a-z` ranges — used by extensions like Claude Code for case-insensitive filename searches),
+/// and `{a,b}` brace alternation. Classic backtracking, no regex dependency.
 fn glob_match(pattern: &str, text: &str) -> bool {
+    enum SegToken {
+        Star,
+        Any,
+        Char(char),
+        Class {
+            negated: bool,
+            singles: Vec<char>,
+            ranges: Vec<(char, char)>,
+        },
+    }
+    fn parse_segment(seg: &[char]) -> Vec<SegToken> {
+        let mut tokens = Vec::with_capacity(seg.len());
+        let mut i = 0usize;
+        while i < seg.len() {
+            match seg[i] {
+                '*' => {
+                    tokens.push(SegToken::Star);
+                    i += 1;
+                }
+                '?' => {
+                    tokens.push(SegToken::Any);
+                    i += 1;
+                }
+                '[' => {
+                    let mut j = i + 1;
+                    let negated = j < seg.len() && (seg[j] == '!' || seg[j] == '^');
+                    if negated {
+                        j += 1;
+                    }
+                    let start = j;
+                    let mut close = None;
+                    while j < seg.len() {
+                        if seg[j] == ']' && j > start {
+                            close = Some(j);
+                            break;
+                        }
+                        j += 1;
+                    }
+                    if let Some(end) = close {
+                        let mut singles = Vec::new();
+                        let mut ranges = Vec::new();
+                        let mut k = start;
+                        while k < end {
+                            if k + 2 < end && seg[k + 1] == '-' {
+                                ranges.push((seg[k], seg[k + 2]));
+                                k += 3;
+                            } else {
+                                singles.push(seg[k]);
+                                k += 1;
+                            }
+                        }
+                        tokens.push(SegToken::Class {
+                            negated,
+                            singles,
+                            ranges,
+                        });
+                        i = end + 1;
+                    } else {
+                        tokens.push(SegToken::Char('['));
+                        i += 1;
+                    }
+                }
+                c => {
+                    tokens.push(SegToken::Char(c));
+                    i += 1;
+                }
+            }
+        }
+        tokens
+    }
+    fn token_matches(tok: &SegToken, c: char) -> bool {
+        match tok {
+            SegToken::Any => true,
+            SegToken::Char(ch) => *ch == c,
+            SegToken::Class {
+                negated,
+                singles,
+                ranges,
+            } => {
+                let hit = singles.contains(&c)
+                    || ranges.iter().any(|(lo, hi)| *lo <= c && c <= *hi);
+                if *negated { !hit } else { hit }
+            }
+            SegToken::Star => false,
+        }
+    }
     fn segment(seg: &[char], s: &[char]) -> bool {
+        let tokens = parse_segment(seg);
         let (mut pi, mut si) = (0usize, 0usize);
         let mut star: Option<(usize, usize)> = None;
         while si < s.len() {
-            if pi < seg.len() && (seg[pi] == '?' || seg[pi] == s[si]) {
-                pi += 1;
-                si += 1;
-            } else if pi < seg.len() && seg[pi] == '*' {
+            if pi < tokens.len() && matches!(tokens[pi], SegToken::Star) {
                 star = Some((pi, si));
                 pi += 1;
+            } else if pi < tokens.len() && token_matches(&tokens[pi], s[si]) {
+                pi += 1;
+                si += 1;
             } else if let Some((sp, ss)) = star {
                 pi = sp + 1;
                 si = ss + 1;
@@ -101,10 +190,10 @@ fn glob_match(pattern: &str, text: &str) -> bool {
                 return false;
             }
         }
-        while pi < seg.len() && seg[pi] == '*' {
+        while pi < tokens.len() && matches!(tokens[pi], SegToken::Star) {
             pi += 1;
         }
-        pi == seg.len()
+        pi == tokens.len()
     }
     fn walk(pat: &[&str], parts: &[&str]) -> bool {
         match pat.first() {
@@ -120,10 +209,49 @@ fn glob_match(pattern: &str, text: &str) -> bool {
             }
         }
     }
-    walk(
-        &pattern.split('/').collect::<Vec<_>>(),
-        &text.split('/').collect::<Vec<_>>(),
-    )
+    fn match_with_braces(pattern: &str, text: &str, depth: usize) -> bool {
+        if depth < 8 {
+            if let Some(open) = pattern.find('{') {
+                let mut level = 0usize;
+                let mut close = None;
+                let mut commas = Vec::new();
+                for (idx, ch) in pattern[open..].char_indices() {
+                    match ch {
+                        '{' => level += 1,
+                        '}' => {
+                            level -= 1;
+                            if level == 0 {
+                                close = Some(open + idx);
+                                break;
+                            }
+                        }
+                        ',' if level == 1 => commas.push(open + idx),
+                        _ => {}
+                    }
+                }
+                if let Some(end) = close {
+                    if !commas.is_empty() {
+                        let prefix = &pattern[..open];
+                        let suffix = &pattern[end + 1..];
+                        let mut start = open + 1;
+                        for comma in commas.into_iter().chain(std::iter::once(end)) {
+                            let alt = format!("{prefix}{}{suffix}", &pattern[start..comma]);
+                            if match_with_braces(&alt, text, depth + 1) {
+                                return true;
+                            }
+                            start = comma + 1;
+                        }
+                        return false;
+                    }
+                }
+            }
+        }
+        walk(
+            &pattern.split('/').collect::<Vec<_>>(),
+            &text.split('/').collect::<Vec<_>>(),
+        )
+    }
+    match_with_braces(pattern, text, 0)
 }
 
 /// Collect the files under `dir` whose workspace-relative path matches `pattern` (bounded in
@@ -517,6 +645,18 @@ mod ext_fs_tests {
         assert!(glob_match("a?c", "abc"));
         assert!(!glob_match("a?c", "abbc"));
         assert!(glob_match("*.json", "package.json"));
+        // Character classes (Claude Code's case-insensitive filename search glob).
+        assert!(glob_match(
+            "**/*[wW][oO][rR][kK][bB][eE][nN][cC][hH].[tT][sS]*",
+            "src/workbench/workbench.ts"
+        ));
+        assert!(glob_match("a[0-9]c", "a5c"));
+        assert!(!glob_match("a[0-9]c", "axc"));
+        assert!(glob_match("a[!0-9]c", "axc"));
+        assert!(!glob_match("a[!0-9]c", "a5c"));
+        // Brace alternation.
+        assert!(glob_match("**/*.{ts,tsx,js}", "src/workbench/workbench.ts"));
+        assert!(!glob_match("**/*.{ts,tsx,js}", "src/main.rs"));
     }
 }
 

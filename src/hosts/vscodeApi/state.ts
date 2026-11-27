@@ -77,7 +77,7 @@ export interface ShimState {
 		delete: (range: Range) => void;
 		setEndOfLine: (eol: EndOfLine) => void;
 	};
-	makeTextEditorProxy: (path?: string) => Record<string, unknown>;
+	makeTextEditorProxy: (path?: string, placement?: 'beside' | number) => Record<string, unknown>;
 	hostPathOf: (uri: Uri | string) => string;
 	wrapHandler: (name: string, handler: (...args: unknown[]) => unknown, thisArg?: unknown) => (...args: unknown[]) => unknown;
 	ownCommands: Map<string, (...args: unknown[]) => unknown>;
@@ -279,9 +279,12 @@ export function createShimState(ctx: HostContext, bridge: HostBridge): ShimState
 	/** A TextEditor for a path: its document from the shim's table, its selection from the
 	 *  host's active-editor push (when it is the active one), its edits through the host's
 	 *  open-editor applier. */
-	s.makeTextEditorProxy = (path = s.activeEditor?.path ?? '') => {
+	s.makeTextEditorProxy = (path = s.activeEditor?.path ?? '', placement?: 'beside' | number) => {
 		const isActive = () => s.activeEditor?.path === path;
 		const tabSize = Number(s.ctx.defaults?.['editor.tabSize'] ?? 4) || 4;
+		const openAt = (line?: number, column?: number): void => {
+			s.send('workspace.openFile', placement !== undefined ? [path, line, column, placement] : line !== undefined ? [path, line, column] : [path]);
+		};
 		const applyEdits = (edits: SerializableTextEdit[]) =>
 			Promise.resolve(s.bridge.request('editor.applyEdits', [isActive() ? null : path, edits])).then((applied) => applied === true, (error) => {
 				shimLog('warn', `TextEditor edit failed: ${String(error)}`, error);
@@ -295,20 +298,20 @@ export function createShimState(ctx: HostContext, bridge: HostBridge): ShimState
 				return isActive() ? s.hostSelection() : new Selection(0, 0, 0, 0);
 			},
 			set selection(value: Selection) {
-				if (value?.active) s.send('workspace.openFile', [path, value.active.line + 1, value.active.character + 1]);
+				if (value?.active) openAt(value.active.line + 1, value.active.character + 1);
 			},
 			get selections() {
 				return [isActive() ? s.hostSelection() : new Selection(0, 0, 0, 0)];
 			},
 			set selections(value: Selection[]) {
 				const first = value?.[0];
-				if (first?.active) s.send('workspace.openFile', [path, first.active.line + 1, first.active.character + 1]);
+				if (first?.active) openAt(first.active.line + 1, first.active.character + 1);
 			},
 			get visibleRanges() {
 				const line = Math.max(0, (s.activeEditor?.line ?? 1) - 1);
 				return [new Range(line, 0, line, 0)];
 			},
-			viewColumn: ViewColumn.One,
+			viewColumn: typeof placement === 'number' ? placement : ViewColumn.One,
 			options: { tabSize, insertSpaces: s.ctx.defaults?.['editor.insertSpaces'] !== false, cursorStyle: TextEditorCursorStyle.Line, lineNumbers: TextEditorLineNumbersStyle.On },
 			setDecorations: (decorationType: unknown, rangesOrOptions: unknown) => {
 				// GGS-patch: REPLACE the type's ranges on this editor's document (VS Code's
@@ -320,9 +323,9 @@ export function createShimState(ctx: HostContext, bridge: HostBridge): ShimState
 				void s.bridge.request('editor.setDecorations', [isActive() ? null : path, key, ranges]).catch(() => undefined);
 			},
 			revealRange: (range: Range) => {
-				if (range?.start) s.send('workspace.openFile', [path, range.start.line + 1, range.start.character + 1]);
+				if (range?.start) openAt(range.start.line + 1, range.start.character + 1);
 			},
-			show: () => s.send('workspace.openFile', [path]),
+			show: () => openAt(),
 			hide: () => unsupported('TextEditor.hide'),
 			edit: async (callback: (builder: ReturnType<typeof s.editBuilder>) => void, _options?: unknown) => {
 				const edits: SerializableTextEdit[] = [];

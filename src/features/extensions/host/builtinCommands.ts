@@ -45,12 +45,12 @@ export const builtinCommandsMethods: ThisType<ExtensionHost> = {
 		}, ExtensionHost.placementOf(column));
 	},
 
-	async openVscodeDocument(uri: unknown, column: unknown): Promise<void> {
+	async openVscodeDocument(uri: unknown, column: unknown, extId?: string): Promise<void> {
 		if (!uri) return;
 		const placement = ExtensionHost.placementOf(column);
 		const resolved = await this.resolveVscodeUri(uri);
 		if (resolved.local === true) {
-			this.onOpenFile?.(resolved.fsPath, undefined, undefined, placement);
+			this.onOpenFile?.(resolved.fsPath, undefined, undefined, placement, extId);
 			return;
 		}
 		const serial = this.nextExtDocSerial++;
