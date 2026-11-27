@@ -674,15 +674,19 @@ describe('the graph pages', () => {
 			{ time: 1760000000000, tool: '(start)', ok: true, ms: 0, args: '{"root":"D:\\repo"}' }
 		]);
 		backend.on('claude_mcp_status', () => ({ registered: true, folder: 'D:\\repo', command: 'C:\\apps\\ggs.exe' }));
+		backend.on('kimi_mcp_status', () => ({ registered: true, folder: 'D:\\repo', command: 'C:\\apps\\ggs.exe' }));
+		backend.on('antigravity_mcp_status', () => ({ registered: true, folder: 'D:\\repo', command: 'C:\\apps\\ggs.exe' }));
 		const root = host();
 		createAnalysisPage('mcp', root);
 		await flush(8);
 		const sections = texts('.an-section', root);
-		expect(sections.length).toBe(4);
-		expect(sections[1]).toContain('Claude Integration');
+		expect(sections.length).toBe(6);
 		expect(sections[0]).toContain('Connecting');
-		expect(sections[2]).toContain('Tool catalogue (2)');
-		expect(sections[3]).toContain('Recent calls (2)');
+		expect(sections[1]).toContain('Claude Integration');
+		expect(sections[2]).toContain('Kimi Code Integration');
+		expect(sections[3]).toContain('Google Antigravity Integration');
+		expect(sections[4]).toContain('Tool catalogue (2)');
+		expect(sections[5]).toContain('Recent calls (2)');
 		// The command line and the stdio snippet, each with its copy action.
 		const snippets = texts('.an-code', root);
 		expect(snippets[0]).toContain('ggs --mcp');
@@ -701,10 +705,14 @@ describe('the graph pages', () => {
 		backend.on('mcp_tools', () => []);
 		backend.on('mcp_log', () => []);
 		backend.on('claude_mcp_status', () => ({ registered: false, folder: null, command: null }));
+		backend.on('kimi_mcp_status', () => ({ registered: false, folder: null, command: null }));
+		backend.on('antigravity_mcp_status', () => ({ registered: false, folder: null, command: null }));
 		const root = host();
 		createAnalysisPage('mcp', root);
 		await flush(8);
 		expect(texts('.an-section', root)[1]).toContain('Claude Integration');
+		expect(texts('.an-section', root)[2]).toContain('Kimi Code Integration');
+		expect(texts('.an-section', root)[3]).toContain('Google Antigravity Integration');
 		expect(texts('.an-empty', root).join(' ')).toContain('Not registered');
 	});
 

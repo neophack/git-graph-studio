@@ -26,6 +26,8 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 pub const CLAUDE_CODE_EXT_ID: &str = "Anthropic.claude-code";
+pub const KIMI_CODE_EXT_ID: &str = "moonshot-ai.kimi-code";
+pub const ANTIGRAVITY_EXT_ID: &str = "Google.google-antigravity";
 
 /// Every extension id whose backend runs under the provider bridge.
 pub const BRIDGED_EXT_IDS: &[&str] = &[CLAUDE_CODE_EXT_ID];
@@ -2486,10 +2488,363 @@ pub fn claude_mcp_status(home: &Path) -> ClaudeMcpStatus {
     }
 }
 
+/* ---------- The Kimi Code MCP registration (~/.kimi-code/mcp.json) ---------- */
+
+/// The Kimi Code home directory: `$KIMI_CODE_HOME` when set, else `~/.kimi-code` (in
+/// tests, isolated under `home/kimi-code` so tests never touch the developer's real
+/// `~/.kimi-code/mcp.json`).
+pub fn kimi_code_dir(home: &Path) -> PathBuf {
+    #[cfg(test)]
+    {
+        home.join("kimi-code")
+    }
+    #[cfg(not(test))]
+    {
+        if let Some(dir) = std::env::var_os("KIMI_CODE_HOME") {
+            let text = dir.to_string_lossy();
+            let trimmed = text.trim();
+            if !trimmed.is_empty() {
+                return PathBuf::from(trimmed);
+            }
+        }
+        std::env::var_os("HOME")
+            .or_else(|| std::env::var_os("USERPROFILE"))
+            .filter(|v| !v.is_empty())
+            .map(|h| PathBuf::from(h).join(".kimi-code"))
+            .unwrap_or_else(|| home.join("kimi-code"))
+    }
+}
+
+/// Legacy Kimi CLI home directory (`~/.kimi`), returned only if it already exists on disk
+/// so we sync `mcp.json` for legacy CLI users without creating an unused `~/.kimi` folder.
+fn legacy_kimi_dir(home: &Path) -> Option<PathBuf> {
+    #[cfg(test)]
+    let candidate = home.join(".kimi");
+    #[cfg(not(test))]
+    let candidate = std::env::var_os("HOME")
+        .or_else(|| std::env::var_os("USERPROFILE"))
+        .filter(|v| !v.is_empty())
+        .map(|h| PathBuf::from(h).join(".kimi"))?;
+    candidate.is_dir().then_some(candidate)
+}
+
+/// Compose the `ggs` stdio MCP server entry into Kimi Code's `mcp.json` (`mcpServers.ggs`).
+/// Preserves all other servers and top-level keys verbatim; returns `Ok(None)` when the
+/// file already agrees; removes `mcpServers.ggs` when no folder is open.
+pub fn kimi_mcp_config(
+    existing: Option<&str>,
+    folders: &[String],
+    command: &str,
+) -> Result<Option<String>, String> {
+    let mut config: serde_json::Value = match existing {
+        Some(text) if text.trim().is_empty() => serde_json::json!({}),
+        Some(text) => serde_json::from_str(text).map_err(|e| {
+            format!("the existing Kimi mcp.json is not valid JSON — not overwriting it: {e}")
+        })?,
+        None => serde_json::json!({}),
+    };
+    if !config.is_object() {
+        return Err(
+            "the existing Kimi mcp.json is not a JSON object — not overwriting it".to_owned(),
+        );
+    }
+    let servers = config
+        .as_object_mut()
+        .expect("checked above")
+        .entry("mcpServers")
+        .or_insert_with(|| serde_json::json!({}));
+    if !servers.is_object() {
+        return Err(
+            "the existing mcpServers entry in Kimi mcp.json is not a JSON object — not overwriting it"
+                .to_owned(),
+        );
+    }
+    // Kimi Code identifies stdio MCP servers by the presence of `command` + `args`.
+    let wanted = folders.first().map(|folder| {
+        serde_json::json!({
+            "command": command,
+            "args": ["--mcp", folder],
+            "env": {},
+        })
+    });
+    let map = servers.as_object_mut().expect("checked above");
+    match wanted {
+        Some(entry) => match map.get(CLAUDE_MCP_SERVER_NAME) {
+            Some(current) if *current == entry => return Ok(None),
+            _ => {
+                map.insert(CLAUDE_MCP_SERVER_NAME.to_owned(), entry);
+            }
+        },
+        None => {
+            if map.remove(CLAUDE_MCP_SERVER_NAME).is_none() {
+                return Ok(None);
+            }
+        }
+    }
+    let mut out = config;
+    {
+        let map = out
+            .get_mut("mcpServers")
+            .and_then(serde_json::Value::as_object_mut)
+            .expect("checked above");
+        if map.is_empty() {
+            out.as_object_mut()
+                .expect("checked above")
+                .remove("mcpServers");
+        }
+    }
+    Ok(Some(
+        serde_json::to_string_pretty(&out)
+            .map_err(|e| format!("serialize Kimi mcp.json: {e}"))?
+            + "\n",
+    ))
+}
+
+fn write_kimi_mcp_file(dir: &Path, folders: &[String], command: &str) -> Result<(), String> {
+    let path = dir.join("mcp.json");
+    let existing = std::fs::read_to_string(&path).ok();
+    if folders.is_empty() && existing.is_none() {
+        return Ok(());
+    }
+    if let Some(text) = kimi_mcp_config(existing.as_deref(), folders, command)? {
+        std::fs::create_dir_all(dir).map_err(|e| format!("create {}: {e}", dir.display()))?;
+        std::fs::write(&path, &text).map_err(|e| format!("write {}: {e}", path.display()))?;
+    }
+    Ok(())
+}
+
+/// Register (or unregister when `folders` is empty) the `ggs` MCP server in Kimi Code's
+/// `mcp.json` (`$KIMI_CODE_HOME/mcp.json` or `~/.kimi-code/mcp.json`), plus legacy
+/// `~/.kimi/mcp.json` when `~/.kimi` already exists.
+pub fn apply_kimi_mcp(folders: &[String], command: Option<&Path>) -> Result<(), String> {
+    let home = ggs_home()?;
+    let command = command
+        .map(Path::to_string_lossy)
+        .map(|c| c.into_owned())
+        .ok_or_else(|| "the app's own executable path is unknown".to_owned())?;
+    let primary = kimi_code_dir(&home);
+    write_kimi_mcp_file(&primary, folders, &command)?;
+    if let Some(legacy) = legacy_kimi_dir(&home) {
+        if legacy != primary {
+            let _ = write_kimi_mcp_file(&legacy, folders, &command);
+        }
+    }
+    Ok(())
+}
+
+/// Read back the Kimi Code MCP registration status from `<KIMI_CODE_HOME>/mcp.json`.
+pub fn kimi_mcp_status(home: &Path) -> ClaudeMcpStatus {
+    let path = kimi_code_dir(home).join("mcp.json");
+    let server = std::fs::read_to_string(&path)
+        .ok()
+        .and_then(|text| serde_json::from_str::<serde_json::Value>(&text).ok())
+        .and_then(|json| {
+            json.pointer(&format!("/mcpServers/{CLAUDE_MCP_SERVER_NAME}"))
+                .cloned()
+        });
+    let command = server
+        .as_ref()
+        .and_then(|entry| entry.pointer("/command"))
+        .and_then(serde_json::Value::as_str)
+        .map(str::to_owned);
+    let folder = server
+        .as_ref()
+        .and_then(|entry| entry.pointer("/args"))
+        .and_then(serde_json::Value::as_array)
+        .and_then(|args| {
+            args.iter()
+                .zip(args.iter().skip(1))
+                .find(|(flag, _)| flag.as_str() == Some("--mcp"))
+                .and_then(|(_, value)| value.as_str())
+                .map(str::to_owned)
+        });
+    ClaudeMcpStatus {
+        registered: command.is_some(),
+        folder,
+        command,
+    }
+}
+
+/* ---------- The Google Antigravity MCP registration (~/.gemini/config/mcp_config.json) ---------- */
+
+/// Primary Google Antigravity MCP config directory (`~/.gemini/config`; in tests,
+/// isolated under `home/gemini-config` so tests never touch the developer's real home).
+pub fn antigravity_config_dir(home: &Path) -> PathBuf {
+    #[cfg(test)]
+    {
+        home.join("gemini-config")
+    }
+    #[cfg(not(test))]
+    {
+        std::env::var_os("HOME")
+            .or_else(|| std::env::var_os("USERPROFILE"))
+            .filter(|v| !v.is_empty())
+            .map(|h| PathBuf::from(h).join(".gemini").join("config"))
+            .unwrap_or_else(|| home.join("gemini-config"))
+    }
+}
+
+/// Legacy Google Antigravity MCP config directory (`~/.gemini/antigravity`), returned
+/// only if it already exists on disk so we sync `mcp_config.json` without creating an
+/// unused legacy folder.
+fn legacy_antigravity_dir(home: &Path) -> Option<PathBuf> {
+    #[cfg(test)]
+    let candidate = home.join("gemini-antigravity");
+    #[cfg(not(test))]
+    let candidate = std::env::var_os("HOME")
+        .or_else(|| std::env::var_os("USERPROFILE"))
+        .filter(|v| !v.is_empty())
+        .map(|h| PathBuf::from(h).join(".gemini").join("antigravity"))?;
+    candidate.is_dir().then_some(candidate)
+}
+
+fn write_antigravity_mcp_file(dir: &Path, folders: &[String], command: &str) -> Result<(), String> {
+    let path = dir.join("mcp_config.json");
+    let existing = std::fs::read_to_string(&path).ok();
+    if folders.is_empty() && existing.is_none() {
+        return Ok(());
+    }
+    // Antigravity uses the same standard `mcpServers` JSON schema as Kimi Code.
+    if let Some(text) = kimi_mcp_config(existing.as_deref(), folders, command)? {
+        std::fs::create_dir_all(dir).map_err(|e| format!("create {}: {e}", dir.display()))?;
+        std::fs::write(&path, &text).map_err(|e| format!("write {}: {e}", path.display()))?;
+    }
+    Ok(())
+}
+
+/// Register (or unregister when `folders` is empty) the `ggs` MCP server in Google
+/// Antigravity's `mcp_config.json` (`~/.gemini/config/mcp_config.json`), plus legacy
+/// `~/.gemini/antigravity/mcp_config.json` when that directory already exists.
+pub fn apply_antigravity_mcp(folders: &[String], command: Option<&Path>) -> Result<(), String> {
+    let home = ggs_home()?;
+    let command = command
+        .map(Path::to_string_lossy)
+        .map(|c| c.into_owned())
+        .ok_or_else(|| "the app's own executable path is unknown".to_owned())?;
+    let primary = antigravity_config_dir(&home);
+    write_antigravity_mcp_file(&primary, folders, &command)?;
+    if let Some(legacy) = legacy_antigravity_dir(&home) {
+        if legacy != primary {
+            let _ = write_antigravity_mcp_file(&legacy, folders, &command);
+        }
+    }
+    Ok(())
+}
+
+/// Read back the Google Antigravity MCP registration status from
+/// `~/.gemini/config/mcp_config.json`.
+pub fn antigravity_mcp_status(home: &Path) -> ClaudeMcpStatus {
+    let path = antigravity_config_dir(home).join("mcp_config.json");
+    let server = std::fs::read_to_string(&path)
+        .ok()
+        .and_then(|text| serde_json::from_str::<serde_json::Value>(&text).ok())
+        .and_then(|json| {
+            json.pointer(&format!("/mcpServers/{CLAUDE_MCP_SERVER_NAME}"))
+                .cloned()
+        });
+    let command = server
+        .as_ref()
+        .and_then(|entry| entry.pointer("/command"))
+        .and_then(serde_json::Value::as_str)
+        .map(str::to_owned);
+    let folder = server
+        .as_ref()
+        .and_then(|entry| entry.pointer("/args"))
+        .and_then(serde_json::Value::as_array)
+        .and_then(|args| {
+            args.iter()
+                .zip(args.iter().skip(1))
+                .find(|(flag, _)| flag.as_str() == Some("--mcp"))
+                .and_then(|(_, value)| value.as_str())
+                .map(str::to_owned)
+        });
+    ClaudeMcpStatus {
+        registered: command.is_some(),
+        folder,
+        command,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::path::PathBuf;
+
+    #[test]
+    fn kimi_mcp_registration_round_trips_and_preserves_other_servers() {
+        let _guard = ProviderHome::pin();
+        let home = ggs_home().unwrap();
+        let cmd = Path::new("/opt/ggs/ggs");
+
+        // Pre-existing third-party server must survive untouched.
+        let kimi_dir = kimi_code_dir(&home);
+        std::fs::create_dir_all(&kimi_dir).unwrap();
+        std::fs::write(
+            kimi_dir.join("mcp.json"),
+            r#"{"mcpServers":{"other":{"command":"other-srv"}}}"#,
+        )
+        .unwrap();
+
+        apply_kimi_mcp(&["/repo".to_owned()], Some(cmd)).unwrap();
+        let status = kimi_mcp_status(&home);
+        assert!(status.registered);
+        assert_eq!(status.folder.as_deref(), Some("/repo"));
+        assert_eq!(status.command.as_deref(), Some("/opt/ggs/ggs"));
+
+        let json: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(kimi_dir.join("mcp.json")).unwrap())
+                .unwrap();
+        assert_eq!(
+            json.pointer("/mcpServers/other/command")
+                .and_then(|v| v.as_str()),
+            Some("other-srv")
+        );
+        assert_eq!(
+            json.pointer("/mcpServers/ggs/args/1")
+                .and_then(|v| v.as_str()),
+            Some("/repo")
+        );
+
+        // Unregister removes only ggs, preserving other.
+        apply_kimi_mcp(&[], Some(cmd)).unwrap();
+        assert!(!kimi_mcp_status(&home).registered);
+        let json: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(kimi_dir.join("mcp.json")).unwrap())
+                .unwrap();
+        assert!(json.pointer("/mcpServers/ggs").is_none());
+        assert!(json.pointer("/mcpServers/other").is_some());
+    }
+
+    #[test]
+    fn antigravity_mcp_registration_round_trips_and_syncs_legacy_dir() {
+        let _guard = ProviderHome::pin();
+        let home = ggs_home().unwrap();
+        let cmd = Path::new("/opt/ggs/ggs");
+
+        // Create legacy dir to verify sync.
+        let legacy = home.join("gemini-antigravity");
+        std::fs::create_dir_all(&legacy).unwrap();
+
+        apply_antigravity_mcp(&["/repo".to_owned()], Some(cmd)).unwrap();
+        let status = antigravity_mcp_status(&home);
+        assert!(status.registered);
+        assert_eq!(status.folder.as_deref(), Some("/repo"));
+        assert_eq!(status.command.as_deref(), Some("/opt/ggs/ggs"));
+
+        let legacy_json: serde_json::Value = serde_json::from_str(
+            &std::fs::read_to_string(legacy.join("mcp_config.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            legacy_json
+                .pointer("/mcpServers/ggs/args/1")
+                .and_then(|v| v.as_str()),
+            Some("/repo")
+        );
+
+        apply_antigravity_mcp(&[], Some(cmd)).unwrap();
+        assert!(!antigravity_mcp_status(&home).registered);
+    }
 
     /// Serializes every TEST_HOME manipulation (pins and unpins alike): cargo runs a
     /// module's tests in parallel, and a home swap must never interleave with another

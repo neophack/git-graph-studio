@@ -188,13 +188,21 @@ const BARE_DESKTOP_ORIGIN = /(?:ggs:\/\/localhost|https?:\/\/ggs\.localhost)(?![
  *  page cannot load `ggs://`, and one user's page must never load through another user's
  *  token (the token is that session's credential). */
 
+const CSP_META_TAG = /<meta\b[^>]*http-equiv=["']?Content-Security-Policy["']?[^>]*>/gi;
+const VSCODE_WEBVIEW_CSP_SCHEME = /\bvscode-(?:webview|resource):(?![\w/:.])/g;
+
 export function localizeAssetRoots(html: string): string {
 	const own = hook('assetUrl')('', 'ggs');
 	// The bare-origin pass runs after the root pass, so the slashed URL forms are already
 	// rewritten and only the policy's source expressions remain to carry the desktop
 	// origin. `own` ends in `/`, which a CSP source may — it scopes the policy to that
-	// path, exactly the tree the rewritten assets load from.
-	return html.replace(FOREIGN_ASSET_ROOT, () => own).replace(BARE_DESKTOP_ORIGIN, () => own);
+	// path, exactly the tree the rewritten assets load from. Extensions that hardcode
+	// `vscode-webview:` / `vscode-resource:` in their CSP meta tag also get `own` added
+	// so bundled assets load cleanly inside GGS.
+	return html
+		.replace(FOREIGN_ASSET_ROOT, () => own)
+		.replace(BARE_DESKTOP_ORIGIN, () => own)
+		.replace(CSP_META_TAG, (tag) => tag.replace(VSCODE_WEBVIEW_CSP_SCHEME, (scheme) => `${scheme} ${own}`));
 }
 
 /** Load a webview frame's composed document. Assigning `srcdoc` to a frame whose subtree
@@ -399,7 +407,7 @@ export const webviewsMethods: ThisType<ExtensionHost> = {
 		// allow-same-origin: the webview keeps its own storage — a sandbox without it
 		// throws SecurityError on the localStorage access every real webview app makes
 		// (claude-code's React shell died on exactly that).
-		frame.setAttribute('sandbox', 'allow-scripts allow-same-origin allow-forms');
+		frame.setAttribute('sandbox', 'allow-scripts allow-same-origin allow-forms allow-popups allow-popups-to-escape-sandbox');
 		// Insert first, load through loadFrameDoc: a detached frame (or one inside a pane
 		// still being assembled offscreen) drops a srcdoc navigation silently.
 		container.appendChild(frame);
@@ -438,7 +446,7 @@ export const webviewsMethods: ThisType<ExtensionHost> = {
 		frame.className = 'ext-page-frame';
 		frame.title = `${extId}: ${viewId}`;
 		// allow-same-origin: same storage posture as the webview panels.
-		frame.setAttribute('sandbox', 'allow-scripts allow-same-origin allow-forms');
+		frame.setAttribute('sandbox', 'allow-scripts allow-same-origin allow-forms allow-popups allow-popups-to-escape-sandbox');
 		// Insert first, load through loadFrameDoc — the same detached-subtree drop.
 		container.appendChild(frame);
 		record.frame = frame;

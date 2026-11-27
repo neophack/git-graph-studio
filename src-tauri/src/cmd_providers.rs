@@ -140,11 +140,19 @@ fn restart_bridged_backends(app: &tauri::AppHandle) {
 /// from succeeding; the extension store's log is where a missing registration is
 /// diagnosable.
 pub fn apply_claude_integration(folders: &[String]) {
-    let result =
-        ggs_providers::apply_claude_integration(folders, std::env::current_exe().ok().as_deref());
+    let exe = std::env::current_exe().ok();
+    let result = ggs_providers::apply_claude_integration(folders, exe.as_deref());
     if let Err(error) = result {
         eprintln!("[providers] claude integration: {error}");
         ggs_ext::log_extensions(&format!("claude integration: {error}"));
+    }
+    if let Err(error) = ggs_providers::apply_kimi_mcp(folders, exe.as_deref()) {
+        eprintln!("[providers] kimi mcp integration: {error}");
+        ggs_ext::log_extensions(&format!("kimi mcp integration: {error}"));
+    }
+    if let Err(error) = ggs_providers::apply_antigravity_mcp(folders, exe.as_deref()) {
+        eprintln!("[providers] antigravity mcp integration: {error}");
+        ggs_ext::log_extensions(&format!("antigravity mcp integration: {error}"));
     }
 }
 
@@ -391,6 +399,18 @@ pub fn provider_set_tweaks(
 pub fn claude_mcp_status() -> Result<ClaudeMcpStatus, String> {
     let home = ggs_home()?;
     Ok(ggs_providers::claude_mcp_status(&home))
+}
+
+#[tauri::command]
+pub fn kimi_mcp_status() -> Result<ClaudeMcpStatus, String> {
+    let home = ggs_home()?;
+    Ok(ggs_providers::kimi_mcp_status(&home))
+}
+
+#[tauri::command]
+pub fn antigravity_mcp_status() -> Result<ClaudeMcpStatus, String> {
+    let home = ggs_home()?;
+    Ok(ggs_providers::antigravity_mcp_status(&home))
 }
 
 #[cfg(test)]

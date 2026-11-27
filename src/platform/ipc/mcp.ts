@@ -44,3 +44,5 @@ export const mcpLog = () => invoke<McpLogEntry[]>('mcp_log');
 export const mcpDrainUiCommands = () => invoke<UiBridgeCommand[]>('mcp_drain_ui_commands');
 export const mcpPublishUiState = (state: UiActiveState) => invoke<void>('mcp_publish_ui_state', { state });
 export const claudeMcpStatus = () => invoke<ClaudeMcpStatus | null>('claude_mcp_status');
+export const kimiMcpStatus = () => invoke<ClaudeMcpStatus | null>('kimi_mcp_status');
+export const antigravityMcpStatus = () => invoke<ClaudeMcpStatus | null>('antigravity_mcp_status');

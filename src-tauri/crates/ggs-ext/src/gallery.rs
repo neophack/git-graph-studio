@@ -34,7 +34,12 @@ pub const DEFAULT_GALLERY: &str = "https://open-vsx.org";
 /// The packages the Extensions view offers, in display order — the only marketplace
 /// entries it shows. Named here, beside `cmd_ext`'s bundled-package registry, so the
 /// frontend names no plugin id (plan §3.2).
-pub const FEATURED: &[&str] = &["Anthropic.claude-code", "neophack.git-graph-rs"];
+pub const FEATURED: &[&str] = &[
+    "Anthropic.claude-code",
+    "moonshot-ai.kimi-code",
+    "Google.google-antigravity",
+    "neophack.git-graph-rs",
+];
 /// The GitHub REST API the app's own update check rides (`repos/{repo}/releases/latest`).
 /// The extension packages themselves download from nowhere but the registry and the
 /// installer's bundled packages (2026-11-10, the owner's direction: ggs-remote.vsix
@@ -813,10 +818,15 @@ mod tests {
     }
 
     #[test]
-    fn the_featured_list_names_exactly_the_two_packages() {
+    fn the_featured_list_names_exactly_the_curated_packages() {
         assert_eq!(
             FEATURED,
-            &["Anthropic.claude-code", "neophack.git-graph-rs"]
+            &[
+                "Anthropic.claude-code",
+                "moonshot-ai.kimi-code",
+                "Google.google-antigravity",
+                "neophack.git-graph-rs"
+            ]
         );
         for id in FEATURED {
             split_id(id).unwrap();

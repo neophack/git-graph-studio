@@ -3,7 +3,7 @@
 // buttons, the tool catalogue the bridge answers `tools/list` with, and its recent
 // calls read back from the JSONL log under ~/.ggs/logs/mcp.log.
 
-import { claudeMcpStatus, type ClaudeMcpStatus, type McpLogEntry, mcpLog, type McpToolInfo, mcpTools } from '../../platform/ipc/mcp';
+import { antigravityMcpStatus, claudeMcpStatus, kimiMcpStatus, type ClaudeMcpStatus, type McpLogEntry, mcpLog, type McpToolInfo, mcpTools } from '../../platform/ipc/mcp';
 import { writeText } from '@tauri-apps/plugin-clipboard-manager';
 
 import { t, tf } from '../../platform/i18n';
@@ -34,6 +34,8 @@ export class McpPage implements AnalysisPageView {
 	private tools: McpToolInfo[] = [];
 	private log: McpLogEntry[] = [];
 	private claude: ClaudeMcpStatus | null = null;
+	private kimi: ClaudeMcpStatus | null = null;
+	private antigravity: ClaudeMcpStatus | null = null;
 	private error: string | null = null;
 	private loading = true;
 	private readonly body: HTMLElement;
@@ -62,14 +64,18 @@ export class McpPage implements AnalysisPageView {
 		this.error = null;
 		this.render();
 		try {
-			const [tools, log, claude] = await Promise.all([
+			const [tools, log, claude, kimi, antigravity] = await Promise.all([
 				mcpTools(),
 				mcpLog(),
-				claudeMcpStatus()
+				claudeMcpStatus(),
+				kimiMcpStatus(),
+				antigravityMcpStatus()
 			]);
 			this.tools = tools ?? [];
 			this.log = log ?? [];
 			this.claude = claude;
+			this.kimi = kimi;
+			this.antigravity = antigravity;
 		} catch (error) {
 			this.error = String(error);
 		}
@@ -107,6 +113,28 @@ export class McpPage implements AnalysisPageView {
 		return Number.isFinite(date.getTime()) ? date.toLocaleString() : String(time);
 	}
 
+	private renderIntegration(kind: 'claude' | 'kimi' | 'antigravity', status: ClaudeMcpStatus | null): void {
+		this.body.appendChild(el('div', 'an-section', [t(`mcp.${kind}.title`)]));
+		if (status === null) {
+			this.body.appendChild(el('div', 'an-empty', [t(`mcp.${kind}.unknown`)]));
+		} else if (status.registered && status.folder) {
+			const row = el('div', 'an-row');
+			row.title = t(`mcp.${kind}.registered.hint`);
+			row.append(
+				icon('check'),
+				el('span', 'label', [t(`mcp.${kind}.registered`)]),
+				el('span', 'description', [status.folder]),
+				el('span', 'tail', [t('mcp.claude.serverName')])
+			);
+			this.body.appendChild(row);
+			this.body.appendChild(el('div', 'an-empty an-note', [t(`mcp.${kind}.registered.note`)]));
+		} else {
+			const row = el('div', 'an-empty');
+			row.append(icon('info'), el('span', '', [' ', t(`mcp.${kind}.notRegistered`)]));
+			this.body.appendChild(row);
+		}
+	}
+
 	render(): void {
 		this.body.textContent = '';
 		if (this.loading) {
@@ -118,7 +146,7 @@ export class McpPage implements AnalysisPageView {
 			return;
 		}
 
-		const targetFolder = this.claude?.folder || '/path/to/your/project';
+		const targetFolder = this.claude?.folder || this.kimi?.folder || this.antigravity?.folder || '/path/to/your/project';
 		const cmdText = commandSnippet(targetFolder);
 		const cfgText = configSnippet(targetFolder);
 
@@ -142,26 +170,9 @@ export class McpPage implements AnalysisPageView {
 			el('div', 'an-empty an-note', [t('mcp.setup.hint')])
 		);
 
-		this.body.appendChild(el('div', 'an-section', [t('mcp.claude.title')]));
-		const claude = this.claude;
-		if (claude === null) {
-			this.body.appendChild(el('div', 'an-empty', [t('mcp.claude.unknown')]));
-		} else if (claude.registered && claude.folder) {
-			const row = el('div', 'an-row');
-			row.title = t('mcp.claude.registered.hint');
-			row.append(
-				icon('check'),
-				el('span', 'label', [t('mcp.claude.registered')]),
-				el('span', 'description', [claude.folder]),
-				el('span', 'tail', [t('mcp.claude.serverName')])
-			);
-			this.body.appendChild(row);
-			this.body.appendChild(el('div', 'an-empty an-note', [t('mcp.claude.registered.note')]));
-		} else {
-			const row = el('div', 'an-empty');
-			row.append(icon('info'), el('span', '', [' ', t('mcp.claude.notRegistered')]));
-			this.body.appendChild(row);
-		}
+		this.renderIntegration('claude', this.claude);
+		this.renderIntegration('kimi', this.kimi);
+		this.renderIntegration('antigravity', this.antigravity);
 
 		this.body.appendChild(el('div', 'an-section', [tf('mcp.tools', this.tools.length)]));
 		for (const tool of this.tools) {

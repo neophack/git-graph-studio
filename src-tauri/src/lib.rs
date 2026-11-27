@@ -823,6 +823,8 @@ mod desktop {
                 mcp::mcp_drain_ui_commands,
                 mcp::mcp_publish_ui_state,
                 cmd_providers::claude_mcp_status,
+                cmd_providers::kimi_mcp_status,
+                cmd_providers::antigravity_mcp_status,
                 cmd_search::hex_diff,
                 pty::pty_list,
                 pty::pty_tail,
