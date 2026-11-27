@@ -211,7 +211,12 @@ fn glob_match(pattern: &str, text: &str) -> bool {
     }
     fn match_with_braces(pattern: &str, text: &str, depth: usize) -> bool {
         if depth < 8 {
-            if let Some(open) = pattern.find('{') {
+            let mut search_from = 0usize;
+            while search_from < pattern.len() {
+                let Some(rel_open) = pattern[search_from..].find('{') else {
+                    break;
+                };
+                let open = search_from + rel_open;
                 let mut level = 0usize;
                 let mut close = None;
                 let mut commas = Vec::new();
@@ -244,6 +249,7 @@ fn glob_match(pattern: &str, text: &str) -> bool {
                         return false;
                     }
                 }
+                search_from = open + 1;
             }
         }
         walk(

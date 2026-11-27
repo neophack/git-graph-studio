@@ -13,6 +13,40 @@ import { notify } from '../../../platform/ui/index';
 
 export const commandsRegistered = new Map<string, { extId: string; handle: FrameHandle }>();
 
+/** Canonical VS Code built-in command IDs mapped to Git Graph Studio's workbench commands. */
+const VSCODE_COMMAND_ALIASES: Record<string, string> = {
+	'workbench.action.files.save': 'workbench.save',
+	'workbench.action.files.saveAll': 'workbench.saveAll',
+	'workbench.action.files.saveAs': 'file.saveAs',
+	'workbench.action.closeActiveEditor': 'workbench.closeEditor',
+	'workbench.action.closeAllEditors': 'workbench.closeAllEditors',
+	'workbench.action.quickOpen': 'workbench.quickOpen',
+	'workbench.action.showCommands': 'workbench.commandPalette',
+	'workbench.action.findInFiles': 'workbench.showSearch',
+	'workbench.action.replaceInFiles': 'workbench.replaceInFiles',
+	'workbench.action.terminal.toggleTerminal': 'terminal.toggle',
+	'workbench.action.terminal.new': 'terminal.new',
+	'workbench.action.terminal.kill': 'terminal.kill',
+	'workbench.action.splitEditor': 'workbench.splitEditor',
+	'workbench.action.navigateBack': 'workbench.goBack',
+	'workbench.action.navigateForward': 'workbench.goForward',
+	'workbench.action.gotoLine': 'workbench.gotoLine',
+	'workbench.action.gotoSymbol': 'workbench.gotoSymbolInFile',
+	'workbench.action.showAllSymbols': 'workbench.gotoSymbolInWorkspace',
+	'workbench.action.toggleSidebarVisibility': 'workbench.toggleSidebar',
+	'workbench.action.togglePanel': 'workbench.togglePanel',
+	'workbench.action.nextEditor': 'workbench.nextEditor',
+	'workbench.action.previousEditor': 'workbench.previousEditor',
+	'workbench.action.output.toggleOutput': 'workbench.showOutput',
+	'editor.action.formatDocument': 'editor.formatDocument',
+	'editor.action.revealDefinition': 'editor.gotoDefinition',
+	'editor.action.peekDefinition': 'editor.peekDefinition',
+	'editor.action.referenceSearch.trigger': 'editor.findReferences',
+	'editor.action.commentLine': 'editor.toggleLineComment',
+	'editor.action.blockComment': 'editor.toggleBlockComment',
+	'editor.action.rename': 'symbols.rename'
+};
+
 /** The Claude Code extension's open-a-conversation command (the one its own session list runs). */
 export const CLAUDE_OPEN_COMMAND = 'claude-vscode.editor.open';
 
@@ -37,7 +71,7 @@ export const dispatchMethods: ThisType<ExtensionHost> = {
 	executeCommand(id: string, args: unknown[] = [], caller?: FrameHandle): Promise<unknown> {
 		// VS Code's own built-in commands — the surfaces an extension reaches from inside a
 		// frame the way it reaches any command, answered here before any registry lookup.
-		if (id === 'vscode.diff' || id === 'vscode.open') {
+		if (id === 'vscode.diff' || id === 'vscode.open' || id === 'vscode.openWith') {
 			// Both resolve a provider-scheme side by asking the registering extension back
 			// (`docProvider.provide`). A remote caller is parked waiting for THIS answer, and
 			// the provide call would wait for that parked thread — a deadlock until the
@@ -48,13 +82,27 @@ export const dispatchMethods: ThisType<ExtensionHost> = {
 			const callerExtId = caller ? this.extIdForHandle(caller) : undefined;
 			const open = id === 'vscode.diff'
 				? this.openVscodeDiff(args[0], args[1], args[2], args[3])
-				: this.openVscodeDocument(args[0], args[1], callerExtId);
+				: id === 'vscode.openWith'
+					? this.openVscodeDocument(args[0], args[2], callerExtId)
+					: this.openVscodeDocument(args[0], args[1], callerExtId);
 			const done = open.then(() => undefined);
 			if (caller?.remote === true) {
 				void done.catch((error) => notify('error', `${t('extensions.openFailed')}: ${String(error)}`));
 				return Promise.resolve(undefined);
 			}
 			return done;
+		}
+		if (id === 'revealInExplorer') {
+			const raw = args[0] as { fsPath?: unknown; path?: unknown } | string | undefined;
+			const target = typeof raw === 'string' ? raw : typeof raw?.fsPath === 'string' && raw.fsPath ? raw.fsPath : typeof raw?.path === 'string' ? raw.path : '';
+			if (target) this.onRevealInExplorer?.(target);
+			return Promise.resolve(undefined);
+		}
+		if (id === 'vscode.openFolder') {
+			const raw = args[0] as { fsPath?: unknown; path?: unknown } | string | undefined;
+			const target = typeof raw === 'string' ? raw : typeof raw?.fsPath === 'string' && raw.fsPath ? raw.fsPath : typeof raw?.path === 'string' ? raw.path : '';
+			if (target) this.onOpenFolder?.(target);
+			return Promise.resolve(undefined);
 		}
 		if (id === 'setContext') {
 			const [key, value] = args as [string, unknown];
@@ -97,6 +145,8 @@ export const dispatchMethods: ThisType<ExtensionHost> = {
 		if (id === 'workbench.action.openSettings' || id === 'workbench.action.openSettingsJson' || id === 'workbench.action.openGlobalSettings') {
 			return commands.execute('workbench.openSettings');
 		}
+		const alias = VSCODE_COMMAND_ALIASES[id];
+		if (alias) return commands.execute(alias);
 		const entry = commandsRegistered.get(id);
 		if (entry) return this.callFrame(entry.handle, 'runCommand', [id, args]).catch((error) => {
 			extLog('error', entry.extId, `command ${id} failed: ${String(error)}`, error instanceof Error ? error : undefined);

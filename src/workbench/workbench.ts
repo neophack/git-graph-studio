@@ -350,6 +350,11 @@ export class Workbench {
 		this.extensionHost.onOpenContent = (title, path, text, placement) => void this.editors.openContent({ kind: 'content', id: `ext-content:${path || title}`, title, path, text }, placement);
 		this.extensionHost.onOpenFileAtRevision = (revision, path, title, repo) => void this.editors.openRevision(revision, path, title, repo);
 		this.extensionHost.onShowView = (id) => this.showView(id as never);
+		this.extensionHost.onRevealInExplorer = (path) => {
+			this.showView('explorer');
+			void this.explorer.reveal(path);
+		};
+		this.extensionHost.onOpenFolder = (path) => void this.openFolder(path);
 		this.extensionHost.onRevealTerminal = () => this.panel.show('terminal');
 		this.extensionHost.onRunInTerminal = (command, pressEnter) => void this.panel.runInTerminal(command, pressEnter !== false);
 		this.extensionHost.onRepoChanged = () => this.scheduleRefresh(0);
@@ -779,7 +784,6 @@ export class Workbench {
 	}
 
 	previewExtensionFileInDefinition(path: string, line?: number): void {
-		const norm = (p: string) => p.replaceAll('\\', '/').toLowerCase();
 		const show = (targetLine?: number): void => {
 			const rel = this.repoPath ? relativeTo(this.repoPath, path).replaceAll('\\', '/') : path;
 			const displayPath = rel && !rel.startsWith('..') ? rel : path;
@@ -793,7 +797,7 @@ export class Workbench {
 			});
 		};
 		if (line !== undefined) {
-			if (this.claudeDefTimer !== null && this.claudeDefPendingPath !== null && norm(this.claudeDefPendingPath) === norm(path)) {
+			if (this.claudeDefTimer !== null) {
 				window.clearTimeout(this.claudeDefTimer);
 				this.claudeDefTimer = null;
 				this.claudeDefPendingPath = null;

@@ -3,7 +3,7 @@
 
 import { Location, Position, Range } from './position';
 import { Uri } from './uri';
-import { CompletionItemKind, DiagnosticSeverity, DocumentHighlightKind, EndOfLine, FoldingRangeKind, NotebookCellKind, SymbolKind, SymbolTag, TreeItemCheckboxState, TreeItemCollapsibleState } from './enums';
+import { CompletionItemKind, DiagnosticSeverity, DocumentHighlightKind, EndOfLine, FoldingRangeKind, NotebookCellKind, NotebookCellStatusBarAlignment, SymbolKind, SymbolTag, TreeItemCheckboxState, TreeItemCollapsibleState } from './enums';
 
 /** `CodeActionKind` is a string holder with a static hierarchy (`CodeActionKind.Refactor.Append('Inline')`). */
 export class CodeActionKind {
@@ -547,6 +547,19 @@ export class TabInputNotebook {
 export class TabInputNotebookDiff {
 	constructor(readonly original: Uri, readonly modified: Uri, readonly notebookType: string) {}
 }
+export class TabInputInteractiveWindow {
+	constructor(readonly uri: Uri, readonly inputBoxUri: Uri) {}
+}
+export class NotebookCellOutput {
+	constructor(public items: NotebookCellOutputItem[], public metadata?: Record<string, unknown>) {}
+}
+export class NotebookCellStatusBarItem {
+	command?: string | { command: string; title: string; arguments?: unknown[] };
+	tooltip?: string;
+	priority?: number;
+	accessibilityInformation?: { label: string; role?: string };
+	constructor(public text: string, public alignment: NotebookCellStatusBarAlignment) {}
+}
 export class NotebookCellData {
 	outputs?: unknown[];
 	metadata?: Record<string, unknown>;
@@ -636,8 +649,113 @@ export class DebugAdapterNamedPipeServer {
 export class DebugAdapterInlineImplementation {
 	constructor(readonly implementation: unknown) {}
 }
-export class CommentThreadState {}
-export class LanguageModelError extends Error {}
+export class LanguageModelError extends Error {
+	readonly code: string;
+	constructor(message?: string, code = 'Unknown') {
+		super(message);
+		this.code = code;
+	}
+	static NotFound(message?: string): LanguageModelError { return new LanguageModelError(message, 'NotFound'); }
+	static NoPermissions(message?: string): LanguageModelError { return new LanguageModelError(message, 'NoPermissions'); }
+	static Blocked(message?: string): LanguageModelError { return new LanguageModelError(message, 'Blocked'); }
+}
+export class LanguageModelTextPart {
+	constructor(public value: string) {}
+}
+export class LanguageModelToolCallPart {
+	constructor(public callId: string, public name: string, public input: object) {}
+}
+export class LanguageModelToolResultPart {
+	constructor(public callId: string, public content: (LanguageModelTextPart | LanguageModelPromptTsxPart | unknown)[]) {}
+}
+export class LanguageModelToolResult {
+	constructor(public content: (LanguageModelTextPart | LanguageModelPromptTsxPart | unknown)[]) {}
+}
+export class LanguageModelPromptTsxPart {
+	constructor(public value: unknown) {}
+}
+export class LanguageModelChatMessage {
+	constructor(public role: number, public content: string | (LanguageModelTextPart | LanguageModelToolResultPart | LanguageModelToolCallPart)[], public name?: string) {}
+	static User(content: string | (LanguageModelTextPart | LanguageModelToolResultPart)[], name?: string): LanguageModelChatMessage {
+		return new LanguageModelChatMessage(1, content, name);
+	}
+	static Assistant(content: string | (LanguageModelTextPart | LanguageModelToolCallPart)[], name?: string): LanguageModelChatMessage {
+		return new LanguageModelChatMessage(2, content, name);
+	}
+}
+export class ChatResponseMarkdownPart {
+	value: MarkdownString;
+	constructor(value: string | MarkdownString) { this.value = typeof value === 'string' ? new MarkdownString(value) : value; }
+}
+export class ChatResponseFileTreePart {
+	constructor(public value: unknown[], public baseUri: Uri) {}
+}
+export class ChatResponseAnchorPart {
+	constructor(public value: Uri | Location, public title?: string) {}
+}
+export class ChatResponseProgressPart {
+	constructor(public value: string) {}
+}
+export class ChatResponseReferencePart {
+	constructor(public value: Uri | Location, public iconPath?: Uri | { light: Uri; dark: Uri } | ThemeIcon) {}
+}
+export class ChatResponseCommandButtonPart {
+	constructor(public value: { title: string; command: string; arguments?: unknown[] }) {}
+}
+export class ChatRequestTurn {
+	constructor(readonly prompt: string, readonly command: string | undefined, readonly references: readonly unknown[], readonly participant: string, readonly toolReferences: readonly unknown[] = []) {}
+}
+export class ChatResponseTurn {
+	constructor(readonly response: readonly unknown[], readonly result: Record<string, unknown>, readonly participant: string, readonly command?: string) {}
+}
+export class DocumentDropOrPasteEditKind {
+	static readonly Empty = new DocumentDropOrPasteEditKind('');
+	static readonly Text = new DocumentDropOrPasteEditKind('text');
+	static readonly TextUpdateImports = new DocumentDropOrPasteEditKind('text.updateImports');
+	constructor(readonly value: string) {}
+	append(...parts: string[]): DocumentDropOrPasteEditKind {
+		return new DocumentDropOrPasteEditKind([this.value, ...parts].filter(Boolean).join('.'));
+	}
+	intersects(other: DocumentDropOrPasteEditKind): boolean {
+		return this.contains(other) || other.contains(this);
+	}
+	contains(other: DocumentDropOrPasteEditKind): boolean {
+		return this.value === other.value || other.value.startsWith(this.value + '.');
+	}
+}
+export class DocumentPasteEdit {
+	additionalEdit?: WorkspaceEdit;
+	yieldTo?: readonly DocumentDropOrPasteEditKind[];
+	constructor(public insertText: string | SnippetString, public title: string, public kind: DocumentDropOrPasteEditKind) {}
+}
+export class DataTransferFile {
+	constructor(readonly name: string, readonly uri?: Uri, private readonly bytes: Uint8Array = new Uint8Array()) {}
+	async data(): Promise<Uint8Array> { return this.bytes; }
+}
+export class TestCoverageCount {
+	constructor(public covered: number, public total: number) {}
+}
+export class FileCoverage {
+	constructor(readonly uri: Uri, public statementCoverage: TestCoverageCount, public branchCoverage?: TestCoverageCount, public declarationCoverage?: TestCoverageCount, public includesTests?: unknown[]) {}
+	static fromDetails(uri: Uri, details: readonly unknown[]): FileCoverage {
+		return new FileCoverage(uri, new TestCoverageCount(0, details.length));
+	}
+}
+export class StatementCoverage {
+	constructor(public executed: number | boolean, public location: Position | Range, public branches: BranchCoverage[] = []) {}
+}
+export class BranchCoverage {
+	constructor(public executed: number | boolean, public location?: Position | Range, public label?: string) {}
+}
+export class DeclarationCoverage {
+	constructor(public name: string, public executed: number | boolean, public location: Position | Range) {}
+}
+export class DebugStackFrame {
+	constructor(readonly session: unknown, readonly threadId: number, readonly frameId: number) {}
+}
+export class DebugThread {
+	constructor(readonly session: unknown, readonly threadId: number) {}
+}
 
 /* ---------- The tasks value classes (the `tasks` namespace serves them inertly) ---------- */
 

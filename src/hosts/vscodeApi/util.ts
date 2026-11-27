@@ -7,40 +7,157 @@ import { Range } from './types/position';
 import { Uri, pathOf } from './types/uri';
 
 /** One watcher pattern against one base-relative path (forward slashes, `**` crossing
- *  segment boundaries, `*` / `?` within one) — the subset VS Code's glob patterns use. */
+ *  segment boundaries, `*` / `?` within one, `[...]` character classes with `[!...]`/`[^...]`
+ *  negation and `a-z` ranges, and `{a,b}` brace alternation) — VS Code's glob syntax. */
 export function watcherGlobMatches(pattern: string, path: string): boolean {
-	const segments = pattern.replace(/\\/g, '/').replace(/^\.\//, '').split('/');
-	const parts = path.split('/');
+	type SegToken =
+		| { kind: 'star' }
+		| { kind: 'any' }
+		| { kind: 'char'; ch: string }
+		| { kind: 'class'; negated: boolean; singles: string[]; ranges: [string, string][] };
+
+	const parseSegment = (seg: string): SegToken[] => {
+		const tokens: SegToken[] = [];
+		let i = 0;
+		while (i < seg.length) {
+			const ch = seg[i]!;
+			if (ch === '*') {
+				tokens.push({ kind: 'star' });
+				i++;
+			} else if (ch === '?') {
+				tokens.push({ kind: 'any' });
+				i++;
+			} else if (ch === '[') {
+				let j = i + 1;
+				const negated = j < seg.length && (seg[j] === '!' || seg[j] === '^');
+				if (negated) j++;
+				const start = j;
+				let close = -1;
+				while (j < seg.length) {
+					if (seg[j] === ']' && j > start) {
+						close = j;
+						break;
+					}
+					j++;
+				}
+				if (close !== -1) {
+					const singles: string[] = [];
+					const ranges: [string, string][] = [];
+					let k = start;
+					while (k < close) {
+						if (k + 2 < close && seg[k + 1] === '-') {
+							ranges.push([seg[k]!, seg[k + 2]!]);
+							k += 3;
+						} else {
+							singles.push(seg[k]!);
+							k++;
+						}
+					}
+					tokens.push({ kind: 'class', negated, singles, ranges });
+					i = close + 1;
+				} else {
+					tokens.push({ kind: 'char', ch: '[' });
+					i++;
+				}
+			} else {
+				tokens.push({ kind: 'char', ch });
+				i++;
+			}
+		}
+		return tokens;
+	};
+
+	const tokenMatches = (tok: SegToken, ch: string): boolean => {
+		if (tok.kind === 'any') return true;
+		if (tok.kind === 'char') return tok.ch === ch;
+		if (tok.kind === 'class') {
+			const hit = tok.singles.includes(ch) || tok.ranges.some(([lo, hi]) => lo <= ch && ch <= hi);
+			return tok.negated ? !hit : hit;
+		}
+		return false;
+	};
+
 	const segmentMatches = (segment: string, part: string): boolean => {
 		if (segment === part) return true;
-		let s = 0;
-		let p = 0;
-		while (s < segment.length) {
-			const char = segment[s]!;
-			if (char === '*') {
-				for (let rest = p; rest <= part.length; rest++) {
-					if (segmentMatches(segment.slice(s + 1), part.slice(rest))) return true;
+		const tokens = parseSegment(segment);
+		let pi = 0;
+		let si = 0;
+		let star: [number, number] | null = null;
+		while (si < part.length) {
+			const tok = tokens[pi];
+			if (tok?.kind === 'star') {
+				star = [pi, si];
+				pi++;
+			} else if (tok && tokenMatches(tok, part[si]!)) {
+				pi++;
+				si++;
+			} else if (star !== null) {
+				pi = star[0] + 1;
+				si = star[1] + 1;
+				star = [star[0], si];
+			} else {
+				return false;
+			}
+		}
+		while (pi < tokens.length && tokens[pi]!.kind === 'star') pi++;
+		return pi === tokens.length;
+	};
+
+	const matchPlain = (plainPattern: string, parts: string[]): boolean => {
+		const segments = plainPattern.replace(/\\/g, '/').replace(/^\.\//, '').split('/');
+		const walk = (segmentAt: number, partAt: number): boolean => {
+			if (segmentAt === segments.length) return partAt === parts.length;
+			const segment = segments[segmentAt]!;
+			if (segment === '**') {
+				for (let skip = partAt; skip <= parts.length; skip++) {
+					if (walk(segmentAt + 1, skip)) return true;
 				}
 				return false;
 			}
-			if (p >= part.length || (char !== '?' && char !== part[p])) return false;
-			s++;
-			p++;
-		}
-		return p === part.length;
+			return partAt < parts.length && segmentMatches(segment, parts[partAt]!) && walk(segmentAt + 1, partAt + 1);
+		};
+		return walk(0, 0);
 	};
-	const matches = (segmentAt: number, partAt: number): boolean => {
-		if (segmentAt === segments.length) return partAt === parts.length;
-		const segment = segments[segmentAt]!;
-		if (segment === '**') {
-			for (let skip = partAt; skip <= parts.length; skip++) {
-				if (matches(segmentAt + 1, skip)) return true;
+
+	const matchWithBraces = (pat: string, parts: string[], depth: number): boolean => {
+		if (depth < 8) {
+			let searchFrom = 0;
+			while (searchFrom < pat.length) {
+				const open = pat.indexOf('{', searchFrom);
+				if (open === -1) break;
+				let level = 0;
+				let close = -1;
+				const commas: number[] = [];
+				for (let i = open; i < pat.length; i++) {
+					const ch = pat[i];
+					if (ch === '{') level++;
+					else if (ch === '}') {
+						level--;
+						if (level === 0) {
+							close = i;
+							break;
+						}
+					} else if (ch === ',' && level === 1) {
+						commas.push(i);
+					}
+				}
+				if (close !== -1 && commas.length > 0) {
+					const prefix = pat.slice(0, open);
+					const suffix = pat.slice(close + 1);
+					let start = open + 1;
+					for (const comma of [...commas, close]) {
+						if (matchWithBraces(`${prefix}${pat.slice(start, comma)}${suffix}`, parts, depth + 1)) return true;
+						start = comma + 1;
+					}
+					return false;
+				}
+				searchFrom = open + 1;
 			}
-			return false;
 		}
-		return partAt < parts.length && segmentMatches(segment, parts[partAt]!) && matches(segmentAt + 1, partAt + 1);
+		return matchPlain(pat, parts);
 	};
-	return matches(0, 0);
+
+	return matchWithBraces(pattern, path.replace(/\\/g, '/').split('/'), 0);
 }
 
 /** Base64 helpers over the bridge's byte format (`atob` gives a binary string; the loops

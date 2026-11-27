@@ -49,3 +49,15 @@ export enum DiagnosticSeverity { Error = 0, Warning = 1, Information = 2, Hint =
 export enum CompletionItemKind { Text = 0, Method = 1, Function = 2, Constructor = 3, Field = 4, Variable = 5, Class = 6, Interface = 7, Module = 8, Property = 9, Unit = 10, Value = 11, Enum = 12, Keyword = 13, Snippet = 14, Color = 15, File = 16, Reference = 17, Folder = 18, EnumMember = 19, Constant = 20, Struct = 21, Event = 22, Operator = 23, TypeParameter = 24, User = 25, Issue = 26 }
 export enum SymbolKind { File = 0, Module = 1, Namespace = 2, Package = 3, Class = 4, Method = 5, Property = 6, Field = 7, Constructor = 8, Enum = 9, Interface = 10, Function = 11, Variable = 12, Constant = 13, String = 14, Number = 15, Boolean = 16, Array = 17, Object = 18, Key = 19, Null = 20, EnumMember = 21, Struct = 22, Event = 23, Operator = 24, TypeParameter = 25 }
 export enum CommentThreadCollapsibleState { Collapsed = 0, Expanded = 1 }
+export enum CommentThreadState { Unresolved = 0, Resolved = 1 }
+export enum CommentThreadFocus { Reply = 1, Comment = 2 }
+export enum FilePermission { Readonly = 1 }
+export enum QuickInputButtonLocation { Title = 1, Inline = 2, Input = 3 }
+export enum NotebookControllerAffinity { Default = 1, Preferred = 2 }
+export enum NotebookCellStatusBarAlignment { Left = 1, Right = 2 }
+export enum NotebookEditorRevealType { Default = 0, InCenter = 1, InCenterIfOutsideViewport = 2, AtTop = 3 }
+export enum NewSymbolNameTag { AIGenerated = 1 }
+export enum NewSymbolNameTriggerKind { Invoke = 0, Automatic = 1 }
+export enum DocumentPasteTriggerKind { Automatic = 0, PasteAs = 1 }
+export enum TerminalShellExecutionCommandLineConfidence { Low = 0, Medium = 1, High = 2 }
+export enum SourceControlInputBoxValidationType { Error = 0, Warning = 1, Information = 2 }

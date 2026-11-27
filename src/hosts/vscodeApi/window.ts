@@ -312,6 +312,12 @@ export function buildWindow(s: ShimState) {
 		return box;
 	}
 
+	const openTerminals: Record<string, unknown>[] = [];
+	let activeTerminalRef: Record<string, unknown> | undefined;
+	const terminalOpened = new EventEmitter<Record<string, unknown>>();
+	const terminalClosed = new EventEmitter<Record<string, unknown>>();
+	const activeTerminalChanged = new EventEmitter<Record<string, unknown> | undefined>();
+
 	return {
 			showInformationMessage: (message: string, ...rest: unknown[]) => showMessage('info', message, ...rest),
 			showWarningMessage: (message: string, ...rest: unknown[]) => showMessage('warning', message, ...rest),
@@ -358,11 +364,12 @@ export function buildWindow(s: ShimState) {
 				const name = typeof nameOrOptions === 'string' ? nameOrOptions : options?.name ?? '';
 				if (options?.pty !== undefined) unsupported('window.createTerminal({ pty })', 'extension pseudoterminals have no renderer; the terminal stays empty');
 				if (options?.cwd !== undefined || options?.env || options?.shellPath) shimLogOnce(`terminal-options:${s.ctx.extensionId}`, 'info', 'createTerminal options (cwd/env/shellPath) are advisory: the integrated terminal uses its own session');
-				return {
+				let disposed = false;
+				const terminal: Record<string, unknown> = {
 					name,
 					creationOptions: options ?? {},
 					processId: Promise.resolve(undefined),
-					exitStatus: undefined as { code: number } | undefined,
+					exitStatus: undefined as { code: number; reason?: number } | undefined,
 					state: { isInteractedWith: false },
 					shellIntegration: undefined,
 					sendText: (text: string, addNewLine = true) => {
@@ -370,15 +377,37 @@ export function buildWindow(s: ShimState) {
 						// pressing Enter — the flag must cross, not collapse to a constant.
 						s.send('terminal.send', [text, addNewLine !== false]);
 					},
-					show: (_preserveFocus?: boolean) => s.send('terminal.show', []),
+					show: (_preserveFocus?: boolean) => {
+						activeTerminalRef = terminal;
+						activeTerminalChanged.fire(terminal);
+						s.send('terminal.show', []);
+					},
 					hide: () => undefined,
-					dispose: () => undefined
+					dispose: () => {
+						if (disposed) return;
+						disposed = true;
+						terminal.exitStatus = { code: 0, reason: 4 };
+						const idx = openTerminals.indexOf(terminal);
+						if (idx !== -1) openTerminals.splice(idx, 1);
+						if (activeTerminalRef === terminal) {
+							activeTerminalRef = openTerminals[openTerminals.length - 1];
+							activeTerminalChanged.fire(activeTerminalRef);
+						}
+						terminalClosed.fire(terminal);
+					}
 				};
+				openTerminals.push(terminal);
+				activeTerminalRef = terminal;
+				terminalOpened.fire(terminal);
+				activeTerminalChanged.fire(terminal);
+				return terminal;
 			},
-			get terminals(): unknown[] {
-				return [];
+			get terminals(): readonly Record<string, unknown>[] {
+				return [...openTerminals];
 			},
-			activeTerminal: undefined,
+			get activeTerminal(): Record<string, unknown> | undefined {
+				return activeTerminalRef;
+			},
 			/** The Tabs API (`window.tabGroups`, VS Code 1.67): the editor area's real groups
 			 *  and tabs, kept current by the host's pushes (tabs.ts) — an extension that replaces
 			 *  its tabs left behind by an extension-host restart (Git Graph, 2026-10-22) finds
@@ -484,6 +513,7 @@ export function buildWindow(s: ShimState) {
 			},
 			registerTerminalLinkProvider: (_provider: unknown) => inert('window.registerTerminalLinkProvider'),
 			registerTerminalProfileProvider: (_id: string, _provider: unknown) => inert('window.registerTerminalProfileProvider'),
+			registerTerminalQuickFixProvider: (id: string, _provider: unknown) => inert(`window.registerTerminalQuickFixProvider(${id})`),
 			registerTreeDataProvider: (viewId: string, treeDataProvider: TreeDataProvider<unknown>) => {
 				s.registerTree(viewId, treeDataProvider);
 				return new Disposable(() => s.send('treeView.dispose', [viewId]));
@@ -635,11 +665,11 @@ export function buildWindow(s: ShimState) {
 			onDidChangeNotebookEditorSelection: silentEvent() as never,
 			onDidChangeNotebookEditorVisibleRanges: silentEvent() as never,
 			onDidChangeVisibleNotebookEditors: silentEvent() as never,
-			/** The terminal events: terminals `createTerminal` makes open in the integrated
-			 *  panel, but the open/close pushes are not wired back — they never fire. */
-			onDidOpenTerminal: silentEvent() as never,
-			onDidCloseTerminal: silentEvent() as never,
-			onDidChangeActiveTerminal: silentEvent() as never,
+			/** The terminal events: open, close and active-terminal changes for terminals created
+			 *  through `window.createTerminal`. */
+			onDidOpenTerminal: terminalOpened.event,
+			onDidCloseTerminal: terminalClosed.event,
+			onDidChangeActiveTerminal: activeTerminalChanged.event,
 			onDidChangeTerminalState: silentEvent() as never,
 			onDidStartTerminalShellExecution: silentEvent() as never,
 			onDidEndTerminalShellExecution: silentEvent() as never,

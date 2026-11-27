@@ -3,7 +3,7 @@
 // serve (lm, chat, tasks, tests, debug, scm, notebooks, authentication, l10n,
 // comments) — each accepted, logged once, and never throwing.
 
-import { CancellationTokenNone, Disposable, silentEvent } from './types/events';
+import { CancellationTokenNone, Disposable, EventEmitter, silentEvent } from './types/events';
 import { LanguageModelError } from './types/values';
 import { Location, Range } from './types/position';
 import { Uri } from './types/uri';
@@ -129,9 +129,33 @@ export function buildChat(): Record<string, unknown> {
 }
 
 export function buildTasks(): Record<string, unknown> {
+	const providers = new Map<string, Set<{ provideTasks?: (token: unknown) => unknown; resolveTask?: (task: unknown, token: unknown) => unknown }>>();
 	return {
-			registerTaskProvider: (type: string, _provider: unknown) => inert(`tasks.registerTaskProvider(${type})`),
-			fetchTasks: async (_filter?: unknown) => [] as never[],
+			registerTaskProvider: (type: string, provider: { provideTasks?: (token: unknown) => unknown; resolveTask?: (task: unknown, token: unknown) => unknown }) => {
+				let set = providers.get(type);
+				if (!set) { set = new Set(); providers.set(type, set); }
+				set.add(provider);
+				return new Disposable(() => {
+					set?.delete(provider);
+					if (set?.size === 0) providers.delete(type);
+				});
+			},
+			fetchTasks: async (filter?: { type?: string }) => {
+				const out: unknown[] = [];
+				for (const [type, set] of providers) {
+					if (filter?.type && filter.type !== type) continue;
+					for (const provider of set) {
+						if (typeof provider?.provideTasks !== 'function') continue;
+						try {
+							const items = await Promise.resolve(provider.provideTasks(CancellationTokenNone));
+							if (Array.isArray(items)) out.push(...items);
+						} catch (error) {
+							shimLog('warn', `tasks.fetchTasks(${type}) provider failed: ${String(error)}`, error);
+						}
+					}
+				}
+				return out;
+			},
 			/** A run the host cannot perform rejects (a fake TaskExecution would leave the
 			 *  caller waiting for an end event that never comes). */
 			executeTask: async (task: unknown) => {
@@ -190,11 +214,15 @@ export function buildTests(): Record<string, unknown> {
 }
 
 export function buildDebug(): Record<string, unknown> {
+	const breakpoints: unknown[] = [];
+	const breakpointsChanged = new EventEmitter<{ added: readonly unknown[]; removed: readonly unknown[]; changed: readonly unknown[] }>();
 	return {
 			activeDebugSession: undefined,
 			activeStackItem: undefined,
 			activeDebugConsole: { append: () => undefined, appendLine: () => undefined },
-			breakpoints: [] as never[],
+			get breakpoints(): readonly unknown[] {
+				return [...breakpoints];
+			},
 			registerDebugConfigurationProvider: (type: string) => inert(`debug.registerDebugConfigurationProvider(${type})`),
 			registerDebugAdapterDescriptorFactory: (type: string) => inert(`debug.registerDebugAdapterDescriptorFactory(${type})`),
 			registerDebugAdapterTrackerFactory: (type: string) => inert(`debug.registerDebugAdapterTrackerFactory(${type})`),
@@ -204,14 +232,26 @@ export function buildDebug(): Record<string, unknown> {
 				return false;
 			},
 			stopDebugging: async () => undefined,
-			addBreakpoints: () => unsupported('debug.addBreakpoints'),
-			removeBreakpoints: () => unsupported('debug.removeBreakpoints'),
+			addBreakpoints: (added: readonly unknown[]) => {
+				const fresh = (added ?? []).filter((bp) => !breakpoints.includes(bp));
+				if (fresh.length === 0) return;
+				breakpoints.push(...fresh);
+				breakpointsChanged.fire({ added: fresh, removed: [], changed: [] });
+			},
+			removeBreakpoints: (removed: readonly unknown[]) => {
+				const gone: unknown[] = [];
+				for (const bp of removed ?? []) {
+					const idx = breakpoints.indexOf(bp);
+					if (idx !== -1) { breakpoints.splice(idx, 1); gone.push(bp); }
+				}
+				if (gone.length > 0) breakpointsChanged.fire({ added: [], removed: gone, changed: [] });
+			},
 			asDebugSourceUri: (source: { path?: string }) => Uri.file(String(source?.path ?? '')),
 			onDidStartDebugSession: silentEvent() as never,
 			onDidTerminateDebugSession: silentEvent() as never,
 			onDidChangeActiveDebugSession: silentEvent() as never,
 			onDidReceiveDebugSessionCustomEvent: silentEvent() as never,
-			onDidChangeBreakpoints: silentEvent() as never,
+			onDidChangeBreakpoints: breakpointsChanged.event,
 			onDidChangeActiveStackItem: silentEvent() as never
 	};
 }
@@ -263,15 +303,49 @@ export function buildNotebooks(): Record<string, unknown> {
 }
 
 export function buildAuthentication(): Record<string, unknown> {
+	type AuthProvider = {
+		onDidChangeSessions?: (listener: (e: unknown) => unknown) => Disposable;
+		getSessions: (scopes?: readonly string[], options?: unknown) => Promise<readonly { id: string; accessToken: string; account: { id: string; label: string }; scopes: readonly string[] }[]>;
+		createSession: (scopes: readonly string[], options?: unknown) => Promise<{ id: string; accessToken: string; account: { id: string; label: string }; scopes: readonly string[] }>;
+		removeSession: (sessionId: string) => Promise<void>;
+	};
+	const providers = new Map<string, { label: string; provider: AuthProvider }>();
+	const sessionsChanged = new EventEmitter<{ provider: { id: string; label: string } }>();
 	return {
-			registerAuthenticationProvider: (id: string) => inert(`authentication.registerAuthenticationProvider(${id})`),
-			getSession: async (providerId: string, _scopes: readonly string[], options?: { createIfNone?: boolean; forceNewSession?: unknown }) => {
-				unsupported(`authentication.getSession(${providerId})`, 'no authentication providers exist; resolved undefined');
-				if (options?.createIfNone || options?.forceNewSession) throw new Error(`no authentication provider ${providerId} in this host`);
+			registerAuthenticationProvider: (id: string, label: string, provider: AuthProvider) => {
+				providers.set(id, { label, provider });
+				const sub = typeof provider?.onDidChangeSessions === 'function'
+					? provider.onDidChangeSessions(() => sessionsChanged.fire({ provider: { id, label } }))
+					: undefined;
+				return new Disposable(() => {
+					sub?.dispose();
+					if (providers.get(id)?.provider === provider) providers.delete(id);
+				});
+			},
+			getSession: async (providerId: string, scopes: readonly string[], options?: { createIfNone?: boolean; forceNewSession?: unknown; clearSessionPreference?: boolean; silent?: boolean; account?: { id: string } }) => {
+				const entry = providers.get(providerId);
+				if (!entry) {
+					unsupported(`authentication.getSession(${providerId})`, 'no authentication providers exist; resolved undefined');
+					if (options?.createIfNone || options?.forceNewSession) throw new Error(`no authentication provider ${providerId} in this host`);
+					return undefined;
+				}
+				const existing = (await entry.provider.getSessions(scopes, options)) ?? [];
+				const matched = options?.account
+					? existing.find((s) => s.account?.id === options.account?.id)
+					: existing[0];
+				if (matched && !options?.forceNewSession) return matched;
+				if (options?.createIfNone || options?.forceNewSession) return entry.provider.createSession(scopes, options);
 				return undefined;
 			},
-			getAccounts: async () => [] as never[],
-			onDidChangeSessions: silentEvent() as never
+			getAccounts: async (providerId: string) => {
+				const entry = providers.get(providerId);
+				if (!entry) return [] as never[];
+				const sessions = (await entry.provider.getSessions(undefined)) ?? [];
+				const seen = new Map<string, { id: string; label: string }>();
+				for (const session of sessions) if (session.account && !seen.has(session.account.id)) seen.set(session.account.id, session.account);
+				return [...seen.values()];
+			},
+			onDidChangeSessions: sessionsChanged.event
 	};
 }
 

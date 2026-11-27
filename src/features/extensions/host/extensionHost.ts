@@ -107,6 +107,10 @@ export class ExtensionHost {
 
 	onShowView: ((id: string) => void) | null = null;
 
+	onRevealInExplorer: ((path: string) => void) | null = null;
+
+	onOpenFolder: ((path: string) => void) | null = null;
+
 	onRevealTerminal: (() => void) | null = null;
 
 	/** Workbench hook: run text in the integrated terminal (`terminal.sendText`). The
