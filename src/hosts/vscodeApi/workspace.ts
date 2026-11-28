@@ -11,16 +11,26 @@ import type { HostBridge, HostContext, SerializableTextEdit } from './bridge';
 import { configurationChangeEvent } from './configuration';
 import { documentKey, documentView, isInsideFolder } from './documents';
 import { decodeBase64, encodeBase64, watcherGlobMatches } from './util';
-import { inert, unsupported } from './inert';
+import { inert } from './inert';
 import { shimLog } from './shimLog';
 import type { ShimState } from './state';
 
+const configInternals = new WeakMap<
+	WorkspaceConfiguration,
+	{ ctx: HostContext; bridge: HostBridge; section: string; onChanged?: (keys: string[]) => void }
+>();
+
 class WorkspaceConfiguration {
 	[key: string]: unknown;
-	constructor(private readonly ctx: HostContext, private readonly bridge: HostBridge, private readonly section: string, private readonly onChanged?: (keys: string[]) => void) {
+	constructor(ctx: HostContext, bridge: HostBridge, section: string, onChanged?: (keys: string[]) => void) {
+		// Store host plumbing off the instance so `JSON.stringify(config)` and `Object.keys(config)`
+		// expose only the section's own settings, matching VS Code's WorkspaceConfiguration
+		// (extensions such as vscode-office embed `JSON.stringify({ config: getConfiguration(...) })`
+		// inside a single-quoted HTML data attribute; leaking `ctx` bloats it and breaks parsing).
+		configInternals.set(this, { ctx, bridge, section, onChanged });
 		// VS Code's configuration object carries the section's values as properties too.
-		for (const leaf of this.leafKeys(this.section)) {
-			const rest = this.section === '' ? leaf : leaf.slice(this.section.length + 1);
+		for (const leaf of this.leafKeys(section)) {
+			const rest = section === '' ? leaf : leaf.slice(section.length + 1);
 			const head = rest.split('.')[0]!;
 			if (head === '' || head in this || ['get', 'has', 'update', 'inspect'].includes(head)) continue;
 			Object.defineProperty(this, head, { enumerable: true, configurable: true, get: () => this.get(head) });
@@ -28,18 +38,21 @@ class WorkspaceConfiguration {
 	}
 
 	private key(setting: string): string {
-		return this.section === '' ? setting : setting === '' ? this.section : `${this.section}.${setting}`;
+		const { section } = configInternals.get(this)!;
+		return section === '' ? setting : setting === '' ? section : `${section}.${setting}`;
 	}
 
 	/** Every defined key under a prefix (defaults and overrides alike). */
 	private leafKeys(prefix: string): string[] {
-		const keys = new Set([...Object.keys(this.ctx.defaults ?? {}), ...Object.keys(this.ctx.settings)]);
+		const { ctx } = configInternals.get(this)!;
+		const keys = new Set([...Object.keys(ctx.defaults ?? {}), ...Object.keys(ctx.settings)]);
 		return [...keys].filter((key) => prefix === '' || key === prefix || key.startsWith(`${prefix}.`));
 	}
 
 	private valueOf(full: string): unknown {
-		if (full in this.ctx.settings) return this.ctx.settings[full];
-		if (this.ctx.defaults && full in this.ctx.defaults) return this.ctx.defaults[full];
+		const { ctx } = configInternals.get(this)!;
+		if (full in ctx.settings) return ctx.settings[full];
+		if (ctx.defaults && full in ctx.defaults) return ctx.defaults[full];
 		// A sub-section: assemble it from its leaves (deep copies — VS Code's are frozen).
 		const leaves = this.leafKeys(full).filter((key) => key !== full);
 		if (leaves.length === 0) return undefined;
@@ -63,16 +76,17 @@ class WorkspaceConfiguration {
 	}
 
 	async update(setting: string, value: unknown, _target?: ConfigurationTarget | boolean | null, _overrideInLanguage?: boolean): Promise<void> {
+		const { ctx, bridge, onChanged } = configInternals.get(this)!;
 		const key = this.key(setting);
-		const changed = JSON.stringify(this.ctx.settings[key]) !== JSON.stringify(value);
-		if (value === undefined) delete this.ctx.settings[key];
-		else this.ctx.settings[key] = value;
-		await this.bridge.request('settings.update', [this.ctx.extensionId, key, value]);
+		const changed = JSON.stringify(ctx.settings[key]) !== JSON.stringify(value);
+		if (value === undefined) delete ctx.settings[key];
+		else ctx.settings[key] = value;
+		await bridge.request('settings.update', [ctx.extensionId, key, value]);
 		// VS Code fires `onDidChangeConfiguration` for the extension's own update too. The
 		// host's `configChanged` push that follows diffs against the value written above and
 		// finds nothing, so the event fires here or never (git-graph-rs's `enableLog`
 		// toggle never reached its logger before).
-		if (changed) this.onChanged?.([key]);
+		if (changed) onChanged?.([key]);
 	}
 
 	/** Where a value comes from: its default and the (single, global-scope) override. */
@@ -80,9 +94,10 @@ class WorkspaceConfiguration {
 		// Always an object: a package reads `inspect(key).globalValue` for keys it declared
 		// (ms-python migrates settings that way), and a key this host has no default for yet
 		// must read as "unset", not crash the activation.
+		const { ctx } = configInternals.get(this)!;
 		const key = this.key(setting);
-		const defaultValue = this.ctx.defaults?.[key] as T | undefined;
-		const globalValue = this.ctx.settings[key] as T | undefined;
+		const defaultValue = ctx.defaults?.[key] as T | undefined;
+		const globalValue = ctx.settings[key] as T | undefined;
 		return { key, defaultValue: structuredCopy(defaultValue), globalValue: structuredCopy(globalValue), workspaceValue: undefined, workspaceFolderValue: undefined };
 	}
 }
@@ -91,9 +106,13 @@ class WorkspaceConfiguration {
 function structuredCopy<T>(value: T): T {
 	if (value === null || typeof value !== 'object') return value;
 	try {
-		return JSON.parse(JSON.stringify(value)) as T;
+		return typeof structuredClone === 'function' ? structuredClone(value) : (JSON.parse(JSON.stringify(value)) as T);
 	} catch {
-		return value;
+		try {
+			return JSON.parse(JSON.stringify(value)) as T;
+		} catch {
+			return value;
+		}
 	}
 }
 
@@ -123,26 +142,77 @@ export function buildWorkspace(s: ShimState) {
 		}
 	};
 
+	const isLocalFileUri = (uri: Uri | string): boolean => typeof uri === 'string' || uri.scheme === 'file';
+	const runNativeFs = async <T>(name: string, uri: Uri | string, fn: () => Promise<T>): Promise<T> => {
+		try {
+			return await fn();
+		} catch (error) {
+			const mapped = fsError(error, uri);
+			if (mapped.code !== 'FileNotFound') shimLog('warn', `workspace.fs.${name}(${s.hostPathOf(uri)}) failed: ${String(error)}`);
+			throw mapped;
+		}
+	};
 	const fileSystem = {
-		readFile: async (uri: Uri | string) => decodeBase64(((await fsOp('read', uri)) as { data: string }).data),
+		readFile: async (uri: Uri | string) => {
+			if (s.bridge.nativeFs && isLocalFileUri(uri)) {
+				return runNativeFs('read', uri, () => s.bridge.nativeFs!.readFile(s.hostPathOf(uri)));
+			}
+			return decodeBase64(((await fsOp('read', uri)) as { data: string }).data);
+		},
 		writeFile: async (uri: Uri | string, content: Uint8Array) => {
-			await fsOp('write', uri, undefined, encodeBase64(content instanceof Uint8Array ? content : new Uint8Array(content ?? [])));
+			const bytes = content instanceof Uint8Array ? content : new Uint8Array(content ?? []);
+			if (s.bridge.nativeFs && isLocalFileUri(uri)) {
+				await runNativeFs('write', uri, () => s.bridge.nativeFs!.writeFile(s.hostPathOf(uri), bytes));
+				return;
+			}
+			await fsOp('write', uri, undefined, encodeBase64(bytes));
 		},
 		// `access`: F_OK semantics — a readable stat answers, a missing path rejects.
 		access: async (uri: Uri | string) => {
+			if (s.bridge.nativeFs && isLocalFileUri(uri)) {
+				await runNativeFs('stat', uri, () => s.bridge.nativeFs!.stat(s.hostPathOf(uri)));
+				return undefined;
+			}
 			await fsOp('stat', uri);
 			return undefined;
 		},
-		readDirectory: async (uri: Uri | string) => (((await fsOp('list', uri)) as { name: string; kind: number }[]).map((entry) => [entry.name, entry.kind])) as [string, number][],
-		createDirectory: (uri: Uri | string) => fsOp('mkdir', uri).then(() => undefined),
-		delete: (uri: Uri | string, _options?: { recursive?: boolean; useTrash?: boolean }) => fsOp('delete', uri).then(() => undefined),
-		rename: (uri: Uri | string, to: Uri | string, _options?: { overwrite?: boolean }) => fsOp('rename', uri, to).then(() => undefined),
-		copy: async (uri: Uri | string, to: Uri | string, _options?: { overwrite?: boolean }) => {
+		readDirectory: async (uri: Uri | string) => {
+			if (s.bridge.nativeFs && isLocalFileUri(uri)) {
+				return runNativeFs('list', uri, () => s.bridge.nativeFs!.readDirectory(s.hostPathOf(uri)));
+			}
+			return (((await fsOp('list', uri)) as { name: string; kind: number }[]).map((entry) => [entry.name, entry.kind])) as [string, number][];
+		},
+		createDirectory: (uri: Uri | string) => {
+			if (s.bridge.nativeFs && isLocalFileUri(uri)) {
+				return runNativeFs('mkdir', uri, () => s.bridge.nativeFs!.createDirectory(s.hostPathOf(uri)));
+			}
+			return fsOp('mkdir', uri).then(() => undefined);
+		},
+		delete: (uri: Uri | string, options?: { recursive?: boolean; useTrash?: boolean }) => {
+			if (s.bridge.nativeFs && isLocalFileUri(uri)) {
+				return runNativeFs('delete', uri, () => s.bridge.nativeFs!.delete(s.hostPathOf(uri), options));
+			}
+			return fsOp('delete', uri).then(() => undefined);
+		},
+		rename: (uri: Uri | string, to: Uri | string, options?: { overwrite?: boolean }) => {
+			if (s.bridge.nativeFs && isLocalFileUri(uri) && isLocalFileUri(to)) {
+				return runNativeFs('rename', uri, () => s.bridge.nativeFs!.rename(s.hostPathOf(uri), s.hostPathOf(to), options));
+			}
+			return fsOp('rename', uri, to).then(() => undefined);
+		},
+		copy: async (uri: Uri | string, to: Uri | string, options?: { overwrite?: boolean }) => {
+			if (s.bridge.nativeFs && isLocalFileUri(uri) && isLocalFileUri(to)) {
+				await runNativeFs('copy', uri, () => s.bridge.nativeFs!.copy(s.hostPathOf(uri), s.hostPathOf(to), options));
+				return;
+			}
 			const data = (await fsOp('read', uri)) as { data: string };
 			await fsOp('write', to, undefined, data.data);
 		},
 		isWritableFileSystem: (scheme: string) => scheme === 'file',
 		stat: async (uri: Uri | string) => {
+			if (s.bridge.nativeFs && isLocalFileUri(uri)) {
+				return runNativeFs('stat', uri, () => s.bridge.nativeFs!.stat(s.hostPathOf(uri)));
+			}
 			const stat = (await fsOp('stat', uri)) as { type: number; size: number; mtime: number; ctime?: number };
 			return { type: stat.type, ctime: stat.ctime ?? stat.mtime, mtime: stat.mtime, size: stat.size, permissions: undefined };
 		}
@@ -254,11 +324,47 @@ export function buildWorkspace(s: ShimState) {
 			get name(): string | undefined {
 				return s.workspaceFolders.length === 0 ? undefined : s.workspaceFolders.length > 1 ? `${s.workspaceFolders[0]!.name} (Workspace)` : s.workspaceFolders[0]!.name;
 			},
-			updateWorkspaceFolders: (_start: number, _deleteCount: number | undefined | null, ..._folders: unknown[]) => {
-				unsupported('workspace.updateWorkspaceFolders', 'open folders from the File menu');
-				return false;
+			updateWorkspaceFolders: (start: number, deleteCount: number | undefined | null, ...foldersToAdd: { uri: Uri; name?: string }[]) => {
+				if (start < 0 || start > s.workspaceFolders.length) return false;
+				const delCount = Math.max(0, Math.min(deleteCount ?? 0, s.workspaceFolders.length - start));
+				const existingKeys = new Set(s.workspaceFolders.map((f) => documentKey(f.uri.fsPath).toLowerCase()));
+				const removed = s.workspaceFolders.slice(start, start + delCount);
+				for (const r of removed) existingKeys.delete(documentKey(r.uri.fsPath).toLowerCase());
+				const added: { uri: Uri; name: string; index: number }[] = [];
+				for (const entry of foldersToAdd) {
+					if (!entry?.uri) continue;
+					const uri = entry.uri instanceof Uri ? entry.uri : Uri.file(pathOf(entry.uri));
+					const key = documentKey(uri.fsPath).toLowerCase();
+					if (existingKeys.has(key)) continue;
+					existingKeys.add(key);
+					const name = entry.name || uri.fsPath.split(/[\/]/).filter(Boolean).pop() || uri.fsPath;
+					added.push({ uri, name, index: 0 });
+				}
+				s.workspaceFolders.splice(start, delCount, ...added);
+				s.workspaceFolders.forEach((folder, idx) => { folder.index = idx; });
+				if (added.length > 0 || removed.length > 0) {
+					s.workspaceFoldersChanged.fire({ added, removed });
+				}
+				return true;
 			},
-			getConfiguration: (section = '', _scope?: unknown) => new WorkspaceConfiguration(s.ctx, s.bridge, section ?? '', (keys) => s.configurationChanged.fire(configurationChangeEvent(keys))),
+			getConfiguration: (() => {
+				const configCache = new Map<string, WorkspaceConfiguration>();
+				const clearCache = () => configCache.clear();
+				s.clearConfigCache = clearCache;
+				s.configurationChanged.event(clearCache);
+				return (section = '', _scope?: unknown) => {
+					const key = section ?? '';
+					let cached = configCache.get(key);
+					if (!cached) {
+						cached = new WorkspaceConfiguration(s.ctx, s.bridge, key, (keys) => {
+							configCache.clear();
+							s.configurationChanged.fire(configurationChangeEvent(keys));
+						});
+						configCache.set(key, cached);
+					}
+					return cached;
+				};
+			})(),
 			onDidChangeConfiguration: s.configurationChanged.event,
 			/** The provider object stays in the frame; the host remembers which frame answers the
 			 *  scheme, and its `vscode.open` / `vscode.diff` call back here for the text. */
@@ -453,9 +559,16 @@ export function buildWorkspace(s: ShimState) {
 				return out;
 			},
 			save: async (uri: Uri) => ((await s.saveDocument(s.hostPathOf(uri))) ? uri : undefined),
-			saveAs: async (_uri: Uri) => {
-				unsupported('workspace.saveAs');
-				return undefined;
+			saveAs: async (uri: Uri) => {
+				const picked = await s.bridge.request('dialog.save', [{ defaultUri: uri }]) as string | { fsPath?: string } | null | undefined;
+				if (!picked) return undefined;
+				const dest = Uri.file(pathOf(picked));
+				const known = s.documents.get(documentKey(s.hostPathOf(uri)));
+				const bytes = known !== undefined
+					? new TextEncoder().encode(known.text)
+					: await fileSystem.readFile(uri).catch(() => new Uint8Array());
+				await fileSystem.writeFile(dest, bytes);
+				return dest;
 			},
 			saveAll: async (_includeUntitled?: boolean) => {
 				let all = true;

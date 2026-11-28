@@ -160,9 +160,15 @@ export function watcherGlobMatches(pattern: string, path: string): boolean {
 	return matchWithBraces(pattern, path.replace(/\\/g, '/').split('/'), 0);
 }
 
-/** Base64 helpers over the bridge's byte format (`atob` gives a binary string; the loops
- *  move it into a real byte array without per-byte string ops on large buffers). */
+/** Base64 helpers over the bridge's byte format. Prefer Node/ggs-node's native `Buffer`
+ *  codec (which delegates to Rust `__ggsBase64Decode`/`__ggsBase64Encode`) to avoid O(N^2)
+ *  JS string concatenation on large files such as `material-icons.json`, falling back to
+ *  `atob`/`btoa` in browser frames where `Buffer` is absent. */
 export function decodeBase64(data: string): Uint8Array {
+	if (typeof Buffer === 'function') {
+		const buf = Buffer.from(data, 'base64');
+		return new Uint8Array(buf.buffer, buf.byteOffset, buf.byteLength);
+	}
 	const raw = atob(data);
 	const bytes = new Uint8Array(raw.length);
 	for (let at = 0; at < raw.length; at++) bytes[at] = raw.charCodeAt(at);
@@ -170,6 +176,9 @@ export function decodeBase64(data: string): Uint8Array {
 }
 
 export function encodeBase64(bytes: Uint8Array): string {
+	if (typeof Buffer === 'function') {
+		return Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength).toString('base64');
+	}
 	let binary = '';
 	const chunk = 8192;
 	for (let at = 0; at < bytes.length; at += chunk) binary += String.fromCharCode(...bytes.subarray(at, at + chunk));

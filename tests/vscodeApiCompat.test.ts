@@ -130,6 +130,29 @@ describe('Kimi & Antigravity VS Code API compatibility', () => {
 	});
 
 
+	it('serializes WorkspaceConfiguration without leaking HostContext or HostBridge internals', () => {
+		const bridge: HostBridge = { request: async () => undefined, registerCommandHandler: () => undefined };
+		const ctx: HostContext = {
+			extensionId: 'cweijan.vscode-office',
+			extensionPath: "/Users/o'neil/.ggs/extensions/cweijan.vscode-office-4.2.3",
+			workspaceFolders: [{ uri: Uri.file('/tmp/ws'), name: 'ws', index: 0 }],
+			settings: { 'vscode-office.editorTheme': 'One Dark' },
+			defaults: { 'vscode-office.editorTheme': 'Auto', 'vscode-office.editMode': 'wysiwyg', 'other.key': "don't leak" },
+			language: 'en',
+			webviewResourceBase: 'ggs://localhost/cweijan.vscode-office-4.2.3/',
+			state: { global: {}, workspace: {} }
+		};
+		const api = createVscodeApi(ctx, bridge);
+		const cfg = api.workspace.getConfiguration('vscode-office');
+		expect(Object.keys(cfg).sort()).toEqual(['editMode', 'editorTheme']);
+		const json = JSON.stringify({ route: 'excel', config: cfg });
+		expect(json).not.toContain('extensionPath');
+		expect(json).not.toContain("o'neil");
+		expect(json).not.toContain("don't leak");
+		expect(JSON.parse(json)).toEqual({ route: 'excel', config: { editorTheme: 'One Dark', editMode: 'wysiwyg' } });
+	});
+
+
 	it('matches file:-prefixed customEditor filenamePattern selectors and ignores remote schemes', () => {
 		const extId = 'test.office-selector';
 		applyContributions(extId, {

@@ -21,6 +21,7 @@ import { guarded, shimLog } from './shimLog';
 
 export interface ShimState {
 	ctx: HostContext;
+	clearConfigCache?: () => void;
 	bridge: HostBridge;
 	send: (method: string, args: unknown[]) => void;
 	isZh: boolean;

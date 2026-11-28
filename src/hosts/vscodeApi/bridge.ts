@@ -31,6 +31,18 @@ export interface HostBridge {
 	registerFsProvider?(scheme: string, provider: { readFile?: (uri: unknown) => unknown }): void;
 	/** Forget a parked file-system provider (its Disposable ran). */
 	unregisterFsProvider?(scheme: string): void;
+	/** Optional direct local filesystem fast-path provided by native Node hosts (`nodeHost.ts`)
+	 *  so `workspace.fs` avoids 4-hop Base64 IPC through the workbench WebView UI thread. */
+	nativeFs?: {
+		readFile(path: string): Promise<Uint8Array>;
+		writeFile(path: string, content: Uint8Array): Promise<void>;
+		stat(path: string): Promise<{ type: number; ctime: number; mtime: number; size: number; permissions?: number }>;
+		readDirectory(path: string): Promise<[string, number][]>;
+		createDirectory(path: string): Promise<void>;
+		delete(path: string, options?: { recursive?: boolean }): Promise<void>;
+		rename(from: string, to: string, options?: { overwrite?: boolean }): Promise<void>;
+		copy(from: string, to: string, options?: { overwrite?: boolean }): Promise<void>;
+	};
 }
 
 /** The bridge-side half of a local provider read: this side's own registration answers
