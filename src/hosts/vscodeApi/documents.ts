@@ -29,36 +29,49 @@ export function isInsideFolder(path: string, folder: string): boolean {
 	return child === parent || child.startsWith(`${parent}/`);
 }
 
-/** A `vscode.TextDocument` over a text snapshot — line / offset / word arithmetic on the
- *  held text, VS Code's zero-based lines and characters, `\r\n` counted as one break. */
+/** A `vscode.TextDocument` over a live DocumentState — line / offset / word arithmetic
+ *  always reads the latest `state.text` / `state.version` (matching VS Code so CustomTextEditors
+ *  and listeners holding a document reference see edits applied via `workspace.applyEdit`). */
 export function documentView(state: DocumentState, save: () => Promise<boolean>): Record<string, unknown> {
-	const text = state.text;
-	const lines = text.split('\n');
-	const lineText = (index: number) => lines[index]!.replace(/\r$/, '');
+	let cachedText: string | null = null;
+	let cachedLines: string[] = [''];
+	const currentLines = (): string[] => {
+		if (cachedText !== state.text) {
+			cachedText = state.text;
+			cachedLines = state.text.split('\n');
+		}
+		return cachedLines;
+	};
+	const lineText = (lines: string[], index: number) => lines[index]!.replace(/\r$/, '');
 	const clampPosition = (position?: { line: number; character: number }): Position => {
+		const lines = currentLines();
 		const line = Math.max(0, Math.min(Number(position?.line) || 0, lines.length - 1));
-		const character = Math.max(0, Math.min(Number(position?.character) || 0, lineText(line).length));
+		const character = Math.max(0, Math.min(Number(position?.character) || 0, lineText(lines, line).length));
 		return new Position(line, character);
 	};
 	const offsetAt = (position: { line: number; character: number }): number => {
+		const lines = currentLines();
 		const clamped = clampPosition(position);
 		let offset = 0;
 		for (let index = 0; index < clamped.line; index += 1) offset += lines[index]!.length + 1;
 		return offset + clamped.character;
 	};
 	const positionAt = (offset: number): Position => {
+		const text = state.text;
+		const lines = currentLines();
 		let remaining = Math.max(0, Math.min(Number(offset) || 0, text.length));
 		for (let index = 0; index < lines.length; index += 1) {
 			const length = lines[index]!.length;
-			if (remaining <= length) return new Position(index, Math.min(remaining, lineText(index).length));
+			if (remaining <= length) return new Position(index, Math.min(remaining, lineText(lines, index).length));
 			remaining -= length + 1;
 		}
-		return new Position(lines.length - 1, lineText(lines.length - 1).length);
+		return new Position(lines.length - 1, lineText(lines, lines.length - 1).length);
 	};
 	const lineAt = (lineOrPosition: number | { line: number }) => {
+		const lines = currentLines();
 		const requested = typeof lineOrPosition === 'number' ? lineOrPosition : lineOrPosition.line;
 		const index = Math.max(0, Math.min(Number(requested) || 0, lines.length - 1));
-		const content = lineText(index);
+		const content = lineText(lines, index);
 		return {
 			lineNumber: index,
 			text: content,
@@ -69,18 +82,32 @@ export function documentView(state: DocumentState, save: () => Promise<boolean>)
 		};
 	};
 	return {
-		uri: state.uri,
-		fileName: state.uri.scheme === 'file' ? state.uri.fsPath : state.path,
-		languageId: state.languageId,
-		version: state.version,
+		get uri() {
+			return state.uri;
+		},
+		get fileName() {
+			return state.uri.scheme === 'file' ? state.uri.fsPath : state.path;
+		},
+		get languageId() {
+			return state.languageId;
+		},
+		get version() {
+			return state.version;
+		},
 		isDirty: false,
-		isUntitled: state.uri.scheme === 'untitled',
+		get isUntitled() {
+			return state.uri.scheme === 'untitled';
+		},
 		isClosed: false,
-		eol: text.includes('\r\n') ? EndOfLine.CRLF : EndOfLine.LF,
+		get eol() {
+			return state.text.includes('\r\n') ? EndOfLine.CRLF : EndOfLine.LF;
+		},
 		encoding: 'utf8',
-		lineCount: lines.length,
+		get lineCount() {
+			return currentLines().length;
+		},
 		getText: (range?: { start: { line: number; character: number }; end: { line: number; character: number } }) =>
-			range ? text.slice(offsetAt(range.start), offsetAt(range.end)) : text,
+			range ? state.text.slice(offsetAt(range.start), offsetAt(range.end)) : state.text,
 		positionAt,
 		offsetAt,
 		lineAt,
@@ -88,8 +115,9 @@ export function documentView(state: DocumentState, save: () => Promise<boolean>)
 		validateRange: (range?: { start?: { line: number; character: number }; end?: { line: number; character: number } }) =>
 			new Range(clampPosition(range?.start), clampPosition(range?.end)),
 		getWordRangeAtPosition: (position: { line: number; character: number }, regex?: RegExp) => {
+			const lines = currentLines();
 			const at = clampPosition(position);
-			const content = lineText(at.line);
+			const content = lineText(lines, at.line);
 			const pattern = new RegExp((regex ?? /(-?\d*\.\d\w*)|([^`~!@#$%^&*()\-=+[{\]}\\|;:'",.<>/?\s]+)/g).source, 'g');
 			for (let match = pattern.exec(content); match !== null; match = pattern.exec(content)) {
 				if (match[0].length === 0) {

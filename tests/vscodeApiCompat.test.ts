@@ -208,4 +208,26 @@ describe('Kimi & Antigravity VS Code API compatibility', () => {
 		expect(logs.filter((l) => l.message.includes('unsupported API'))).toEqual([]);
 	});
 
+
+	it('createFileSystemWatcher fires create/delete/change with the batch kinds', async () => {
+		const { api, logs } = makeApi();
+		const events: string[] = [];
+		const watcher = api.workspace.createFileSystemWatcher('**/*.rs');
+		(watcher.onDidCreate as (cb: (u: unknown) => void) => unknown)((u) => events.push(`create:${(u as { fsPath: string }).fsPath}`));
+		(watcher.onDidDelete as (cb: (u: unknown) => void) => unknown)((u) => events.push(`delete:${(u as { fsPath: string }).fsPath}`));
+		(watcher.onDidChange as (cb: (u: unknown) => void) => unknown)((u) => events.push(`change:${(u as { fsPath: string }).fsPath}`));
+		// The batch names its kinds (the OS watch's own classification): the creation and
+		// the removal fire their own events, the plain write a change — never everything
+		// collapsed into changes.
+		api.handleHostEvent({ event: 'fsChanged', fs: { root: '/tmp/ws', paths: ['src/gone.rs', 'src/main.rs', 'src/new.rs'], created: ['src/new.rs'], deleted: ['src/gone.rs'], gitChanged: false, truncated: false } });
+		// The batch coalesces and sorts its paths, so the events walk it in that order —
+		// the kinds are what the assertion reads, not the arrival order.
+		expect([...events].sort()).toEqual([
+			'change:/tmp/ws/src/main.rs',
+			'create:/tmp/ws/src/new.rs',
+			'delete:/tmp/ws/src/gone.rs'
+		]);
+		watcher.dispose();
+		expect(logs.filter((l) => l.message.includes('creations and deletions'))).toEqual([]);
+	});
 });

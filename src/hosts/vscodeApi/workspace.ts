@@ -2,7 +2,7 @@
 // class), the document table surface (openTextDocument, watchers, save), the
 // provider registrations, applyEdit and the confined filesystem.
 
-import { Disposable, EventEmitter, silentEvent, CancellationToken } from './types/events';
+import { CancellationTokenNone, Disposable, EventEmitter, silentEvent, CancellationToken } from './types/events';
 import { Uri, pathOf, rehydrateUris } from './types/uri';
 import { RelativePattern, WorkspaceEdit, FileSystemError } from './types/values';
 import { ConfigurationTarget } from './types/enums';
@@ -12,7 +12,7 @@ import { configurationChangeEvent } from './configuration';
 import { documentKey, documentView, isInsideFolder } from './documents';
 import { decodeBase64, encodeBase64, watcherGlobMatches } from './util';
 import { inert, unsupported } from './inert';
-import { shimLog, shimLogOnce } from './shimLog';
+import { shimLog } from './shimLog';
 import type { ShimState } from './state';
 
 class WorkspaceConfiguration {
@@ -194,19 +194,32 @@ export function buildWorkspace(s: ShimState) {
 					const after = applyTextEditsToText(new TextDecoder().decode(decodeBase64(read.data)), operation.edits);
 					await fsOp('write', operation.path, undefined, encodeBase64(new TextEncoder().encode(after)));
 					const known = s.documents.get(documentKey(operation.path));
-					if (known) s.rememberDocument(operation.path, after, known.languageId);
+					if (known) {
+						const remembered = s.rememberDocument(operation.path, after, known.languageId);
+						if (remembered.changed) s.fireDocumentChange(remembered.state, remembered.previous);
+					}
 				} else if (operation.kind === 'create') {
 					const exists = await fsOp('stat', operation.path).then(() => true, () => false);
 					if (exists && operation.options?.ignoreIfExists) continue;
 					if (exists && !operation.options?.overwrite) throw FileSystemError.FileExists(operation.path);
+					const targetUri = Uri.file(operation.path);
+					s.filesWillCreate.fire({ token: CancellationTokenNone, files: [targetUri], waitUntil: () => undefined });
 					const contents = operation.options?.contents instanceof Uint8Array ? operation.options.contents : new Uint8Array();
 					await fsOp('write', operation.path, undefined, encodeBase64(contents));
+					s.filesCreated.fire({ files: [targetUri] });
 				} else if (operation.kind === 'delete') {
 					const exists = await fsOp('stat', operation.path).then(() => true, () => false);
 					if (!exists && operation.options?.ignoreIfNotExists) continue;
+					const targetUri = Uri.file(operation.path);
+					s.filesWillDelete.fire({ token: CancellationTokenNone, files: [targetUri], waitUntil: () => undefined });
 					await fsOp('delete', operation.path);
+					s.filesDeleted.fire({ files: [targetUri] });
 				} else if ('to' in operation) {
+					const oldUri = Uri.file(operation.path);
+					const newUri = Uri.file(operation.to);
+					s.filesWillRename.fire({ token: CancellationTokenNone, files: [{ oldUri, newUri }], waitUntil: () => undefined });
 					await fsOp('rename', operation.path, operation.to);
+					s.filesRenamed.fire({ files: [{ oldUri, newUri }] });
 				}
 			}
 			return true;
@@ -289,12 +302,12 @@ export function buildWorkspace(s: ShimState) {
 			},
 			onDidOpenTextDocument: s.documentOpened.event,
 			onDidCloseTextDocument: s.documentClosed.event,
-			onDidCreateFiles: silentEvent() as never,
-			onDidDeleteFiles: silentEvent() as never,
-			onDidRenameFiles: silentEvent() as never,
-			onWillCreateFiles: silentEvent() as never,
-			onWillDeleteFiles: silentEvent() as never,
-			onWillRenameFiles: silentEvent() as never,
+			onDidCreateFiles: s.filesCreated.event,
+			onDidDeleteFiles: s.filesDeleted.event,
+			onDidRenameFiles: s.filesRenamed.event,
+			onWillCreateFiles: s.filesWillCreate.event,
+			onWillDeleteFiles: s.filesWillDelete.event,
+			onWillRenameFiles: s.filesWillRename.event,
 			onDidOpenNotebookDocument: silentEvent() as never,
 			onDidCloseNotebookDocument: silentEvent() as never,
 			onDidSaveNotebookDocument: silentEvent() as never,
@@ -380,21 +393,30 @@ export function buildWorkspace(s: ShimState) {
 					if (normalized.startsWith(base + '/') && watcherGlobMatches(glob, normalized.slice(base.length + 1))) fire(changed, fileName);
 				});
 				// The host's watcher batches: every changed working-tree path under the base
-				// fires; a `.git/` change fires the pattern-matched HEAD event. A batch cannot
-				// tell create or delete from change, so those fire as changes.
+				// fires, and the batch names its kinds — a creation fires onDidCreate, a
+				// removal onDidDelete, the remaining paths onDidChange (VS Code's three
+				// events, each carrying its own kind). A `.git/` change fires the
+				// pattern-matched HEAD event.
 				const fsSub = s.fsChanged.event((batch) => {
 					if (ignoreChange) return;
 					const root = documentKey(batch.root).replace(/\/+$/, '').toLowerCase();
 					if (!base.startsWith(root) && !root.startsWith(base)) return;
+					const createdSet = new Set(batch.created ?? []);
+					const deletedSet = new Set(batch.deleted ?? []);
+					const plain: string[] = [];
 					for (const relative of batch.paths) {
 						const full = `${root}/${relative}`;
 						if (base !== '' && !full.startsWith(base + '/')) continue;
 						const rest = full.slice(base === '' ? root.length + 1 : base.length + 1);
-						if (watcherGlobMatches(glob, rest)) fire(changed, `${batch.root.replace(/[\\/]+$/, '')}/${relative}`);
+						if (!watcherGlobMatches(glob, rest)) continue;
+						const absolute = `${batch.root.replace(/[\\/]+$/, '')}/${relative}`;
+						if (createdSet.has(relative)) fire(created, absolute);
+						else if (deletedSet.has(relative)) fire(deleted, absolute);
+						else plain.push(absolute);
 					}
+					for (const absolute of plain) fire(changed, absolute);
 					if (batch.gitChanged && watcherGlobMatches(glob, '.git/HEAD')) fire(changed, `${batch.root.replace(/[\\/]+$/, '')}/.git/HEAD`);
 				});
-				if (!ignoreCreate || !ignoreDelete) shimLogOnce(`watcher-kinds:${s.ctx.extensionId}`, 'debug', 'file watchers report creations and deletions as changes (the host batches do not tell them apart)');
 				return {
 					ignoreCreateEvents: ignoreCreate,
 					ignoreChangeEvents: ignoreChange,

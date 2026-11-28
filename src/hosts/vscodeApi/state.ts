@@ -44,7 +44,7 @@ export interface ShimState {
 	documentChanged: EventEmitter<{ document: Record<string, unknown>; contentChanges: unknown[]; reason: undefined }>;
 	documentOpened: EventEmitter<Record<string, unknown>>;
 	documentClosed: EventEmitter<Record<string, unknown>>;
-	fsChanged: EventEmitter<{ root: string; paths: string[]; gitChanged: boolean; truncated: boolean }>;
+	fsChanged: EventEmitter<{ root: string; paths: string[]; created?: string[]; deleted?: string[]; gitChanged: boolean; truncated: boolean }>;
 	claudeTapEvents: EventEmitter<{ dir: 'in' | 'out'; kind: 'sdk' | 'permission' | 'rc' | 'gap'; panelId: number; sessionId: string | null; message: unknown }>;
 	claudeTapEmitterProxy: { event: Event<{ dir: 'in' | 'out'; kind: 'sdk' | 'permission' | 'rc' | 'gap'; panelId: number; sessionId: string | null; message: unknown }> };
 	activeEditorChangedEmitter: EventEmitter<unknown>;
@@ -80,7 +80,14 @@ export interface ShimState {
 	terminalLinkProviders: Set<unknown>;
 	terminalProfileProviders: Map<string, unknown>;
 	terminalQuickFixProviders: Map<string, unknown>;
+	filesCreated: EventEmitter<{ files: readonly Uri[] }>;
+	filesDeleted: EventEmitter<{ files: readonly Uri[] }>;
+	filesRenamed: EventEmitter<{ files: readonly { oldUri: Uri; newUri: Uri }[] }>;
+	filesWillCreate: EventEmitter<{ token: CancellationToken; files: readonly Uri[]; waitUntil: (thenable: PromiseLike<unknown>) => void }>;
+	filesWillDelete: EventEmitter<{ token: CancellationToken; files: readonly Uri[]; waitUntil: (thenable: PromiseLike<unknown>) => void }>;
+	filesWillRename: EventEmitter<{ token: CancellationToken; files: readonly { oldUri: Uri; newUri: Uri }[]; waitUntil: (thenable: PromiseLike<unknown>) => void }>;
 	rememberDocument: (path: string, text: string, languageId: string, uri?: Uri) => { state: DocumentState; opened: boolean; changed: boolean; previous: string };
+	fireDocumentChange: (state: DocumentState, before: string) => void;
 	saveDocument: (path: string) => Promise<boolean>;
 	makeTextDocument: (path: string) => Record<string, unknown>;
 	resolveTreeArgs: (args: unknown[]) => unknown[];
@@ -145,7 +152,7 @@ export function createShimState(ctx: HostContext, bridge: HostBridge): ShimState
 	s.documentOpened = new EventEmitter<Record<string, unknown>>();
 	s.documentClosed = new EventEmitter<Record<string, unknown>>();
 	/** The host's watcher batches — what `createFileSystemWatcher` serves its events from. */
-	s.fsChanged = new EventEmitter<{ root: string; paths: string[]; gitChanged: boolean; truncated: boolean }>();
+	s.fsChanged = new EventEmitter<{ root: string; paths: string[]; created?: string[]; deleted?: string[]; gitChanged: boolean; truncated: boolean }>();
 	/** The conversation tap's batches — what `env.onClaudeConversationTap` serves. */
 	s.claudeTapEvents = new EventEmitter<{ dir: 'in' | 'out'; kind: 'sdk' | 'permission' | 'rc' | 'gap'; panelId: number; sessionId: string | null; message: unknown }>();
 	/** `env.onClaudeConversationTap` hands this out; set before the api literal closes. */
@@ -234,6 +241,12 @@ export function createShimState(ctx: HostContext, bridge: HostBridge): ShimState
 	s.terminalLinkProviders = new Set();
 	s.terminalProfileProviders = new Map();
 	s.terminalQuickFixProviders = new Map();
+	s.filesCreated = new EventEmitter<{ files: readonly Uri[] }>();
+	s.filesDeleted = new EventEmitter<{ files: readonly Uri[] }>();
+	s.filesRenamed = new EventEmitter<{ files: readonly { oldUri: Uri; newUri: Uri }[] }>();
+	s.filesWillCreate = new EventEmitter<{ token: CancellationToken; files: readonly Uri[]; waitUntil: (thenable: PromiseLike<unknown>) => void }>();
+	s.filesWillDelete = new EventEmitter<{ token: CancellationToken; files: readonly Uri[]; waitUntil: (thenable: PromiseLike<unknown>) => void }>();
+	s.filesWillRename = new EventEmitter<{ token: CancellationToken; files: readonly { oldUri: Uri; newUri: Uri }[]; waitUntil: (thenable: PromiseLike<unknown>) => void }>();
 
 	/** The document table entry for a path (created on first sight when `text` is given). */
 	s.rememberDocument = (path: string, text: string, languageId: string, uri?: Uri): { state: DocumentState; opened: boolean; changed: boolean; previous: string } => {
@@ -593,5 +606,6 @@ export function createShimState(ctx: HostContext, bridge: HostBridge): ShimState
 			reason: undefined
 		});
 	}
+	s.fireDocumentChange = fireDocumentChange;
 	return s;
 }

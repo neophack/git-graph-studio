@@ -1055,8 +1055,17 @@ lands where `editorArea.ts`'s `EditorPlacement` says: `Beside` in the side edito
 (a fresh right split when there is none, the same layer reused after — the chat keeps
 its half of the area), a column number in that group; `workspace.createFileSystemWatcher`
 served from the backend watcher's real batches (`fsChanged` events into every frame, the
-`.git` flag firing a `.git/HEAD` change); `window.createTerminal` (`sendText` runs in the
-integrated terminal); and `crypto.createHash` (md5 / sha1 / sha256, pure TypeScript — the
+batch naming its own creations and removals beside the plain changes — a create fires
+`onDidCreate`, a remove `onDidDelete`, the rest `onDidChange`), and the `.git` flag
+firing a `.git/HEAD` change; `window.createTerminal` a REAL session of the extension's
+own (2026-11-28, the no-degradation direction: the options are the contract, never
+advisory — the requested `cwd` / `shellPath` + `shellArgs` / `env` reach `pty_create`
+(`pty.rs`'s `build_shell_command`: the explicit executable wins over the Terminal Shell
+setting, the caller's arguments replace the per-shell defaults, the env record's null
+deletes the variable through the kind-4 Remove mutator), `sendText` writes THAT
+session's stdin — never whatever terminal happens to be active — and `dispose` kills
+it; the task system's ShellExecution runs in a `Task:`-named session of its own the
+same way); and `crypto.createHash` (md5 / sha1 / sha256, pure TypeScript — the
 gravatar-class digests, synchronous like Node's). The read half of
 `workspace.registerFileSystemProvider` serves too (2026-10-02): the provider parks in its
 frame/process, the host remembers the scheme's owner, and `vscode.open` / `vscode.diff`

@@ -175,9 +175,11 @@ export interface HostEvent {
 	visible?: boolean;
 	/** A theme change's `ThemeKind` (1 light, 2 dark). */
 	kind?: number;
-	/** A watcher batch (fsChanged): the changed working-tree paths under `root`, and
-	 *  whether something under `.git/` changed (the ref/index half the batch never lists). */
-	fs?: { root: string; paths: string[]; gitChanged: boolean; truncated: boolean };
+	/** A watcher batch (fsChanged): the changed working-tree paths under `root`, the
+	 *  paths the OS watch named as creations / removals (subsets of `paths`), and
+	 *  whether something under `.git/` changed (the ref/index half the batch never
+	 *  lists). */
+	fs?: { root: string; paths: string[]; created?: string[]; deleted?: string[]; gitChanged: boolean; truncated: boolean };
 	/** A conversation-tap batch (claudeTap): the Claude Code chat traffic a subscribed
 	 *  extension mirrors (each item: direction, shape, the panel, the session, the
 	 *  message itself — or a `gap` marker after the host dropped mirror-side events). */
