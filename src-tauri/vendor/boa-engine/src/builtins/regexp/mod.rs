@@ -1784,6 +1784,98 @@ impl RegExp {
         let mut p = 0;
         let mut q = p;
 
+        // GGS-patch: linear-time fast path for unmodified intrinsic `RegExp.prototype[@@split]`.
+        // The spec loop below steps `q` one code unit at a time calling `splitter.set("lastIndex")`
+        // and `RegExpExec` — and for Latin1 strings `abstract_builtin_exec` allocates a full
+        // `Vec<u16>` copy on every single step (`O(N^2)`: splitting a 5 MB file by `/\r?\n/`
+        // copies terabytes and hangs for hours). When `splitter` is a fresh intrinsic `RegExp`
+        // whose `exec` is the unmodified `RegExp.prototype.exec`, scanning directly with
+        // `regress` (which is always non-sticky; Boa emulates sticky in `abstract_builtin_exec`)
+        // over a single conversion of `arg_str` is observably identical and linear in `size`.
+        let is_intrinsic_split = JsObject::equals(
+            &constructor,
+            &context
+                .intrinsics()
+                .constructors()
+                .regexp()
+                .constructor(),
+        ) && splitter.is::<RegExp>()
+            && splitter
+                .get(js_string!("exec"), context)?
+                .as_object()
+                .and_then(|o| {
+                    o.downcast_ref::<crate::native_function::NativeFunctionObject>()
+                        .map(|n| n.f.is_fn_ptr(Self::exec))
+                })
+                .unwrap_or(false);
+        if is_intrinsic_split {
+            let splitter_rx = splitter
+                .downcast_ref::<RegExp>()
+                .expect("checked above")
+                .clone();
+            let full_unicode = splitter_rx.original_flags.contains(b'u')
+                || splitter_rx.original_flags.contains(b'v');
+            let latin1_u16: Option<Vec<u16>> = match arg_str.as_str().variant() {
+                JsStrVariant::Latin1(_) => Some(arg_str.to_vec()),
+                JsStrVariant::Utf16(_) => None,
+            };
+            let slice: &[u16] = match (&latin1_u16, arg_str.as_str().variant()) {
+                (Some(buf), _) => buf.as_slice(),
+                (None, JsStrVariant::Utf16(s)) => s,
+                (None, JsStrVariant::Latin1(_)) => unreachable!(),
+            };
+            while q < size {
+                let found = if full_unicode {
+                    splitter_rx
+                        .matcher
+                        .find_from_utf16(slice, q as usize)
+                        .next()
+                } else {
+                    splitter_rx
+                        .matcher
+                        .find_from_ucs2(slice, q as usize)
+                        .next()
+                };
+                let Some(match_value) = found else {
+                    break;
+                };
+                let match_start = match_value.start() as u64;
+                if match_start >= size {
+                    break;
+                }
+                let e = std::cmp::min(match_value.end() as u64, size);
+                if e == p {
+                    q = advance_string_index(&arg_str, match_start, unicode);
+                } else {
+                    let arg_str_substring = arg_str.get_expect(p as usize..match_start as usize);
+                    a.create_data_property_or_throw(length_a, arg_str_substring, context)
+                        .expect("this CreateDataPropertyOrThrow call must not fail");
+                    length_a += 1;
+                    if length_a == lim {
+                        return Ok(a.into());
+                    }
+                    p = e;
+                    for capture in match_value.captures {
+                        let next_capture = match capture {
+                            Some(range) => JsValue::new(arg_str.get_expect(range)),
+                            None => JsValue::undefined(),
+                        };
+                        a.create_data_property_or_throw(length_a, next_capture, context)
+                            .expect("this CreateDataPropertyOrThrow call must not fail");
+                        length_a += 1;
+                        if length_a == lim {
+                            return Ok(a.into());
+                        }
+                    }
+                    q = p;
+                }
+            }
+            let arg_str_substring = arg_str.get_expect(p as usize..size as usize);
+            a.create_data_property_or_throw(length_a, arg_str_substring, context)
+                .expect("this CreateDataPropertyOrThrow call must not fail");
+            return Ok(a.into());
+        }
+
         // 19. Repeat, while q < size,
         while q < size {
             // a. Perform ? Set(splitter, "lastIndex", 𝔽(q), true).

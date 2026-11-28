@@ -164,6 +164,13 @@ impl NativeFunction {
         }
     }
 
+    /// GGS-patch: whether this native function is the exact builtin pointer `ptr`
+    /// (used by `RegExp::split`'s intrinsic fast path to verify `exec` is unmodified).
+    #[inline]
+    pub(crate) fn is_fn_ptr(&self, ptr: NativeFunctionPointer) -> bool {
+        matches!(self.inner, Inner::PointerFn(f) if std::ptr::fn_addr_eq(f, ptr))
+    }
+
     /// Creates a `NativeFunction` from a function returning a [`Future`]-like.
     ///
     /// The returned `NativeFunction` will return an ECMAScript `Promise` that will be fulfilled
