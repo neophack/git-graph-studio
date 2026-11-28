@@ -5917,6 +5917,112 @@ for (const name of ['dispose', 'asyncDispose']) {
 			}
 		};
 	})();
+	/* zlib — full native gzip / deflate / deflateRaw / unzip / brotli / crc32 over flate2 + brotli + crc32fast. */
+	(() => {
+		const zlibConstants = {
+			Z_NO_FLUSH: 0, Z_PARTIAL_FLUSH: 1, Z_SYNC_FLUSH: 2, Z_FULL_FLUSH: 3, Z_FINISH: 4, Z_BLOCK: 5,
+			Z_OK: 0, Z_STREAM_END: 1, Z_NEED_DICT: 2, Z_ERRNO: -1, Z_STREAM_ERROR: -2, Z_DATA_ERROR: -3, Z_MEM_ERROR: -4, Z_BUF_ERROR: -5, Z_VERSION_ERROR: -6,
+			Z_NO_COMPRESSION: 0, Z_BEST_SPEED: 1, Z_BEST_COMPRESSION: 9, Z_DEFAULT_COMPRESSION: -1,
+			Z_FILTERED: 1, Z_HUFFMAN_ONLY: 2, Z_RLE: 3, Z_FIXED: 4, Z_DEFAULT_STRATEGY: 0,
+			BROTLI_OPERATION_PROCESS: 0, BROTLI_OPERATION_FLUSH: 1, BROTLI_OPERATION_FINISH: 2, BROTLI_OPERATION_EMIT_METADATA: 3,
+			BROTLI_PARAM_QUALITY: 1, BROTLI_DEFAULT_QUALITY: 11, BROTLI_MIN_QUALITY: 0, BROTLI_MAX_QUALITY: 11
+		};
+		const levelOf = (options) => {
+			if (!options || typeof options !== 'object') return -1;
+			if (typeof options.level === 'number') return options.level;
+			if (options.params && typeof options.params[zlibConstants.BROTLI_PARAM_QUALITY] === 'number') return options.params[zlibConstants.BROTLI_PARAM_QUALITY];
+			return -1;
+		};
+		const runSync = (op, input, options) => Buffer.from(__ggsZlibTransform(op, toBytes(input), levelOf(options)));
+		const runAsync = (op, input, options, cb) => {
+			if (typeof options === 'function') { cb = options; options = undefined; }
+			tick(() => {
+				try {
+					const out = runSync(op, input, options);
+					if (typeof cb === 'function') cb(null, out);
+				} catch (err) {
+					if (typeof cb === 'function') cb(nativeThrow(err));
+				}
+			});
+		};
+		class ZlibTransform extends Transform {
+			constructor(op, options = {}) {
+				super(options);
+				this.__op = op;
+				this.__options = options ?? {};
+				this.__chunks = [];
+				this.bytesWritten = 0;
+			}
+			_transform(chunk, encoding, callback) {
+				const bytes = toBytes(chunk, encoding);
+				this.bytesWritten += bytes.length;
+				this.__chunks.push(Buffer.from(bytes));
+				callback();
+			}
+			_flush(callback) {
+				try {
+					const combined = Buffer.concat(this.__chunks);
+					this.__chunks = [];
+					const out = runSync(this.__op, combined, this.__options);
+					if (out.length > 0) this.push(out);
+					callback();
+				} catch (err) {
+					callback(nativeThrow(err));
+				}
+			}
+			flush(_kind, cb) {
+				if (typeof _kind === 'function') cb = _kind;
+				if (typeof cb === 'function') tick(cb);
+			}
+			close(cb) {
+				this.destroy();
+				if (typeof cb === 'function') tick(cb);
+			}
+		}
+		const makeClass = (op) => class extends ZlibTransform { constructor(options) { super(op, options); } };
+		const Gzip = makeClass('gzip');
+		const Gunzip = makeClass('gunzip');
+		const Deflate = makeClass('deflate');
+		const Inflate = makeClass('inflate');
+		const DeflateRaw = makeClass('deflateRaw');
+		const InflateRaw = makeClass('inflateRaw');
+		const Unzip = makeClass('unzip');
+		const BrotliCompress = makeClass('brotliCompress');
+		const BrotliDecompress = makeClass('brotliDecompress');
+		builtins.zlib = {
+			constants: zlibConstants,
+			...zlibConstants,
+			Gzip, Gunzip, Deflate, Inflate, DeflateRaw, InflateRaw, Unzip, BrotliCompress, BrotliDecompress,
+			createGzip: (o) => new Gzip(o),
+			createGunzip: (o) => new Gunzip(o),
+			createDeflate: (o) => new Deflate(o),
+			createInflate: (o) => new Inflate(o),
+			createDeflateRaw: (o) => new DeflateRaw(o),
+			createInflateRaw: (o) => new InflateRaw(o),
+			createUnzip: (o) => new Unzip(o),
+			createBrotliCompress: (o) => new BrotliCompress(o),
+			createBrotliDecompress: (o) => new BrotliDecompress(o),
+			gzip: (b, o, cb) => runAsync('gzip', b, o, cb),
+			gunzip: (b, o, cb) => runAsync('gunzip', b, o, cb),
+			deflate: (b, o, cb) => runAsync('deflate', b, o, cb),
+			inflate: (b, o, cb) => runAsync('inflate', b, o, cb),
+			deflateRaw: (b, o, cb) => runAsync('deflateRaw', b, o, cb),
+			inflateRaw: (b, o, cb) => runAsync('inflateRaw', b, o, cb),
+			unzip: (b, o, cb) => runAsync('unzip', b, o, cb),
+			brotliCompress: (b, o, cb) => runAsync('brotliCompress', b, o, cb),
+			brotliDecompress: (b, o, cb) => runAsync('brotliDecompress', b, o, cb),
+			gzipSync: (b, o) => runSync('gzip', b, o),
+			gunzipSync: (b, o) => runSync('gunzip', b, o),
+			deflateSync: (b, o) => runSync('deflate', b, o),
+			inflateSync: (b, o) => runSync('inflate', b, o),
+			deflateRawSync: (b, o) => runSync('deflateRaw', b, o),
+			inflateRawSync: (b, o) => runSync('inflateRaw', b, o),
+			unzipSync: (b, o) => runSync('unzip', b, o),
+			brotliCompressSync: (b, o) => runSync('brotliCompress', b, o),
+			brotliDecompressSync: (b, o) => runSync('brotliDecompress', b, o),
+			crc32: (data, value = 0) => __ggsZlibCrc32(toBytes(data), Number(value) || 0)
+		};
+	})();
 	/* path/posix and path/win32 — the one honest platform implementation. */
 	builtins['path/posix'] = path.posix;
 	builtins['path/win32'] = path;

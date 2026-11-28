@@ -3507,6 +3507,70 @@ ggs.onRequest(async () => {
     assert_eq!(res["ping"]["payload"], json!("12345678"), "{res}");
 }
 #[test]
+fn zlib_gzip_deflate_brotli_streams_and_crc32_work_end_to_end() {
+    let tmp = tempfile::tempdir().unwrap();
+    let entry = make_package(
+        tmp.path(),
+        &[(
+            "main.js",
+            r#"
+const zlib = require('node:zlib');
+const { Readable, PassThrough, pipeline } = require('node:stream');
+ggs.onRequest(async () => {
+    const sample = 'hello vscode compatibility '.repeat(20);
+    const gz = zlib.gzipSync(sample);
+    const ungz = zlib.gunzipSync(gz).toString('utf8');
+    const def = zlib.deflateSync(sample);
+    const inf = zlib.inflateSync(def).toString('utf8');
+    const raw = zlib.deflateRawSync(sample);
+    const unraw = zlib.inflateRawSync(raw).toString('utf8');
+    const br = zlib.brotliCompressSync(sample);
+    const unbr = zlib.brotliDecompressSync(br).toString('utf8');
+    const unzipGz = zlib.unzipSync(gz).toString('utf8');
+    const unzipDef = zlib.unzipSync(def).toString('utf8');
+
+    const asyncGz = await new Promise((resolve, reject) => {
+        zlib.gzip(sample, (err, buf) => (err ? reject(err) : resolve(buf)));
+    });
+    const asyncUngz = await new Promise((resolve, reject) => {
+        zlib.gunzip(asyncGz, (err, buf) => (err ? reject(err) : resolve(buf.toString('utf8'))));
+    });
+
+    const chunks = [];
+    const sink = new PassThrough();
+    sink.on('data', (c) => chunks.push(Buffer.from(c)));
+    await new Promise((resolve, reject) => {
+        pipeline(Readable.from([sample.slice(0, 100), sample.slice(100)]), zlib.createGzip(), zlib.createGunzip(), sink, (err) => (err ? reject(err) : resolve()));
+    });
+    const streamed = Buffer.concat(chunks).toString('utf8');
+    const crc = zlib.crc32('hello');
+    return {
+        gzOk: ungz === sample && gz.length < sample.length,
+        defOk: inf === sample,
+        rawOk: unraw === sample,
+        brOk: unbr === sample && br.length < sample.length,
+        unzipOk: unzipGz === sample && unzipDef === sample,
+        asyncOk: asyncUngz === sample,
+        streamOk: streamed === sample,
+        crc,
+    };
+});
+"#,
+        )],
+    )
+    .join("main.js");
+    let answers = serve(entry, &[initialize(), run_command("zlib", json!([]))]);
+    let res = answers[1].as_ref().expect("zlib probe answered");
+    assert_eq!(res["gzOk"], json!(true), "{res}");
+    assert_eq!(res["defOk"], json!(true), "{res}");
+    assert_eq!(res["rawOk"], json!(true), "{res}");
+    assert_eq!(res["brOk"], json!(true), "{res}");
+    assert_eq!(res["unzipOk"], json!(true), "{res}");
+    assert_eq!(res["asyncOk"], json!(true), "{res}");
+    assert_eq!(res["streamOk"], json!(true), "{res}");
+    assert_eq!(res["crc"], json!(0x3610a686u32), "{res}");
+}
+#[test]
 fn tls_sockets_and_https_server_work_end_to_end() {
     let tmp = tempfile::tempdir().unwrap();
     let cert = "-----BEGIN CERTIFICATE-----\n\

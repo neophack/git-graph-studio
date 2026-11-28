@@ -35,6 +35,9 @@ rustls = { workspace = true }
 tokio-rustls = { workspace = true }
 rustls-pemfile = { workspace = true }
 webpki-roots = { workspace = true }
+flate2 = { workspace = true }
+brotli = { workspace = true }
+crc32fast = { workspace = true }
 # The os builtin's networkInterfaces().
 if-addrs = { workspace = true }
 # The crypto builtin's cipher and KDF: the AES-GCM pair stays RustCrypto (an AEAD is

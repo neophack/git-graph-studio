@@ -20,6 +20,7 @@ mod os;
 mod path;
 mod support;
 mod tls_net;
+mod zlib_io;
 
 use std::path::{Path, PathBuf};
 
@@ -377,6 +378,16 @@ pub fn register_natives(context: &mut Context) -> JsResult<()> {
             "__ggsTlsCloseServer",
             1,
             NativeFunction::from_fn_ptr(tls_net::tls_close_server),
+        ),
+        (
+            "__ggsZlibTransform",
+            3,
+            NativeFunction::from_fn_ptr(zlib_io::zlib_transform),
+        ),
+        (
+            "__ggsZlibCrc32",
+            2,
+            NativeFunction::from_fn_ptr(zlib_io::zlib_crc32),
         ),
     ];
     for (name, length, function) in natives {
