@@ -4775,6 +4775,21 @@ describe('Node shims: fs options forms and working streams', () => {
 		expect(seen).toEqual(['A', 'B']);
 	});
 
+	it('stream/web exposes the Node web-stream constructors vscode-office imports', async () => {
+		const web = builtins()['stream/web'] as {
+			ReadableStream: new (source: { start(controller: { enqueue(chunk: Uint8Array): void; close(): void }): void }) => { pipeThrough<T>(transform: T): { getReader(): { read(): Promise<{ value?: string; done: boolean }> } } };
+			TextDecoderStream: new () => { readable: unknown; writable: unknown };
+			TransformStream: new () => { readable: unknown; writable: unknown };
+		};
+		expect(typeof web.ReadableStream).toBe('function');
+		expect(typeof web.TextDecoderStream).toBe('function');
+		expect(typeof web.TransformStream).toBe('function');
+		const source = new web.ReadableStream({ start(controller) { controller.enqueue(new TextEncoder().encode('office')); controller.close(); } });
+		const reader = source.pipeThrough(new web.TextDecoderStream()).getReader();
+		expect(await reader.read()).toEqual({ value: 'office', done: false });
+		expect((await reader.read()).done).toBe(true);
+	});
+
 	it('crypto.randomUUID / randomBytes answer (the callback form and > 64 KiB included)', async () => {
 		const crypto = builtins()['crypto'] as { randomUUID(): string; randomBytes(size: number, cb?: (error: null, bytes: Uint8Array) => void): Uint8Array | undefined };
 		expect(crypto.randomUUID()).toMatch(/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/);

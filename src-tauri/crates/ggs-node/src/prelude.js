@@ -3459,12 +3459,51 @@ for (const name of ['dispose', 'asyncDispose']) {
 			tick(async () => {
 				try {
 					if (typeof iterable === 'string' || ArrayBuffer.isView(iterable)) stream.push(iterable);
-					else for await (const item of iterable) stream.push(item);
-					stream.push(null);
+					else for await (const item of iterable) {
+						if (stream.destroyed) return;
+						stream.push(item);
+					}
+					if (!stream.destroyed) stream.push(null);
 				} catch (error) {
 					stream.destroy(error);
 				}
 			});
+			return stream;
+		}
+		static fromWeb(readableStream, options = {}) {
+			const stream = new Readable({ objectMode: false, ...options });
+			const reader = readableStream.getReader();
+			let pumping = false;
+			stream._read = () => {
+				if (pumping || stream.destroyed || stream.__ended) return;
+				pumping = true;
+				(async () => {
+					try {
+						while (!stream.destroyed && !stream.__ended) {
+							const { value, done } = await reader.read();
+							if (done) {
+								stream.push(null);
+								break;
+							}
+							if (value !== undefined && value !== null) {
+								const chunk = Buffer.isBuffer(value)
+									? value
+									: ArrayBuffer.isView(value)
+										? Buffer.from(value.buffer, value.byteOffset, value.byteLength)
+										: value;
+								stream.push(chunk);
+							}
+						}
+					} catch (error) {
+						stream.destroy(error);
+					} finally {
+						pumping = false;
+					}
+				})();
+			};
+			stream._destroy = (error, callback) => {
+				Promise.resolve(reader.cancel(error)).then(() => callback(error), () => callback(error));
+			};
 			return stream;
 		}
 		__decode(chunk) {
@@ -3633,16 +3672,28 @@ for (const name of ['dispose', 'asyncDispose']) {
 	};
 	const pipeline = (...streams) => {
 		const callback = typeof streams[streams.length - 1] === 'function' ? streams.pop() : undefined;
-		const list = Array.isArray(streams[0]) ? streams[0] : streams;
+		const rawList = Array.isArray(streams[0]) ? streams[0] : streams;
+		const list = rawList.map((entry, index) => {
+			if (entry && typeof entry.pipe === 'function') return entry;
+			if (entry && (typeof entry.write === 'function' || typeof entry.end === 'function') && index === rawList.length - 1) return entry;
+			if (entry && (typeof entry[Symbol.asyncIterator] === 'function' || typeof entry[Symbol.iterator] === 'function')) {
+				return Readable.from(entry);
+			}
+			return entry;
+		});
 		for (let at = 0; at < list.length - 1; at += 1) list[at].pipe(list[at + 1]);
 		const last = list[list.length - 1];
 		let failed = false;
+		const fail = (error) => {
+			if (failed) return;
+			failed = true;
+			for (const stream of list) {
+				if (stream && typeof stream.destroy === 'function') stream.destroy();
+			}
+			if (callback) callback(error);
+		};
 		for (const stream of list) {
-			stream.once('error', (error) => {
-				if (failed) return;
-				failed = true;
-				if (callback) callback(error);
-			});
+			if (stream && typeof stream.once === 'function') stream.once('error', fail);
 		}
 		finished(last, (error) => {
 			if (!failed && callback) callback(error);
@@ -4922,6 +4973,35 @@ for (const name of ['dispose', 'asyncDispose']) {
 		}
 		globalThis.TextDecoderStream = TextDecoderStream;
 	}
+	if (typeof globalThis.TextEncoderStream === 'undefined') {
+		class TextEncoderStream {
+			constructor() {
+				const encoder = new TextEncoder();
+				const pair = new globalThis.TransformStream({
+					transform: (chunk, controller) => controller.enqueue(encoder.encode(String(chunk)))
+				});
+				this.readable = pair.readable;
+				this.writable = pair.writable;
+			}
+			get encoding() {
+				return 'utf-8';
+			}
+		}
+		globalThis.TextEncoderStream = TextEncoderStream;
+	}
+	// Node's `stream/web` module re-exports the same constructors the globals carry;
+	// packages such as vscode-office import the node: spelling at module evaluation.
+	builtins['stream/web'] = {
+		ReadableStream: globalThis.ReadableStream,
+		ReadableStreamDefaultReader: globalThis.ReadableStreamDefaultReader,
+		WritableStream: globalThis.WritableStream,
+		WritableStreamDefaultWriter: globalThis.WritableStreamDefaultWriter,
+		TransformStream: globalThis.TransformStream,
+		TextEncoderStream: globalThis.TextEncoderStream,
+		TextDecoderStream: globalThis.TextDecoderStream,
+		ByteLengthQueuingStrategy: globalThis.ByteLengthQueuingStrategy,
+		CountQueuingStrategy: globalThis.CountQueuingStrategy
+	};
 	/* MessageChannel / MessagePort — Node 15's globals, and unguarded bare references in
 	 * the webidl layer of every fetch-era SDK (undici's type assertions run at module
 	 * evaluation, so a missing global kills the whole bundle). A real linked pair over the
@@ -5069,8 +5149,83 @@ for (const name of ['dispose', 'asyncDispose']) {
 		}
 		globalThis.Headers = Headers;
 	}
+	if (typeof globalThis.FormData === 'undefined') {
+		let nextBoundary = 0;
+		const quoted = (value) => String(value).replace(/["\r\n]/g, '');
+		class FormData {
+			constructor() {
+				this.__entries = [];
+				this.__boundary = `----ggs-formdata-${(++nextBoundary).toString(16)}`;
+			}
+			get [Symbol.toStringTag]() {
+				return 'FormData';
+			}
+			append(name, value, filename) {
+				const blob = value instanceof globalThis.Blob;
+				this.__entries.push({
+					name: String(name),
+					value: blob ? value : String(value),
+					filename: blob ? String(filename ?? value.name ?? 'blob') : undefined,
+					type: blob ? value.type || 'application/octet-stream' : undefined
+				});
+			}
+			delete(name) {
+				const key = String(name);
+				this.__entries = this.__entries.filter((entry) => entry.name !== key);
+			}
+			get(name) {
+				const key = String(name);
+				return this.__entries.find((entry) => entry.name === key)?.value ?? null;
+			}
+			getAll(name) {
+				const key = String(name);
+				return this.__entries.filter((entry) => entry.name === key).map((entry) => entry.value);
+			}
+			has(name) {
+				const key = String(name);
+				return this.__entries.some((entry) => entry.name === key);
+			}
+			set(name, value, filename) {
+				this.delete(name);
+				this.append(name, value, filename);
+			}
+			forEach(visitor, self) {
+				for (const [name, value] of this.entries()) visitor.call(self, value, name, this);
+			}
+			*entries() {
+				for (const entry of this.__entries) yield [entry.name, entry.value];
+			}
+			*keys() {
+				for (const entry of this.__entries) yield entry.name;
+			}
+			*values() {
+				for (const entry of this.__entries) yield entry.value;
+			}
+			[Symbol.iterator]() {
+				return this.entries();
+			}
+			async __bytes() {
+				const parts = [];
+				const text = (value) => parts.push(new TextEncoder().encode(value));
+				for (const entry of this.__entries) {
+					text(`--${this.__boundary}\r\nContent-Disposition: form-data; name="${quoted(entry.name)}"`);
+					if (entry.filename !== undefined) text(`; filename="${quoted(entry.filename)}"`);
+					text('\r\n');
+					if (entry.type !== undefined) text(`Content-Type: ${entry.type}\r\n`);
+					text('\r\n');
+					if (entry.value instanceof globalThis.Blob) parts.push(new Uint8Array(await entry.value.arrayBuffer()));
+					else text(entry.value);
+					text('\r\n');
+				}
+				text(`--${this.__boundary}--\r\n`);
+				return Buffer.concat(parts.map((part) => Buffer.from(part)));
+			}
+		}
+		globalThis.FormData = FormData;
+	}
 	const bodyBytes = async (body) => {
 		if (body === undefined || body === null) return undefined;
+		if (body instanceof globalThis.FormData) return body.__bytes();
 		if (typeof body === 'string') return Buffer.from(body, 'utf8');
 		if (body instanceof URLSearchParams) return Buffer.from(body.toString(), 'utf8');
 		if (body instanceof ArrayBuffer || ArrayBuffer.isView(body)) return toBytes(body);
@@ -5083,6 +5238,7 @@ for (const name of ['dispose', 'asyncDispose']) {
 		return Buffer.from(String(body), 'utf8');
 	};
 	const bodyContentType = (body) => {
+		if (body instanceof globalThis.FormData) return `multipart/form-data; boundary=${body.__boundary}`;
 		if (typeof body === 'string') return 'text/plain;charset=UTF-8';
 		if (body instanceof URLSearchParams) return 'application/x-www-form-urlencoded;charset=UTF-8';
 		return null;
@@ -5853,6 +6009,7 @@ for (const name of ['dispose', 'asyncDispose']) {
 			}
 		};
 	})();
+
 	/* tls — full native TLS client/server sockets backed by tokio-rustls. */
 	(() => {
 		class TLSSocket extends Duplex {
@@ -6044,6 +6201,7 @@ for (const name of ['dispose', 'asyncDispose']) {
 			}
 		};
 	})();
+
 	/* zlib — full native gzip / deflate / deflateRaw / unzip / brotli / crc32 over flate2 + brotli + crc32fast. */
 	(() => {
 		const zlibConstants = {
@@ -6150,6 +6308,7 @@ for (const name of ['dispose', 'asyncDispose']) {
 			crc32: (data, value = 0) => __ggsZlibCrc32(toBytes(data), Number(value) || 0)
 		};
 	})();
+
 	/* worker_threads.Worker — real multi-threaded OS worker threads with parentPort messaging. */
 	(() => {
 		let workerParentPort = null;
@@ -6233,6 +6392,215 @@ for (const name of ['dispose', 'asyncDispose']) {
 		}
 		builtins.worker_threads.Worker = Worker;
 	})();
+
+	/* Global WebSocket (Node 22 built-in, RFC 6455 client over net.connect / tls.connect). */
+	if (typeof globalThis.WebSocket === 'undefined') {
+		const WS_GUID = '258EAFA5-E914-47DA-95CA-C5AB0DC85B11';
+		const makeWsFrame = (opcode, payloadBuf) => {
+			const len = payloadBuf.length;
+			const mask = crypto.randomBytes(4);
+			let header;
+			if (len < 126) {
+				header = Buffer.alloc(6);
+				header[0] = 0x80 | (opcode & 0x0f);
+				header[1] = 0x80 | len;
+				mask.copy(header, 2);
+			} else if (len < 65536) {
+				header = Buffer.alloc(8);
+				header[0] = 0x80 | (opcode & 0x0f);
+				header[1] = 0x80 | 126;
+				header.writeUInt16BE(len, 2);
+				mask.copy(header, 4);
+			} else {
+				header = Buffer.alloc(14);
+				header[0] = 0x80 | (opcode & 0x0f);
+				header[1] = 0x80 | 127;
+				header.writeUInt32BE(0, 2);
+				header.writeUInt32BE(len >>> 0, 6);
+				mask.copy(header, 10);
+			}
+			const masked = Buffer.alloc(len);
+			for (let i = 0; i < len; i++) masked[i] = payloadBuf[i] ^ mask[i & 3];
+			return Buffer.concat([header, masked]);
+		};
+
+		class WebSocket extends EventTarget {
+			static CONNECTING = 0;
+			static OPEN = 1;
+			static CLOSING = 2;
+			static CLOSED = 3;
+			constructor(url, protocols) {
+				super();
+				const u = new URL(String(url));
+				if (u.protocol !== 'ws:' && u.protocol !== 'wss:') {
+					throw new SyntaxError(`The URL's scheme must be either 'ws' or 'wss'. '${u.protocol}' is not allowed.`);
+				}
+				this.url = u.href;
+				this.readyState = 0;
+				this.bufferedAmount = 0;
+				this.extensions = '';
+				this.protocol = '';
+				this.binaryType = 'blob';
+				this.onopen = null;
+				this.onmessage = null;
+				this.onerror = null;
+				this.onclose = null;
+				this.CONNECTING = 0; this.OPEN = 1; this.CLOSING = 2; this.CLOSED = 3;
+				const protoList = Array.isArray(protocols) ? protocols : (typeof protocols === 'string' ? [protocols] : []);
+				const isTls = u.protocol === 'wss:';
+				const host = u.hostname;
+				const port = Number(u.port || (isTls ? 443 : 80));
+				const path = (u.pathname || '/') + (u.search || '');
+				const key = crypto.randomBytes(16).toString('base64');
+				const expectedAccept = crypto.createHash('sha1').update(key + WS_GUID).digest('base64');
+				const sock = isTls
+					? builtins.tls.connect({ host, port, servername: host, rejectUnauthorized: false })
+					: builtins.net.connect({ host, port });
+				this.__sock = sock;
+				let handshakeDone = false;
+				let buf = Buffer.alloc(0);
+				let fragOpcode = 0;
+				let fragChunks = [];
+
+				const fire = (type, init = {}) => {
+					const ev = Object.assign(new Event(type), init);
+					this.dispatchEvent(ev);
+				};
+				const finishClose = (code = 1000, reason = '', wasClean = true) => {
+					if (this.readyState === 3) return;
+					this.readyState = 3;
+					fire('close', { code, reason, wasClean });
+				};
+				const sendHandshake = () => {
+					const lines = [
+						`GET ${path} HTTP/1.1`,
+						`Host: ${u.host}`,
+						'Upgrade: websocket',
+						'Connection: Upgrade',
+						`Sec-WebSocket-Key: ${key}`,
+						'Sec-WebSocket-Version: 13'
+					];
+					if (protoList.length) lines.push(`Sec-WebSocket-Protocol: ${protoList.join(', ')}`);
+					sock.write(lines.join('\r\n') + '\r\n\r\n');
+				};
+				sock.once(isTls ? 'secureConnect' : 'connect', sendHandshake);
+				sock.on('error', (err) => {
+					fire('error', { error: err, message: err?.message ?? String(err) });
+					finishClose(1006, '', false);
+				});
+				sock.on('close', () => finishClose(1006, '', false));
+				sock.on('data', (chunk) => {
+					buf = Buffer.concat([buf, Buffer.from(chunk)]);
+					if (!handshakeDone) {
+						const sep = buf.indexOf('\r\n\r\n');
+						if (sep === -1) return;
+						const head = buf.subarray(0, sep).toString('utf8');
+						buf = buf.subarray(sep + 4);
+						const lines = head.split('\r\n');
+						if (!lines[0] || !lines[0].includes('101')) {
+							fire('error', { message: `WebSocket handshake failed: ${lines[0] ?? 'invalid response'}` });
+							sock.destroy();
+							return;
+						}
+						const hdrs = Object.create(null);
+						for (let i = 1; i < lines.length; i++) {
+							const idx = lines[i].indexOf(':');
+							if (idx > 0) hdrs[lines[i].slice(0, idx).trim().toLowerCase()] = lines[i].slice(idx + 1).trim();
+						}
+						if (hdrs['sec-websocket-accept'] && hdrs['sec-websocket-accept'] !== expectedAccept) {
+							fire('error', { message: 'WebSocket Sec-WebSocket-Accept mismatch' });
+							sock.destroy();
+							return;
+						}
+						this.protocol = hdrs['sec-websocket-protocol'] ?? '';
+						handshakeDone = true;
+						this.readyState = 1;
+						fire('open');
+					}
+					while (buf.length >= 2) {
+						const b0 = buf[0];
+						const b1 = buf[1];
+						const fin = (b0 & 0x80) !== 0;
+						const opcode = b0 & 0x0f;
+						const masked = (b1 & 0x80) !== 0;
+						let payloadLen = b1 & 0x7f;
+						let offset = 2;
+						if (payloadLen === 126) {
+							if (buf.length < 4) return;
+							payloadLen = buf.readUInt16BE(2);
+							offset = 4;
+						} else if (payloadLen === 127) {
+							if (buf.length < 10) return;
+							payloadLen = buf.readUInt32BE(6);
+							offset = 10;
+						}
+						if (masked) offset += 4;
+						if (buf.length < offset + payloadLen) return;
+						let payload = Buffer.from(buf.subarray(offset, offset + payloadLen));
+						if (masked) {
+							const m = buf.subarray(offset - 4, offset);
+							for (let i = 0; i < payload.length; i++) payload[i] ^= m[i & 3];
+						}
+						buf = buf.subarray(offset + payloadLen);
+						if (opcode === 0x9) {
+							sock.write(makeWsFrame(0xA, payload));
+						} else if (opcode === 0xA) {
+							// pong
+						} else if (opcode === 0x8) {
+							const code = payload.length >= 2 ? payload.readUInt16BE(0) : 1005;
+							const reason = payload.length > 2 ? payload.subarray(2).toString('utf8') : '';
+							if (this.readyState === 1) {
+								this.readyState = 2;
+								sock.write(makeWsFrame(0x8, payload.subarray(0, 2)));
+							}
+							sock.end();
+							finishClose(code, reason, true);
+							return;
+						} else {
+							const effOpcode = opcode === 0 ? fragOpcode : opcode;
+							if (!fin) {
+								if (opcode !== 0) fragOpcode = opcode;
+								fragChunks.push(payload);
+							} else {
+								if (fragChunks.length) {
+									fragChunks.push(payload);
+									payload = Buffer.concat(fragChunks);
+									fragChunks = [];
+									fragOpcode = 0;
+								}
+								const data = effOpcode === 1
+									? payload.toString('utf8')
+									: (this.binaryType === 'arraybuffer'
+										? payload.buffer.slice(payload.byteOffset, payload.byteOffset + payload.byteLength)
+										: new Blob([payload]));
+								fire('message', { data, origin: u.origin });
+							}
+						}
+					}
+				});
+			}
+			send(data) {
+				if (this.readyState !== 1) throw new Error('WebSocket is not open');
+				if (typeof data === 'string') {
+					this.__sock.write(makeWsFrame(0x1, Buffer.from(data, 'utf8')));
+				} else {
+					this.__sock.write(makeWsFrame(0x2, Buffer.from(toBytes(data))));
+				}
+			}
+			close(code = 1000, reason = '') {
+				if (this.readyState === 2 || this.readyState === 3) return;
+				this.readyState = 2;
+				const reasonBytes = Buffer.from(String(reason), 'utf8');
+				const payload = Buffer.alloc(2 + reasonBytes.length);
+				payload.writeUInt16BE(Number(code) || 1000, 0);
+				reasonBytes.copy(payload, 2);
+				try { this.__sock.write(makeWsFrame(0x8, payload)); } catch { }
+				setTimeout(() => { if (this.readyState !== 3) this.__sock.end(); }, 250);
+			}
+		}
+		globalThis.WebSocket = WebSocket;
+	}
+
 	/* path/posix and path/win32 — the one honest platform implementation. */
 	builtins['path/posix'] = path.posix;
 	builtins['path/win32'] = path;

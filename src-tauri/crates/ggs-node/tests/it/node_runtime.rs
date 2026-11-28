@@ -179,6 +179,45 @@ fn run_command(command: &str, args: Value) -> Value {
 }
 
 #[test]
+fn stream_web_exports_the_constructors_office_imports() {
+    let tmp = tempfile::tempdir().unwrap();
+    let entry = make_package(
+        tmp.path(),
+        &[
+            (
+                "package.json",
+                r#"{"name":"web-streams","publisher":"acme","version":"1.0.0","main":"main.js"}"#,
+            ),
+            (
+                "main.js",
+                r#"
+const web = require('node:stream/web');
+const plain = require('stream/web');
+module.exports = { dispatch: () => ({
+    readable: typeof web.ReadableStream,
+    writable: typeof web.WritableStream,
+    transform: typeof web.TransformStream,
+    decoder: typeof web.TextDecoderStream,
+    encoder: typeof web.TextEncoderStream,
+    same: web.ReadableStream === plain.ReadableStream,
+    builtin: require('module').builtinModules.includes('stream/web')
+}) };
+"#,
+            ),
+        ],
+    )
+    .join("main.js");
+
+    let answers = serve(entry, &[initialize(), run_command("probe", json!([]))]);
+    let result = answers[1].clone().expect("stream/web answers");
+    for name in ["readable", "writable", "transform", "decoder", "encoder"] {
+        assert_eq!(result[name], "function", "{name} is exported");
+    }
+    assert_eq!(result["same"], true);
+    assert_eq!(result["builtin"], true);
+}
+
+#[test]
 fn fsync_callbacks_support_kimis_atomic_session_writes() {
     let tmp = tempfile::tempdir().unwrap();
     let entry = make_package(
@@ -3819,4 +3858,73 @@ ggs.onRequest(async () => {
         res["messages"][0]["threadId"], res["workerThreadId"],
         "{res}"
     );
+}
+#[test]
+fn global_websocket_client_speaks_rfc6455_over_ws() {
+    let tmp = tempfile::tempdir().unwrap();
+    let entry = make_package(
+        tmp.path(),
+        &[(
+            "main.js",
+            r#"
+const http = require('node:http');
+const crypto = require('node:crypto');
+const WS_GUID = '258EAFA5-E914-47DA-95CA-C5AB0DC85B11';
+function makeServerFrame(opcode, payload) {
+    const buf = Buffer.from(payload);
+    const head = Buffer.from([0x80 | opcode, buf.length]);
+    return Buffer.concat([head, buf]);
+}
+ggs.onRequest(async () => {
+    const server = http.createServer();
+    server.on('upgrade', (req, socket) => {
+        const key = req.headers['sec-websocket-key'];
+        const accept = crypto.createHash('sha1').update(key + WS_GUID).digest('base64');
+        socket.write(
+            'HTTP/1.1 101 Switching Protocols\r\n' +
+            'Upgrade: websocket\r\n' +
+            'Connection: Upgrade\r\n' +
+            `Sec-WebSocket-Accept: ${accept}\r\n\r\n`
+        );
+        socket.on('data', (chunk) => {
+            const b0 = chunk[0];
+            const opcode = b0 & 0x0f;
+            const len = chunk[1] & 0x7f;
+            const mask = chunk.subarray(2, 6);
+            const payload = Buffer.alloc(len);
+            for (let i = 0; i < len; i++) payload[i] = chunk[6 + i] ^ mask[i & 3];
+            if (opcode === 1) {
+                socket.write(makeServerFrame(1, 'ws-echo:' + payload.toString('utf8')));
+            } else if (opcode === 8) {
+                socket.write(makeServerFrame(8, payload.subarray(0, 2)));
+                socket.end();
+            }
+        });
+    });
+    await new Promise((resolve, reject) => { server.once('error', reject); server.listen(0, '127.0.0.1', resolve); });
+    const port = server.address().port;
+    const result = await new Promise((resolve, reject) => {
+        const ws = new WebSocket(`ws://127.0.0.1:${port}/chat`);
+        const received = [];
+        ws.onerror = (e) => reject(new Error(e.message || 'ws error'));
+        ws.onopen = () => ws.send('hello-ws');
+        ws.onmessage = (e) => {
+            received.push(e.data);
+            ws.close(1000, 'bye');
+        };
+        ws.onclose = (e) => resolve({ received, code: e.code, wasClean: e.wasClean, readyState: ws.readyState });
+    });
+    await new Promise((resolve) => server.close(resolve));
+    return result;
+});
+"#,
+        )],
+    )
+    .join("main.js");
+    let answers = serve(entry, &[initialize(), run_command("ws", json!([]))]);
+    let res = answers[1].as_ref().expect("ws probe answered");
+    assert_eq!(res["received"], json!(["ws-echo:hello-ws"]), "{res}");
+    assert_eq!(res["code"], json!(1000), "{res}");
+    assert_eq!(res["wasClean"], json!(true), "{res}");
+    assert_eq!(res["readyState"], json!(3), "{res}");
 }

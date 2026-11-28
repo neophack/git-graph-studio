@@ -194,3 +194,59 @@ module.exports = { dispatch: async () => {
     let result = answers[1].clone().expect("append-mode writeFile answers");
     assert_eq!(result["text"], json!("one\ntwo\nthree\n"));
 }
+
+#[test]
+fn form_data_supports_sdk_capability_probes_and_multipart_bodies() {
+    let tmp = tempfile::tempdir().unwrap();
+    let entry = make_package(
+        tmp.path(),
+        r#"
+module.exports = { dispatch: async () => {
+    const form = new FormData();
+    form.append('alpha', 'one');
+    form.append('alpha', 'two');
+    form.append('upload', new File(['abc'], 'a.txt', { type: 'text/plain' }));
+    const alpha = form.getAll('alpha').join('|');
+    const first = form.get('alpha');
+    form.set('alpha', 'last');
+    const updated = form.get('alpha');
+    const tag = form[Symbol.toStringTag];
+    const entries = [...form].length;
+    form.delete('alpha');
+    const response = new Response(form);
+    const body = await response.text();
+    const request = new Request('http://localhost/upload', { method: 'POST', body: form });
+    return {
+        tag,
+        alpha,
+        first,
+        updated,
+        entries,
+        removed: !form.has('alpha'),
+        responseType: response.headers.get('content-type'),
+        requestType: request.headers.get('content-type'),
+        body,
+        stringified: form.toString() === body,
+    };
+} };
+"#,
+    );
+    let answers = serve(entry);
+    let result = answers[1]
+        .clone()
+        .expect("FormData and multipart bodies answer");
+    assert_eq!(result["tag"], json!("FormData"));
+    assert_eq!(result["alpha"], json!("one|two"));
+    assert_eq!(result["first"], json!("one"));
+    assert_eq!(result["updated"], json!("last"));
+    assert_eq!(result["entries"], json!(2));
+    assert_eq!(result["removed"], json!(true));
+    assert_eq!(result["stringified"], json!(false));
+    assert_eq!(result["responseType"], result["requestType"]);
+    let content_type = result["responseType"].as_str().unwrap();
+    assert!(content_type.starts_with("multipart/form-data; boundary="));
+    let body = result["body"].as_str().unwrap();
+    assert!(body.contains("name=\"upload\"; filename=\"a.txt\""));
+    assert!(body.contains("Content-Type: text/plain"));
+    assert!(body.contains("abc"));
+}

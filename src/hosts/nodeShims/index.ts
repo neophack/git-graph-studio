@@ -53,6 +53,25 @@ export function createNodeBuiltins(host: ShimHost): Record<string, unknown> {
 		net: unavailableModule('net'),
 		http: makeHttpLike(),
 		https: makeHttpLike(),
+		http2: {
+			connect: callThrowsFn('http2.connect'),
+			createServer: callThrowsFn('http2.createServer'),
+			createSecureServer: callThrowsFn('http2.createSecureServer'),
+			getDefaultSettings: () => ({ headerTableSize: 4096, enablePush: true, initialWindowSize: 65535, maxFrameSize: 16384, maxConcurrentStreams: 4294967295, maxHeaderListSize: 65535 }),
+			getPackedSettings: () => Buffer.alloc(0),
+			getUnpackedSettings: () => ({}),
+			sensitiveHeaders: Symbol('nodejs.http2.sensitiveHeaders'),
+			constants: {
+				HTTP2_HEADER_STATUS: ':status', HTTP2_HEADER_METHOD: ':method', HTTP2_HEADER_AUTHORITY: ':authority',
+				HTTP2_HEADER_SCHEME: ':scheme', HTTP2_HEADER_PATH: ':path', HTTP2_HEADER_CONTENT_TYPE: 'content-type',
+				HTTP2_HEADER_CONTENT_LENGTH: 'content-length', HTTP2_HEADER_USER_AGENT: 'user-agent',
+				HTTP2_HEADER_ACCEPT: 'accept', HTTP2_HEADER_ACCEPT_ENCODING: 'accept-encoding',
+				HTTP2_HEADER_AUTHORIZATION: 'authorization', HTTP2_HEADER_COOKIE: 'cookie',
+				HTTP2_HEADER_SET_COOKIE: 'set-cookie', HTTP2_HEADER_HOST: 'host',
+				HTTP_STATUS_OK: 200, HTTP_STATUS_NOT_FOUND: 404, HTTP_STATUS_INTERNAL_SERVER_ERROR: 500,
+				NGHTTP2_NO_ERROR: 0, NGHTTP2_CANCEL: 8
+			}
+		},
 		tls: unavailableModule('tls'),
 		dns: unavailableModule('dns'),
 		dgram: unavailableModule('dgram'),
@@ -61,6 +80,17 @@ export function createNodeBuiltins(host: ShimHost): Record<string, unknown> {
 		vm: unavailableModule('vm'),
 		stream: streamModule,
 		'stream/promises': (streamModule as { promises: unknown }).promises,
+		'stream/web': {
+			ReadableStream: globalThis.ReadableStream,
+			ReadableStreamDefaultReader: globalThis.ReadableStreamDefaultReader,
+			WritableStream: globalThis.WritableStream,
+			WritableStreamDefaultWriter: globalThis.WritableStreamDefaultWriter,
+			TransformStream: globalThis.TransformStream,
+			TextEncoderStream: globalThis.TextEncoderStream,
+			TextDecoderStream: globalThis.TextDecoderStream,
+			ByteLengthQueuingStrategy: globalThis.ByteLengthQueuingStrategy,
+			CountQueuingStrategy: globalThis.CountQueuingStrategy
+		},
 		worker_threads: { isMainThread: true, threadId: 0, parentPort: null, workerData: null, Worker: callThrowsFn('worker_threads.Worker') },
 		async_hooks: { createHook: () => ({ enable: () => undefined, disable: () => undefined }), executionAsyncId: () => 0, triggerAsyncId: () => 0 },
 		v8: { getHeapStatistics: () => ({}), setFlagsFromString: () => undefined },
