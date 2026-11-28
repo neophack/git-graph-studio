@@ -55,7 +55,7 @@ pub fn serve_ext_asset_from(home: &Path, uri_path: &str) -> http::Response<Vec<u
     let content = if is_page {
         compose_page(&String::from_utf8_lossy(&bytes)).into_bytes()
     } else {
-        bytes
+        strip_missing_sourcemap_urls(&serving_path, bytes)
     };
     http::Response::builder()
         .header(http::header::CONTENT_TYPE, content_type(&serving_path))
@@ -159,4 +159,149 @@ pub fn compose_page(html: &str) -> String {
         return format!("{}{}{}", &html[..end], boot, &html[end..]);
     }
     format!("{}{}", boot, html)
+}
+
+/// Strip `//# sourceMappingURL=...` and `/*# sourceMappingURL=... */` directives from served
+/// extension JS/CSS assets when the referenced map file is not shipped in the extension
+/// directory, preventing spurious WebKit/DevTools `Source Map loading errors`.
+fn strip_missing_sourcemap_urls(file: &Path, bytes: Vec<u8>) -> Vec<u8> {
+    let is_script_or_style = file.extension().and_then(|e| e.to_str()).is_some_and(|ext| {
+        ext.eq_ignore_ascii_case("js")
+            || ext.eq_ignore_ascii_case("mjs")
+            || ext.eq_ignore_ascii_case("cjs")
+            || ext.eq_ignore_ascii_case("css")
+    });
+    if !is_script_or_style
+        || !bytes
+            .windows(b"sourceMappingURL=".len())
+            .any(|w| w == b"sourceMappingURL=")
+    {
+        return bytes;
+    }
+    let text = match String::from_utf8(bytes) {
+        Ok(text) => text,
+        Err(err) => return err.into_bytes(),
+    };
+    let parent = file.parent();
+    let mut out = String::with_capacity(text.len());
+    let mut changed = false;
+    for line in text.split_inclusive('\n') {
+        let trimmed = line.trim_end_matches(['\r', '\n']);
+        let leading_trimmed = trimmed.trim_start_matches([' ', '\t']);
+        if let Some(rest) = leading_trimmed
+            .strip_prefix("//# sourceMappingURL=")
+            .or_else(|| leading_trimmed.strip_prefix("//@ sourceMappingURL="))
+        {
+            let target = rest.trim();
+            if !target.is_empty()
+                && !target.contains([' ', '\t', '"', '\''])
+                && !sourcemap_target_exists(parent, target)
+            {
+                changed = true;
+                continue;
+            }
+        } else if let Some(cleaned_line) = strip_missing_block_sourcemap(line, parent) {
+            changed = true;
+            out.push_str(&cleaned_line);
+            continue;
+        }
+        out.push_str(line);
+    }
+    if changed {
+        out.into_bytes()
+    } else {
+        text.into_bytes()
+    }
+}
+
+fn strip_missing_block_sourcemap(line: &str, parent: Option<&Path>) -> Option<String> {
+    let marker = if let Some(pos) = line.rfind("/*# sourceMappingURL=") {
+        (pos, "/*# sourceMappingURL=".len())
+    } else {
+        let pos = line.rfind("/*@ sourceMappingURL=")?;
+        (pos, "/*@ sourceMappingURL=".len())
+    };
+    let after_prefix = &line[marker.0 + marker.1..];
+    let close_rel = after_prefix.find("*/")?;
+    let target = after_prefix[..close_rel].trim();
+    let after_close = &after_prefix[close_rel + 2..];
+    if target.is_empty()
+        || target.contains([' ', '\t', '"', '\''])
+        || !after_close.trim().is_empty()
+        || sourcemap_target_exists(parent, target)
+    {
+        return None;
+    }
+    let before = &line[..marker.0];
+    if before.trim().is_empty() {
+        Some(String::new())
+    } else {
+        let mut rebuilt = String::with_capacity(before.len() + after_close.len());
+        rebuilt.push_str(before.trim_end_matches([' ', '\t']));
+        rebuilt.push_str(after_close);
+        Some(rebuilt)
+    }
+}
+
+fn sourcemap_target_exists(parent: Option<&Path>, raw_url: &str) -> bool {
+    let trimmed = raw_url.trim();
+    if trimmed.is_empty()
+        || trimmed.starts_with("data:")
+        || trimmed.starts_with("http://")
+        || trimmed.starts_with("https://")
+    {
+        return true;
+    }
+    let path_part = trimmed.split(['?', '#']).next().unwrap_or_default();
+    let decoded = percent_decode(path_part);
+    if decoded.is_empty() || decoded.contains("..") {
+        return false;
+    }
+    parent.is_some_and(|dir| dir.join(&decoded).is_file())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn serve_ext_asset_strips_missing_sourcemap_and_keeps_present_one() {
+        let home = tempfile::tempdir().unwrap();
+        let pkg = home.path().join("acme.demo-1.0.0");
+        std::fs::create_dir_all(&pkg).unwrap();
+        std::fs::write(
+            pkg.join("bridge.js"),
+            "console.log(1);\n//# sourceMappingURL=bridge.sourcemap\n// SIG // end\n",
+        )
+        .unwrap();
+        std::fs::write(
+            pkg.join("mapped.js"),
+            "console.log(2);\n//# sourceMappingURL=mapped.js.map\n",
+        )
+        .unwrap();
+        std::fs::write(pkg.join("mapped.js.map"), "{}").unwrap();
+        std::fs::write(
+            pkg.join("style.css"),
+            "body{color:red}/*# sourceMappingURL=style.css.map */\n",
+        )
+        .unwrap();
+
+        let bridge = serve_ext_asset_from(home.path(), "/acme.demo-1.0.0/bridge.js");
+        let bridge_body = String::from_utf8(bridge.body().clone()).unwrap();
+        assert!(!bridge_body.contains("sourceMappingURL"), "{bridge_body}");
+        assert!(bridge_body.contains("console.log(1);"), "{bridge_body}");
+        assert!(bridge_body.contains("// SIG // end"), "{bridge_body}");
+
+        let mapped = serve_ext_asset_from(home.path(), "/acme.demo-1.0.0/mapped.js");
+        let mapped_body = String::from_utf8(mapped.body().clone()).unwrap();
+        assert!(
+            mapped_body.contains("//# sourceMappingURL=mapped.js.map"),
+            "{mapped_body}"
+        );
+
+        let style = serve_ext_asset_from(home.path(), "/acme.demo-1.0.0/style.css");
+        let style_body = String::from_utf8(style.body().clone()).unwrap();
+        assert!(!style_body.contains("sourceMappingURL"), "{style_body}");
+        assert!(style_body.contains("body{color:red}"), "{style_body}");
+    }
 }
