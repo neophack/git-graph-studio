@@ -822,10 +822,18 @@ export const hostRequestsMethods: ThisType<ExtensionHost> = {
 			case 'webviewView.register': {
 				// The frame registered a provider for a declared view: record the owner. The
 				// section itself renders from the manifest (the workbench's view pass); the
-				// provider's resolve waits for the view's first visibility.
+				// provider's resolve waits for the view's first visibility — or runs now if the
+				// user already opened the view while the extension was still activating.
 				const viewId = args[0] as string;
 				if (!this.webviewViews.has(viewId)) this.webviewViews.set(viewId, { extId, html: '', frame: null, pending: [], loaded: false, painted: null, loadGrace: null, firstPaintTimer: null });
 				else this.webviewViews.get(viewId)!.extId = extId;
+				if (this.visibleWebviewViews.has(viewId) && !this.resolvedWebviewViews.has(viewId) && !this.sharesWebviews(extId)) {
+					// Defer past this RPC reply so a blocking backend (ggs-node) unblocks
+					// before receiving the follow-up `webviewView.resolve` call.
+					setTimeout(() => {
+						if (this.visibleWebviewViews.has(viewId) && !this.resolvedWebviewViews.has(viewId)) this.noteViewVisible(viewId, true);
+					}, 0);
+				}
 				return Promise.resolve(undefined);
 			}
 			case 'webviewView.setHtml': {
@@ -870,11 +878,13 @@ export const hostRequestsMethods: ThisType<ExtensionHost> = {
 				return Promise.resolve(undefined);
 			}
 			case 'webviewView.dispose': {
-				const record = this.webviewViews.get(args[0] as string);
+				const viewId = args[0] as string;
+				const record = this.webviewViews.get(viewId);
 				if (record) {
 					record.frame?.remove();
-					this.webviewViews.delete(args[0] as string);
+					this.webviewViews.delete(viewId);
 				}
+				this.resolvedWebviewViews.delete(viewId);
 				return Promise.resolve(undefined);
 			}
 			case 'dialog.open': {

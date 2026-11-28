@@ -582,9 +582,20 @@ export function buildWindow(s: ShimState) {
 			registerWebviewViewProvider: (viewId: string, provider: { resolveWebviewView: (view: unknown, context: unknown, token: unknown) => unknown }, _options?: unknown) => {
 				s.webviewViewProviders.set(viewId, provider);
 				s.send('webviewView.register', [viewId]);
+				if (s.pendingWebviewViewResolves.delete(viewId)) {
+					void Promise.resolve().then(() => s.resolveWebviewView(viewId)).catch(() => undefined);
+				}
 				return new Disposable(() => {
 					s.webviewViewProviders.delete(viewId);
-					s.send('webviewView.dispose', [viewId]);
+					s.pendingWebviewViewResolves.delete(viewId);
+					s.pendingWebviewViewVisibility.delete(viewId);
+					const existing = s.webviewViews.get(viewId);
+					if (existing) {
+						s.webviewViews.delete(viewId);
+						existing.dispose();
+					} else {
+						s.send('webviewView.dispose', [viewId]);
+					}
 				});
 			},
 			registerWebviewPanelSerializer: (viewType: string, serializer: { deserializeWebviewPanel?: (panel: unknown, state: unknown) => unknown }) => {

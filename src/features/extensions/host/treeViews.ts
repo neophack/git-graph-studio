@@ -38,11 +38,16 @@ export const treeViewsMethods: ThisType<ExtensionHost> = {
 	noteViewVisible(viewId: string, visible: boolean): void {
 		const contribution = extensionViewContributions().find((entry) => entry.views.some((view) => view.viewId === viewId));
 		const declaredBy = contribution?.extId;
+		const isWebviewView = contribution?.views.some((view) => view.viewId === viewId && view.type === 'webview') === true;
+		if (isWebviewView) {
+			if (visible) this.visibleWebviewViews.add(viewId);
+			else this.visibleWebviewViews.delete(viewId);
+		}
 		const owner = this.treeProviders.get(viewId) ?? this.webviewViews.get(viewId)?.extId ?? declaredBy;
 		// A webview view this page shows as a copy: the desktop window's page is the one the
 		// provider resolved and the one whose visibility the extension tracks (§22.6) — a
 		// resolve from here would reload the desktop's chat under its user.
-		if (owner && this.sharesWebviews(owner) && contribution?.views.some((view) => view.viewId === viewId && view.type === 'webview')) {
+		if (owner && this.sharesWebviews(owner) && isWebviewView) {
 			if (visible) void this.ensureActive(owner);
 			return;
 		}
@@ -50,7 +55,7 @@ export const treeViewsMethods: ThisType<ExtensionHost> = {
 			if (owner === undefined) return;
 			// A webview view resolves its provider once, at the first visibility after its
 			// extension is active — the frame parks the provider until then.
-			if (contribution?.views.some((view) => view.viewId === viewId && view.type === 'webview') && visible && !this.resolvedWebviewViews.has(viewId)) {
+			if (isWebviewView && this.visibleWebviewViews.has(viewId) && !this.resolvedWebviewViews.has(viewId)) {
 				const frame = this.frames.get(owner);
 				// A remote own-instance page (a per-frontend webview — the phone's Git Graph,
 				// 2026-10-18) with the mirrored html already in hand does not resolve again:
@@ -64,10 +69,15 @@ export const treeViewsMethods: ThisType<ExtensionHost> = {
 					extLog('info', owner, `webview view ${viewId}: resolve via ${frame ? (frame.remote ? 'process backend' : 'frame') : 'NO HANDLE'}`);
 					if (frame) {
 						this.resolvedWebviewViews.add(viewId);
-						void this.callFrame(frame, 'webviewView.resolve', [viewId]).catch((error) => {
-							this.resolvedWebviewViews.delete(viewId);
-							extLog('warn', owner, `webview view ${viewId}: resolve failed: ${String(error)}`);
-						});
+						void this.callFrame(frame, 'webviewView.resolve', [viewId]).then(
+							(resolved) => {
+								if (resolved === false) this.resolvedWebviewViews.delete(viewId);
+							},
+							(error) => {
+								this.resolvedWebviewViews.delete(viewId);
+								extLog('warn', owner, `webview view ${viewId}: resolve failed: ${String(error)}`);
+							}
+						);
 					}
 				}
 			}

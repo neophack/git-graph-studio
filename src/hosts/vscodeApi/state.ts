@@ -7,7 +7,7 @@
 import type { HostBridge, HostContext, HostEvent, SerializableTextEdit } from './bridge';
 import { Position, Range, Selection } from './types/position';
 import { pathOf, Uri } from './types/uri';
-import { CancellationToken, CancellationTokenSource, Event, EventEmitter } from './types/events';
+import { CancellationToken, CancellationTokenNone, CancellationTokenSource, Event, EventEmitter } from './types/events';
 import { EndOfLine, TextEditorCursorStyle, TextEditorLineNumbersStyle, TextEditorSelectionChangeKind, ViewColumn } from './types/enums';
 import { snippetPlainText, SnippetString } from './types/values';
 import { plainDecorationRanges } from './util';
@@ -28,6 +28,9 @@ export interface ShimState {
 	webviewPanels: Map<number, WebviewPanel>;
 	webviewViews: Map<string, WebviewView>;
 	webviewViewProviders: Map<string, { resolveWebviewView: (view: unknown, context: unknown, token: unknown) => unknown }>;
+	pendingWebviewViewResolves: Set<string>;
+	pendingWebviewViewVisibility: Map<string, boolean>;
+	resolveWebviewView: (viewId: string) => Promise<boolean>;
 	/** The cancellation sources of the running `withProgress` tasks, by progress id: a
 	 *  cancellable toast's Cancel click arrives as a progressCancelled push and resolves
 	 *  the token its task holds (claude-code's send/interrupt path). */
@@ -134,6 +137,48 @@ export function createShimState(ctx: HostContext, bridge: HostBridge): ShimState
 	s.webviewViews = new Map<string, WebviewView>();
 	/** The providers behind them, by view id (resolved at the view's first show). */
 	s.webviewViewProviders = new Map<string, { resolveWebviewView: (view: unknown, context: unknown, token: unknown) => unknown }>();
+	/** Views the host already asked to resolve before `registerWebviewViewProvider` ran
+	 *  (e.g. an async `activate()` still awaiting before registering its provider). */
+	s.pendingWebviewViewResolves = new Set<string>();
+	/** Latest visibility pushed before a view's `WebviewView` instance existed. */
+	s.pendingWebviewViewVisibility = new Map<string, boolean>();
+	s.resolveWebviewView = async (viewId: string): Promise<boolean> => {
+		const viewProvider = s.webviewViewProviders.get(viewId);
+		if (viewProvider === undefined) {
+			s.pendingWebviewViewResolves.add(viewId);
+			shimLog('info', `webview view ${viewId}: waiting for provider registration`);
+			return true;
+		}
+		s.pendingWebviewViewResolves.delete(viewId);
+		let view = s.webviewViews.get(viewId);
+		if (view === undefined) {
+			view = new WebviewView(s.bridge, s.ctx, viewId, {});
+			s.webviewViews.set(viewId, view);
+			const pendingVisible = s.pendingWebviewViewVisibility.get(viewId);
+			s.pendingWebviewViewVisibility.delete(viewId);
+			view.setVisible(pendingVisible ?? true);
+		} else if (s.pendingWebviewViewVisibility.has(viewId)) {
+			const pendingVisible = s.pendingWebviewViewVisibility.get(viewId)!;
+			s.pendingWebviewViewVisibility.delete(viewId);
+			view.setVisible(pendingVisible);
+		}
+		// Resolved already — by another frontend of the same backend (the desktop
+		// window, while a remote page shows the view now): the provider resolves a
+		// view once, so the page it set is re-sent to the frontend asking.
+		if (view.resolved) {
+			view.republish();
+			return true;
+		}
+		view.resolved = true;
+		try {
+			await Promise.resolve(viewProvider.resolveWebviewView(view, { state: undefined }, CancellationTokenNone));
+			return true;
+		} catch (error) {
+			view.resolved = false;
+			shimLog('error', `resolveWebviewView(${viewId}) failed: ${String(error)}`, error);
+			throw error;
+		}
+	};
 	s.progressCancels = new Map<number, CancellationTokenSource>();
 	s.globalState = new Memento(s.ctx, s.bridge, 'global');
 	s.workspaceState = new Memento(s.ctx, s.bridge, 'workspace');
@@ -508,7 +553,9 @@ export function createShimState(ctx: HostContext, bridge: HostBridge): ShimState
 			return;
 		}
 		if (event.event === 'webviewViewVisible' && event.viewId !== undefined) {
-			s.webviewViews.get(event.viewId)?.setVisible(event.visible ?? false);
+			const view = s.webviewViews.get(event.viewId);
+			if (view) view.setVisible(event.visible ?? false);
+			else s.pendingWebviewViewVisibility.set(event.viewId, event.visible ?? false);
 			return;
 		}
 		if (event.event === 'progressCancelled' && event.progressId !== undefined) {

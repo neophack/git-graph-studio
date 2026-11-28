@@ -180,6 +180,10 @@ export class ExtensionHost {
 
 	readonly resolvedWebviewViews = new Set<string>();
 
+	/** Webview views currently visible in the sidebar — if `webviewView.register` arrives
+	 *  after the user already opened the view (slow backend activation), we resolve it then. */
+	readonly visibleWebviewViews = new Set<string>();
+
 	onOpenWebview: ((panelId: number, title: string, extId: string, placement?: EditorPlacement, focus?: boolean) => void) | null = null;
 
 	onCloseWebviewTab: ((tabId: string) => void) | null = null;

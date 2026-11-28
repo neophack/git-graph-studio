@@ -1024,4 +1024,47 @@ describe('extension view containers follow setContext', () => {
 		removeContributions('moonshot-ai.kimi-code');
 		workbench.extensionHost.onViewsChanged!();
 	});
+
+	it('retries webviewView.resolve once webviewView.register arrives after the view was already shown', async () => {
+		const host = new ExtensionHost();
+		const resolves: string[] = [];
+		let registered = false;
+		const handle = {
+			frame: document.body.appendChild(document.createElement('iframe')),
+			commandIds: new Set<string>(),
+			pendingCalls: new Set<(error: Error) => void>(),
+			send: (message: unknown) => {
+				const data = message as { type?: string; id?: number; method?: string; args?: unknown[] };
+				if (data?.type !== '__studioExtCall') return;
+				if (data.method === 'webviewView.resolve') {
+					resolves.push(String(data.args?.[0] ?? ''));
+					window.dispatchEvent(new MessageEvent('message', {
+						data: { type: '__studioExtCallResult', id: data.id, ok: true, result: registered }
+					}));
+				}
+			}
+		};
+		host['frames'].set('moonshot-ai.kimi-code', handle);
+		applyContributions('moonshot-ai.kimi-code', {
+			viewsContainers: { activitybar: [{ id: 'kimi-sidebar', title: 'Kimi Code' }] },
+			views: { 'kimi-sidebar': [{ id: 'kimi.webview', name: 'Kimi Code', type: 'webview' }] }
+		}, {}, () => undefined, () => true);
+		try {
+			// User opens the sidebar view before the extension finishes registering its provider.
+			host.noteViewVisible('kimi.webview', true);
+			await flush(6);
+			expect(resolves).toEqual(['kimi.webview']);
+			expect(host['resolvedWebviewViews'].has('kimi.webview')).toBe(false);
+
+			// Extension finishes activating and registers the provider: host retries resolve automatically.
+			registered = true;
+			await host['serve']('webviewView.register', ['kimi.webview'], 'moonshot-ai.kimi-code', handle as never);
+			await new Promise((resolve) => setTimeout(resolve, 20));
+			expect(resolves).toEqual(['kimi.webview', 'kimi.webview']);
+			expect(host['resolvedWebviewViews'].has('kimi.webview')).toBe(true);
+		} finally {
+			removeContributions('moonshot-ai.kimi-code');
+			handle.frame.remove();
+		}
+	});
 });

@@ -96,10 +96,9 @@ export class WebviewPanel {
 				self.htmlValue = value;
 				void self.bridge.request('webview.setHtml', [self.panelId, value]);
 			},
-			// VS Code's verdict crosses: true handed to a live panel, false when the panel
-			// is gone — an extension's retry logic (claude-code's page handshake) reads
-			// it. An older host that answers nothing still reads as delivered.
-			postMessage: (message: unknown) => bridge.request('webview.postMessage', [panelId, message]).then((verdict) => verdict !== false) as Promise<boolean>,
+			// Return false immediately if the panel is already disposed locally; otherwise send
+			// through the bridge (one-way on native Node hosts, full RPC on frames/tests).
+			postMessage: (message: unknown) => (self.gone ? Promise.resolve(false) : bridge.request('webview.postMessage', [panelId, message]).then((verdict) => verdict !== false)) as Promise<boolean>,
 			onDidReceiveMessage: this.messages.event,
 			asWebviewUri: (local: Uri | string): Uri => webviewUriFor(this.ctx, local),
 			cspSource: webviewCspSource(this.ctx)
@@ -178,7 +177,7 @@ export class WebviewView {
 	private descriptionValue = '';
 	private htmlValue = '';
 	private readonly messages = new EventEmitter<unknown>();
-	private readonly visibilityChanged = new EventEmitter<{ visible: boolean }>();
+	private readonly visibilityChanged = new EventEmitter<void>();
 	private readonly disposed = new EventEmitter<void>();
 	private visibleValue = false;
 	/** Set once the provider resolved it (a resolve is deferred to the first show). */
@@ -204,7 +203,7 @@ export class WebviewView {
 				self.htmlValue = value;
 				void self.bridge.request('webviewView.setHtml', [self.viewType, value]);
 			},
-			postMessage: (message: unknown) => bridge.request('webviewView.postMessage', [viewType, message]).then((verdict) => verdict !== false) as Promise<boolean>,
+			postMessage: (message: unknown) => (self.gone ? Promise.resolve(false) : bridge.request('webviewView.postMessage', [viewType, message]).then((verdict) => verdict !== false)) as Promise<boolean>,
 			onDidReceiveMessage: this.messages.event,
 			asWebviewUri: (local: Uri | string): Uri => webviewUriFor(this.ctx, local),
 			cspSource: webviewCspSource(this.ctx)
@@ -266,7 +265,7 @@ export class WebviewView {
 	setVisible(visible: boolean): void {
 		if (this.visibleValue === visible) return;
 		this.visibleValue = visible;
-		this.visibilityChanged.fire({ visible });
+		this.visibilityChanged.fire(undefined);
 	}
 
 	receive(message: unknown): void {

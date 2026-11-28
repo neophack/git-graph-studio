@@ -502,7 +502,10 @@ export const webviewsMethods: ThisType<ExtensionHost> = {
 			this.resolvedWebviewViews.delete(viewId);
 			if (!record.frame || !frame) continue;
 			this.resolvedWebviewViews.add(viewId);
-			void this.callFrame(frame, 'webviewView.resolve', [viewId]).catch(() => this.resolvedWebviewViews.delete(viewId));
+			void this.callFrame(frame, 'webviewView.resolve', [viewId]).then(
+				(resolved) => { if (resolved === false) this.resolvedWebviewViews.delete(viewId); },
+				() => this.resolvedWebviewViews.delete(viewId)
+			);
 		}
 	},
 

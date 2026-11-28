@@ -3978,6 +3978,43 @@ describe('the shim degrades instead of throwing (Open VSX compatibility posture)
 		expect(setHtmlCalls.map((request) => request.args)).toEqual([['acme.panel', '<p>panel</p>'], ['acme.panel', '<p>panel</p>']]);
 	});
 
+	it('webview view shown before registerWebviewViewProvider defers and resolves on registration without warning', async () => {
+		const api = shimApi();
+		const requests = (api as unknown as { __requests: { method: string; args: unknown[] }[] }).__requests;
+		// Host asks to resolve before async activate() has registered the provider.
+		await expect(api.__serveWebviewView.resolve('kimi.webview')).resolves.toBe(true);
+		// No bogus warning is logged while waiting for registration.
+		const warnings = requests.filter((request) => request.method === 'log' && request.args[0] === 'warn');
+		expect(warnings).toEqual([]);
+		// Visibility pushed before the WebviewView exists is preserved on resolution.
+		api.__serveWebviewView.setVisible('kimi.webview', true);
+		let resolvedVisible: boolean | null = null;
+		let resolves = 0;
+		const disposable = api.window.registerWebviewViewProvider('kimi.webview', {
+			resolveWebviewView: (view) => {
+				resolves++;
+				const typed = view as { visible: boolean; webview: { html: string } };
+				resolvedVisible = typed.visible;
+				typed.webview.html = '<p>kimi</p>';
+			}
+		});
+		await flush();
+		expect(resolves).toBe(1);
+		expect(resolvedVisible).toBe(true);
+		expect(requests.filter((request) => request.method === 'webviewView.setHtml').map((request) => request.args)).toEqual([['kimi.webview', '<p>kimi</p>']]);
+		// Disposing clears the view so a re-registered provider resolves cleanly.
+		disposable.dispose();
+		let secondResolves = 0;
+		api.window.registerWebviewViewProvider('kimi.webview', {
+			resolveWebviewView: (view) => {
+				secondResolves++;
+				(view as { webview: { html: string } }).webview.html = '<p>kimi-2</p>';
+			}
+		});
+		await api.__serveWebviewView.resolve('kimi.webview');
+		expect(secondResolves).toBe(1);
+	});
+
 	it('a webviewViewMessage host event reaches the registered view', async () => {
 		const api = shimApi();
 		let received: unknown = null;

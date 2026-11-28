@@ -35,7 +35,6 @@ import { buildEnv } from './env';
 import { buildExtensions, extensionEntry } from './extensions';
 import { buildAuthentication, buildChat, buildComments, buildDebug, buildL10n, buildLm, buildNotebooks, buildScm, buildTasks, buildTests } from './inert';
 import { EnvironmentVariableCollection, SecretStorage } from './mementos';
-import { WebviewView } from './webviews';
 import { documentView } from './documents';
 import { TestMessage, TestRunRequest, TestTag } from './inert';
 import { CodeActionTriggerKind, ColorFormat, CommentMode, CommentThreadCollapsibleState, CommentThreadFocus, CommentThreadState, CompletionItemKind, CompletionItemTag, CompletionTriggerKind, ConfigurationTarget, DebugConsoleMode, DecorationRangeBehavior, DiagnosticSeverity, DocumentHighlightKind, DocumentPasteTriggerKind, EndOfLine, EnvironmentVariableMutatorType, ExtensionKind, ExtensionMode, FileChangeType, FilePermission, FileType, FoldingRangeKind, InlineCompletionTriggerKind, InputBoxValidationSeverity, LanguageStatusSeverity, NewSymbolNameTag, NewSymbolNameTriggerKind, NotebookCellKind, NotebookCellStatusBarAlignment, NotebookControllerAffinity, NotebookEditorRevealType, OverviewRulerLane, ProgressLocation, QuickInputButtonLocation, QuickPickItemKind, SignatureHelpTriggerKind, SourceControlInputBoxValidationType, StatusBarAlignment, SymbolKind, SymbolTag, TerminalExitReason, TerminalLocation, TerminalShellExecutionCommandLineConfidence, TextDocumentChangeReason, TextDocumentSaveReason, TextEditorCursorStyle, TextEditorLineNumbersStyle, TextEditorRevealType, TextEditorSelectionChangeKind, TreeItemCheckboxState, TreeItemCollapsibleState, UIKind, ViewColumn } from './types/enums';
@@ -315,6 +314,7 @@ export function createVscodeApi(ctx: HostContext, bridge: HostBridge) {
 				return [];
 			}
 		},
+
 		/** Serve CodeLens providers for a document. */
 		__serveCodeLenses: async (id: string, document: { path: string; languageId: string; text: string }): Promise<{ range: { start: { line: number; character: number }; end: { line: number; character: number } }; command?: { title: string; command: string; tooltip?: string; arguments?: unknown[] } }[]> => {
 			const entry = s.codeLensProviders.get(id);
@@ -620,39 +620,18 @@ export function createVscodeApi(ctx: HostContext, bridge: HostBridge) {
 			return s.serializeEdits(edits);
 		},
 
-
 		/** Not part of VS Code's `vscode` module either: the webview view plumbing — the
 		 *  frame's answer to the host calls `webviewView.resolve` (the view's first show)
 		 *  and `webviewView.setVisible` (the sidebar's view switching). */
 		__serveWebviewView: {
-			resolve: async (viewId: string): Promise<void> => {
-				const viewProvider = s.webviewViewProviders.get(viewId);
-				if (viewProvider === undefined) {
-					shimLog('warn', `webview view ${viewId} was shown but no provider is registered for it`);
-					return;
-				}
-				let view = s.webviewViews.get(viewId);
-				if (view === undefined) {
-					view = new WebviewView(s.bridge, s.ctx, viewId, {});
-					s.webviewViews.set(viewId, view);
-				}
-				// Resolved already — by another frontend of the same backend (the desktop
-				// window, while a remote page shows the view now): the provider resolves a
-				// view once, so the page it set is re-sent to the frontend asking.
-				if (view.resolved) {
-					view.republish();
-					return;
-				}
-				view.resolved = true;
-				try {
-					await Promise.resolve(viewProvider.resolveWebviewView(view, { state: undefined }, CancellationTokenNone));
-				} catch (error) {
-					shimLog('error', `resolveWebviewView(${viewId}) failed: ${String(error)}`, error);
-					throw error;
-				}
-			},
-			setVisible: (viewId: string, visible: boolean): void => s.webviewViews.get(viewId)?.setVisible(visible)
+			resolve: (viewId: string): Promise<boolean> => s.resolveWebviewView(viewId),
+			setVisible: (viewId: string, visible: boolean): void => {
+				const view = s.webviewViews.get(viewId);
+				if (view) view.setVisible(visible);
+				else s.pendingWebviewViewVisibility.set(viewId, visible);
+			}
 		},
+
 
 		/** Deliver an event the host pushed in (see `HostEvent`); the frame's single message
 		 *  listener routes here — the shim needs no other channel into itself. */
