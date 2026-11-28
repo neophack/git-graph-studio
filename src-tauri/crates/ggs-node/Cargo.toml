@@ -23,10 +23,18 @@ ggs-proto.workspace = true
 boa_engine = { workspace = true }
 # The .node loader (native.rs): dlopen of an engine-layout addon.
 libloading = { workspace = true }
-# The HTTP(S) client under fetch and http(s).request (rustls).
+# The HTTP(S) client under fetch and http(s).request (rustls), plus HTTP/2 & Cookie Jar.
 ureq = { workspace = true }
 cookie = { workspace = true }
 url = { workspace = true }
+http = { workspace = true }
+bytes = { workspace = true }
+tokio = { workspace = true }
+h2 = { workspace = true }
+rustls = { workspace = true }
+tokio-rustls = { workspace = true }
+rustls-pemfile = { workspace = true }
+webpki-roots = { workspace = true }
 # The os builtin's networkInterfaces().
 if-addrs = { workspace = true }
 # The crypto builtin's cipher and KDF: the AES-GCM pair stays RustCrypto (an AEAD is

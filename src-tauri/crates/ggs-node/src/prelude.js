@@ -2680,7 +2680,7 @@ for (const name of ['dispose', 'asyncDispose']) {
 	if (typeof globalThis.URLSearchParams === 'undefined') globalThis.URLSearchParams = url.URLSearchParams;
 
 	/* module — createRequire is the ESM world's way into CommonJS. */
-	const builtinModules = ['assert', 'assert/strict', 'async_hooks', 'buffer', 'child_process', 'console', 'constants', 'crypto', 'diagnostics_channel', 'dns', 'events', 'fs', 'fs/promises', 'http', 'https', 'module', 'net', 'os', 'path', 'path/posix', 'path/win32', 'perf_hooks', 'process', 'querystring', 'readline', 'stream', 'stream/promises', 'string_decoder', 'timers', 'timers/promises', 'tls', 'tty', 'url', 'util', 'util/types', 'v8', 'vm', 'worker_threads', 'zlib'];
+	const builtinModules = ['assert', 'assert/strict', 'async_hooks', 'buffer', 'child_process', 'console', 'constants', 'crypto', 'diagnostics_channel', 'dns', 'events', 'fs', 'fs/promises', 'http', 'http2', 'https', 'module', 'net', 'os', 'path', 'path/posix', 'path/win32', 'perf_hooks', 'process', 'querystring', 'readline', 'stream', 'stream/promises', 'stream/web', 'string_decoder', 'timers', 'timers/promises', 'tls', 'tty', 'url', 'util', 'util/types', 'v8', 'vm', 'worker_threads', 'zlib'];
 	const createRequire = (from) => {
 		let file = from instanceof url.URL ? url.fileURLToPath(from) : String(from);
 		if (file.startsWith('file:')) file = url.fileURLToPath(file);
@@ -3109,16 +3109,7 @@ for (const name of ['dispose', 'asyncDispose']) {
 		constants: { Z_NO_COMPRESSION: 0, Z_BEST_SPEED: 1, Z_BEST_COMPRESSION: 9, Z_DEFAULT_COMPRESSION: -1, Z_DEFAULT_STRATEGY: 0 }
 	};
 
-	/* http2 — the same honest line the sockets draw (session creation on). */
-	builtins.http2 = {
-		connect: noSockets('http2.connect'),
-		createServer: noSockets('http2.createServer'),
-		createSecureServer: noSockets('http2.createSecureServer'),
-		constants: {},
-		getDefaultSettings: () => ({}),
-		getPackedSettings: () => Buffer.alloc(0),
-		getUnpackedSettings: () => ({})
-	};
+	/* http2 is wired below after nativeRoutes + Duplex/http are defined. */
 
 	/* constants — the historical `require('constants')` bag; the modules that really
 	 * use constants (fs, os, crypto, zlib) carry their own. */
@@ -5154,6 +5145,583 @@ for (const name of ['dispose', 'asyncDispose']) {
 		});
 	}
 
+	/* ---------- node:http2 over h2_net.rs (h2 + tokio-rustls) ---------- */
+	(() => {
+		const h2Constants = {
+			NGHTTP2_SESSION_SERVER: 0,
+			NGHTTP2_SESSION_CLIENT: 1,
+			NGHTTP2_STREAM_STATE_IDLE: 1,
+			NGHTTP2_STREAM_STATE_OPEN: 2,
+			NGHTTP2_STREAM_STATE_RESERVED_LOCAL: 3,
+			NGHTTP2_STREAM_STATE_RESERVED_REMOTE: 4,
+			NGHTTP2_STREAM_STATE_HALF_CLOSED_LOCAL: 5,
+			NGHTTP2_STREAM_STATE_HALF_CLOSED_REMOTE: 6,
+			NGHTTP2_STREAM_STATE_CLOSED: 7,
+			NGHTTP2_NO_ERROR: 0,
+			NGHTTP2_PROTOCOL_ERROR: 1,
+			NGHTTP2_INTERNAL_ERROR: 2,
+			NGHTTP2_FLOW_CONTROL_ERROR: 3,
+			NGHTTP2_SETTINGS_TIMEOUT: 4,
+			NGHTTP2_STREAM_CLOSED: 5,
+			NGHTTP2_FRAME_SIZE_ERROR: 6,
+			NGHTTP2_REFUSED_STREAM: 7,
+			NGHTTP2_CANCEL: 8,
+			NGHTTP2_COMPRESSION_ERROR: 9,
+			NGHTTP2_CONNECT_ERROR: 10,
+			NGHTTP2_ENHANCE_YOUR_CALM: 11,
+			NGHTTP2_INADEQUATE_SECURITY: 12,
+			NGHTTP2_HTTP_1_1_REQUIRED: 13,
+			NGHTTP2_ERR_FRAME_SIZE_ERROR: -522,
+			NGHTTP2_FLAG_NONE: 0,
+			NGHTTP2_FLAG_END_STREAM: 1,
+			NGHTTP2_FLAG_END_HEADERS: 4,
+			NGHTTP2_FLAG_ACK: 1,
+			NGHTTP2_FLAG_PADDED: 8,
+			NGHTTP2_FLAG_PRIORITY: 32,
+			DEFAULT_SETTINGS_HEADER_TABLE_SIZE: 4096,
+			DEFAULT_SETTINGS_ENABLE_PUSH: 1,
+			DEFAULT_SETTINGS_MAX_CONCURRENT_STREAMS: 4294967295,
+			DEFAULT_SETTINGS_INITIAL_WINDOW_SIZE: 65535,
+			DEFAULT_SETTINGS_MAX_FRAME_SIZE: 16384,
+			DEFAULT_SETTINGS_MAX_HEADER_LIST_SIZE: 65535,
+			HTTP2_HEADER_STATUS: ':status',
+			HTTP2_HEADER_METHOD: ':method',
+			HTTP2_HEADER_AUTHORITY: ':authority',
+			HTTP2_HEADER_SCHEME: ':scheme',
+			HTTP2_HEADER_PATH: ':path',
+			HTTP2_HEADER_PROTOCOL: ':protocol',
+			HTTP2_HEADER_ACCEPT_ENCODING: 'accept-encoding',
+			HTTP2_HEADER_ACCEPT_LANGUAGE: 'accept-language',
+			HTTP2_HEADER_ACCEPT_RANGES: 'accept-ranges',
+			HTTP2_HEADER_ACCEPT: 'accept',
+			HTTP2_HEADER_ACCESS_CONTROL_ALLOW_CREDENTIALS: 'access-control-allow-credentials',
+			HTTP2_HEADER_ACCESS_CONTROL_ALLOW_HEADERS: 'access-control-allow-headers',
+			HTTP2_HEADER_ACCESS_CONTROL_ALLOW_METHODS: 'access-control-allow-methods',
+			HTTP2_HEADER_ACCESS_CONTROL_ALLOW_ORIGIN: 'access-control-allow-origin',
+			HTTP2_HEADER_ACCESS_CONTROL_EXPOSE_HEADERS: 'access-control-expose-headers',
+			HTTP2_HEADER_ACCESS_CONTROL_MAX_AGE: 'access-control-max-age',
+			HTTP2_HEADER_ACCESS_CONTROL_REQUEST_HEADERS: 'access-control-request-headers',
+			HTTP2_HEADER_ACCESS_CONTROL_REQUEST_METHOD: 'access-control-request-method',
+			HTTP2_HEADER_AGE: 'age',
+			HTTP2_HEADER_ALLOW: 'allow',
+			HTTP2_HEADER_AUTHORIZATION: 'authorization',
+			HTTP2_HEADER_CACHE_CONTROL: 'cache-control',
+			HTTP2_HEADER_CONNECTION: 'connection',
+			HTTP2_HEADER_CONTENT_DISPOSITION: 'content-disposition',
+			HTTP2_HEADER_CONTENT_ENCODING: 'content-encoding',
+			HTTP2_HEADER_CONTENT_LANGUAGE: 'content-language',
+			HTTP2_HEADER_CONTENT_LENGTH: 'content-length',
+			HTTP2_HEADER_CONTENT_LOCATION: 'content-location',
+			HTTP2_HEADER_CONTENT_MD5: 'content-md5',
+			HTTP2_HEADER_CONTENT_RANGE: 'content-range',
+			HTTP2_HEADER_CONTENT_TYPE: 'content-type',
+			HTTP2_HEADER_COOKIE: 'cookie',
+			HTTP2_HEADER_DATE: 'date',
+			HTTP2_HEADER_ETAG: 'etag',
+			HTTP2_HEADER_EXPECT: 'expect',
+			HTTP2_HEADER_EXPIRES: 'expires',
+			HTTP2_HEADER_FROM: 'from',
+			HTTP2_HEADER_HOST: 'host',
+			HTTP2_HEADER_IF_MATCH: 'if-match',
+			HTTP2_HEADER_IF_MODIFIED_SINCE: 'if-modified-since',
+			HTTP2_HEADER_IF_NONE_MATCH: 'if-none-match',
+			HTTP2_HEADER_IF_RANGE: 'if-range',
+			HTTP2_HEADER_IF_UNMODIFIED_SINCE: 'if-unmodified-since',
+			HTTP2_HEADER_KEEP_ALIVE: 'keep-alive',
+			HTTP2_HEADER_LAST_MODIFIED: 'last-modified',
+			HTTP2_HEADER_LINK: 'link',
+			HTTP2_HEADER_LOCATION: 'location',
+			HTTP2_HEADER_MAX_FORWARDS: 'max-forwards',
+			HTTP2_HEADER_ORIGIN: 'origin',
+			HTTP2_HEADER_PRAGMA: 'pragma',
+			HTTP2_HEADER_PROXY_AUTHENTICATE: 'proxy-authenticate',
+			HTTP2_HEADER_PROXY_AUTHORIZATION: 'proxy-authorization',
+			HTTP2_HEADER_RANGE: 'range',
+			HTTP2_HEADER_REFERER: 'referer',
+			HTTP2_HEADER_REFRESH: 'refresh',
+			HTTP2_HEADER_RETRY_AFTER: 'retry-after',
+			HTTP2_HEADER_SERVER: 'server',
+			HTTP2_HEADER_SET_COOKIE: 'set-cookie',
+			HTTP2_HEADER_STRICT_TRANSPORT_SECURITY: 'strict-transport-security',
+			HTTP2_HEADER_TE: 'te',
+			HTTP2_HEADER_TRAILER: 'trailer',
+			HTTP2_HEADER_TRANSFER_ENCODING: 'transfer-encoding',
+			HTTP2_HEADER_UPGRADE: 'upgrade',
+			HTTP2_HEADER_USER_AGENT: 'user-agent',
+			HTTP2_HEADER_VARY: 'vary',
+			HTTP2_HEADER_VIA: 'via',
+			HTTP2_HEADER_WWW_AUTHENTICATE: 'www-authenticate',
+			HTTP_STATUS_CONTINUE: 100,
+			HTTP_STATUS_SWITCHING_PROTOCOLS: 101,
+			HTTP_STATUS_OK: 200,
+			HTTP_STATUS_CREATED: 201,
+			HTTP_STATUS_ACCEPTED: 202,
+			HTTP_STATUS_NO_CONTENT: 204,
+			HTTP_STATUS_MOVED_PERMANENTLY: 301,
+			HTTP_STATUS_FOUND: 302,
+			HTTP_STATUS_NOT_MODIFIED: 304,
+			HTTP_STATUS_TEMPORARY_REDIRECT: 307,
+			HTTP_STATUS_PERMANENT_REDIRECT: 308,
+			HTTP_STATUS_BAD_REQUEST: 400,
+			HTTP_STATUS_UNAUTHORIZED: 401,
+			HTTP_STATUS_FORBIDDEN: 403,
+			HTTP_STATUS_NOT_FOUND: 404,
+			HTTP_STATUS_METHOD_NOT_ALLOWED: 405,
+			HTTP_STATUS_INTERNAL_SERVER_ERROR: 500,
+			HTTP_STATUS_BAD_GATEWAY: 502,
+			HTTP_STATUS_SERVICE_UNAVAILABLE: 503,
+			HTTP_STATUS_GATEWAY_TIMEOUT: 504
+		};
+		const sensitiveHeaders = Symbol('nodejs.http2.sensitiveHeaders');
+		const getDefaultSettings = () => ({
+			headerTableSize: 4096,
+			enablePush: true,
+			initialWindowSize: 65535,
+			maxFrameSize: 16384,
+			maxConcurrentStreams: 4294967295,
+			maxHeaderListSize: 65535,
+			enableConnectProtocol: false
+		});
+		const SETTING_IDS = [
+			[1, 'headerTableSize'],
+			[2, 'enablePush'],
+			[3, 'maxConcurrentStreams'],
+			[4, 'initialWindowSize'],
+			[5, 'maxFrameSize'],
+			[6, 'maxHeaderListSize'],
+			[8, 'enableConnectProtocol']
+		];
+		const getPackedSettings = (settings = {}) => {
+			const entries = [];
+			for (const [id, key] of SETTING_IDS) {
+				if (settings[key] !== undefined) {
+					const val = typeof settings[key] === 'boolean' ? (settings[key] ? 1 : 0) : Number(settings[key]);
+					entries.push([id, val]);
+				}
+			}
+			const buf = Buffer.alloc(entries.length * 6);
+			entries.forEach(([id, val], idx) => {
+				buf.writeUInt16BE(id, idx * 6);
+				buf.writeUInt32BE(val >>> 0, idx * 6 + 2);
+			});
+			return buf;
+		};
+		const getUnpackedSettings = (buf) => {
+			const b = Buffer.isBuffer(buf) ? buf : Buffer.from(buf);
+			const out = {};
+			for (let i = 0; i + 6 <= b.length; i += 6) {
+				const id = b.readUInt16BE(i);
+				const val = b.readUInt32BE(i + 2);
+				const found = SETTING_IDS.find(([sid]) => sid === id);
+				if (found) {
+					const key = found[1];
+					out[key] = key === 'enablePush' || key === 'enableConnectProtocol' ? val !== 0 : val;
+				}
+			}
+			return out;
+		};
+
+		const h2HeaderObject = (pairs) => {
+			const obj = Object.create(null);
+			for (const [rawName, val] of pairs) {
+				const name = String(rawName).toLowerCase();
+				if (name === 'set-cookie') (obj[name] ??= []).push(String(val));
+				else if (obj[name] === undefined) obj[name] = name === ':status' ? Number(val) : val;
+				else obj[name] = `${obj[name]}, ${val}`;
+			}
+			return obj;
+		};
+		const h2HeaderPairs = (headers = {}) => {
+			const pairs = [];
+			for (const [k, v] of Object.entries(headers)) {
+				if (v === undefined) continue;
+				if (Array.isArray(v)) for (const item of v) pairs.push([k, String(item)]);
+				else pairs.push([k, String(v)]);
+			}
+			return pairs;
+		};
+
+		class Http2Stream extends Duplex {
+			constructor(session) {
+				super({});
+				this.session = session;
+				this.id = undefined;
+				this.rstCode = 0;
+				this.closed = false;
+				this.aborted = false;
+				this.headersSent = false;
+				this.sentHeaders = {};
+				this.sentTrailers = undefined;
+				this.__nativeId = null;
+			}
+			setTimeout(ms, callback) {
+				if (typeof callback === 'function' && Number(ms) > 0) {
+					const timer = setTimeout(() => { if (!this.closed) this.emit('timeout'); }, Number(ms));
+					this.once('close', () => clearTimeout(timer));
+				}
+				return this;
+			}
+			priority() { }
+			ref() { return this; }
+			unref() { return this; }
+		}
+
+		class ClientHttp2Stream extends Http2Stream {
+			constructor(session, nativeId, sentHeaders, endStream) {
+				super(session);
+				this.__nativeId = nativeId;
+				this.id = nativeId;
+				this.sentHeaders = sentHeaders;
+				this.headersSent = true;
+				if (endStream) {
+					this.writableEnded = true;
+					this.writableFinished = true;
+				}
+				nativeRoutes.set(nativeId, (event, data, bytes) => this.__onNative(event, data, bytes));
+			}
+			__onNative(event, data, bytes) {
+				switch (event) {
+					case 'response': {
+						const hdrs = h2HeaderObject(data.headers);
+						this.emit('response', hdrs, 0);
+						this.emit('headers', hdrs, 0);
+						break;
+					}
+					case 'data':
+						this.push(Buffer.from(bytes));
+						break;
+					case 'trailers': {
+						const tr = h2HeaderObject(data.headers);
+						this.emit('trailers', tr, 0);
+						break;
+					}
+					case 'end':
+						this.push(null);
+						break;
+					case 'error':
+						this.destroy(netError(data));
+						break;
+					case 'close':
+						nativeRoutes.delete(this.__nativeId);
+						if (!this.closed) {
+							this.closed = true;
+							this.destroyed = true;
+							this.emit('close');
+						}
+						break;
+				}
+			}
+			_write(chunk, encoding, callback) {
+				if (this.closed || this.destroyed) return callback(netError({ code: 'ERR_HTTP2_STREAM_CANCEL', message: 'stream closed' }));
+				__ggsH2StreamWrite(this.__nativeId, toBytes(chunk, encoding));
+				callback();
+			}
+			_final(callback) {
+				if (!this.closed) __ggsH2StreamEnd(this.__nativeId);
+				callback();
+			}
+			close(code = 0, callback) {
+				if (typeof code === 'function') { callback = code; code = 0; }
+				if (typeof callback === 'function') this.once('close', callback);
+				if (!this.closed) {
+					this.rstCode = Number(code) || 0;
+					__ggsH2StreamClose(this.__nativeId, this.rstCode);
+					this.closed = true;
+					this.destroyed = true;
+					nativeRoutes.delete(this.__nativeId);
+					tick(() => this.emit('close'));
+				}
+				return this;
+			}
+		}
+
+		class ServerHttp2Stream extends Http2Stream {
+			constructor(session, nativeId) {
+				super(session);
+				this.__nativeId = nativeId;
+				this.id = nativeId;
+				this.__wantTrailers = false;
+				nativeRoutes.set(nativeId, (event, data, bytes) => this.__onNative(event, data, bytes));
+			}
+			__onNative(event, _data, bytes) {
+				if (event === 'data') this.push(Buffer.from(bytes));
+				else if (event === 'end') this.push(null);
+				else if (event === 'close') {
+					nativeRoutes.delete(this.__nativeId);
+					if (!this.closed) {
+						this.closed = true;
+						this.destroyed = true;
+						this.emit('close');
+					}
+				}
+			}
+			respond(headers = {}, options = {}) {
+				if (this.headersSent) throw Object.assign(new Error('Response headers already sent'), { code: 'ERR_HTTP2_HEADERS_SENT' });
+				this.headersSent = true;
+				const status = Number(headers[':status'] ?? 200);
+				this.sentHeaders = { ...headers, ':status': status };
+				this.__wantTrailers = Boolean(options.waitForTrailers);
+				const endStream = Boolean(options.endStream);
+				__ggsH2ServerRespond(this.__nativeId, status, h2HeaderPairs(headers), endStream);
+				if (endStream) {
+					this.writableEnded = true;
+					this.writableFinished = true;
+				}
+			}
+			sendTrailers(headers = {}) {
+				this.sentTrailers = { ...headers };
+				__ggsH2ServerTrailers(this.__nativeId, h2HeaderPairs(headers));
+			}
+			additionalHeaders(headers = {}) {
+				this.sentTrailers = { ...headers };
+				__ggsH2ServerTrailers(this.__nativeId, h2HeaderPairs(headers));
+			}
+			_write(chunk, encoding, callback) {
+				if (!this.headersSent) this.respond({ ':status': 200 });
+				__ggsH2ServerWrite(this.__nativeId, toBytes(chunk, encoding));
+				callback();
+			}
+			_final(callback) {
+				if (!this.headersSent) this.respond({ ':status': 200 }, { endStream: true });
+				else if (this.__wantTrailers && this.listenerCount('wantTrailers') > 0) {
+					this.emit('wantTrailers');
+					if (!this.sentTrailers) __ggsH2ServerEnd(this.__nativeId);
+				} else {
+					__ggsH2ServerEnd(this.__nativeId);
+				}
+				callback();
+			}
+			close(code = 0, callback) {
+				if (typeof code === 'function') { callback = code; code = 0; }
+				if (typeof callback === 'function') this.once('close', callback);
+				if (!this.closed) {
+					this.rstCode = Number(code) || 0;
+					__ggsH2ServerCloseStream(this.__nativeId, this.rstCode);
+					this.closed = true;
+					this.destroyed = true;
+					nativeRoutes.delete(this.__nativeId);
+					tick(() => this.emit('close'));
+				}
+				return this;
+			}
+		}
+
+		class ClientHttp2Session extends EventEmitter {
+			constructor(authority, options = {}) {
+				super();
+				const u = new URL(authority);
+				this.__authorityUrl = u;
+				this.encrypted = u.protocol === 'https:';
+				this.alpnProtocol = 'h2';
+				this.closed = false;
+				this.destroyed = false;
+				this.connecting = true;
+				this.originSet = [u.origin];
+				this.localSettings = getDefaultSettings();
+				this.remoteSettings = getDefaultSettings();
+				this.__pingCallbacks = new Map();
+				this.__nextPingId = 1;
+				this.__id = __ggsH2Connect(u.href, options);
+				nativeRoutes.set(this.__id, (event, data, bytes) => this.__onNative(event, data, bytes));
+			}
+			__onNative(event, data, bytes) {
+				switch (event) {
+					case 'connect':
+						this.connecting = false;
+						this.alpnProtocol = data?.alpnProtocol ?? 'h2';
+						this.emit('connect', this, null);
+						this.emit('remoteSettings', this.remoteSettings);
+						break;
+					case 'ping': {
+						const cb = this.__pingCallbacks.get(data.callbackId);
+						this.__pingCallbacks.delete(data.callbackId);
+						if (cb) cb(data.ok ? null : new Error('ping failed'), data.rtt ?? 0, Buffer.from(bytes ?? []));
+						break;
+					}
+					case 'error':
+						this.emit('error', netError(data));
+						break;
+					case 'close':
+						nativeRoutes.delete(this.__id);
+						if (!this.closed) {
+							this.closed = true;
+							this.destroyed = true;
+							this.emit('close');
+						}
+						break;
+				}
+			}
+			request(headers = {}, options = {}) {
+				if (this.closed || this.destroyed) throw Object.assign(new Error('The session has been destroyed'), { code: 'ERR_HTTP2_INVALID_SESSION' });
+				const method = String(headers[':method'] ?? 'GET').toUpperCase();
+				const path = String(headers[':path'] ?? '/');
+				const scheme = String(headers[':scheme'] ?? this.__authorityUrl.protocol.replace(/:$/, ''));
+				const authority = String(headers[':authority'] ?? this.__authorityUrl.host);
+				const endStream = options.endStream !== undefined ? Boolean(options.endStream) : (method === 'GET' || method === 'HEAD');
+				const streamId = __ggsH2Request(this.__id, {
+					method,
+					path,
+					scheme,
+					authority,
+					headers: h2HeaderPairs(headers),
+					endStream
+				});
+				return new ClientHttp2Stream(this, streamId, headers, endStream);
+			}
+			ping(payload, callback) {
+				if (typeof payload === 'function') { callback = payload; payload = undefined; }
+				const bytes = payload === undefined ? Buffer.alloc(8) : toBytes(payload);
+				const cbId = this.__nextPingId++;
+				if (typeof callback === 'function') this.__pingCallbacks.set(cbId, callback);
+				return __ggsH2SessionPing(this.__id, cbId, bytes);
+			}
+			settings(settings, callback) {
+				Object.assign(this.localSettings, settings ?? {});
+				if (typeof callback === 'function') tick(() => callback(null, this.localSettings, 0));
+				return this;
+			}
+			setTimeout(ms, callback) {
+				if (typeof callback === 'function' && Number(ms) > 0) {
+					const timer = setTimeout(() => { if (!this.closed) this.emit('timeout'); }, Number(ms));
+					this.once('close', () => clearTimeout(timer));
+				}
+				return this;
+			}
+			close(callback) {
+				if (typeof callback === 'function') this.once('close', callback);
+				if (!this.closed) __ggsH2SessionClose(this.__id, false);
+				return this;
+			}
+			destroy(error) {
+				if (error) tick(() => this.emit('error', error));
+				if (!this.closed) {
+					__ggsH2SessionClose(this.__id, true);
+					this.closed = true;
+					this.destroyed = true;
+					nativeRoutes.delete(this.__id);
+					tick(() => this.emit('close'));
+				}
+				return this;
+			}
+			ref() { return this; }
+			unref() { return this; }
+		}
+
+		class Http2Server extends EventEmitter {
+			constructor(options = {}, listener) {
+				super();
+				if (typeof options === 'function') { listener = options; options = {}; }
+				this.__options = options ?? {};
+				this.__id = null;
+				this.__address = null;
+				if (typeof listener === 'function') this.on('request', listener);
+			}
+			get listening() { return this.__id !== null; }
+			listen(...args) {
+				let port = 0;
+				let host;
+				const callback = typeof args[args.length - 1] === 'function' ? args.pop() : undefined;
+				if (typeof args[0] === 'object' && args[0] !== null) {
+					port = args[0].port ?? 0;
+					host = args[0].host;
+				} else {
+					port = args[0] ?? 0;
+					if (typeof args[1] === 'string') host = args[1];
+				}
+				if (callback) this.once('listening', callback);
+				let info;
+				try {
+					info = __ggsH2Listen({
+						host: host ?? '0.0.0.0',
+						port: Number(port) || 0,
+						cert: this.__options.cert ? String(this.__options.cert) : undefined,
+						key: this.__options.key ? String(this.__options.key) : undefined
+					});
+				} catch (err) {
+					tick(() => this.emit('error', nativeThrow(err)));
+					return this;
+				}
+				this.__id = info.id;
+				this.__address = { address: info.address, family: info.family, port: info.port };
+				nativeRoutes.set(info.id, (event, data) => {
+					if (event !== 'stream') return;
+					const hdrs = h2HeaderObject(data.headers);
+					const stream = new ServerHttp2Stream(this, data.streamId);
+					this.emit('stream', stream, hdrs, 0);
+					if (this.listenerCount('request') > 0) {
+						const req = new IncomingMessage(stream);
+						req.httpVersion = '2.0';
+						req.httpVersionMajor = 2;
+						req.httpVersionMinor = 0;
+						req.method = hdrs[':method'] ?? 'GET';
+						req.url = hdrs[':path'] ?? '/';
+						req.headers = hdrs;
+						req.stream = stream;
+						stream.on('data', (c) => req.push(c));
+						stream.on('end', () => { req.complete = true; req.push(null); });
+						const res = new Writable({
+							write(chunk, enc, cb) { stream.write(chunk, enc, cb); },
+							final(cb) { stream.end(cb); }
+						});
+						res.statusCode = 200;
+						res.stream = stream;
+						res.__hdrs = Object.create(null);
+						res.setHeader = (k, v) => { res.__hdrs[String(k).toLowerCase()] = v; return res; };
+						res.writeHead = (code, h = {}) => { res.statusCode = code; Object.assign(res.__hdrs, h); stream.respond({ ':status': res.statusCode, ...res.__hdrs }); return res; };
+						const origWrite = res.write.bind(res);
+						res.write = (c, e, cb) => { if (!stream.headersSent) stream.respond({ ':status': res.statusCode, ...res.__hdrs }); return origWrite(c, e, cb); };
+						const origEnd = res.end.bind(res);
+						res.end = (c, e, cb) => { if (!stream.headersSent) stream.respond({ ':status': res.statusCode, ...res.__hdrs }); return origEnd(c, e, cb); };
+						this.emit('request', req, res);
+					}
+				});
+				tick(() => this.emit('listening'));
+				return this;
+			}
+			address() { return this.__address; }
+			setTimeout() { return this; }
+			close(callback) {
+				if (this.__id === null) {
+					if (typeof callback === 'function') tick(() => callback());
+					return this;
+				}
+				nativeRoutes.delete(this.__id);
+				__ggsH2CloseServer(this.__id);
+				this.__id = null;
+				if (typeof callback === 'function') this.once('close', callback);
+				tick(() => this.emit('close'));
+				return this;
+			}
+			ref() { return this; }
+			unref() { return this; }
+		}
+
+		builtins.http2 = {
+			constants: h2Constants,
+			sensitiveHeaders,
+			getDefaultSettings,
+			getPackedSettings,
+			getUnpackedSettings,
+			Http2Session: ClientHttp2Session,
+			ClientHttp2Session,
+			Http2Stream,
+			ClientHttp2Stream,
+			ServerHttp2Stream,
+			Http2Server,
+			connect(authority, options, listener) {
+				if (typeof options === 'function') { listener = options; options = {}; }
+				const session = new ClientHttp2Session(String(authority), options ?? {});
+				if (typeof listener === 'function') session.once('connect', listener);
+				return session;
+			},
+			createServer(options, onRequestHandler) {
+				return new Http2Server(options, onRequestHandler);
+			},
+			createSecureServer(options, onRequestHandler) {
+				return new Http2Server(options, onRequestHandler);
+			}
+		};
+	})();
 	/* path/posix and path/win32 — the one honest platform implementation. */
 	builtins['path/posix'] = path.posix;
 	builtins['path/win32'] = path;

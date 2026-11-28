@@ -3414,3 +3414,95 @@ ggs.onRequest(async () => {
     assert_eq!(res["manualRedirected"], json!(false), "{res}");
     assert_eq!(res["setCookies"], json!(["m=1; Path=/"]), "{res}");
 }
+#[test]
+fn http2_server_and_client_multiplex_streams_and_ping() {
+    let tmp = tempfile::tempdir().unwrap();
+    let entry = make_package(
+        tmp.path(),
+        &[(
+            "main.js",
+            r#"
+const http2 = require('node:http2');
+ggs.onRequest(async () => {
+    const server = http2.createServer();
+    server.on('stream', (stream, headers) => {
+        const path = headers[':path'];
+        if (path === '/hello') {
+            stream.respond({ ':status': 200, 'x-server': 'h2' });
+            stream.end('hello-h2');
+            return;
+        }
+        if (path === '/echo') {
+            const chunks = [];
+            stream.on('data', (chunk) => chunks.push(Buffer.from(chunk)));
+            stream.on('end', () => {
+                const body = Buffer.concat(chunks).toString('utf8');
+                stream.respond({ ':status': 200, 'content-type': 'text/plain' }, { waitForTrailers: true });
+                stream.on('wantTrailers', () => {
+                    stream.sendTrailers({ 'x-trailer': 'done' });
+                });
+                stream.end('echo:' + body);
+            });
+        }
+    });
+    await new Promise((resolve, reject) => { server.once('error', reject); server.listen(0, '127.0.0.1', resolve); });
+    const port = server.address().port;
+    const client = http2.connect(`http://127.0.0.1:${port}`);
+
+    const helloPromise = new Promise((resolve, reject) => {
+        const req = client.request({ ':path': '/hello', ':method': 'GET' });
+        let status = 0;
+        let xServer = '';
+        let body = '';
+        req.on('response', (h) => {
+            status = h[':status'];
+            xServer = h['x-server'];
+        });
+        req.on('data', (c) => { body += c.toString(); });
+        req.on('end', () => resolve({ status, xServer, body }));
+        req.on('error', reject);
+        req.end();
+    });
+
+    const echoPromise = new Promise((resolve, reject) => {
+        const req = client.request({ ':path': '/echo', ':method': 'POST' });
+        let status = 0;
+        let body = '';
+        let trailer = '';
+        req.on('response', (h) => { status = h[':status']; });
+        req.on('data', (c) => { body += c.toString(); });
+        req.on('trailers', (t) => { trailer = t['x-trailer'] || ''; });
+        req.on('end', () => resolve({ status, body, trailer }));
+        req.on('error', reject);
+        req.write('abc');
+        req.end('def');
+    });
+
+    const pingPromise = new Promise((resolve, reject) => {
+        client.ping(Buffer.from('12345678'), (err, duration, payload) => {
+            if (err) reject(err);
+            else resolve({ ok: true, duration: typeof duration === 'number', payload: payload.toString('utf8') });
+        });
+    });
+
+    const [hello, echo, ping] = await Promise.all([helloPromise, echoPromise, pingPromise]);
+    await new Promise((resolve) => client.close(resolve));
+    await new Promise((resolve) => server.close(resolve));
+    return { hello, echo, ping };
+});
+"#,
+        )],
+    )
+    .join("main.js");
+    let answers = serve(entry, &[initialize(), run_command("h2", json!([]))]);
+    let res = answers[1].as_ref().expect("http2 probe answered");
+    assert_eq!(res["hello"]["status"], json!(200), "{res}");
+    assert_eq!(res["hello"]["xServer"], json!("h2"), "{res}");
+    assert_eq!(res["hello"]["body"], json!("hello-h2"), "{res}");
+    assert_eq!(res["echo"]["status"], json!(200), "{res}");
+    assert_eq!(res["echo"]["body"], json!("echo:abcdef"), "{res}");
+    assert_eq!(res["echo"]["trailer"], json!("done"), "{res}");
+    assert_eq!(res["ping"]["ok"], json!(true), "{res}");
+    assert_eq!(res["ping"]["duration"], json!(true), "{res}");
+    assert_eq!(res["ping"]["payload"], json!("12345678"), "{res}");
+}

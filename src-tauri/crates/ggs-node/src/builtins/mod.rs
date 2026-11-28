@@ -14,6 +14,7 @@ mod child;
 mod cookie_jar;
 mod core;
 mod fs;
+mod h2_net;
 mod net;
 mod os;
 mod path;
@@ -275,6 +276,76 @@ pub fn register_natives(context: &mut Context) -> JsResult<()> {
             "__ggsHttpAbort",
             1,
             NativeFunction::from_fn_ptr(net::http_abort),
+        ),
+        (
+            "__ggsH2Connect",
+            2,
+            NativeFunction::from_fn_ptr(h2_net::h2_connect),
+        ),
+        (
+            "__ggsH2Request",
+            2,
+            NativeFunction::from_fn_ptr(h2_net::h2_request),
+        ),
+        (
+            "__ggsH2StreamWrite",
+            2,
+            NativeFunction::from_fn_ptr(h2_net::h2_stream_write),
+        ),
+        (
+            "__ggsH2StreamEnd",
+            1,
+            NativeFunction::from_fn_ptr(h2_net::h2_stream_end),
+        ),
+        (
+            "__ggsH2StreamClose",
+            2,
+            NativeFunction::from_fn_ptr(h2_net::h2_stream_close),
+        ),
+        (
+            "__ggsH2SessionPing",
+            3,
+            NativeFunction::from_fn_ptr(h2_net::h2_session_ping),
+        ),
+        (
+            "__ggsH2SessionClose",
+            2,
+            NativeFunction::from_fn_ptr(h2_net::h2_session_close),
+        ),
+        (
+            "__ggsH2Listen",
+            1,
+            NativeFunction::from_fn_ptr(h2_net::h2_listen),
+        ),
+        (
+            "__ggsH2ServerRespond",
+            4,
+            NativeFunction::from_fn_ptr(h2_net::h2_server_respond),
+        ),
+        (
+            "__ggsH2ServerWrite",
+            2,
+            NativeFunction::from_fn_ptr(h2_net::h2_server_write),
+        ),
+        (
+            "__ggsH2ServerTrailers",
+            2,
+            NativeFunction::from_fn_ptr(h2_net::h2_server_trailers),
+        ),
+        (
+            "__ggsH2ServerEnd",
+            1,
+            NativeFunction::from_fn_ptr(h2_net::h2_server_end),
+        ),
+        (
+            "__ggsH2ServerCloseStream",
+            2,
+            NativeFunction::from_fn_ptr(h2_net::h2_server_close_stream),
+        ),
+        (
+            "__ggsH2CloseServer",
+            1,
+            NativeFunction::from_fn_ptr(h2_net::h2_close_server),
         ),
     ];
     for (name, length, function) in natives {
