@@ -243,6 +243,19 @@ export const framesMethods: ThisType<ExtensionHost> = {
 		// the owning extension's frame.
 			if ((data as { __ggsWebview?: boolean }).__ggsWebview === true) {
 					const message = data as { kind?: string; message?: unknown };
+					if (message.kind === 'trace') {
+						const signal = message.message as { source?: string; type?: string; channel?: string; rpcPath?: string };
+						extLog('debug', 'host', `webview signal: ${signal.source ?? ''} ${signal.type ?? ''} ${signal.channel ?? ''} ${signal.rpcPath ?? ''}`.trim());
+						return;
+					}
+					if (message.kind === 'pageError') {
+						const failure = message.message as { level?: string; message?: string; source?: string; line?: number; column?: number; stack?: string };
+						const level = failure.level === 'warn' ? 'warn' : 'error';
+						const loc = failure.line || failure.column ? `:${failure.line ?? 0}:${failure.column ?? 0}` : '';
+						const detail = `${failure.message ?? ''} ${failure.source ?? ''}${loc}${failure.stack ? ` ${failure.stack}` : ''}`.trim();
+						extLog(level, 'host', `webview page ${level}: ${detail}`.slice(0, 2000));
+						return;
+					}
 					if (message.kind === 'contextmenu') {
 						// The page's unclaimed right-click: the workbench's webview menu, keyed by
 						// the panel's viewType or the view's id (VS Code's `webviewId`).

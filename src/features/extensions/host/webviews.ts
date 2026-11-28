@@ -58,6 +58,43 @@ function webviewBoot(nonce: string | null, fileRoot: string): string {
 	if (globalThis._VSCODE_FILE_ROOT === undefined) globalThis._VSCODE_FILE_ROOT = ${jsonForScript(fileRoot)};
 	var api = null;
 	var state = null;
+	var describeConsoleValue = function (value) {
+		if (typeof value === 'string') return value;
+		if (value instanceof Error) return value.stack || value.name + ': ' + value.message;
+		if (value !== null && typeof value === 'object') {
+			var seen = [];
+			try {
+				var text = JSON.stringify(value, function (key, item) {
+					if (/(?:token|password|authorization|secret|api[_-]?key|credential)/i.test(key)) return '<redacted>';
+					if (item instanceof Error) return { name: item.name, message: item.message, stack: item.stack };
+					if (typeof item === 'bigint') return String(item);
+					if (item !== null && typeof item === 'object') {
+						if (seen.indexOf(item) !== -1) return '[Circular]';
+						seen.push(item);
+					}
+					return item;
+				});
+				if (text !== undefined) return text;
+			} catch (e) {}
+		}
+		try { return String(value); } catch (e) { return '<unprintable>'; }
+	};
+	// A loopback-staged webview's parent is cross-origin: identity comparison and
+	// postMessage are safe, but reading parent.console aborts the whole script on
+	// WebKit before acquireVsCodeApi is installed.
+	// Every console.error crosses as a pageError — a postmessage-rpc "not implemented"
+	// probe included (the plugin's page is required to implement its RPC endpoints;
+	// the report is never demoted to a debug trace).
+	if (window.console && window !== parent) {
+		for (let level of ['error', 'warn']) {
+			const original = console[level].bind(console);
+			console[level] = function () {
+				var args = Array.from(arguments);
+				parent.postMessage({ __ggsWebview: true, kind: 'pageError', message: { level: level, message: 'console.' + level, source: args.map(describeConsoleValue).join(' ').slice(0, 1800) } }, '*');
+				original.apply(null, args);
+			};
+		}
+	}
 	window.acquireVsCodeApi = function () {
 		if (api) throw new Error('An instance of the vscode API has already been acquired');
 		api = {
@@ -67,8 +104,17 @@ function webviewBoot(nonce: string | null, fileRoot: string): string {
 		};
 		return api;
 	};
+	window.addEventListener('error', function (event) {
+		var resource = event.target && (event.target.src || event.target.href);
+		parent.postMessage({ __ggsWebview: true, kind: 'pageError', message: { message: event.message || 'resource load failed', source: event.filename || resource, line: event.lineno, column: event.colno, stack: event.error && event.error.stack } }, '*');
+	}, true);
+	window.addEventListener('unhandledrejection', function (event) {
+		var reason = event.reason;
+		parent.postMessage({ __ggsWebview: true, kind: 'pageError', message: { message: 'unhandled rejection', source: String(reason && reason.message || reason), stack: reason && reason.stack } }, '*');
+	});
 	window.addEventListener('message', function (event) {
 		var data = event.data;
+		if (data && typeof data.source === 'string' && (data.channel || data.rpcPath)) parent.postMessage({ __ggsWebview: true, kind: 'trace', message: { source: data.source, type: data.type, channel: data.channel, rpcPath: data.rpcPath } }, '*');
 		if (!data || data.__ggsWebviewHost !== true) return;
 		// The re-dispatch carries the page's own origin: a synthetic MessageEvent's origin
 		// is "" otherwise, and claude-code 2.1.330's client (uUn) drops every host message

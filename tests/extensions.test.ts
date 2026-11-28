@@ -1185,6 +1185,103 @@ describe('the extension host UI surfaces (status bar, output, webview tabs)', ()
 		}
 	});
 
+
+	it('the composed boot installs acquireVsCodeApi behind a cross-origin parent', async () => {
+		const { host } = hostWithFrame();
+		await host['serve']('webview.create', [1, 'demo.view', 'Demo Panel'], 'acme.demo', {} as never);
+		await host['serve']('webview.setHtml', [1, '<html><head></head><body>hi</body></html>'], 'acme.demo', {} as never);
+		const pane = document.body.appendChild(document.createElement('div'));
+		const dispose = host.mountWebview('acme.demo', 1, pane);
+		const srcdoc = pane.querySelector('iframe')!.getAttribute('srcdoc')!;
+		const boot = (srcdoc.match(/<script[^>]*>[\s\S]*?<\/script>/g) ?? [])
+			.find((script) => script.includes('acquireVsCodeApi'))
+			?.replace(/^<script[^>]*>/, '')
+			.replace(/<\/script>$/, '');
+		expect(boot).toBeTruthy();
+		const posted: { kind?: string; message?: { source?: string } }[] = [];
+		const crossOriginParent = { postMessage: (message: { kind?: string; message?: { source?: string } }) => { posted.push(message); } };
+		Object.defineProperty(crossOriginParent, 'console', {
+			get() { throw new DOMException('Blocked a frame from accessing a cross-origin frame.', 'SecurityError'); }
+		});
+		const previousAcquire = Object.getOwnPropertyDescriptor(window, 'acquireVsCodeApi');
+		const originalError = console.error;
+		const originalWarn = console.warn;
+		try {
+			expect(() => new Function('parent', boot!)(crossOriginParent)).not.toThrow();
+			const target = window as unknown as { acquireVsCodeApi?: () => { postMessage(message: unknown): void } };
+			expect(typeof target.acquireVsCodeApi).toBe('function');
+			expect(() => target.acquireVsCodeApi!().postMessage({ ready: true })).not.toThrow();
+			console.error('[Jetski] PostMessageTransport error: ', { error: true, errorVal: { message: 'cloud conversations are disabled', code: 9 } });
+			const report = posted.find((message) => message.kind === 'pageError');
+			expect(report?.message?.source).toContain('cloud conversations are disabled');
+			expect(report?.message?.source).toContain('"code":9');
+			console.error('OAuth failure', { refresh_token: 'do-not-log', errorVal: { message: 'unsupported grant' } });
+			const oauth = posted.filter((message) => message.kind === 'pageError').at(-1);
+			expect(oauth?.message?.source).toContain('unsupported grant');
+			expect(oauth?.message?.source).toContain('<redacted>');
+			expect(oauth?.message?.source).not.toContain('do-not-log');
+		} finally {
+			console.error = originalError;
+			console.warn = originalWarn;
+			if (previousAcquire) Object.defineProperty(window, 'acquireVsCodeApi', previousAcquire);
+			else delete (window as unknown as { acquireVsCodeApi?: unknown }).acquireVsCodeApi;
+			dispose();
+		}
+	});
+
+	it('keeps postmessage-rpc not-implemented probes as pageError — never demoted to trace — and preserves console.warn level', async () => {
+		const { host } = hostWithFrame();
+		await host['serve']('webview.create', [1, 'demo.view', 'Demo Panel'], 'acme.demo', {} as never);
+		await host['serve']('webview.setHtml', [1, '<html><head></head><body>hi</body></html>'], 'acme.demo', {} as never);
+		const pane = document.body.appendChild(document.createElement('div'));
+		const dispose = host.mountWebview('acme.demo', 1, pane);
+		const srcdoc = pane.querySelector('iframe')!.getAttribute('srcdoc')!;
+		const boot = (srcdoc.match(/<script[^>]*>[\s\S]*?<\/script>/g) ?? [])
+			.find((script) => script.includes('acquireVsCodeApi'))
+			?.replace(/^<script[^>]*>/, '')
+			.replace(/<\/script>$/, '');
+		expect(boot).toBeTruthy();
+		const posted: { kind?: string; message?: Record<string, unknown> }[] = [];
+		const fakeParent = { postMessage: (message: { kind?: string; message?: Record<string, unknown> }) => { posted.push(message); } };
+		const previousAcquire = Object.getOwnPropertyDescriptor(window, 'acquireVsCodeApi');
+		const originalError = console.error;
+		const originalWarn = console.warn;
+		const debugSpy = vi.spyOn(console, 'debug').mockImplementation(() => undefined);
+		const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+		const errorSpy = vi.spyOn(console, 'error').mockImplementation(() => undefined);
+		try {
+			new Function('parent', boot!)(fakeParent);
+			console.error('[Jetski] PostMessageTransport error: ', {
+				type: 'postmessage-rpc',
+				channel: 'agy-ext-antigravity-api',
+				requestId: 2,
+				rpcPath: '/gemini_coder.agent_ui_toolkit.iframe.AntigravityApi/SetContextCategories',
+				error: true,
+				errorVal: { message: 'Endpoint /gemini_coder.agent_ui_toolkit.iframe.AntigravityApi/SetContextCategories not implemented', code: 5 },
+				source: 'antigravity-iframe'
+			});
+			expect(posted.filter((m) => m.kind === 'trace')).toHaveLength(0);
+			const errorReport = posted.find((m) => m.kind === 'pageError');
+			expect(errorReport?.message).toMatchObject({ level: 'error', message: 'console.error' });
+			expect(String(errorReport?.message?.source)).toContain('SetContextCategories not implemented');
+			expect(errorSpy).toHaveBeenCalledTimes(1);
+			expect(debugSpy).not.toHaveBeenCalled();
+
+			console.warn('minor advisory');
+			const warnReport = posted.filter((m) => m.kind === 'pageError').at(-1);
+			expect(warnReport?.message).toMatchObject({ level: 'warn', message: 'console.warn', source: 'minor advisory' });
+			expect(warnSpy).toHaveBeenCalledTimes(1);
+		} finally {
+			debugSpy.mockRestore();
+			warnSpy.mockRestore();
+			errorSpy.mockRestore();
+			console.error = originalError;
+			console.warn = originalWarn;
+			if (previousAcquire) Object.defineProperty(window, 'acquireVsCodeApi', previousAcquire);
+			else delete (window as unknown as { acquireVsCodeApi?: unknown }).acquireVsCodeApi;
+			dispose();
+		}
+	});
 	it('webview.create resolves the create\'s ViewColumn into the tab open\'s placement and focus', async () => {
 		const { host } = hostWithFrame();
 		const opened: [number, string, string, unknown, boolean | undefined][] = [];
