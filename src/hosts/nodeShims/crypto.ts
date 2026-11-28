@@ -110,7 +110,7 @@ class Hash {
 		}
 		const name = this.algorithm.toLowerCase().replace(/-/g, '');
 		const digest = name === 'md5' ? md5(all) : name === 'sha1' ? sha1(all) : name === 'sha256' || name === 'sha224' ? sha256(all, name === 'sha224') : null;
-		if (digest === null) throw new Error(`digest method '${this.algorithm}' is not supported by the Git Graph Studio extension host (md5, sha1 and sha256 are)`);
+		if (digest === null) throw new Error(`digest method '${this.algorithm}' is not supported by this extension host (md5, sha1 and sha256 are)`);
 		if (encoding === 'hex') return toHex(digest);
 		if (encoding === 'base64') return base64Bytes(digest);
 		if (encoding === 'buffer') return digest;

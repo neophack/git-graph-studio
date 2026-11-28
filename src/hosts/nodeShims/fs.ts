@@ -276,7 +276,7 @@ export function makeFs(host: ShimHost) {
 			const rel = extensionRelative(path, host);
 			if (rel !== null && (rel === '' || directoryEntries(rel, host) !== undefined)) return;
 			if (options?.recursive === true) return;
-			throw fsError('EACCES', `cannot create directory '${path}' in the Git Graph Studio extension host`);
+			throw fsError('EACCES', `cannot create directory '${path}' in this extension host`);
 		},
 		appendFile: (path: string, data: unknown, ...rest: unknown[]) => {
 			const cb = optionsAndCallback<(error: Error | null) => void>(rest).callback ?? (() => undefined);
@@ -316,7 +316,7 @@ export function makeFs(host: ShimHost) {
 			void host.bridge.request('fs.op', ['write', to, undefined, bufferToBase64(text)]).then(() => cb(null), (error) => cb(error as Error));
 		},
 		createReadStream: () => {
-			throw new Error('fs.createReadStream is not supported by the Git Graph Studio extension host');
+			throw new Error('fs.createReadStream is not supported by this extension host');
 		},
 		/** File descriptors need real file handles the sandboxed frame has not got: an `open`
 		 *  fails at call time with the reason (a binary viewer built on `fs.read` degrades,
