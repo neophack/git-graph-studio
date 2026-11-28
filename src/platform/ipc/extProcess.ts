@@ -39,3 +39,7 @@ export const extProcessHostRespond = (extId: string, id: number, ok: boolean, re
  *  empty and no mirror re-delivered it). */
 export const extWebviewHosted = (extId: string, stream: string, hosted: boolean) =>
 	invoke<string | null>('ext_webview_hosted', { extId, stream, hosted });
+/** Stage a composed webview document on the desktop backend's loopback origin. Nested
+ *  agent iframes enforce frame-ancestors against this outer URL, which srcdoc cannot satisfy. */
+export const extWebviewDocument = (owner: string, html: string) =>
+	invoke<string>('ext_webview_document', { owner, html });

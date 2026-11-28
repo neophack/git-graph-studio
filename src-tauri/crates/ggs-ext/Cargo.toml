@@ -26,6 +26,8 @@ base64.workspace = true
 # The ggs:// serving core answers plain http types (the app's protocol adapter hands
 # them to tauri unchanged — tauri::http is this same crate).
 http = { workspace = true }
+# Unguessable per-webview tokens for the loopback document origin.
+getrandom = { workspace = true }
 # The marketplace client (Open VSX), every URL confined to the gallery's own origin.
 ureq = { workspace = true }
 

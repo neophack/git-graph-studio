@@ -549,6 +549,12 @@ pub fn ext_asset(app: &AppHandle, path: &str) -> (u16, String, Vec<u8>) {
         return (404, "text/plain".into(), Vec::new());
     };
     let path = path.as_str();
+    // A loopback-staged webview's copy (module 19's mirror of a page that embeds an agent
+    // iframe) addresses that origin's files through the reserved name: the desktop's own
+    // `ggs://` pages never take this branch — only a remote session's fetch lands here.
+    if let Some((port, rest)) = ggs_ext::parse_loopback_asset(path) {
+        return ggs_ext::loopback_asset(port, &rest);
+    }
     let Ok(request) = tauri::http::Request::builder()
         .uri(format!("ggs://localhost/{path}"))
         .body(Vec::new())

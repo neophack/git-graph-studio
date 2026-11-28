@@ -1361,7 +1361,14 @@ page shows the integration's state (`claude_mcp_status`).
   `vsix` — `.vsix` unpack, the JSONC manifest reader (comments and trailing commas, the
   tolerance VS Code's own reader applies) and `resolve_node_binaries`, the backend
   derivation; `page` — the `ggs://` serving core, composing the page bootstrap into
-  every HTML page (`page_boot.js`); `fsapi` — `ext_fs`'s workspace-confined core and the
+  every HTML page (`page_boot.js`); `webview` — the loopback-only, token-confined document
+  and package-asset host behind `ext_webview_document`, for outer pages whose nested iframe enforces
+  `frame-ancestors`; its per-upstream proxy listeners also serve the staged documents (the
+  page and its nested agent page share one origin — `document_response` answers
+  `/webview/<token>` and `/asset/<token>/…` on either listener), and `parse_loopback_asset` /
+  `loopback_asset` answer the remote copy's `__loopback__/<port>/<path>` package-asset path
+  off this process's staged listeners alone (`remote_host::ext_asset`; the desktop's own
+  `ggs://` pages never take that branch); `fsapi` — `ext_fs`'s workspace-confined core and the
   pages' revision/window byte services; `log`; `loadcode` — the package's bounded
   loadable-code map the frame's CommonJS loader resolves against; `nodeenv` — the Node
   environment facts the frame's `os`/`process` shims carry), behind the

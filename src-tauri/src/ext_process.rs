@@ -12,6 +12,7 @@
 //! is running.
 
 use serde_json::{json, Value};
+use tauri::Manager;
 
 use ggs_ext::process::{self, ExtHost, HostHooks, ProcessInfo, HOST_STATE_EVENT};
 use ggs_ext::routing as ext_routing;
@@ -199,6 +200,37 @@ pub fn ext_webview_hosted(
     Ok(ext_routing::webview_hosted(
         &ext_id, &frontend, &stream, hosted,
     ))
+}
+
+/// Stage a composed webview on the desktop's loopback origin. A nested agent page's
+/// frame-ancestors check needs this outer URL; a remote browser cannot reach the PC's
+/// loopback and keeps the frontend's srcdoc path instead.
+#[tauri::command]
+pub fn ext_webview_document(
+    webview: tauri::Webview,
+    request: tauri::ipc::Request<'_>,
+    owner: String,
+    html: String,
+) -> Result<String, String> {
+    let frontend = caller(&webview, &request);
+    if ext_routing::is_session(&frontend) {
+        return Err("a remote session cannot stage a loopback webview document".to_owned());
+    }
+    let app = webview.app_handle();
+    let mut roots = app
+        .state::<ggs_base::workspace::WorkspaceRoots>()
+        .list();
+    if let Some(single) = app.state::<crate::state::LaunchState>().single_file() {
+        if let Some(parent) = std::path::Path::new(&single).parent() {
+            roots.push(parent.to_string_lossy().into_owned());
+        }
+    }
+    ggs_ext::webview_document_with_workspace_assets(
+        &owner,
+        html,
+        cmd_ext::extensions_dir(app)?,
+        roots,
+    )
 }
 
 /// Push one host event into a backend (`ggs.hostEvent`): the same event objects a frame

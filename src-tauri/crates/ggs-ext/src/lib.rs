@@ -28,6 +28,7 @@ pub mod process;
 pub mod routing;
 pub mod store;
 pub mod vsix;
+pub mod webview;
 
 // The test suites that moved with the engine, kept at the crate root so their original
 // `use super::*` keeps meaning "the store's whole surface".
@@ -60,6 +61,10 @@ pub use store::{
     StudioExtMeta, StudioManifest,
 };
 pub use vsix::{compare_versions, read_vsix_manifest, resolve_node_binaries, safe_join, VsixManifest};
+pub use webview::{
+    bootstrap_csrf_token, loopback_asset, parse_loopback_asset, webview_document,
+    webview_document_with_assets, webview_document_with_workspace_assets,
+};
 
 pub use process::{
     add_spawn_env_source, find_node_host_script, find_node_runtime, instance_id, ExtHost,
