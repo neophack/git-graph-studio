@@ -108,6 +108,12 @@ body.no-folder #statusbar { background: var(--vscode-statusBar-noFolderBackgroun
 }
 .activity-item .codicon { font-size: 24px; }
 .activity-item img { width: 24px; height: 24px; opacity: 0.6; }
+.activity-item .activity-icon-mask {
+	display: block; width: 24px; height: 24px;
+	background-color: currentColor;
+	mask-repeat: no-repeat; mask-position: center; mask-size: contain;
+	-webkit-mask-repeat: no-repeat; -webkit-mask-position: center; -webkit-mask-size: contain;
+}
 .activity-item:hover, .activity-item.active { color: var(--vscode-activityBar-foreground); }
 .activity-item:hover img, .activity-item.active img { opacity: 1; }
 .activity-item.active::before {

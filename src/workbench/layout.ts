@@ -397,12 +397,27 @@ export const layoutMethods: ThisType<Workbench> = {
 				this.activityItems[key] = item;
 				this.activityBar.insertBefore(item, this.activitySpacer);
 				if (container.icon) {
+					const isSvg = /\.svg$/i.test(container.icon);
 					void extFileDataUrl(contribution.extId, container.icon).then((url) => {
 						if (!url) return;
-						const image = el('img');
-						image.src = url;
-						image.alt = '';
-						item.replaceChildren(image);
+						item.dataset.iconUrl = url;
+						if (isSvg || url.startsWith('data:image/svg+xml')) {
+							// Monochrome VS Code activity-bar SVGs (e.g. Kimi Code's `currentColor` icon)
+							// resolve `currentColor` to black inside `<img>` and disappear on dark themes;
+							// masking with `background-color: currentColor` tints them like VS Code.
+							const mask = el('span', 'activity-icon-mask');
+							mask.setAttribute('aria-hidden', 'true');
+							const cssUrl = `url("${url}")`;
+							mask.style.maskImage = cssUrl;
+							mask.style.webkitMaskImage = cssUrl;
+							item.dataset.iconMask = '1';
+							item.replaceChildren(mask);
+						} else {
+							const image = el('img');
+							image.src = url;
+							image.alt = '';
+							item.replaceChildren(image);
+						}
 					});
 				}
 			}

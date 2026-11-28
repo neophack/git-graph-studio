@@ -33,6 +33,8 @@ export interface ExtensionContainer {
 	title: string;
 	/** The package image's URL once it loaded, else null (a codicon stands in). */
 	image: string | null;
+	/** True when the image is a monochrome SVG tinted via CSS mask (`currentColor`). */
+	isMask?: boolean;
 	item: HTMLElement;
 }
 
@@ -54,7 +56,8 @@ export function extensionContainers(): ExtensionContainer[] {
 			// item (ui.ts keeps the name as `aria-label`), so the mirror reads whichever the
 			// item carries — from a stripped item the tab would carry no label at all.
 			title: item.title || item.getAttribute('aria-label') || '',
-			image: item.querySelector('img')?.src || null,
+			image: item.querySelector('img')?.src || item.dataset.iconUrl || null,
+			isMask: item.dataset.iconMask === '1',
 			item
 		}));
 }
@@ -99,6 +102,15 @@ export function pageIcon(page: PageId, fallback = 'circle-large-outline'): HTMLE
 	};
 	if (page.startsWith('ext-container:')) {
 		const container = extensionContainers().find((candidate) => candidate.id === page);
+		if (container?.isMask && container.image) {
+			const mask = document.createElement('span');
+			mask.className = 'ext-icon ext-icon-mask';
+			mask.setAttribute('aria-hidden', 'true');
+			const cssUrl = `url("${container.image}")`;
+			mask.style.maskImage = cssUrl;
+			mask.style.webkitMaskImage = cssUrl;
+			return mask;
+		}
 		return image(container?.image ?? null, 'list-tree');
 	}
 	if (page.startsWith('launch:')) {
