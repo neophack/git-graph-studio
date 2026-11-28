@@ -309,6 +309,7 @@ module.exports = {{ dispatch: async () => {{
         );
     }
 }
+
 #[test]
 fn url_hash_and_search_params_match_nodes_bootstrap_token_behavior() {
     let tmp = tempfile::tempdir().unwrap();
@@ -3584,6 +3585,7 @@ module.exports.dispatch = (cmd) => ({ mac, multi, okm, stringInputs, threw });
         "{result:?}"
     );
 }
+
 #[test]
 fn runtime_identity_matches_vscode_and_node_22() {
     let tmp = tempfile::tempdir().unwrap();
@@ -3693,6 +3695,7 @@ ggs.onRequest(async () => {
     assert_eq!(res["manualRedirected"], json!(false), "{res}");
     assert_eq!(res["setCookies"], json!(["m=1; Path=/"]), "{res}");
 }
+
 #[test]
 fn http2_server_and_client_multiplex_streams_and_ping() {
     let tmp = tempfile::tempdir().unwrap();
@@ -3785,6 +3788,7 @@ ggs.onRequest(async () => {
     assert_eq!(res["ping"]["duration"], json!(true), "{res}");
     assert_eq!(res["ping"]["payload"], json!("12345678"), "{res}");
 }
+
 #[test]
 fn zlib_gzip_deflate_brotli_streams_and_crc32_work_end_to_end() {
     let tmp = tempfile::tempdir().unwrap();
@@ -3849,6 +3853,7 @@ ggs.onRequest(async () => {
     assert_eq!(res["streamOk"], json!(true), "{res}");
     assert_eq!(res["crc"], json!(0x3610a686u32), "{res}");
 }
+
 #[test]
 fn tls_sockets_and_https_server_work_end_to_end() {
     let tmp = tempfile::tempdir().unwrap();
@@ -3950,6 +3955,58 @@ ggs.onRequest(async () => {{
     assert_eq!(res["tlsRes"]["encrypted"], json!(true), "{res}");
     assert_eq!(res["httpsOk"], json!(true), "{res}");
 }
+
+#[test]
+fn diagnostics_channel_and_worker_threads_message_channel_work() {
+    let tmp = tempfile::tempdir().unwrap();
+    let entry = make_package(
+        tmp.path(),
+        &[(
+            "main.js",
+            r#"
+const dc = require('node:diagnostics_channel');
+const wt = require('node:worker_threads');
+ggs.onRequest(async () => {
+    const events = [];
+    const ch = dc.channel('ggs:test');
+    const handler = (msg, name) => events.push({ msg, name });
+    ch.subscribe(handler);
+    const hasBefore = dc.hasSubscribers('ggs:test');
+    ch.publish({ ok: 1 });
+    ch.unsubscribe(handler);
+    const hasAfter = dc.hasSubscribers('ggs:test');
+    ch.publish({ ok: 2 });
+
+    const traced = [];
+    const tc = dc.tracingChannel('ggs:op');
+    tc.subscribe({ start: (c) => traced.push('s:' + c.k), end: (c) => traced.push('e:' + c.result) });
+    const traceResult = tc.traceSync((x) => x * 2, { k: 'a' }, null, 21);
+
+    const mc = new wt.MessageChannel();
+    const got = await new Promise((resolve) => {
+        mc.port2.onmessage = (e) => resolve(e.data);
+        mc.port1.postMessage({ ping: 'wt' });
+    });
+    return { events, hasBefore, hasAfter, traced, traceResult, got };
+});
+"#,
+        )],
+    )
+    .join("main.js");
+    let answers = serve(entry, &[initialize(), run_command("dc", json!([]))]);
+    let res = answers[1].as_ref().expect("dc probe answered");
+    assert_eq!(res["hasBefore"], json!(true), "{res}");
+    assert_eq!(res["hasAfter"], json!(false), "{res}");
+    assert_eq!(
+        res["events"],
+        json!([{ "msg": { "ok": 1 }, "name": "ggs:test" }]),
+        "{res}"
+    );
+    assert_eq!(res["traced"], json!(["s:a", "e:42"]), "{res}");
+    assert_eq!(res["traceResult"], json!(42), "{res}");
+    assert_eq!(res["got"], json!({ "ping": "wt" }), "{res}");
+}
+
 #[test]
 fn worker_threads_worker_runs_isolated_thread_with_parent_port_and_worker_data() {
     let tmp = tempfile::tempdir().unwrap();
@@ -4007,6 +4064,7 @@ ggs.onRequest(async () => {
         "{res}"
     );
 }
+
 #[test]
 fn global_websocket_client_speaks_rfc6455_over_ws() {
     let tmp = tempfile::tempdir().unwrap();

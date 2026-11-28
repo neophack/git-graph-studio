@@ -3190,8 +3190,72 @@ for (const name of ['dispose', 'asyncDispose']) {
 		executionAsyncId: () => 1,
 		triggerAsyncId: () => 0
 	};
-	const channel = (name) => ({ name, hasSubscribers: false, publish() { }, subscribe() { }, unsubscribe() { }, bindStore() { }, runStores: (_d, fn, thisArg, ...args) => fn.apply(thisArg, args) });
-	builtins.diagnostics_channel = { channel, hasSubscribers: () => false, subscribe() { }, unsubscribe() { }, tracingChannel: (name) => ({ start: channel(name), end: channel(name), asyncStart: channel(name), asyncEnd: channel(name), error: channel(name), hasSubscribers: false, traceSync: (fn, _c, thisArg, ...args) => fn.apply(thisArg, args), tracePromise: (fn, _c, thisArg, ...args) => fn.apply(thisArg, args) }) };
+	const diagChannels = new Map();
+	class DiagnosticsChannel {
+		constructor(name) { this.name = name; this._subscribers = new Set(); this._stores = []; }
+		get hasSubscribers() { return this._subscribers.size > 0; }
+		subscribe(fn) { if (typeof fn === 'function') this._subscribers.add(fn); }
+		unsubscribe(fn) { return this._subscribers.delete(fn); }
+		publish(message) { for (const fn of [...this._subscribers]) fn(message, this.name); }
+		bindStore(store, transform) { this._stores.push({ store, transform }); }
+		unbindStore(store) {
+			const i = this._stores.findIndex((s) => s.store === store);
+			if (i !== -1) { this._stores.splice(i, 1); return true; }
+			return false;
+		}
+		runStores(context, fn, thisArg, ...args) {
+			let run = () => fn.apply(thisArg, args);
+			for (let i = this._stores.length - 1; i >= 0; i--) {
+				const { store, transform } = this._stores[i];
+				const next = run;
+				run = () => store.run(transform ? transform(context) : context, next);
+			}
+			return run();
+		}
+	}
+	const channel = (name) => {
+		let ch = diagChannels.get(name);
+		if (!ch) { ch = new DiagnosticsChannel(name); diagChannels.set(name, ch); }
+		return ch;
+	};
+	builtins.diagnostics_channel = {
+		Channel: DiagnosticsChannel,
+		channel,
+		hasSubscribers: (name) => Boolean(diagChannels.get(name)?.hasSubscribers),
+		subscribe: (name, fn) => channel(name).subscribe(fn),
+		unsubscribe: (name, fn) => Boolean(diagChannels.get(name)?.unsubscribe(fn)),
+		tracingChannel: (name) => {
+			const base = typeof name === 'string' ? name : (name?.name ?? 'tracing');
+			const tc = {
+				start: channel(`tracing:${base}:start`),
+				end: channel(`tracing:${base}:end`),
+				asyncStart: channel(`tracing:${base}:asyncStart`),
+				asyncEnd: channel(`tracing:${base}:asyncEnd`),
+				error: channel(`tracing:${base}:error`),
+				get hasSubscribers() { return tc.start.hasSubscribers || tc.end.hasSubscribers || tc.asyncStart.hasSubscribers || tc.asyncEnd.hasSubscribers || tc.error.hasSubscribers; },
+				subscribe(subs) { for (const k of ['start', 'end', 'asyncStart', 'asyncEnd', 'error']) if (subs?.[k]) tc[k].subscribe(subs[k]); },
+				unsubscribe(subs) { let ok = true; for (const k of ['start', 'end', 'asyncStart', 'asyncEnd', 'error']) if (subs?.[k]) ok = tc[k].unsubscribe(subs[k]) && ok; return ok; },
+				traceSync(fn, ctx = {}, thisArg, ...args) {
+					tc.start.publish(ctx);
+					try { const r = fn.apply(thisArg, args); ctx.result = r; return r; }
+					catch (err) { ctx.error = err; tc.error.publish(ctx); throw err; }
+					finally { tc.end.publish(ctx); }
+				},
+				tracePromise(fn, ctx = {}, thisArg, ...args) {
+					tc.start.publish(ctx);
+					let p;
+					try { p = fn.apply(thisArg, args); }
+					catch (err) { ctx.error = err; tc.error.publish(ctx); tc.end.publish(ctx); throw err; }
+					tc.end.publish(ctx);
+					return Promise.resolve(p).then(
+						(r) => { ctx.result = r; tc.asyncStart.publish(ctx); tc.asyncEnd.publish(ctx); return r; },
+						(err) => { ctx.error = err; tc.error.publish(ctx); tc.asyncStart.publish(ctx); tc.asyncEnd.publish(ctx); throw err; }
+					);
+				}
+			};
+			return tc;
+		}
+	};
 
 	/* string_decoder — multi-byte sequences split across chunks are held back. */
 	class StringDecoder {
