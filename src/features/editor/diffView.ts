@@ -78,7 +78,7 @@ function hunkSpan(doc: Text, hunk: DiffHunkData, side: 'old' | 'new'): { from: n
  *  character, not a whole-line wash). The span offsets are UTF-16 into the line's own
  *  text — CodeMirror's own coordinate — clamped into the line the pane holds so an
  *  edited document never paints outside it. */
-function buildMarks(doc: Text, hunks: readonly DiffHunkData[], side: 'old' | 'new'): DecorationSet {
+function buildMarkRanges(doc: Text, hunks: readonly DiffHunkData[], side: 'old' | 'new'): Range<Decoration>[] {
 	const marks: Range<Decoration>[] = [];
 	const lineDeco = Decoration.line({ class: side === 'old' ? 'cm-diff-del' : 'cm-diff-ins' });
 	const charDeco = Decoration.mark({ class: side === 'old' ? 'cm-diff-char-del' : 'cm-diff-char-ins' });
@@ -103,7 +103,7 @@ function buildMarks(doc: Text, hunks: readonly DiffHunkData[], side: 'old' | 'ne
 			index++;
 		}
 	}
-	return RangeSet.of(marks, true);
+	return marks;
 }
 
 /** The unified layout's deleted-line blocks: one widget per hunk above its new position,
@@ -260,7 +260,17 @@ class DeletedLinesWidget extends WidgetType {
 
 /** The side's full decoration set: the mapped marks, every unexpanded gap long enough
  *  collapsed into its widget. */
+function hasCollapsedGaps(gaps: readonly GapSpan[], expanded: ReadonlySet<number>): boolean {
+	for (const gap of gaps) {
+		if (!expanded.has(gap.id)) return true;
+	}
+	return false;
+}
+
 function compose(doc: Text, state: { marks: DecorationSet; gaps: GapSpan[]; expanded: Set<number> }): DecorationSet {
+	// Fast path: when no unchanged gaps are collapsed (the default), `marks` already IS
+	// the complete decoration set — skip iterating and re-sorting every decoration.
+	if (!hasCollapsedGaps(state.gaps, state.expanded)) return state.marks;
 	const ranges: Range<Decoration>[] = [];
 	state.marks.between(0, doc.length, (from, to, value) => {
 		ranges.push(value.range(from, to));
@@ -285,30 +295,41 @@ function compose(doc: Text, state: { marks: DecorationSet; gaps: GapSpan[]; expa
 const diffField = StateField.define<DiffState>({
 	create: () => ({ marks: Decoration.none, gaps: [], expanded: new Set<number>(), decos: Decoration.none }),
 	update(value, tr) {
-		let marks = value.marks.map(tr.changes);
-		let gaps = value.gaps.map((gap) => ({ ...gap, from: tr.changes.mapPos(gap.from), to: tr.changes.mapPos(gap.to) }));
+		let changed = tr.docChanged;
+		let marks = tr.docChanged ? value.marks.map(tr.changes) : value.marks;
+		let gaps = tr.docChanged
+			? value.gaps.map((gap) => ({ ...gap, from: tr.changes.mapPos(gap.from), to: tr.changes.mapPos(gap.to) }))
+			: value.gaps;
 		let expanded = value.expanded;
 		for (const effect of tr.effects) {
 			if (effect.is(setDiffBase)) {
 				marks = effect.value.marks;
 				gaps = effect.value.gaps;
 				if (effect.value.resetExpanded) expanded = new Set<number>();
+				changed = true;
 			} else if (effect.is(expandGap)) {
-				expanded = new Set(expanded);
-				expanded.add(effect.value);
+				if (!expanded.has(effect.value)) {
+					expanded = new Set(expanded);
+					expanded.add(effect.value);
+					changed = true;
+				}
 			}
 		}
 		// An edit inside or beside a collapsed gap, or the cursor entering one, hands it
 		// back — the lines the user reached must be visible again.
-		const reach = tr.docChanged ? touchedRanges(tr.changes) : tr.selection ? [tr.state.selection.main] : [];
-		for (const range of reach) {
-			for (const gap of gaps) {
-				if (!expanded.has(gap.id) && range.from <= gap.to && range.to >= gap.from) {
-					expanded = new Set(expanded);
-					expanded.add(gap.id);
+		if (gaps.length > 0 && hasCollapsedGaps(gaps, expanded)) {
+			const reach = tr.docChanged ? touchedRanges(tr.changes) : tr.selection ? [tr.state.selection.main] : [];
+			for (const range of reach) {
+				for (const gap of gaps) {
+					if (!expanded.has(gap.id) && range.from <= gap.to && range.to >= gap.from) {
+						expanded = new Set(expanded);
+						expanded.add(gap.id);
+						changed = true;
+					}
 				}
 			}
 		}
+		if (!changed) return value;
 		return { marks, gaps, expanded, decos: compose(tr.state.doc, { marks, gaps, expanded }) };
 	},
 });
@@ -339,30 +360,69 @@ export interface TextDiffViewConfig {
 }
 
 export function mountTextDiffView(host: HTMLElement, config: TextDiffViewConfig): TextDiffView {
-	const state = (doc: string, extensions: Extension[], cls: string): EditorState =>
-		EditorState.create({
-			doc,
-			extensions: [...extensions, diffField, EditorView.decorations.from(diffField, (value) => value.decos), EditorView.editorAttributes.of({ class: cls })],
-		});
 	const views: { a: EditorView | null; b: EditorView | null } = { a: null, b: null };
 	let hunks = config.hunks;
 	let collapse = config.collapse;
 	/** The per-change revert column (built only where the config asks and the layout is
 	 *  split): one arrow per hunk, rebuilt whenever the hunks change. */
 	let revertColumn: HTMLElement | null = null;
+	/** Cached hunk ranges keyed by (hunks, aDoc, bDoc) so scroll/update listeners are O(1). */
+	let cachedRanges: { fromA: number; toA: number; fromB: number; toB: number }[] | null = null;
+	let cachedHunks: readonly DiffHunkData[] | null = null;
+	let cachedADoc: Text | undefined;
+	let cachedBDoc: Text | undefined;
+
+	const buildPaneMarks = (doc: Text, side: 'old' | 'new', unified: boolean): DecorationSet => {
+		if (hunks.length === 0) return Decoration.none;
+		const ranges = buildMarkRanges(doc, hunks, side);
+		if (side === 'new' && unified) ranges.push(...buildDeletedBlocks(doc, hunks));
+		if (config.split) ranges.push(...buildSpacers(doc, hunks, side));
+		return RangeSet.of(ranges, true);
+	};
+
+	const buildInitialState = (doc: string, extensions: Extension[], cls: string, initDiff: (state: EditorState) => DiffState): EditorState =>
+		EditorState.create({
+			doc,
+			extensions: [...extensions, diffField.init(initDiff), EditorView.decorations.from(diffField, (value) => value.decos), EditorView.editorAttributes.of({ class: cls })],
+		});
+
+	const rebuildRevertButtons = (): void => {
+		if (!revertColumn) return;
+		revertColumn.textContent = '';
+		hunks.forEach((_hunk, index) => {
+			const button = el('button', '', [icon('arrow-left')]);
+			button.title = 'Revert this change';
+			button.dataset.chunk = String(index);
+			button.addEventListener('click', () => config.revert?.onRevert(index));
+			revertColumn!.appendChild(button);
+		});
+	};
 
 	if (config.split) {
+		// Build both initial states with their diff decorations already populated so the
+		// first mount paints complete highlights and spacers without a second dispatch.
+		const docB = EditorState.create({ doc: config.rightDoc }).doc;
+		const docA = EditorState.create({ doc: config.leftDoc }).doc;
+		const initialGaps = buildGaps(docA, docB, hunks, collapse);
+		const stateA = buildInitialState(config.leftDoc, config.aExtensions, 'cm-merge-a', (st) => {
+			const marks = buildPaneMarks(st.doc, 'old', false);
+			const expanded = new Set<number>();
+			return { marks, gaps: initialGaps.a, expanded, decos: compose(st.doc, { marks, gaps: initialGaps.a, expanded }) };
+		});
+		const stateB = buildInitialState(config.rightDoc, config.bExtensions, 'cm-merge-b', (st) => {
+			const marks = buildPaneMarks(st.doc, 'new', false);
+			const expanded = new Set<number>();
+			return { marks, gaps: initialGaps.b, expanded, decos: compose(st.doc, { marks, gaps: initialGaps.b, expanded }) };
+		});
 		// The wrappers carry the package's own class names, so shell.css's sizing and
 		// sash rules keep holding without a fork of the styles.
 		const root = el('div', 'cm-mergeView');
 		const row = el('div', 'cm-mergeViewEditors');
 		const paneA = el('div', 'cm-mergeViewEditor');
-		views.a = new EditorView({ state: state(config.leftDoc, config.aExtensions, 'cm-merge-a'), parent: paneA });
-		paneA.appendChild(views.a.dom);
+		views.a = new EditorView({ state: stateA, parent: paneA });
 		row.appendChild(paneA);
 		const paneB = el('div', 'cm-mergeViewEditor');
-		views.b = new EditorView({ state: state(config.rightDoc, config.bExtensions, 'cm-merge-b'), parent: paneB });
-		paneB.appendChild(views.b.dom);
+		views.b = new EditorView({ state: stateB, parent: paneB });
 		row.appendChild(paneB);
 		if (config.revert) {
 			// The arrows overlay the modified pane's left edge (VS Code's placement) — a
@@ -371,50 +431,40 @@ export function mountTextDiffView(host: HTMLElement, config: TextDiffViewConfig)
 			// chevron beneath never shows through (shell.css positions the wrapper).
 			revertColumn = el('div', 'cm-merge-revert');
 			paneB.appendChild(revertColumn);
+			rebuildRevertButtons();
 		}
 		root.appendChild(row);
 		host.appendChild(root);
 	} else {
 		// The unified editor sits directly in the host (the inline layout's flex rule
 		// targets `.cm-merge-view > .cm-editor`).
-		views.b = new EditorView({ state: state(config.rightDoc, config.bExtensions, 'cm-merge-b cm-diff-unified'), parent: host });
+		const stateB = buildInitialState(config.rightDoc, config.bExtensions, 'cm-merge-b cm-diff-unified', (st) => {
+			const marks = buildPaneMarks(st.doc, 'new', true);
+			const gaps = buildGaps(st.doc, st.doc, hunks, collapse).b;
+			const expanded = new Set<number>();
+			return { marks, gaps, expanded, decos: compose(st.doc, { marks, gaps, expanded }) };
+		});
+		views.b = new EditorView({ state: stateB, parent: host });
 	}
 
 	/** Repaints one pane: marks (with the unified layout's deleted-line blocks on the
 	 *  modified pane), the split layout's alignment spacers and gaps, computed against
 	 *  the panes' CURRENT documents so an edit's pending backend answer never re-draws
 	 *  from stale geometry. */
-	const repaint = (view: EditorView, side: 'old' | 'new', resetExpanded: boolean): void => {
+	const repaint = (view: EditorView, side: 'old' | 'new', resetExpanded: boolean, gaps: GapSpan[]): void => {
 		const mine = view.state.doc;
-		const twin = (side === 'old' ? views.b : views.a)?.state.doc ?? mine;
-		const marks = RangeSet.of(
-			[
-				...collectRanges(mine, buildMarks(mine, hunks, side)),
-				...(side === 'new' && views.a === null ? buildDeletedBlocks(mine, hunks) : []),
-				// The split's two panes pad their shorter sides; the unified editor is alone
-				// and needs no alignment.
-				...(config.split ? buildSpacers(mine, hunks, side) : []),
-			],
-			true,
-		);
-		const gaps = buildGaps(side === 'old' ? mine : twin, side === 'new' ? mine : twin, hunks, collapse);
-		view.dispatch({ effects: setDiffBase.of({ marks, gaps: side === 'old' ? gaps.a : gaps.b, resetExpanded }) });
+		const marks = buildPaneMarks(mine, side, side === 'new' && views.a === null);
+		view.dispatch({ effects: setDiffBase.of({ marks, gaps, resetExpanded }) });
 	};
 	const refresh = (resetExpanded: boolean): void => {
-		if (views.a) repaint(views.a, 'old', resetExpanded);
-		if (views.b) repaint(views.b, 'new', resetExpanded);
-		if (revertColumn) {
-			revertColumn.textContent = '';
-			hunks.forEach((_hunk, index) => {
-				const button = el('button', '', [icon('arrow-left')]);
-				button.title = 'Revert this change';
-				button.dataset.chunk = String(index);
-				button.addEventListener('click', () => config.revert?.onRevert(index));
-				revertColumn!.appendChild(button);
-			});
-		}
+		cachedRanges = null;
+		const docA = views.a?.state.doc ?? views.b?.state.doc;
+		const docB = views.b?.state.doc ?? views.a?.state.doc;
+		const gaps = docA && docB ? buildGaps(docA, docB, hunks, collapse) : { a: [], b: [] };
+		if (views.a) repaint(views.a, 'old', resetExpanded, gaps.a);
+		if (views.b) repaint(views.b, 'new', resetExpanded, gaps.b);
+		rebuildRevertButtons();
 	};
-	refresh(true);
 
 	return {
 		a: views.a,
@@ -433,17 +483,25 @@ export function mountTextDiffView(host: HTMLElement, config: TextDiffViewConfig)
 		ranges() {
 			const a = views.a?.state.doc;
 			const b = views.b?.state.doc;
-			return hunks.map((hunk) => {
+			if (cachedRanges !== null && cachedHunks === hunks && cachedADoc === a && cachedBDoc === b) {
+				return cachedRanges;
+			}
+			cachedHunks = hunks;
+			cachedADoc = a;
+			cachedBDoc = b;
+			cachedRanges = hunks.map((hunk) => {
 				const spanA = a ? hunkSpan(a, hunk, 'old') : { from: 0, to: 0 };
 				const spanB = b ? hunkSpan(b, hunk, 'new') : { from: 0, to: 0 };
 				return { fromA: spanA.from, toA: spanA.to, fromB: spanB.from, toB: spanB.to };
 			});
+			return cachedRanges;
 		},
 		destroy() {
 			views.a?.destroy();
 			views.b?.destroy();
 			views.a = null;
 			views.b = null;
+			cachedRanges = null;
 			// The frame the view built leaves with it (a host that outlives the diff —
 			// the folder compare's detail slot — keeps no empty shell behind). children is
 			// a LIVE collection: removing inside a for..of over it skips every other
@@ -451,13 +509,4 @@ export function mountTextDiffView(host: HTMLElement, config: TextDiffViewConfig)
 			while (host.firstChild) host.firstChild.remove();
 		},
 	};
-}
-
-/** Flatten a decoration set into ranges (compose feeds RangeSet.of with everything). */
-function collectRanges(doc: Text, set: DecorationSet): Range<Decoration>[] {
-	const out: Range<Decoration>[] = [];
-	set.between(0, doc.length, (from, to, value) => {
-		out.push(value.range(from, to));
-	});
-	return out;
 }

@@ -5,7 +5,7 @@ import type { OverviewMark } from './editorExtras';
 import type { TextDiffView } from './diffView';
 import { type FileContents, type FileProbe, fileProbe, readFileBase64 } from '../../platform/ipc/fs';
 import { materializeRevisionFile, readFileAt } from '../../platform/ipc/revision';
-import { scmBlame, scmDiff, type DiffHunkData, type LineDiffData } from '../../platform/ipc/scm';
+import { scmBlame, scmDiff, scmOpenDiff, type DiffHunkData, type LineDiffData } from '../../platform/ipc/scm';
 import { symbolLookup, symbolMemberLookup, symbolScopeLookup } from '../../platform/ipc/symbols';
 import { hasBookmark } from './bookmarks';
 import { samePath, contextUri, menuSection, resourceContext } from '../extensions';
@@ -687,13 +687,17 @@ export const openMethods: ThisType<EditorGroup> = {
 		const intent = this.beginOpen();
 		const existing = this.open.find((e) => e.input.kind === 'diff' && e.input.id === input.id);
 		if (existing) {
-			// The row's second click re-reads a clean diff's sides first: the comparison
-			// shows what the disk holds now, not what it held when the tab opened. A dirty
-			// buffer keeps the pane — the activation alone, as VS Code's does.
-			if (!existing.dirty) await existing.diffReload?.();
+			// Activate immediately so switching back to an open diff tab has zero wait,
+			// then re-read clean sides in place if the disk changed.
 			this.activate(existing);
+			if (!existing.dirty) await existing.diffReload?.();
 			return;
 		}
+		// Kick off async UI chunks and language loading immediately in parallel with
+		// backend file/diff reads instead of waiting sequentially after reads finish.
+		const name = basename(input.right.path || input.left.path);
+		const modulesPromise = Promise.all([textEditor(), loadDiffView(), import('./editorProviderViews'), import('./editorExtras')]);
+		const languagePromise = modulesPromise.then(([cm]) => cm.loadLanguage(name)).catch(() => null);
 		// Two files on disk route through a cheap probe first: a binary on either side opens
 		// the hex comparison, so a multi-gigabyte pair is never read whole only to be
 		// refused as text.
@@ -705,24 +709,49 @@ export const openMethods: ThisType<EditorGroup> = {
 				return;
 			}
 		}
-	const read = async (side: DiffSide): Promise<FileContents> => {
-		if (!side.exists) return { contents: '', binary: false, size: 0 };
-		if (side.content !== undefined) return { contents: side.content, binary: false, size: side.content.length };
-		if (side.local) return readFileRaw(side.path);
-		try {
-			return await readFileAt(side.revision, side.path, input.repo);
-		} catch (error) {
-			// A file missing on one side (deleted / added between the revisions) shows empty —
-			// and only the backend's own absence wording ("does not exist in <revision>")
-			// means that. Any other failure (a repository not found, a refused spawn) surfaces
-			// as an error instead of passing as an empty side.
-			if (String(error).includes('does not exist in')) return { contents: '', binary: false, size: 0 };
-			throw error;
-		}
+		const read = async (side: DiffSide): Promise<FileContents> => {
+			if (!side.exists) return { contents: '', binary: false, size: 0 };
+			if (side.content !== undefined) return { contents: side.content, binary: false, size: side.content.length };
+			if (side.local) return readFileRaw(side.path);
+			try {
+				return await readFileAt(side.revision, side.path, input.repo);
+			} catch (error) {
+				// A file missing on one side (deleted / added between the revisions) shows empty —
+				// and only the backend's own absence wording ("does not exist in <revision>")
+				// means that. Any other failure (a repository not found, a refused spawn) surfaces
+				// as an error instead of passing as an empty side.
+				if (String(error).includes('does not exist in')) return { contents: '', binary: false, size: 0 };
+				throw error;
+			}
 		};
+		const canSingleShot =
+			!input.left.local &&
+			!input.right.local &&
+			input.left.content === undefined &&
+			input.right.content === undefined;
 		let left: FileContents, right: FileContents;
+		let initialDiff: LineDiffData | null = null;
 		try {
-			[left, right] = await Promise.all([read(input.left), read(input.right)]);
+			let opened = null as Awaited<ReturnType<typeof scmOpenDiff>>;
+			if (canSingleShot) {
+				try {
+					opened = await scmOpenDiff({
+						repo: input.repo,
+						left: { revision: input.left.revision, path: input.left.path, exists: input.left.exists },
+						right: { revision: input.right.revision, path: input.right.path, exists: input.right.exists }
+					});
+				} catch (error) {
+					// Fall back to read_file_at + scm_diff when the backend/mock does not expose scm_open_diff.
+					if (!String(error).includes('unhandled invoke')) throw error;
+				}
+			}
+			if (opened) {
+				left = opened.left;
+				right = opened.right;
+				initialDiff = opened.diff;
+			} else {
+				[left, right] = await Promise.all([read(input.left), read(input.right)]);
+			}
 		} catch (error) {
 			notify('error', String(error));
 			return;
@@ -748,7 +777,7 @@ export const openMethods: ThisType<EditorGroup> = {
 			}
 			return;
 		}
-		const name = basename(input.right.path || input.left.path);
+		// `name` already resolved above to kick off language loading in parallel.
 		// VS Code's rule: the diff editor is editable when the modified side is a real file —
 		// the working tree (a `*` revision resolved under the diff's repository) or a plain
 		// local file — and read-only when both sides are revisions or supplied text (a staged
@@ -875,7 +904,7 @@ export const openMethods: ThisType<EditorGroup> = {
 		// symbol its declaration — the group supplies root and the cached read; no open
 		// root or unindexed name answers nothing, so the mount is unconditional. A clicked
 		// location always opens a tab: a diff tab holds no file of its own.
-		const [{ EditorView, baseExtensions, keymap, languageSlot, loadLanguage }, { mountTextDiffView }, { symbolHoverExtension }] = await Promise.all([textEditor(), loadDiffView(), import('./editorProviderViews')]);
+		const [{ EditorView, baseExtensions, keymap, languageSlot }, { mountTextDiffView }, { symbolHoverExtension }, { attachOverviewRuler, chunkOverviewMarks, freezeEditorSupplements, positionRevertArrows }] = await modulesPromise;
 		const diffPath = input.right.path || input.left.path;
 		const diffExt = diffPath.split('.').pop() ?? '';
 		const symbolHover = symbolHoverExtension({
@@ -890,10 +919,10 @@ export const openMethods: ThisType<EditorGroup> = {
 		// highlighted view instead of dropping back to Plain Text until the next open.
 		let languageSupport: Extension | null = null;
 		/** The change navigation's state: the hunks — the backend's git-computed changes
-		 *  (`scm_diff`, the gix engine; the frontend never diffs) — which one the cursor
-		 *  is in, and the +added/−deleted line statistics the header badge shows. */
-		let hunks: readonly DiffHunkData[] = [];
-		let hunkStats: LineDiffData = { binary: false, hunks: [], additions: 0, deletions: 0 };
+		 *  (`scm_open_diff` / `scm_diff`, the gix engine; the frontend never diffs) — which
+		 *  one the cursor is in, and the +added/−deleted line statistics the header badge shows. */
+		let hunks: readonly DiffHunkData[] = initialDiff?.hunks ?? [];
+		let hunkStats: LineDiffData = initialDiff ?? { binary: false, hunks: [], additions: 0, deletions: 0 };
 		let diffHandle: TextDiffView | null = null;
 		/** The reader's place in the panes, remembered across the hidden spells a tab
 		 *  switch puts the pane through: a display:none pane reads its scrollTop as 0
@@ -932,7 +961,7 @@ export const openMethods: ThisType<EditorGroup> = {
 		/** Applies a backend answer: the views repaint, the badge and the counter follow,
 		 *  and the context menu's change ranges mirror for the concerns outside this
 		 *  closure. */
-		let answered = false;
+		let answered = initialDiff !== null;
 		const applyDiff = (answer: LineDiffData): void => {
 			answered = true;
 			hunkStats = answer;
@@ -1102,7 +1131,6 @@ export const openMethods: ThisType<EditorGroup> = {
 		let detachScrollSync: (() => void) | null = null;
 		// The overview rulers (the green/red scrollbar change map), likewise rebuilt per
 		// layout and refreshed whenever a pane's edits move the changes.
-		const { attachOverviewRuler, chunkOverviewMarks, freezeEditorSupplements, positionRevertArrows } = await import('./editorExtras');
 		let overviews: { refresh: () => void; detach: () => void }[] = [];
 		const refreshOverviews = (): void => {
 			for (const overview of overviews) overview.refresh();
@@ -1186,9 +1214,9 @@ export const openMethods: ThisType<EditorGroup> = {
 					// An edit moves the changes: the decorations map through it at once, and
 					// the debounced backend answer replaces them wholesale when it lands.
 					if (update.docChanged) scheduleHunks();
-					updateCounter();
-					refreshOverviews();
-					scheduleRevertArrows();
+					if (update.selectionSet || update.viewportChanged || update.docChanged) updateCounter();
+					if (update.docChanged || update.geometryChanged) refreshOverviews();
+					if (update.docChanged || update.geometryChanged || update.viewportChanged) scheduleRevertArrows();
 					if (editable && update.docChanged) {
 						const dirty = !this.bufferAtSavedState(editor);
 						if (dirty !== editor.dirty) {
@@ -1224,7 +1252,7 @@ export const openMethods: ThisType<EditorGroup> = {
 					rightDoc: buffer ?? right.contents ?? '',
 					hunks,
 					collapse: collapsedUnchanged,
-					aExtensions: [...baseExtensions(true), languageSlot.of(languageSupport ?? []), diffKeys, symbolHover, EditorView.updateListener.of(() => { updateCounter(); scheduleRevertArrows(); })],
+					aExtensions: [...baseExtensions(true), languageSlot.of(languageSupport ?? []), diffKeys, symbolHover, EditorView.updateListener.of((update) => { if (update.selectionSet || update.viewportChanged || update.docChanged) updateCounter(); if (update.geometryChanged || update.viewportChanged || update.docChanged) scheduleRevertArrows(); })],
 					bExtensions,
 					revert: editable ? { onRevert: revertHunk } : undefined
 				});
@@ -1412,16 +1440,24 @@ export const openMethods: ThisType<EditorGroup> = {
 			void requestHunks();
 			return true;
 		};
+		// Attach services and mount the pane first so `host.clientWidth` is measurable
+		// immediately on real layouts (avoiding an extra 16ms rAF delay before first paint).
+		this.attachTextServices(editor);
+		this.add(editor, true, intent);
 		let split: boolean | undefined;
-		// The first render waits one frame for the pane to be mounted and measurable: the
-		// naive build-then-flip cost a full editor construction twice on narrow panes.
-		requestAnimationFrame(() => {
-			// Dropped as a parallel-open duplicate (or already rendered): nothing to build.
-			if (!this.open.includes(editor) || editor.view !== undefined || editor.merge !== undefined) return;
-			split = manualSplit ?? (!diffInlineShell() && (host.clientWidth === 0 || host.clientWidth >= DIFF_SPLIT_MIN_WIDTH));
+		if (this.open.includes(editor) && host.clientWidth > 0) {
+			split = manualSplit ?? (!diffInlineShell() && host.clientWidth >= DIFF_SPLIT_MIN_WIDTH);
 			lastSplit = split;
 			render(split);
-		});
+		} else {
+			// Hidden pane or layout-less test DOM (jsdom): wait one frame to mount.
+			requestAnimationFrame(() => {
+				if (!this.open.includes(editor) || editor.view !== undefined || editor.merge !== undefined) return;
+				split = manualSplit ?? (!diffInlineShell() && (host.clientWidth === 0 || host.clientWidth >= DIFF_SPLIT_MIN_WIDTH));
+				lastSplit = split;
+				render(split);
+			});
+		}
 		/** A hidden pane (its tab switched away) reads zero wide — no layout opinion. The
 		 *  flag carries the hidden spell so the return pass puts the reader's place back
 		 *  before any width-driven flip rebuilds the panes under it: the flip the old
@@ -1457,10 +1493,9 @@ export const openMethods: ThisType<EditorGroup> = {
 			}
 		});
 		editor.diffObserver.observe(host);
-		// The hunks: asked once as the tab opens — the views mount in a frame, the answer
-		// applies whenever it lands (its repaint guards on the handle being there).
-		void requestHunks();
-		void loadLanguage(name).then((language) => {
+		// Only fetch hunks separately if the single-shot `scm_open_diff` path was not used.
+		if (initialDiff === null) void requestHunks();
+		void languagePromise.then((language) => {
 			if (!language) return;
 			languageSupport = language.support;
 			editor.languageName = language.name;
@@ -1472,11 +1507,6 @@ export const openMethods: ThisType<EditorGroup> = {
 			if (editor.view) editor.view.dispatch({ effects: effect });
 			this.emitActive();
 		});
-		// The pane context menu (Copy on the read-only panes included — the browser's own
-		// menu is suppressed app-wide, so without this a right-click offers nothing) and the
-		// Ctrl+click navigation, resolving against whichever pane was clicked.
-		this.attachTextServices(editor);
-		this.add(editor, true, intent);
 	},
 
 	async openLocalHexCompare(left: string, right: string): Promise<void> {

@@ -232,6 +232,7 @@ export const PATH_GATED: Record<
 	scm_revert_commit: REPO_ANCHORED,
 	scm_stashes: REPO_ANCHORED,
 	scm_status: REPO_ANCHORED,
+	scm_open_diff: REPO_ANCHORED,
 	scm_sync: REPO_ANCHORED,
 	scm_tags: REPO_ANCHORED,
 	scm_undo_last_commit: REPO_ANCHORED,

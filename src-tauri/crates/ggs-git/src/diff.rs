@@ -19,6 +19,7 @@
 //! ignore options (whitespace, case) apply to the comparison only — a hunk's lines
 //! carry the texts as they are in the file.
 
+use std::borrow::Cow;
 use std::ops::Range;
 
 use gix_diff::blob::{diff_with_slider_heuristics, Algorithm, Diff, InternedInput, TokenSource};
@@ -106,12 +107,12 @@ fn split_lines(text: &str) -> Vec<&str> {
 }
 
 /// The line's comparison form: the original with its carriage return dropped, then the
-/// ignore options folded in. The hunks never carry this form — it exists so whitespace
-/// and case differences do not manufacture changes.
-fn comparable(line: &str, options: DiffOptions) -> String {
+/// ignore options folded in. Borrows the input slice with zero allocation in the common
+/// case (no ignore options).
+fn comparable<'a>(line: &'a str, options: DiffOptions) -> Cow<'a, str> {
     let stripped = line.strip_suffix('\r').unwrap_or(line);
     if !options.ignore_whitespace && !options.ignore_case {
-        return stripped.to_owned();
+        return Cow::Borrowed(stripped);
     }
     let folded = if options.ignore_case {
         stripped.to_lowercase()
@@ -119,16 +120,16 @@ fn comparable(line: &str, options: DiffOptions) -> String {
         stripped.to_owned()
     };
     if options.ignore_whitespace {
-        folded.split_whitespace().collect::<Vec<_>>().join(" ")
+        Cow::Owned(folded.split_whitespace().collect::<Vec<_>>().join(" "))
     } else {
-        folded
+        Cow::Owned(folded)
     }
 }
 
 /// A [`TokenSource`] over prepared lines: equality runs on the comparison form, while
 /// the caller keeps the original texts the hunks are rendered from.
 struct PreparedLines<'a> {
-    lines: &'a [String],
+    lines: &'a [Cow<'a, str>],
 }
 
 impl<'a> PreparedLines<'a> {
@@ -141,7 +142,7 @@ impl<'a> PreparedLines<'a> {
 }
 
 struct PreparedLinesIter<'a> {
-    lines: &'a [String],
+    lines: &'a [Cow<'a, str>],
     pos: usize,
 }
 
@@ -151,7 +152,7 @@ impl<'a> Iterator for PreparedLinesIter<'a> {
     fn next(&mut self) -> Option<Self::Item> {
         let line = self.lines.get(self.pos)?;
         self.pos += 1;
-        Some(line.as_str())
+        Some(line.as_ref())
     }
 }
 
@@ -324,8 +325,8 @@ fn pair_inline_spans(deleted: &[&str], added: &[&str], budget: &mut usize) -> (V
 pub fn text_diff(old: &str, new: &str, options: DiffOptions) -> LineDiff {
     let old_lines = split_lines(old);
     let new_lines = split_lines(new);
-    let old_form: Vec<String> = old_lines.iter().map(|l| comparable(l, options)).collect();
-    let new_form: Vec<String> = new_lines.iter().map(|l| comparable(l, options)).collect();
+    let old_form: Vec<Cow<'_, str>> = old_lines.iter().map(|l| comparable(l, options)).collect();
+    let new_form: Vec<Cow<'_, str>> = new_lines.iter().map(|l| comparable(l, options)).collect();
     let input = InternedInput::new(
         PreparedLines { lines: &old_form },
         PreparedLines { lines: &new_form },

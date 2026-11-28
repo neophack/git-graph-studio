@@ -122,6 +122,51 @@ export const scmDiff = (args: {
 	ignoreCase?: boolean;
 }) => invoke<LineDiffData>('scm_diff', args);
 
+export interface OpenDiffSideSpec {
+	revision: string;
+	path: string;
+	exists: boolean;
+}
+
+export interface OpenDiffResult {
+	left: { contents: string | null; binary: boolean; size: number; encoding: string; eol: 'lf' | 'crlf' };
+	right: { contents: string | null; binary: boolean; size: number; encoding: string; eol: 'lf' | 'crlf' };
+	diff: LineDiffData;
+}
+
+/** Single-shot Git diff loader over raw binary IPC: reads both sides in parallel and
+ *  computes hunks in Rust in one round-trip, avoiding JSON escaping of file contents. */
+export async function scmOpenDiff(args: {
+	repo?: string;
+	left: OpenDiffSideSpec;
+	right: OpenDiffSideSpec;
+	ignoreWhitespace?: boolean;
+	ignoreCase?: boolean;
+}): Promise<OpenDiffResult | null> {
+	const raw = await invoke<ArrayBuffer | Uint8Array | null>('scm_open_diff', args);
+	if (!(raw instanceof ArrayBuffer || raw instanceof Uint8Array)) return null;
+	const bytes = raw instanceof Uint8Array ? raw : new Uint8Array(raw);
+	if (bytes.byteLength < 8) return null;
+	const headerLen = Number(new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength).getBigUint64(0, true));
+	const decoder = new TextDecoder();
+	const header = JSON.parse(decoder.decode(bytes.subarray(8, 8 + headerLen))) as {
+		left: { binary: boolean; size: number; encoding: string; eol: 'lf' | 'crlf' };
+		right: { binary: boolean; size: number; encoding: string; eol: 'lf' | 'crlf' };
+		leftLen: number;
+		rightLen: number;
+		diff: LineDiffData;
+	};
+	const leftStart = 8 + headerLen;
+	const rightStart = leftStart + header.leftLen;
+	const leftContents = header.left.binary ? null : decoder.decode(bytes.subarray(leftStart, rightStart));
+	const rightContents = header.right.binary ? null : decoder.decode(bytes.subarray(rightStart, rightStart + header.rightLen));
+	return {
+		left: { ...header.left, contents: leftContents },
+		right: { ...header.right, contents: rightContents },
+		diff: header.diff
+	};
+}
+
 /** The repo-scoped forms omit the key entirely (the scripted backend records args as
  *  passed; an `undefined` property would differ from the key's absence). */
 const withRepo = (args: Record<string, unknown>, repo?: string) => (repo === undefined ? args : { ...args, repo });

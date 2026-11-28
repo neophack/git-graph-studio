@@ -642,6 +642,7 @@ mod desktop {
                 cmd_scm::scm_status,
                 cmd_scm::file_log,
                 cmd_scm::scm_diff,
+                cmd_scm::scm_open_diff,
                 cmd_scm::git_init,
                 cmd_scm::git_stage,
                 cmd_scm::git_unstage,

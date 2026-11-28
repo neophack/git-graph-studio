@@ -139,6 +139,168 @@ fn scm_diff_impl(
     Ok(diff::text_diff(&old, &new, options))
 }
 
+/// One side of a single-shot `scm_open_diff`: repo-relative path plus git revision (`*` for
+/// working tree, `:index` for staged, or any git commit/ref) and whether the side exists.
+#[derive(Deserialize, Debug)]
+#[serde(rename_all = "camelCase")]
+pub struct OpenDiffSideSpec {
+    pub revision: String,
+    pub path: String,
+    pub exists: bool,
+}
+
+#[derive(serde::Serialize, Debug)]
+#[serde(rename_all = "camelCase")]
+struct OpenDiffSideMeta {
+    binary: bool,
+    size: u64,
+    encoding: String,
+    eol: String,
+}
+
+#[derive(serde::Serialize, Debug)]
+#[serde(rename_all = "camelCase")]
+struct OpenDiffHeader {
+    left: OpenDiffSideMeta,
+    right: OpenDiffSideMeta,
+    left_len: usize,
+    right_len: usize,
+    diff: LineDiff,
+}
+
+fn read_open_diff_side(
+    side: &OpenDiffSideSpec,
+    repo_path: &str,
+) -> Result<ggs_fs::FileContents, String> {
+    if !side.exists {
+        return Ok(ggs_fs::FileContents {
+            contents: Some(String::new()),
+            binary: false,
+            size: 0,
+            encoding: "utf8".to_owned(),
+            eol: "lf".to_owned(),
+        });
+    }
+    if side.revision == "*" {
+        let rel = Path::new(&side.path);
+        if rel.is_absolute()
+            || rel
+                .components()
+                .any(|c| matches!(c, std::path::Component::ParentDir))
+        {
+            return Err(format!("{}: invalid repository-relative path", side.path));
+        }
+        let bytes = match std::fs::read(Path::new(repo_path).join(rel)) {
+            Ok(bytes) => bytes,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+            Err(error) => return Err(format!("{}: {error}", side.path)),
+        };
+        return Ok(ggs_fs::decode(bytes, None));
+    }
+    let git = Git::new(repo_path);
+    match revision_file_bytes(&git, &side.revision, &side.path)? {
+        None => Ok(ggs_fs::FileContents {
+            contents: Some(String::new()),
+            binary: false,
+            size: 0,
+            encoding: "utf8".to_owned(),
+            eol: "lf".to_owned(),
+        }),
+        Some(bytes) => Ok(ggs_fs::decode(bytes, None)),
+    }
+}
+
+pub(crate) fn scm_open_diff_impl(
+    repo_path: &str,
+    left: &OpenDiffSideSpec,
+    right: &OpenDiffSideSpec,
+    options: DiffOptions,
+) -> Result<Vec<u8>, String> {
+    // Read both sides concurrently: two git revision reads (or git + disk) run in parallel.
+    let (left_res, right_res) = std::thread::scope(|scope| {
+        let left_handle = scope.spawn(|| read_open_diff_side(left, repo_path));
+        let right_res = read_open_diff_side(right, repo_path);
+        let left_res = left_handle
+            .join()
+            .map_err(|_| "left side diff read panicked".to_owned())?;
+        Ok::<_, String>((left_res, right_res))
+    })?;
+    let left_file = left_res?;
+    let right_file = right_res?;
+
+    let is_binary = left_file.binary || right_file.binary;
+    let left_text = if is_binary {
+        ""
+    } else {
+        left_file.contents.as_deref().unwrap_or("")
+    };
+    let right_text = if is_binary {
+        ""
+    } else {
+        right_file.contents.as_deref().unwrap_or("")
+    };
+    let diff = if is_binary {
+        LineDiff {
+            binary: true,
+            ..LineDiff::default()
+        }
+    } else {
+        diff::text_diff(left_text, right_text, options)
+    };
+
+    let header = OpenDiffHeader {
+        left: OpenDiffSideMeta {
+            binary: left_file.binary,
+            size: left_file.size,
+            encoding: left_file.encoding,
+            eol: left_file.eol,
+        },
+        right: OpenDiffSideMeta {
+            binary: right_file.binary,
+            size: right_file.size,
+            encoding: right_file.encoding,
+            eol: right_file.eol,
+        },
+        left_len: left_text.len(),
+        right_len: right_text.len(),
+        diff,
+    };
+    let header_bytes = serde_json::to_vec(&header).map_err(|e| e.to_string())?;
+    let mut payload =
+        Vec::with_capacity(8 + header_bytes.len() + left_text.len() + right_text.len());
+    payload.extend_from_slice(&(header_bytes.len() as u64).to_le_bytes());
+    payload.extend_from_slice(&header_bytes);
+    payload.extend_from_slice(left_text.as_bytes());
+    payload.extend_from_slice(right_text.as_bytes());
+    Ok(payload)
+}
+
+/// Single-shot Git diff loader: reads both sides in parallel, computes the line/char diff
+/// in Rust, and returns a raw binary IPC payload (8-byte LE header length + JSON header
+/// with metadata and hunks + raw UTF-8 left bytes + raw UTF-8 right bytes). Eliminates
+/// JSON escaping of full file bodies and the round-trip back to `scm_diff` on open.
+#[tauri::command]
+pub async fn scm_open_diff(
+    roots: State<'_, WorkspaceRoots>,
+    repo: Option<String>,
+    left: OpenDiffSideSpec,
+    right: OpenDiffSideSpec,
+    ignore_whitespace: Option<bool>,
+    ignore_case: Option<bool>,
+) -> Result<tauri::ipc::Response, String> {
+    let repo_path = open_repo(&roots, repo)?;
+    let options = DiffOptions {
+        ignore_whitespace: ignore_whitespace.unwrap_or(false),
+        ignore_case: ignore_case.unwrap_or(false),
+    };
+    let bytes = tauri::async_runtime::spawn_blocking(move || {
+        scm_open_diff_impl(&repo_path, &left, &right, options)
+    })
+    .await
+    .map_err(|e| e.to_string())??;
+    Ok(tauri::ipc::Response::new(bytes))
+}
+
 /* ---------- The palette's mutations (branch/remote/stash/tag) ---------- */
 
 #[tauri::command]
@@ -1288,6 +1450,49 @@ mod tests {
         )
         .unwrap();
         assert_eq!((d.additions, d.deletions), (2, 0));
+    }
+
+    #[test]
+    fn scm_open_diff_packs_both_sides_and_hunks_in_one_raw_payload() {
+        let scratch = Scratch::new("scm-open-diff");
+        let git = scratch.repo("repo");
+        commit(&git, "a.txt", "alpha\nbeta\n", "first");
+        write(&git, "a.txt", "alpha\nBETA\ngamma\n");
+        let repo = scratch.path("repo").display().to_string();
+        let left = OpenDiffSideSpec {
+            revision: "HEAD".to_owned(),
+            path: "a.txt".to_owned(),
+            exists: true,
+        };
+        let right = OpenDiffSideSpec {
+            revision: "*".to_owned(),
+            path: "a.txt".to_owned(),
+            exists: true,
+        };
+        let bytes = scm_open_diff_impl(&repo, &left, &right, DiffOptions::default()).unwrap();
+        let header_len = u64::from_le_bytes(bytes[0..8].try_into().unwrap()) as usize;
+        let header: serde_json::Value =
+            serde_json::from_slice(&bytes[8..8 + header_len]).unwrap();
+        let left_len = header["leftLen"].as_u64().unwrap() as usize;
+        let right_len = header["rightLen"].as_u64().unwrap() as usize;
+        let left_str = std::str::from_utf8(&bytes[8 + header_len..8 + header_len + left_len]).unwrap();
+        let right_str = std::str::from_utf8(
+            &bytes[8 + header_len + left_len..8 + header_len + left_len + right_len],
+        )
+        .unwrap();
+        assert_eq!(left_str, "alpha\nbeta\n");
+        assert_eq!(right_str, "alpha\nBETA\ngamma\n");
+        assert_eq!(header["diff"]["additions"], 2);
+        assert_eq!(header["diff"]["deletions"], 1);
+        assert_eq!(header["diff"]["hunks"].as_array().unwrap().len(), 1);
+
+        // Path traversal on working-tree side is refused.
+        let escaped = OpenDiffSideSpec {
+            revision: "*".to_owned(),
+            path: "../outside.txt".to_owned(),
+            exists: true,
+        };
+        assert!(scm_open_diff_impl(&repo, &left, &escaped, DiffOptions::default()).is_err());
     }
 }
 

@@ -25,10 +25,13 @@ pub fn revision_file_bytes(
         "{}:{path}",
         if revision == ":index" { "" } else { revision }
     );
-    if git.output(&["cat-file", "-e", &spec]).is_err() {
+    // Single subprocess instead of `cat-file -e` followed by `cat-file blob`: a missing
+    // path/object exits non-zero (treated as None), while a spawn failure still errors.
+    let output = git.raw_output(&["cat-file", "blob", &spec])?;
+    if !output.status.success() {
         return Ok(None);
     }
-    git.output_bytes(&["cat-file", "blob", &spec]).map(Some)
+    Ok(Some(output.stdout))
 }
 
 /// Write `bytes` to a fresh temp file named after `path`'s basename, in a directory unique to
