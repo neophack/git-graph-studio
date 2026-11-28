@@ -62,12 +62,18 @@ export function vscodeEsmModuleSource(api: object): string {
 	].join('\n');
 }
 
+/** The data: URL for the synthetic `vscode` module itself — used directly by Node 22.15+'s
+ *  synchronous in-thread `module.registerHooks()` (zero Worker thread overhead). */
+export function vscodeEsmModuleUrl(api: object): string {
+	return 'data:text/javascript;base64,' + Buffer.from(vscodeEsmModuleSource(api), 'utf8').toString('base64');
+}
+
 /** The loader-hook module source: `import 'vscode'` short-circuits onto the synthetic
  *  module (a data: URL — the ESM loader serves those natively, so no load hook is
  *  needed); every other specifier falls through to Node's own resolver, keeping a
  *  package's ESM, workers and `node_modules` exactly native. */
 export function vscodeEsmHookSource(api: object): string {
-	const shimUrl = 'data:text/javascript;base64,' + Buffer.from(vscodeEsmModuleSource(api), 'utf8').toString('base64');
+	const shimUrl = vscodeEsmModuleUrl(api);
 	return [
 		`const SHIM_URL = ${JSON.stringify(shimUrl)};`,
 		'export async function resolve(specifier, context, next) {',

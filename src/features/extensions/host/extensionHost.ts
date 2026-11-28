@@ -79,8 +79,11 @@ export class ExtensionHost {
 	readonly definitionProviders = new Map<string, { extId: string; id: string; selectors: FormatterSelector[]; handle: FrameHandle }>();
 
 	readonly codeLensProviders = new Map<string, { extId: string; id: string; selectors: FormatterSelector[]; handle: FrameHandle }>();
+
 	readonly codeActionProviders = new Map<string, { extId: string; id: string; selectors: FormatterSelector[]; handle: FrameHandle }>();
+
 	readonly terminalEnvCollections = new Map<string, { variable: string; value: string; type: number }[]>();
+
 	readonly referenceProviders = new Map<string, { extId: string; id: string; selectors: FormatterSelector[]; handle: FrameHandle }>();
 
 	readonly documentSymbolProviders = new Map<string, { extId: string; id: string; selectors: FormatterSelector[]; handle: FrameHandle }>();
@@ -88,12 +91,15 @@ export class ExtensionHost {
 	readonly documentLinkProviders = new Map<string, { extId: string; id: string; selectors: FormatterSelector[]; handle: FrameHandle }>();
 
 	readonly languageConfigurations = new Map<string, { extId: string; language: string; config: Record<string, unknown> }>();
+
 	readonly webviewPanelSerializers = new Map<string, { extId: string; handle: FrameHandle }>();
+
 	readonly uriHandlers = new Map<string, { extId: string; handle: FrameHandle }>();
 
 	readonly customEditorProviders = new Map<string, { extId: string; handle: FrameHandle }>();
 
 	readonly willSaveListeners = new Set<string>();
+
 	readonly dependencyWarned = new Set<string>();
 
 	readonly documentChangeTimers = new Map<string, ReturnType<typeof setTimeout>>();
@@ -317,7 +323,7 @@ export class ExtensionHost {
 		// dead until some view happened to resolve it. The handle is created on the spot:
 		// an extId with no process fails the push honestly, and one with a process — the
 		// boot-pass shape — now activates.
-		void listen<{ extId: string; id: number; method: string; args: unknown[]; frontend?: string }>(HOST_REQUEST_EVENT, (event) => {
+		void listen<{ extId: string; id?: number | null; method: string; args: unknown[]; frontend?: string }>(HOST_REQUEST_EVENT, (event) => {
 			const { extId, id, method, args, frontend } = event.payload;
 			// One instance, several frontends (the desktop window, remote sessions): each
 			// request is addressed to one of them, and only that one answers it
@@ -325,6 +331,14 @@ export class ExtensionHost {
 			if (frontend && !hook('session').addressedHere(frontend)) return;
 			const handle = this.frames.get(extId) ?? this.remoteHandle(extId);
 			this.frames.set(extId, handle);
+			// One-way `ggs.hostNotify` notifications carry `id == null`: execute locally
+			// without paying a round-trip `extProcessHostRespond` Tauri invoke & pipe flush.
+			if (id === undefined || id === null) {
+				void this.serve(method, args ?? [], extId, handle).catch((error) =>
+					extLog('warn', extId, `host notify ${method} failed: ${String(error)}`)
+				);
+				return;
+			}
 			const respond = (ok: boolean, result: unknown) => {
 				void extProcessHostRespond(extId, id, ok, result)
 					.catch((error) => extLog('warn', extId, `host request ${method}: the answer could not be delivered: ${String(error)}`));
@@ -605,7 +619,12 @@ export class ExtensionHost {
 
 	declare extensionDefinition: (path: string, languageId: string, text: string, line: number, character: number) => Promise<{ path: string; startLine: number; startCharacter: number; endLine: number; endCharacter: number }[]> ;
 
+	declare extensionCodeLenses: (path: string, languageId: string, text: string) => Promise<{ range: { start: { line: number; character: number }; end: { line: number; character: number } }; command?: { title: string; command: string; tooltip?: string; arguments?: unknown[] } }[]> ;
+
+	declare extensionCodeActions: (path: string, languageId: string, text: string, range: { start: { line: number; character: number }; end: { line: number; character: number } }, context?: { diagnostics?: unknown[]; only?: string; triggerKind?: number }) => Promise<{ title: string; kind?: string; isPreferred?: boolean; disabled?: { reason: string }; command?: { title: string; command: string; tooltip?: string; arguments?: unknown[] } }[]> ;
+
 	declare terminalEnvMutators: () => { variable: string; value: string; type: number }[] ;
+
 	declare extensionCompletions: (path: string, languageId: string, text: string, line: number, character: number, triggerCharacter?: string) => Promise<{ label: string; kind?: number; detail?: string; documentation?: string; insertText?: string; sortText?: string; filterText?: string; range?: { start: { line: number; character: number }; end: { line: number; character: number } } }[]> ;
 
 	declare formatDocument: (path: string, languageId: string, text: string, tabSize: number, insertSpaces: boolean) => Promise<boolean> ;
@@ -647,6 +666,7 @@ export class ExtensionHost {
 	declare handleUri: (rawUri: string) => Promise<boolean> ;
 
 	declare openCustomEditor: (viewType: string, uri: unknown, column?: unknown) => Promise<boolean> ;
+
 	declare noteLanguageOpened: (fileName: string) => void ;
 
 	declare matchesWorkspaceContains: (patterns: string[]) => Promise<boolean> ;

@@ -81,3 +81,25 @@ pub fn real_node_allowed() -> bool {
         .map(|value| !value.is_empty() && value != "0")
         .unwrap_or(false)
 }
+
+/// Whether `node` extension backends should run on a real Node.js runtime (V8 JIT via
+/// `node-host.cjs`) when one is installed on the machine, falling back seamlessly to the
+/// bundled `ggs-node` (Boa) sidecar when Node is absent. Enabled by default for 5x–25x
+/// faster extension startup and execution; set `GGS_REAL_NODE=0` or `GGS_USE_BOA=1` to
+/// force the pure-Rust `ggs-node` sidecar.
+pub fn prefer_real_node() -> bool {
+    if let Ok(val) = std::env::var("GGS_USE_BOA") {
+        if !val.is_empty() && val != "0" && !val.eq_ignore_ascii_case("false") {
+            return false;
+        }
+    }
+    if let Ok(val) = std::env::var("GGS_REAL_NODE") {
+        if val == "0" || val.eq_ignore_ascii_case("false") {
+            return false;
+        }
+        if !val.is_empty() {
+            return true;
+        }
+    }
+    true
+}

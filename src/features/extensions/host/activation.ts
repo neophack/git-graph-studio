@@ -106,24 +106,24 @@ export const activationMethods: ThisType<ExtensionHost> = {
 	async activateInstalled(): Promise<void> {
 		this.activated = true;
 		let installed: ExtInfo[] = [];
+		const runtimePromise = extNodeRuntime().catch(() => null);
 		try {
 			installed = await this.list();
 		} catch {
 			return; // the panel surfaces the error; activation just stays silent
 		}
-		// The real-Node runtime fact, asked once per boot: with one, every program-carrying
-		// package activates in its own Node host process (`.node` NAPI addons, ESM, workers
-		// and `node_modules` native); without one, the sandboxed frames serve as always.
-		this.nodeHostExe = await extNodeRuntime().catch(() => null);
-		// Every extension's manifest contributions (commands, context menu entries,
-		// keybindings) join the workbench, the natively-hosted built-in included: its commands
-		// dispatch through onNativeCommand instead of a frame. The built-ins were already
-		// registered synchronously from the baked-in build-time data - no need to read their
-		// manifests again (the disks copy could even lag the baked one mid-upgrade).
-		for (const ext of installed) {
-			if (this.declaredCommandIds.has(ext.id)) continue;
-			await this.applyContributions(ext);
-		}
+		// The real-Node runtime fact, asked in parallel with `list()` once per boot.
+		this.nodeHostExe = await runtimePromise;
+		// Load every extension's manifest contributions in parallel rather than serially.
+		await Promise.all(
+			installed
+				.filter((ext) => !this.declaredCommandIds.has(ext.id))
+				.map((ext) => this.applyContributions(ext))
+		);
+		// Surface manifest-declared activity-bar containers and views immediately so slow
+		// or stalled eager backend activations never hide an installed extension's entry.
+		this.onContributionsApplied?.();
+		this.onViewsChanged?.();
 		// Each extension gets its own frame, so activations are independent — run them in
 		// parallel instead of serializing every iframe boot behind the slowest bundle read.
 		// Skipped for entries with nothing to boot: a `bundled`-format entry (an offer of a
@@ -148,7 +148,7 @@ export const activationMethods: ThisType<ExtensionHost> = {
 			await Promise.all(lazy.map((ext) => this.replayRegistrations(ext.id)));
 		}
 		this.onContributionsApplied?.();
-		this.onViewsChanged?.();
+		this.onContextChanged?.();
 	},
 
 	async applyContributions(ext: ExtInfo): Promise<void> {
@@ -156,10 +156,13 @@ export const activationMethods: ThisType<ExtensionHost> = {
 		let nls: Record<string, string> = {};
 		let nlsZhCn: Record<string, string> = {};
 		try {
-			manifest = JSON.parse(await extReadFile(ext.id, 'package.json')) as { contributes?: ManifestContributes; activationEvents?: string[] };
-			const localization = await extReadFile(ext.id, 'package.nls.json').catch(() => null);
+			const [rawManifest, localization, zhCn] = await Promise.all([
+				extReadFile(ext.id, 'package.json'),
+				extReadFile(ext.id, 'package.nls.json').catch(() => null),
+				extReadFile(ext.id, 'package.nls.zh-cn.json').catch(() => null)
+			]);
+			manifest = JSON.parse(rawManifest) as { contributes?: ManifestContributes; activationEvents?: string[] };
 			if (localization) nls = JSON.parse(localization) as Record<string, string>;
-			const zhCn = await extReadFile(ext.id, 'package.nls.zh-cn.json').catch(() => null);
 			if (zhCn) nlsZhCn = JSON.parse(zhCn) as Record<string, string>;
 		} catch {
 			return; // unreadable manifest: nothing to contribute
@@ -275,6 +278,9 @@ export const activationMethods: ThisType<ExtensionHost> = {
 		const ext = (await this.list().catch(() => [] as ExtInfo[])).find((e) => e.id === extId);
 		if (ext) {
 			await this.applyContributions(ext);
+			// Surface the newly installed extension's activity-bar entry before waiting on
+			// backend activation so the icon appears immediately on install.
+			this.onViewsChanged?.();
 			// A main-less process package activates through its backend, not a frame (see
 			// activateInstalled); anything else gets a fresh frame for its new files. A
 			// backend-hosted package (`node` backend, or main-only under the opted-in
@@ -293,10 +299,9 @@ export const activationMethods: ThisType<ExtensionHost> = {
 				notify('error', tf('extensions.backendStartFailed', extId, String(error)), [{ label: t('extensions.showLog'), run: () => this.showLog() }]);
 			});
 		}
-		// The install (or upgrade) may have changed what the workbench shows of it — the
-		// activity-bar launcher above all, which the boot pass renders once and a mid-session
-		// install would otherwise never surface.
-		this.onViewsChanged?.();
+		// Reconcile any context-gated views after activation (or drop removed views).
+		if (ext) this.onContextChanged?.();
+		else this.onViewsChanged?.();
 	},
 
 	async activate(ext: ExtInfo): Promise<void> {
@@ -531,6 +536,17 @@ if (!ext || ext.format === 'bundled') return Promise.resolve();
 		for (const view of this.webviews.values()) {
 			if (view.extId === extId) webviewPanelBase = Math.max(webviewPanelBase, view.panelId);
 		}
+		const extensions = this.installedExts.filter((entry) => entry.format !== 'bundled').map((entry) => ({
+			id: entry.id,
+			extensionPath: entry.path,
+			isActive: this.frames.has(entry.id),
+			packageJSON: {
+				name: entry.name, publisher: entry.publisher, version: entry.version, displayName: entry.displayName ?? entry.name,
+				description: entry.description, categories: entry.categories, keywords: entry.keywords,
+				extensionDependencies: entry.extensionDependencies, extensionPack: entry.extensionPack,
+				engines: entry.enginesVscode ? { vscode: entry.enginesVscode } : {}
+			}
+		}));
 		return {
 			tabs: this.tabGroupsSnapshot(),
 			webviewPanelBase,
@@ -544,20 +560,11 @@ if (!ext || ext.format === 'bundled') return Promise.resolve();
 			// persisted mementos (both preloaded so the shim is synchronous from here on).
 			webviewResourceBase: ext ? extAssetBase(ext) : `ggs://localhost/${extId}/`,
 			state: { global: state.extMemento(extId, 'global'), workspace: state.extMemento(extId, 'workspace') },
+			packageJSON: extensions.find((entry) => entry.id.toLowerCase() === extId.toLowerCase())?.packageJSON,
 			storage: storage ?? undefined,
 			platform: env.platform,
 			logLevel: extLogLevel(),
-			extensions: this.installedExts.filter((entry) => entry.format !== 'bundled').map((entry) => ({
-				id: entry.id,
-				extensionPath: entry.path,
-				isActive: this.frames.has(entry.id),
-				packageJSON: {
-					name: entry.name, publisher: entry.publisher, version: entry.version, displayName: entry.displayName ?? entry.name,
-					description: entry.description, categories: entry.categories, keywords: entry.keywords,
-					extensionDependencies: entry.extensionDependencies, extensionPack: entry.extensionPack,
-					engines: entry.enginesVscode ? { vscode: entry.enginesVscode } : {}
-				}
-			}))
+			extensions
 		};
 	},
 

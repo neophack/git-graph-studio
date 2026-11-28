@@ -22,7 +22,7 @@ import type { HostBridge, HostContext, HostEvent } from './bridge';
 import { readLocalDocProvider } from './bridge';
 
 import { LOG_RANK, resetShimLoggedOnce, setShimLogSink, setShimLogThreshold, shimLog } from './shimLog';
-import { rehydrateUris, setUriPlatform } from './types/uri';
+import { pathOf, rehydrateUris, setUriPlatform } from './types/uri';
 import { restoreWireArgs } from './util';
 import { CancellationTokenCancelled, CancellationTokenNone, silentEvent } from './types/events';
 import { createShimState } from './state';
@@ -637,6 +637,28 @@ export function createVscodeApi(ctx: HostContext, bridge: HostBridge) {
 			}
 		},
 
+		/** Hydrate a preloaded shim's context in place once `initialize` + `host.env` arrive,
+		 *  preserving every module-level reference captured during speculative preloading. */
+		__hydrateContext: (next: HostContext): void => {
+			Object.assign(s.ctx, next);
+			setUriPlatform(next.platform);
+			if (next.logLevel !== undefined && next.logLevel in LOG_RANK) setShimLogThreshold(next.logLevel);
+			s.isZh = /^zh/i.test(next.language);
+			s.webviewSeq = typeof next.webviewPanelBase === 'number' && Number.isFinite(next.webviewPanelBase)
+				? Math.max(s.webviewSeq, Math.floor(next.webviewPanelBase))
+				: s.webviewSeq;
+			s.workspaceFolders = next.workspaceFolders.map((folder) => ({
+				...folder,
+				uri: folder.uri instanceof Uri ? folder.uri : Uri.file(pathOf(folder.uri))
+			}));
+			s.themeKind = next.themeKind ?? s.themeKind;
+			s.selfExtension.id = next.extensionId;
+			s.selfExtension.extensionPath = next.extensionPath;
+			s.selfExtension.extensionUri = Uri.file(next.extensionPath);
+			s.selfExtension.packageJSON = next.packageJSON ?? s.selfExtension.packageJSON;
+			s.clearConfigCache?.();
+			if (Array.isArray(next.tabs)) s.tabGroups.apply(next.tabs);
+		},
 
 		/** Deliver an event the host pushed in (see `HostEvent`); the frame's single message
 		 *  listener routes here — the shim needs no other channel into itself. */

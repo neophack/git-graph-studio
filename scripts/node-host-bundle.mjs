@@ -21,7 +21,7 @@ export async function buildNodeHost(appDir, out) {
 		build: {
 			outDir: join(out, 'bundled', 'app-resources'),
 			emptyOutDir: false,
-			minify: false,
+			minify: 'esbuild',
 			sourcemap: false,
 			target: 'node20',
 			lib: {

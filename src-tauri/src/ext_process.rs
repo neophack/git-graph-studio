@@ -77,6 +77,16 @@ pub fn attach_app(app: &tauri::AppHandle) {
         node_host_resources,
         frontend_of: Some(Box::new(frontend_of)),
     });
+    // Speculatively preload installed Node extensions in the background once per app
+    // launch so V8 module parsing & evaluation overlap with workbench UI boot.
+    static PREWARMED: std::sync::Once = std::sync::Once::new();
+    let app_for_prewarm = app.clone();
+    PREWARMED.call_once(|| {
+        if let Ok(dir) = cmd_ext::extensions_dir(&app_for_prewarm) {
+            host().prewarm_installed_nodes(&dir);
+        }
+        host().prewarm_standby(2);
+    });
 }
 
 // ---------------------------------------------------------------------------

@@ -75,6 +75,32 @@ pub fn append_host_log(lines: Vec<String>) -> Result<(), String> {
     Ok(())
 }
 
+/// Non-blocking, batched append to `ext-host.log`: backend `$/log` lines cross a channel
+/// to a single background writer thread so disk I/O never stalls the JSON-RPC stdout reader.
+pub fn append_host_log_async(line: String) {
+    use std::sync::{mpsc, OnceLock};
+    static TX: OnceLock<mpsc::Sender<String>> = OnceLock::new();
+    let tx = TX.get_or_init(|| {
+        let (tx, rx) = mpsc::channel::<String>();
+        let _ = std::thread::Builder::new()
+            .name("ggs-ext-host-log".to_owned())
+            .spawn(move || {
+                while let Ok(first) = rx.recv() {
+                    let mut batch = vec![first];
+                    while batch.len() < 128 {
+                        match rx.try_recv() {
+                            Ok(next) => batch.push(next),
+                            Err(_) => break,
+                        }
+                    }
+                    let _ = append_host_log(batch);
+                }
+            });
+        tx
+    });
+    let _ = tx.send(line);
+}
+
 /// Where the extension host's log file lives (the "Open Extension Host Log" command).
 pub fn host_log_path() -> Result<String, String> {
     let logs = paths::logs_home().map_err(|_| "no ~/.ggs/logs directory".to_owned())?;

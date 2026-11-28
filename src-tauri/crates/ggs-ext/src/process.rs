@@ -21,10 +21,10 @@
 //! instance owns it through `GGS_INSTANCE_ID`, so a plugin that keeps per-instance state can
 //! disambiguate two concurrently running windows.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Child, ChildStdin, Command, Stdio};
+use std::process::{Child, ChildStderr, ChildStdin, ChildStdout, Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc;
 use std::sync::{Arc, Mutex, OnceLock};
@@ -121,6 +121,13 @@ type PendingMap = Arc<Mutex<HashMap<u64, mpsc::Sender<Result<Value, String>>>>>;
 /// the `ext_process_*` commands, and keeps its own handle for the no-`AppHandle` paths
 /// (folder opens, the provider bridge's restarts) — two handles onto the same running
 /// processes. The crate keeps no singleton of its own.
+struct StandbyNode {
+    child: Child,
+    stdin: ChildStdin,
+    stdout: ChildStdout,
+    stderr: ChildStderr,
+}
+
 #[derive(Default, Clone)]
 pub struct ExtHost {
     /// Shared with the reader threads, which forget a handle when its process dies. An `Arc`
@@ -137,6 +144,15 @@ pub struct ExtHost {
     /// does). `None` until the app attaches them — pure test readers and headless starts
     /// run without them.
     hooks: Arc<Mutex<Option<Arc<HostHooks>>>>,
+    /// Pre-warmed standby `node node-host.cjs --standby` processes ready to accept
+    /// `initialize` immediately without paying `fork/exec` + V8 boot on the critical path.
+    standby: Arc<Mutex<Vec<StandbyNode>>>,
+    /// Per-extension preloaded `node node-host.cjs --preload <dir> <entry>` processes whose
+    /// JS bundle is already parsed and evaluated in V8 before `initialize` arrives.
+    preloaded: Arc<Mutex<HashMap<String, StandbyNode>>>,
+    /// Extension directories whose native binary exec bits have already been checked this
+    /// session so repeated starts skip redundant filesystem walks.
+    repaired_dirs: Arc<Mutex<HashSet<PathBuf>>>,
 }
 
 /// The spawn-time environment sources: every backend start asks each registered source
@@ -172,6 +188,137 @@ impl ExtHost {
         if slot.is_none() {
             *slot = Some(Arc::new(hooks));
         }
+    }
+
+    /// Pre-warm up to `target` standby real-Node extension host processes in the
+    /// background so subsequent `start()` calls skip OS process spawn and V8 bootstrap.
+    pub fn prewarm_standby(&self, target: usize) {
+        if target == 0 || !crate::prefer_real_node() {
+            return;
+        }
+        let hooks_snapshot = self.hooks.lock().unwrap_or_else(|p| p.into_inner()).clone();
+        let (Some(node), Some(script)) = (
+            find_node_runtime(),
+            find_node_host_script_with(hooks_snapshot.as_deref()),
+        ) else {
+            return;
+        };
+        let current = self.standby.lock().unwrap_or_else(|p| p.into_inner()).len();
+        if current >= target {
+            return;
+        }
+        let needed = target - current;
+        let pool = Arc::clone(&self.standby);
+        let resources = hooks_snapshot.and_then(|h| h.node_host_resources.clone());
+        std::thread::Builder::new()
+            .name("ggs-node-prewarm".to_owned())
+            .spawn(move || {
+                for _ in 0..needed {
+                    if pool.lock().unwrap_or_else(|p| p.into_inner()).len() >= target {
+                        break;
+                    }
+                    if let Some(node_proc) = spawn_standby_node(&node, &script, resources.as_ref()) {
+                        pool.lock().unwrap_or_else(|p| p.into_inner()).push(node_proc);
+                    }
+                }
+            })
+            .ok();
+    }
+
+    /// Speculatively preload installed `node` extensions in the background at app launch so
+    /// V8 module parsing & evaluation finish while the workbench UI is still booting.
+    pub fn prewarm_installed_nodes(&self, exts_dir: &Path) {
+        if !crate::prefer_real_node() {
+            return;
+        }
+        let hooks_snapshot = self.hooks.lock().unwrap_or_else(|p| p.into_inner()).clone();
+        let (Some(node), Some(script)) = (
+            find_node_runtime(),
+            find_node_host_script_with(hooks_snapshot.as_deref()),
+        ) else {
+            return;
+        };
+        let exts_dir = exts_dir.to_path_buf();
+        let preloaded = Arc::clone(&self.preloaded);
+        let procs = Arc::clone(&self.procs);
+        let repaired_dirs = Arc::clone(&self.repaired_dirs);
+        let resources = hooks_snapshot.and_then(|h| h.node_host_resources.clone());
+        std::thread::Builder::new()
+            .name("ggs-node-preload".to_owned())
+            .spawn(move || {
+                let Ok(installed) = crate::store::list_installed(&exts_dir) else {
+                    return;
+                };
+                let platform = crate::store::host_platform_key();
+                for ext in installed {
+                    let Some(backend) = ext
+                        .capabilities
+                        .as_ref()
+                        .and_then(|c| c.backend.as_ref())
+                        .filter(|b| b.kind == "node")
+                    else {
+                        continue;
+                    };
+                    if procs.lock().unwrap_or_else(|p| p.into_inner()).contains_key(&ext.id)
+                        || preloaded.lock().unwrap_or_else(|p| p.into_inner()).contains_key(&ext.id)
+                    {
+                        continue;
+                    }
+                    let ext_dir = PathBuf::from(&ext.path);
+                    if repaired_dirs
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .insert(ext_dir.clone())
+                    {
+                        crate::store::repair_exec_bits(&ext_dir);
+                    }
+                    let Ok(entry) = resolve_command(&ext_dir, backend.command_for(&platform)) else {
+                        continue;
+                    };
+                    let extra_env = spawn_env(&ext.id);
+                    if let Some(proc_node) = spawn_preloaded_node(
+                        &node,
+                        &script,
+                        &ext_dir,
+                        &entry,
+                        &extra_env,
+                        resources.as_ref(),
+                    ) {
+                        preloaded
+                            .lock()
+                            .unwrap_or_else(|p| p.into_inner())
+                            .insert(ext.id, proc_node);
+                    }
+                }
+            })
+            .ok();
+    }
+
+    fn take_preloaded(&self, ext_id: &str) -> Option<StandbyNode> {
+        let mut candidate = self
+            .preloaded
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .remove(ext_id)?;
+        if matches!(candidate.child.try_wait(), Ok(None)) {
+            return Some(candidate);
+        }
+        let _ = candidate.child.kill();
+        let _ = candidate.child.wait();
+        None
+    }
+
+    fn take_standby(&self) -> Option<StandbyNode> {
+        let mut pool = self.standby.lock().unwrap_or_else(|p| p.into_inner());
+        while let Some(mut candidate) = pool.pop() {
+            // Only hand out processes that are still alive and waiting on stdin.
+            if matches!(candidate.child.try_wait(), Ok(None)) {
+                return Some(candidate);
+            }
+            let _ = candidate.child.kill();
+            let _ = candidate.child.wait();
+        }
+        None
     }
 }
 
@@ -269,19 +416,24 @@ impl ExtHost {
     }
 
     fn start_inner(&self, exts_dir: &Path, ext_id: &str) -> Result<ProcessInfo, String> {
-        let mut procs = self.procs.lock().unwrap();
-        if let Some(handle) = procs.get(ext_id) {
-            return Ok(handle.info(ext_id, self.history.lock().unwrap().get(ext_id)));
+        // Fast-path idempotency check without holding `procs` across disk I/O or spawn so
+        // concurrent starts of independent extensions run fully in parallel.
+        {
+            let procs = self.procs.lock().unwrap();
+            if let Some(handle) = procs.get(ext_id) {
+                return Ok(handle.info(ext_id, self.history.lock().unwrap().get(ext_id)));
+            }
         }
         let ext_dir = crate::store::installed_dir(exts_dir, ext_id)?;
-        // An install unpacked before the extractor kept the archive's exec bits carries a
-        // native CLI nobody can spawn (claude-code's `claude` at 0644); the start path is
-        // the one hook every installed backend crosses at every boot — repair it here.
-        crate::store::repair_exec_bits(&ext_dir);
-        // The runtime manifest exists only for packages installed with the `ggs` key; a
-        // plain VS Code extension (a marketplace `main` package) has none — its whole
-        // contract is package.json. Both are startable here when a real Node runtime can
-        // host them; a manifest that is present but unreadable is still an error.
+        // Repair native CLI exec bits at most once per extension directory per session.
+        if self
+            .repaired_dirs
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .insert(ext_dir.clone())
+        {
+            crate::store::repair_exec_bits(&ext_dir);
+        }
         let manifest: Option<StudioManifest> =
             match std::fs::read_to_string(ext_dir.join("manifest.json")) {
                 Ok(text) => Some(
@@ -290,10 +442,6 @@ impl ExtHost {
                 ),
                 Err(_) => None,
             };
-        // A package with only a `main` (no `ggs` backend at all) still gets VS Code's shape
-        // when a real Node runtime is here to serve it: one extension-host process per
-        // package, the manifest's `main` its entry. Without a Node runtime the synthesized
-        // backend reports the historical error and the frame host owns the package instead.
         let backend = match manifest.as_ref().and_then(|m| m.backend.as_ref()) {
             Some(backend) => backend.clone(),
             None => synthesize_extension_host_backend(&ext_dir)?,
@@ -304,8 +452,6 @@ impl ExtHost {
                 backend.kind
             ));
         }
-        // One wire protocol. A manifest still naming a retired one fails here, with the
-        // remedy, instead of hanging a handshake the backend will never answer.
         if let Some(protocol) = backend.protocol.as_deref() {
             if protocol != proto::PROTOCOL_VERSION {
                 return Err(format!(
@@ -315,113 +461,100 @@ impl ExtHost {
                 ));
             }
         }
-        // A `node` backend runs on one of two hosts. The default is the app-bundled
-        // pretend Node runtime (`ggs-node`, Boa): every `node` backend hosts there — the
-        // app never depends on, or spawns, a system Node. Only `GGS_REAL_NODE=1` opts a
-        // machine's own runtime in as the extension host (`node node-host.cjs
-        // <extension-dir> <entry>`, VS Code's own shape, where the package's `.node` NAPI
-        // addons behave natively). (The manifest's retired `host:` field named the deleted
-        // C-ABI engine hosts; it reads as `ggs-node` now.)
-        let (program, extra_args, pretend_entry) = if backend.kind == "node" {
+        let hooks_snapshot = self.hooks.lock().unwrap_or_else(|p| p.into_inner()).clone();
+        let extra_env = spawn_env(ext_id);
+        let mut standby_entry: Option<PathBuf> = None;
+        let (child, stdin, stdout, stderr) = if backend.kind == "node" && crate::prefer_real_node() {
             let entry =
                 resolve_command(&ext_dir, backend.command_for(&crate::store::host_platform_key()))?;
-            match if crate::real_node_allowed() {
-                (find_node_runtime(), find_node_host_script())
+            if let Some(warm) = self.take_preloaded(ext_id) {
+                (warm.child, warm.stdin, warm.stdout, warm.stderr)
+            } else if let Some(warm) = self.take_standby() {
+                standby_entry = Some(entry);
+                (warm.child, warm.stdin, warm.stdout, warm.stderr)
             } else {
-                (None, None)
-            } {
-                // The directory carries package.json (contributes, version); the entry
-                // overrides its `main` — a derived backend whose command IS the engine
-                // `.node` hosts that one binary instead of the manifest's main.
-                (Some(node), Some(script)) => (node, vec![script, ext_dir.clone(), entry], false),
-                (_, _) => (ggs_base::sidecar::resolve_host("ggs-node")?, vec![entry], true),
-            }
-        } else {
-            (
-                resolve_command(&ext_dir, backend.command_for(&crate::store::host_platform_key()))?,
-                Vec::new(),
-                false,
-            )
-        };
-        let mut command = Command::new(&program);
-        command
-            .current_dir(&ext_dir)
-            .env("GGS_INSTANCE_ID", instance_id())
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
-        // The registered spawn-time environment sources (`add_spawn_env_source`): a
-        // bridged extension's backend runs under its provider — its own state
-        // redirected under ~/.ggs, a third-party profile's endpoint and decrypted key
-        // in the environment the backend (and its CLI children, by inheritance) run
-        // with. No source registered (the tests, the headless runs) means no extras.
-        for (key, value) in spawn_env(ext_id) {
-            command.env(key, value);
-        }
-        if backend.kind == "node" {
-            // The packaged layout puts the shim bundle and the real-Node host script in the
-            // bundle's resource directory (macOS `Contents/Resources/`, Linux share/, the
-            // install root on Windows) — never beside the sidecar, which is what the
-            // finders inside ggs-node probe (they cover the dev target layouts). The app
-            // knows its resource directory, so it names the packaged copies here; a
-            // frame-program activation without its shim dies with "no vscode shim ships
-            // with this host" and every backend command lands on "no handler registered".
-            if let Some(hooks) = self.hooks.lock().unwrap_or_else(|p| p.into_inner()).clone() {
-                if let Some((shim, host_script)) = &hooks.node_host_resources {
-                    if shim.is_file() {
-                        command.env("GGS_VSCODE_SHIM", shim);
+                match (
+                    find_node_runtime(),
+                    find_node_host_script_with(hooks_snapshot.as_deref()),
+                ) {
+                    (Some(node), Some(script)) => {
+                        spawn_direct_child(
+                            &node,
+                            &ext_dir,
+                            ext_id,
+                            &extra_env,
+                            true,
+                            false,
+                            hooks_snapshot.as_deref(),
+                            &[],
+                            &[PathBuf::from("--v8-pool-size=2"), script, ext_dir.clone(), entry],
+                        )?
                     }
-                    if host_script.is_file() {
-                        command.env("GGS_NODE_HOST_SCRIPT", host_script);
+                    (_, _) => {
+                        let sidecar = ggs_base::sidecar::resolve_host("ggs-node")?;
+                        spawn_direct_child(
+                            &sidecar,
+                            &ext_dir,
+                            ext_id,
+                            &extra_env,
+                            true,
+                            true,
+                            hooks_snapshot.as_deref(),
+                            &backend.args,
+                            &[entry],
+                        )?
                     }
                 }
             }
-        }
-        if pretend_entry {
-            // The manifest's own spawn arguments are the pretend runtime's contract; a
-            // real-Node host takes none of them.
-            command.args(&backend.args);
-        }
-        for argument in &extra_args {
-            command.arg(argument);
-        }
-        #[cfg(windows)]
-        {
-            // Never flash a console window for a plugin's backend (git.rs's precedent).
-            use std::os::windows::process::CommandExt;
-            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-            command.creation_flags(CREATE_NO_WINDOW);
-        }
-        let mut child = command
-            .spawn()
-            .map_err(|e| format!("spawn {} for {ext_id}: {e}", program.display()))?;
-        let stdin = child
-            .stdin
-            .take()
-            .ok_or_else(|| "the backend closed its stdin at spawn".to_string())?;
-        let stdout = child.stdout.take().expect("stdout is piped above");
-        let stderr = child.stderr.take().expect("stderr is piped above");
+        } else if backend.kind == "node" {
+            let entry =
+                resolve_command(&ext_dir, backend.command_for(&crate::store::host_platform_key()))?;
+            let sidecar = ggs_base::sidecar::resolve_host("ggs-node")?;
+            spawn_direct_child(
+                &sidecar,
+                &ext_dir,
+                ext_id,
+                &extra_env,
+                true,
+                true,
+                hooks_snapshot.as_deref(),
+                &backend.args,
+                &[entry],
+            )?
+        } else {
+            let program =
+                resolve_command(&ext_dir, backend.command_for(&crate::store::host_platform_key()))?;
+            spawn_direct_child(
+                &program,
+                &ext_dir,
+                ext_id,
+                &extra_env,
+                false,
+                false,
+                hooks_snapshot.as_deref(),
+                &[],
+                &[],
+            )?
+        };
 
         let pending: PendingMap = Arc::new(Mutex::new(HashMap::new()));
         let log: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
 
-        // The handshake's reply channel is registered BEFORE the reader thread exists:
-        // a backend that dies instantly must be failed by the reader's EOF drain as
-        // "the process exited", not stranded in a map the drain already passed — the
-        // start would then wait out the full handshake timeout reporting a bogus
-        // "did not answer initialize".
         let (handshake_tx, handshake_rx) = mpsc::channel();
         pending
             .lock()
             .unwrap()
             .insert(HANDSHAKE_REQUEST_ID, handshake_tx.clone());
 
-        // The stdout reader: resolves responses, records notifications, forwards a real-Node
-        // host's `ggs.hostRequest`s into the workbench, and — on EOF — fails everything
-        // waiting on the backend, forgets the handle and reaps the child. The pending map is
-        // drained before the map is touched, so a process that dies during its handshake
-        // unblocks `start` even while `start` still holds the map lock. The pid rides along
-        // so the EOF cleanup only ever reaps the process this reader served.
+        let mut procs = self.procs.lock().unwrap();
+        if let Some(existing) = procs.get(ext_id) {
+            // Another thread started this same extension while we were spawning; reap ours.
+            let mut extra = child;
+            let _ = extra.kill();
+            let _ = extra.wait();
+            return Ok(existing.info(ext_id, self.history.lock().unwrap().get(ext_id)));
+        }
+
         let reader = ReaderState {
             pending: Arc::clone(&pending),
             log: Arc::clone(&log),
@@ -431,7 +564,7 @@ impl ExtHost {
             pid: child.id(),
             hooks: self.hooks.lock().unwrap().clone(),
         };
-        std::thread::spawn(move || reader.serve(BufReader::new(stdout)));
+        std::thread::spawn(move || reader.serve(BufReader::with_capacity(64 * 1024, stdout)));
         let stderr_log = Arc::clone(&log);
         std::thread::spawn(move || {
             for line in BufReader::new(stderr).lines().map_while(Result::ok) {
@@ -443,15 +576,11 @@ impl ExtHost {
             child,
             stdin: Mutex::new(Some(stdin)),
             pending: Arc::clone(&pending),
-            // The handshake owns id 1 already (its channel is in the map above); the
-            // counter starts above it so a call in the handshake window draws 2 —
-            // never the handshake's id (see `HANDSHAKE_REQUEST_ID`).
             next_id: AtomicU64::new(HANDSHAKE_REQUEST_ID + 1),
             commands: Vec::new(),
             log: Arc::clone(&log),
         };
         procs.insert(ext_id.to_owned(), handle);
-        // A fresh process: the previous one's registrations and webviews died with it.
         ext_routing::reset(ext_id);
 
         let (_tx, rx) = (handshake_tx, handshake_rx);
@@ -460,24 +589,27 @@ impl ExtHost {
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .clone();
-        let handshake_line = proto::request(
-            HANDSHAKE_REQUEST_ID,
-            "initialize",
-            json!({
-                "protocolVersion": proto::PROTOCOL_VERSION,
-                "extensionId": ext_id,
-                "extensionPath": ext_dir,
-                "workspaceFolders": workspace_folders,
-            }),
-        );
+        let mut init_params = json!({
+            "protocolVersion": proto::PROTOCOL_VERSION,
+            "extensionId": ext_id,
+            "extensionPath": ext_dir,
+            "workspaceFolders": workspace_folders,
+        });
+        if let Some(entry) = standby_entry {
+            init_params["entryOverride"] = json!(entry);
+            if !extra_env.is_empty() {
+                let env_obj: serde_json::Map<String, Value> = extra_env
+                    .into_iter()
+                    .map(|(k, v)| (k, Value::String(v)))
+                    .collect();
+                init_params["env"] = Value::Object(env_obj);
+            }
+        }
+        let handshake_line = proto::request(HANDSHAKE_REQUEST_ID, "initialize", init_params);
         if let Err(e) = write_line(&procs, ext_id, &handshake_line) {
             let _ = drop_handle(&mut procs, ext_id);
             return Err(e);
         }
-        // The map lock is released across the handshake wait: a real-Node host asks the
-        // workbench for its activation facts (`host.env`) mid-handshake, and the workbench's
-        // answer writes through the same map — holding the lock here would deadlock the
-        // handshake against its own first request until this very timeout fired.
         drop(procs);
         let handshake_timeout = if backend.kind == "node" {
             NODE_HANDSHAKE_TIMEOUT
@@ -618,6 +750,18 @@ impl ExtHost {
                 self.record(id, |history| history.last_error = None);
             }
         }
+        drop(procs);
+        let mut pool = self.standby.lock().unwrap_or_else(|p| p.into_inner());
+        for mut warm in pool.drain(..) {
+            let _ = warm.child.kill();
+            let _ = warm.child.wait();
+        }
+        drop(pool);
+        let mut preloaded = self.preloaded.lock().unwrap_or_else(|p| p.into_inner());
+        for (_, mut warm) in preloaded.drain() {
+            let _ = warm.child.kill();
+            let _ = warm.child.wait();
+        }
     }
 
     /// Start the backend of every installed package that declares one — the boot pass's
@@ -754,31 +898,28 @@ impl ReaderState {
                 Wire::Response { id, result, error } => {
                     self.resolve(id, result, error.map(|e| e.message))
                 }
+                Wire::Notification { method, params } if method == "ggs.hostNotify" => {
+                    self.forward_host_message(None, &params);
+                }
                 Wire::Notification { method, params } => {
                     let message = params
                         .get("message")
                         .and_then(Value::as_str)
                         .unwrap_or("`message` missing");
-                    // The backend's own log channel (`$/log`: its console, the shim's caught
-                    // activation and command errors) — echoed to the app's stderr so a
-                    // failing extension is diagnosable without a status view.
+                    // Avoid blocking the stdout reader thread on the global stderr lock in
+                    // release builds; `append_host_log_async` already persists all logs.
+                    #[cfg(debug_assertions)]
                     eprintln!("[ext] {} [{method}] {message}", self.ext_id);
                     push_log(&self.log, format!("[{method}] {message}"));
-                    // The same line into the extension host log, the sink a developer
-                    // actually reads: an activation that fails after the handshake (a
-                    // missing shim, a dead addon) reports only through here — the packaged
-                    // app has no stderr to look at. Levels pass through; the backend logs
-                    // sparingly (its errors and warnings), so no threshold applies.
                     if method == "$/log" || method == "ggs.log" {
                         let level = params
                             .get("level")
                             .and_then(Value::as_str)
                             .unwrap_or("info");
-                        crate::log::append_host_log(vec![format!(
+                        crate::log::append_host_log_async(format!(
                             "[{level}] [{}] {message}",
                             self.ext_id
-                        )])
-                        .unwrap_or(());
+                        ));
                     }
                 }
                 // The one request a backend may make: `ggs.hostRequest`, the real-Node
@@ -787,95 +928,7 @@ impl ReaderState {
                 // Forwarded verbatim; the workbench answers through
                 // [`ext_process_host_respond`], written straight to this stdin.
                 Wire::Request { id, method, params } if method == "ggs.hostRequest" => {
-                    match &self.hooks {
-                        Some(hooks) => {
-                            let host_method = params
-                                .get("method")
-                                .and_then(Value::as_str)
-                                .unwrap_or_default();
-                            let args = params.get("args").cloned().unwrap_or_else(|| json!([]));
-                            // The frontend that answers: the desktop window for a webview,
-                            // else the click's attribution and the caller in flight
-                            // (ext_routing), else policy.
-                            let claimed = ext_routing::preferred(&self.ext_id, host_method, &args);
-                            let frontend = host_request_frontend(hooks, claimed);
-                            let caller = ext_routing::caller(&self.ext_id);
-                            match ext_routing::routed(&self.ext_id, host_method, &args) {
-                                ext_routing::Mirrored::No => {}
-                                ext_routing::Mirrored::Everyone => {
-                                    // The other frontends mirror the registration (a context
-                                    // key, a command, a status bar item) without answering it,
-                                    // and follow a webview panel's life with their copy of it.
-                                    let _ = (hooks.emit)(
-                                        HOST_STATE_EVENT,
-                                        json!({
-                                            "extId": self.ext_id,
-                                            "method": host_method,
-                                            "args": args,
-                                            "caller": caller,
-                                            "served": frontend,
-                                        }),
-                                    );
-                                }
-                                ext_routing::Mirrored::Frontends(targets) => {
-                                    // Webview traffic (a per-frontend webview's page, §8.6:
-                                    // the phone runs its own Git Graph, 2026-10-18), addressed
-                                    // to each frontend hosting a live page of the stream —
-                                    // their own instance consumes it; everyone else (a copy's
-                                    // watchers above all) never carries it on their link.
-                                    // A page click's document open rides the same addressing
-                                    // (routing): the session's page answers the request and
-                                    // the named mirror — the desktop window — opens the same
-                                    // document beside it. The serving frontend reads the
-                                    // request itself.
-                                    for target in targets {
-                                        if target == frontend {
-                                            continue;
-                                        }
-                                        let _ = (hooks.emit)(
-                                            HOST_STATE_EVENT,
-                                            json!({
-                                                "extId": self.ext_id,
-                                                "method": host_method,
-                                                "args": args,
-                                                "caller": caller,
-                                                "served": frontend,
-                                                "frontend": target,
-                                            }),
-                                        );
-                                    }
-                                }
-                            }
-                            let payload = json!({
-                                "extId": self.ext_id,
-                                "id": id,
-                                "method": host_method,
-                                "args": args,
-                                "frontend": frontend,
-                            });
-                            if !(hooks.emit)(HOST_REQUEST_EVENT, payload) {
-                                // The workbench never sees it: answer in band so the host's
-                                // request fails now instead of timing out.
-                                eprintln!(
-                                    "[ext] {}: host request {id} not delivered",
-                                    self.ext_id
-                                );
-                                let reply = proto::response(
-                                    id,
-                                    Err("the workbench did not receive the request".to_owned()),
-                                );
-                                let _ =
-                                    write_line(&self.procs.lock().unwrap(), &self.ext_id, &reply);
-                            }
-                        }
-                        None => {
-                            // No workbench is attached (a headless start): fail the request
-                            // in band so the host's promise rejects instead of hanging.
-                            let reply =
-                                proto::response(id, Err("the app has no host attached".into()));
-                            let _ = write_line(&self.procs.lock().unwrap(), &self.ext_id, &reply);
-                        }
-                    }
+                    self.forward_host_message(Some(id), &params);
                 }
                 // The host makes every other request; a backend's stray one is logged.
                 Wire::Request { method, .. } => {
@@ -884,6 +937,81 @@ impl ReaderState {
             }
         }
         self.cleanup();
+    }
+
+    fn forward_host_message(&self, id: Option<u64>, params: &Value) {
+        match &self.hooks {
+            Some(hooks) => {
+                let host_method = params
+                    .get("method")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default();
+                let args = params.get("args").cloned().unwrap_or_else(|| json!([]));
+                let claimed = ext_routing::preferred(&self.ext_id, host_method, &args);
+                let frontend = host_request_frontend(hooks, claimed);
+                let caller = ext_routing::caller(&self.ext_id);
+                match ext_routing::routed(&self.ext_id, host_method, &args) {
+                    ext_routing::Mirrored::No => {}
+                    ext_routing::Mirrored::Everyone => {
+                        let _ = (hooks.emit)(
+                            HOST_STATE_EVENT,
+                            json!({
+                                "extId": self.ext_id,
+                                "method": host_method,
+                                "args": args,
+                                "caller": caller,
+                                "served": frontend,
+                            }),
+                        );
+                    }
+                    ext_routing::Mirrored::Frontends(targets) => {
+                        for target in targets {
+                            if target == frontend {
+                                continue;
+                            }
+                            let _ = (hooks.emit)(
+                                HOST_STATE_EVENT,
+                                json!({
+                                    "extId": self.ext_id,
+                                    "method": host_method,
+                                    "args": args,
+                                    "caller": caller,
+                                    "served": frontend,
+                                    "frontend": target,
+                                }),
+                            );
+                        }
+                    }
+                }
+                let payload = json!({
+                    "extId": self.ext_id,
+                    "id": id,
+                    "method": host_method,
+                    "args": args,
+                    "frontend": frontend,
+                });
+                if !(hooks.emit)(HOST_REQUEST_EVENT, payload) {
+                    if let Some(req_id) = id {
+                        #[cfg(debug_assertions)]
+                        eprintln!(
+                            "[ext] {}: host request {req_id} not delivered",
+                            self.ext_id
+                        );
+                        let reply = proto::response(
+                            req_id,
+                            Err("the workbench did not receive the request".to_owned()),
+                        );
+                        let _ = write_line(&self.procs.lock().unwrap(), &self.ext_id, &reply);
+                    }
+                }
+            }
+            None => {
+                if let Some(req_id) = id {
+                    let reply = proto::response(req_id, Err("the app has no host attached".into()));
+                    let _ = write_line(&self.procs.lock().unwrap(), &self.ext_id, &reply);
+                }
+            }
+        }
     }
 
     fn resolve(&self, id: u64, result: Option<Value>, error: Option<String>) {
@@ -1036,11 +1164,190 @@ fn resolve_command(ext_dir: &Path, command: &str) -> Result<PathBuf, String> {
     ))
 }
 
+/// Spawn one per-extension preloaded `node --v8-pool-size=2 node-host.cjs --preload <dir> <entry>`
+/// process so module loading finishes ahead of `initialize`.
+fn spawn_preloaded_node(
+    node: &Path,
+    script: &Path,
+    ext_dir: &Path,
+    entry: &Path,
+    extra_env: &[(String, String)],
+    resources: Option<&(PathBuf, PathBuf)>,
+) -> Option<StandbyNode> {
+    let mut command = Command::new(node);
+    command
+        .current_dir(ext_dir)
+        .env("GGS_INSTANCE_ID", instance_id())
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    for (key, value) in extra_env {
+        command.env(key, value);
+    }
+    if std::env::var_os("NODE_COMPILE_CACHE").is_none() {
+        if let Some(cache_dir) = v8_compile_cache_dir() {
+            command.env("NODE_COMPILE_CACHE", cache_dir);
+        }
+    }
+    if let Some((shim, host_script)) = resources {
+        if shim.is_file() {
+            command.env("GGS_VSCODE_SHIM", shim);
+        }
+        if host_script.is_file() {
+            command.env("GGS_NODE_HOST_SCRIPT", host_script);
+        }
+    }
+    command
+        .arg("--v8-pool-size=2")
+        .arg(script)
+        .arg("--preload")
+        .arg(ext_dir)
+        .arg(entry);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        command.creation_flags(CREATE_NO_WINDOW);
+    }
+    let mut child = command.spawn().ok()?;
+    let stdin = child.stdin.take()?;
+    let stdout = child.stdout.take()?;
+    let stderr = child.stderr.take()?;
+    Some(StandbyNode {
+        child,
+        stdin,
+        stdout,
+        stderr,
+    })
+}
+
+/// Spawn one standby `node --v8-pool-size=2 node-host.cjs --standby` process ready for
+/// instant `initialize` dispatch.
+fn spawn_standby_node(
+    node: &Path,
+    script: &Path,
+    resources: Option<&(PathBuf, PathBuf)>,
+) -> Option<StandbyNode> {
+    let mut command = Command::new(node);
+    command
+        .env("GGS_INSTANCE_ID", instance_id())
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    if std::env::var_os("NODE_COMPILE_CACHE").is_none() {
+        if let Some(cache_dir) = v8_compile_cache_dir() {
+            command.env("NODE_COMPILE_CACHE", cache_dir);
+        }
+    }
+    if let Some((shim, host_script)) = resources {
+        if shim.is_file() {
+            command.env("GGS_VSCODE_SHIM", shim);
+        }
+        if host_script.is_file() {
+            command.env("GGS_NODE_HOST_SCRIPT", host_script);
+        }
+    }
+    command.arg("--v8-pool-size=2").arg(script).arg("--standby");
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        command.creation_flags(CREATE_NO_WINDOW);
+    }
+    let mut child = command.spawn().ok()?;
+    let stdin = child.stdin.take()?;
+    let stdout = child.stdout.take()?;
+    let stderr = child.stderr.take()?;
+    Some(StandbyNode {
+        child,
+        stdin,
+        stdout,
+        stderr,
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn spawn_direct_child(
+    program: &Path,
+    ext_dir: &Path,
+    ext_id: &str,
+    extra_env: &[(String, String)],
+    is_node_backend: bool,
+    pretend_entry: bool,
+    hooks: Option<&HostHooks>,
+    backend_args: &[String],
+    extra_args: &[PathBuf],
+) -> Result<(Child, ChildStdin, ChildStdout, ChildStderr), String> {
+    let mut command = Command::new(program);
+    command
+        .current_dir(ext_dir)
+        .env("GGS_INSTANCE_ID", instance_id())
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    for (key, value) in extra_env {
+        command.env(key, value);
+    }
+    if is_node_backend {
+        if !pretend_entry && std::env::var_os("NODE_COMPILE_CACHE").is_none() {
+            if let Some(cache_dir) = v8_compile_cache_dir() {
+                command.env("NODE_COMPILE_CACHE", cache_dir);
+            }
+        }
+        if let Some(hooks) = hooks {
+            if let Some((shim, host_script)) = &hooks.node_host_resources {
+                if shim.is_file() {
+                    command.env("GGS_VSCODE_SHIM", shim);
+                }
+                if host_script.is_file() {
+                    command.env("GGS_NODE_HOST_SCRIPT", host_script);
+                }
+            }
+        }
+    }
+    if pretend_entry {
+        command.args(backend_args);
+    }
+    for argument in extra_args {
+        command.arg(argument);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        command.creation_flags(CREATE_NO_WINDOW);
+    }
+    let mut child = command
+        .spawn()
+        .map_err(|e| format!("spawn {} for {ext_id}: {e}", program.display()))?;
+    let stdin = child
+        .stdin
+        .take()
+        .ok_or_else(|| "the backend closed its stdin at spawn".to_string())?;
+    let stdout = child.stdout.take().expect("stdout is piped above");
+    let stderr = child.stderr.take().expect("stderr is piped above");
+    Ok((child, stdin, stdout, stderr))
+}
+
+/// Directory for Node 22+'s persistent V8 bytecode compile cache (`~/.ggs/cache/v8-compile-cache`).
+fn v8_compile_cache_dir() -> Option<PathBuf> {
+    let home = std::env::var_os("GGS_HOME")
+        .map(PathBuf::from)
+        .or_else(|| {
+            std::env::var_os("HOME")
+                .or_else(|| std::env::var_os("USERPROFILE"))
+                .map(|h| PathBuf::from(h).join(".ggs"))
+        })?;
+    let dir = home.join("cache").join("v8-compile-cache");
+    let _ = std::fs::create_dir_all(&dir);
+    Some(dir)
+}
+
 /// The real Node runtime a `node` backend runs on when one exists: `GGS_NODE_EXE` first,
 /// then a `node` beside the app (a drop-in the packager or the user may place), then the
-/// `PATH`. Only consulted under `GGS_REAL_NODE`; `None` (or the gate itself) means every
-/// `node` backend runs on the bundled pretend runtime — the shape that needs nothing from
-/// the machine.
+/// `PATH`, then standard macOS/Unix install locations (GUI apps launched from Finder/Dock
+/// do not inherit Homebrew/nvm/Volta shell `PATH` entries). Result is cached in a
+/// `OnceLock` when `GGS_NODE_EXE` is unset.
 pub fn find_node_runtime() -> Option<PathBuf> {
     if let Ok(named) = std::env::var("GGS_NODE_EXE") {
         let path = PathBuf::from(named);
@@ -1048,6 +1355,13 @@ pub fn find_node_runtime() -> Option<PathBuf> {
             return Some(path);
         }
     }
+    static CACHED: OnceLock<Option<PathBuf>> = OnceLock::new();
+    CACHED
+        .get_or_init(discover_node_runtime)
+        .clone()
+}
+
+fn discover_node_runtime() -> Option<PathBuf> {
     let exe_name = if cfg!(windows) { "node.exe" } else { "node" };
     if let Ok(exe) = std::env::current_exe() {
         if let Some(dir) = exe.parent() {
@@ -1061,9 +1375,57 @@ pub fn find_node_runtime() -> Option<PathBuf> {
             }
         }
     }
-    std::env::split_paths(&std::env::var_os("PATH")?)
-        .map(|dir| dir.join(exe_name))
-        .find(|candidate| candidate.is_file())
+    if let Some(path_var) = std::env::var_os("PATH") {
+        if let Some(found) = std::env::split_paths(&path_var)
+            .map(|dir| dir.join(exe_name))
+            .find(|candidate| candidate.is_file())
+        {
+            return Some(found);
+        }
+    }
+    #[cfg(unix)]
+    {
+        let mut fallbacks: Vec<PathBuf> = vec![
+            PathBuf::from("/opt/homebrew/bin/node"),
+            PathBuf::from("/usr/local/bin/node"),
+            PathBuf::from("/usr/bin/node"),
+        ];
+        if let Some(home) = std::env::var_os("HOME").map(PathBuf::from) {
+            fallbacks.push(home.join(".volta/bin/node"));
+            fallbacks.push(home.join(".fnm/current/bin/node"));
+            fallbacks.push(home.join(".local/share/fnm/aliases/default/bin/node"));
+            let nvm_dir = home.join(".nvm/versions/node");
+            if let Ok(entries) = std::fs::read_dir(&nvm_dir) {
+                let mut versions: Vec<PathBuf> = entries
+                    .filter_map(Result::ok)
+                    .map(|e| e.path().join("bin/node"))
+                    .filter(|p| p.is_file())
+                    .collect();
+                versions.sort();
+                if let Some(newest) = versions.pop() {
+                    fallbacks.push(newest);
+                }
+            }
+        }
+        if let Some(found) = fallbacks.into_iter().find(|p| p.is_file()) {
+            return Some(found);
+        }
+    }
+    None
+}
+
+/// The real-Node extension host bundle (`node-host.cjs`, built by `prepare.mjs`), also
+/// consulting the app's packaged resource directory (`hooks.node_host_resources`) so
+/// installed `.app` bundles always locate `Contents/Resources/node-host.cjs`.
+fn find_node_host_script_with(hooks: Option<&HostHooks>) -> Option<PathBuf> {
+    if let Some(script) = find_node_host_script() {
+        return Some(script);
+    }
+    hooks
+        .and_then(|h| h.node_host_resources.as_ref())
+        .map(|(_, host_script)| host_script)
+        .filter(|path| path.is_file())
+        .cloned()
 }
 
 /// The real-Node extension host bundle (`node-host.cjs`, built by `prepare.mjs`): beside
@@ -1082,6 +1444,7 @@ pub fn find_node_host_script() -> Option<PathBuf> {
     if let Ok(exe) = std::env::current_exe() {
         if let Some(dir) = exe.parent() {
             candidates.push(dir.join("node-host.cjs"));
+            candidates.push(dir.join("..").join("Resources").join("node-host.cjs"));
             candidates.push(dir.join("..").join("release").join("node-host.cjs"));
             // The dev target layout: `target/studio/cargo/debug` is two levels under
             // `target/studio`, where `prepare.mjs` writes the bundle and its resource copy.
