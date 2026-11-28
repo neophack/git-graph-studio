@@ -273,6 +273,7 @@ export const framesMethods: ThisType<ExtensionHost> = {
 					if (message.kind !== 'message') return;
 					const view = this.webviewFor(event.source);
 				if (view) {
+					this.noteWebviewReady(view, `${view.extId}#${view.panelId}`);
 					this.noteWebviewSessionTraffic(view.extId, view.panelId, message.message);
 					this.noteClaudeTap(view.extId, view.panelId, 'in', message.message);
 					this.frames.get(view.extId)?.send?.({ type: '__studioExtEvent', event: 'webviewMessage', panelId: view.panelId, message: message.message });
@@ -280,6 +281,8 @@ export const framesMethods: ThisType<ExtensionHost> = {
 				}
 				const webView = this.webviewViewFor(event.source);
 				if (webView) {
+					const record = this.webviewViews.get(webView.viewId);
+					if (record) this.noteWebviewReady(record, `view:${webView.extId}/${webView.viewId}`);
 					this.noteWebviewSessionTraffic(webView.extId, null, message.message);
 					this.frames.get(webView.extId)?.send?.({ type: '__studioExtEvent', event: 'webviewViewMessage', viewId: webView.viewId, message: message.message });
 					return;

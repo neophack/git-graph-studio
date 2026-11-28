@@ -748,7 +748,7 @@ export const hostRequestsMethods: ThisType<ExtensionHost> = {
 				// instead of crossing into a shell that is about to be replaced.
 				if (view.firstPaintTimer !== null) clearTimeout(view.firstPaintTimer);
 				extLog('info', 'host', `webview ${extId}#${panelId}: setHtml (${html.length} chars) held for the first paint — the coalescing window opens`);
-				view.firstPaintTimer = window.setTimeout(() => this.flushFirstPaint(view, owner), 200);
+				view.firstPaintTimer = window.setTimeout(() => this.flushFirstPaint(view, owner), view.painted === null ? 30 : 200);
 				return Promise.resolve(undefined);
 			}
 			case 'webview.postMessage': {

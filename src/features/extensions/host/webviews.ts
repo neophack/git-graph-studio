@@ -855,17 +855,32 @@ export const webviewsMethods: ThisType<ExtensionHost> = {
 		// First paint pending: the same pair-coalescing a panel gets — one boot of the
 		// latest document, the initial state queued behind its load.
 		if (record.firstPaintTimer !== null) clearTimeout(record.firstPaintTimer);
-		record.firstPaintTimer = window.setTimeout(() => this.flushFirstPaint(record, owner), 200);
+		record.firstPaintTimer = window.setTimeout(() => this.flushFirstPaint(record, owner), record.painted === null ? 30 : 200);
 	},
 
 	armLoadGrace(view: WebviewDelivery, owner: string): void {
+		if (view.frame && FRAME_LOAD_STATES.get(view.frame)?.pendingNavigation) return;
 		if (view.loadGrace !== null) clearTimeout(view.loadGrace);
 		view.loadGrace = window.setTimeout(() => {
 			view.loadGrace = null;
 			if (view.firstPaintTimer !== null) return;
+			if (view.frame && FRAME_LOAD_STATES.get(view.frame)?.pendingNavigation) return;
 			view.loaded = true;
 			this.deliverPendingWebviewMessages(view, owner);
 		}, 150);
+	},
+
+	noteWebviewReady(view: WebviewDelivery, owner: string): void {
+		if (view.firstPaintTimer !== null) return;
+		if (view.frame && FRAME_LOAD_STATES.get(view.frame)?.pendingNavigation) return;
+		if (view.loadGrace !== null) {
+			clearTimeout(view.loadGrace);
+			view.loadGrace = null;
+		}
+		if (!view.loaded) {
+			view.loaded = true;
+			this.deliverPendingWebviewMessages(view, owner);
+		}
 	},
 
 	flushFirstPaint(record: WebviewDelivery, owner: string): boolean {

@@ -491,6 +491,7 @@ export class ExtensionHost {
 	declare applyWebviewViewChrome: (viewId: string) => void ;
 
 	declare armLoadGrace: (view: WebviewDelivery, owner: string) => void ;
+	declare noteWebviewReady: (view: WebviewDelivery, owner: string) => void ;
 
 	declare flushFirstPaint: (record: WebviewDelivery, owner: string) => boolean ;
 
