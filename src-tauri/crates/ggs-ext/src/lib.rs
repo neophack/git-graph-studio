@@ -82,11 +82,10 @@ pub fn real_node_allowed() -> bool {
         .unwrap_or(false)
 }
 
-/// Whether `node` extension backends should run on a real Node.js runtime (V8 JIT via
-/// `node-host.cjs`) when one is installed on the machine, falling back seamlessly to the
-/// bundled `ggs-node` (Boa) sidecar when Node is absent. Enabled by default for 5x–25x
-/// faster extension startup and execution; set `GGS_REAL_NODE=0` or `GGS_USE_BOA=1` to
-/// force the pure-Rust `ggs-node` sidecar.
+/// Whether `node` extension backends should run on a real Node.js runtime (`node-host.cjs`)
+/// instead of the bundled pure-Rust `ggs-node` (Boa) sidecar. `ggs-node` (Boa) is the
+/// default host so the app never depends on a system Node installation; set `GGS_REAL_NODE=1`
+/// to opt into a real Node runtime (`GGS_USE_BOA=1` always forces Boa).
 pub fn prefer_real_node() -> bool {
     if let Ok(val) = std::env::var("GGS_USE_BOA") {
         if !val.is_empty() && val != "0" && !val.eq_ignore_ascii_case("false") {
@@ -101,5 +100,15 @@ pub fn prefer_real_node() -> bool {
             return true;
         }
     }
-    true
+    false
+}
+
+#[cfg(test)]
+mod node_host_policy_tests {
+    #[test]
+    fn boa_is_the_default_node_host() {
+        if std::env::var("GGS_REAL_NODE").is_err() && std::env::var("GGS_USE_BOA").is_err() {
+            assert!(!super::prefer_real_node());
+        }
+    }
 }

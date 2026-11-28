@@ -152,6 +152,16 @@ pub(crate) fn host_request_async(
     promise
 }
 
+/// Fire-and-forget host notification (`ggs.hostNotify`) for high-frequency calls that need
+/// no reply from the workbench (webview messages, output appends, status bar updates,
+/// diagnostics, logs). Avoids both a blocking round-trip and a pending promise allocation.
+pub(crate) fn host_notify(emitter: &Emitter, method: &str, args: Value) {
+    emitter.notification(
+        "ggs.hostNotify",
+        json!({ "method": method, "args": args }),
+    );
+}
+
 /// A timer waiting for its deadline; the callback and its arguments live on the JS thread
 /// only (a `JsObject` must never cross threads).
 struct Timer {

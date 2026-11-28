@@ -193,6 +193,11 @@ pub fn register_natives(context: &mut Context) -> JsResult<()> {
             NativeFunction::from_fn_ptr(core::ggs_host_request_async),
         ),
         (
+            "__ggsHostNotify",
+            2,
+            NativeFunction::from_fn_ptr(core::ggs_host_notify),
+        ),
+        (
             "__ggsChildProcessSpawn",
             3,
             NativeFunction::from_fn_ptr(child::proc_spawn),

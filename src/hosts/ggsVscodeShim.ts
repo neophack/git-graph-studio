@@ -18,10 +18,53 @@ interface ShimGlobal {
 	/** The interactive class served without holding the JS thread (see `request` below);
 	 *  absent on an older sidecar, where the sync bridge stands in. */
 	__ggsHostRequestAsync?: (method: string, argsJson: string) => Promise<string | null>;
+	/** One-way fire-and-forget host notification (`ggs.hostNotify`) for high-frequency calls
+	 *  that need no RPC reply from the workbench. */
+	__ggsHostNotify?: (method: string, argsJson: string) => void;
 	ggs: { onRequest: (handler: (command: string, args: unknown[]) => void) => void };
+	process?: { env?: Record<string, string | undefined> };
+	fs?: {
+		existsSync?: (path: string) => boolean;
+		promises?: {
+			readFile: (path: string) => Promise<Uint8Array>;
+			writeFile: (path: string, data: Uint8Array) => Promise<void>;
+			mkdir: (path: string, options?: { recursive?: boolean }) => Promise<unknown>;
+			lstat: (path: string) => Promise<{ isFile(): boolean; isDirectory(): boolean; isSymbolicLink(): boolean; ctimeMs?: number; mtimeMs?: number; size?: number }>;
+			stat: (path: string) => Promise<{ isFile(): boolean; isDirectory(): boolean; ctimeMs?: number; mtimeMs?: number; size?: number }>;
+			readdir: (path: string, options?: { withFileTypes?: boolean }) => Promise<Array<string | { name: string; isFile(): boolean; isDirectory(): boolean; isSymbolicLink(): boolean }>>;
+			rm: (path: string, options?: { recursive?: boolean; force?: boolean }) => Promise<void>;
+			rename: (from: string, to: string) => Promise<void>;
+			cp?: (from: string, to: string, options?: { recursive?: boolean; force?: boolean; errorOnExist?: boolean }) => Promise<void>;
+		};
+	};
 	vscode?: unknown;
 	__ggsVscodeShimInstall?: (args: InstallArgs) => InstalledVscode;
 }
+
+/** High-frequency one-way host calls that need no RPC reply round-trip from the workbench.
+ *  Sent as `ggs.hostNotify` notifications so Boa's single JS thread never allocates a
+ *  pending promise or waits on a reply for streaming webview messages, logs, or status. */
+const ONE_WAY_HOST_METHODS = new Set([
+	'webview.postMessage',
+	'webviewView.postMessage',
+	'webview.setTitle',
+	'webview.reveal',
+	'webviewView.setTitle',
+	'webviewView.setDescription',
+	'webviewView.show',
+	'output.append',
+	'output.appendBatch',
+	'statusbar.create',
+	'statusbar.set',
+	'statusbar.dispose',
+	'diagnostics.set',
+	'progress.report',
+	'progress.end',
+	'log',
+	'treeView.changed',
+	'treeView.meta',
+	'editor.setDecorations'
+]);
 
 interface InstallArgs {
 	extensionId: string;
@@ -38,6 +81,73 @@ interface InstalledVscode {
 }
 
 const shim = globalThis as unknown as ShimGlobal;
+
+function buildNativeFs(): HostBridge['nativeFs'] {
+	const fsp = shim.fs?.promises;
+	if (!fsp) return undefined;
+	const parentOf = (path: string): string => {
+		const idx = Math.max(path.lastIndexOf('/'), path.lastIndexOf('\\'));
+		return idx > 0 ? path.slice(0, idx) : '';
+	};
+	const joinPath = (dir: string, name: string): string => (dir.endsWith('/') || dir.endsWith('\\') ? `${dir}${name}` : `${dir}/${name}`);
+	return {
+		readFile: (path) => fsp.readFile(path),
+		writeFile: async (path, content) => {
+			const parent = parentOf(path);
+			if (parent) await fsp.mkdir(parent, { recursive: true }).catch(() => undefined);
+			await fsp.writeFile(path, content);
+		},
+		stat: async (path) => {
+			const st = await fsp.lstat(path);
+			let type = st.isFile() ? 1 : st.isDirectory() ? 2 : 0;
+			if (st.isSymbolicLink()) {
+				const target = await fsp.stat(path).catch(() => null);
+				type = (target?.isDirectory() ? 2 : target?.isFile() ? 1 : 0) | 64;
+			}
+			return { type, ctime: Math.floor(st.ctimeMs ?? 0), mtime: Math.floor(st.mtimeMs ?? 0), size: st.size ?? 0 };
+		},
+		readDirectory: async (path) => {
+			const entries = await fsp.readdir(path, { withFileTypes: true });
+			return Promise.all(entries.map(async (entry) => {
+				if (typeof entry === 'string') {
+					const target = await fsp.stat(joinPath(path, entry)).catch(() => null);
+					return [entry, target?.isDirectory() ? 2 : target?.isFile() ? 1 : 0] as [string, number];
+				}
+				if (entry.isSymbolicLink()) {
+					const target = await fsp.stat(joinPath(path, entry.name)).catch(() => null);
+					const kind = (target?.isDirectory() ? 2 : target?.isFile() ? 1 : 0) | 64;
+					return [entry.name, kind] as [string, number];
+				}
+				const kind = entry.isDirectory() ? 2 : entry.isFile() ? 1 : 0;
+				return [entry.name, kind] as [string, number];
+			}));
+		},
+		createDirectory: async (path) => {
+			await fsp.mkdir(path, { recursive: true });
+		},
+		delete: async (path, options) => {
+			await fsp.rm(path, { recursive: options?.recursive === true, force: false });
+		},
+		rename: async (from, to, options) => {
+			if (options?.overwrite === false && shim.fs?.existsSync?.(to)) {
+				const err = new Error(`EEXIST: file already exists, rename '${from}' -> '${to}'`) as Error & { code?: string };
+				err.code = 'EEXIST';
+				throw err;
+			}
+			await fsp.rename(from, to);
+		},
+		copy: async (from, to, options) => {
+			if (typeof fsp.cp === 'function') {
+				await fsp.cp(from, to, { recursive: true, force: options?.overwrite !== false, errorOnExist: options?.overwrite === false });
+				return;
+			}
+			const data = await fsp.readFile(from);
+			const parent = parentOf(to);
+			if (parent) await fsp.mkdir(parent, { recursive: true }).catch(() => undefined);
+			await fsp.writeFile(to, data);
+		}
+	};
+}
 
 shim.__ggsVscodeShimInstall = function (args: InstallArgs): InstalledVscode {
 	const hostRequest = (method: string, requestArgs: unknown[]): unknown => {
@@ -120,15 +230,18 @@ shim.__ggsVscodeShimInstall = function (args: InstallArgs): InstalledVscode {
 		return handler(...(rehydrateUris(restoreWireArgs(Array.isArray(commandArgs) ? commandArgs : [commandArgs])) as unknown[]));
 	};
 	const bridge: HostBridge = {
-		// The vscode API's requests ride the async native when the sidecar serves it: a
-		// message box or a quick pick may outlive any patience, and the sync bridge would
-		// hold the one JS thread until its 30 s cap — one standing toast queued every
-		// later command of the backend behind it. The install-time `host.env` read keeps
-		// the sync bridge (it must answer before the context exists).
-		request: (method, requestArgs) => shim.__ggsHostRequestAsync
-			? shim.__ggsHostRequestAsync(method, JSON.stringify(requestArgs ?? [])).then(
-				(raw) => (raw === null || raw === undefined ? null : JSON.parse(raw)))
-			: Promise.resolve(hostRequest(method, requestArgs as unknown[])),
+		// High-frequency fire-and-forget calls cross as one-way `ggs.hostNotify` notifications;
+		// interactive/reply-bearing calls ride the async native so the JS thread never blocks.
+		request: (method, requestArgs) => {
+			if (shim.__ggsHostNotify && ONE_WAY_HOST_METHODS.has(method)) {
+				shim.__ggsHostNotify(method, JSON.stringify(requestArgs ?? []));
+				return Promise.resolve(method === 'webview.postMessage' || method === 'webviewView.postMessage' ? true : undefined);
+			}
+			return shim.__ggsHostRequestAsync
+				? shim.__ggsHostRequestAsync(method, JSON.stringify(requestArgs ?? [])).then(
+					(raw) => (raw === null || raw === undefined ? null : JSON.parse(raw)))
+				: Promise.resolve(hostRequest(method, requestArgs as unknown[]));
+		},
 		registerCommandHandler: (id, handler) => {
 			handlers.set(id, handler);
 			shim.ggs.onRequest(dispatchHostCall);
@@ -148,15 +261,14 @@ shim.__ggsVscodeShimInstall = function (args: InstallArgs): InstalledVscode {
 		// into this same parked JS thread and deadlock it for the full host-request
 		// timeout (the `vscode.diff` reentry class). The fs-provider schemes answer the
 		// same way — claude-code's diff sides live in this process's memory.
-		readDocProvider: (uri) => readLocalDocProvider(docProviders, uri, fsProviders)
+		readDocProvider: (uri) => readLocalDocProvider(docProviders, uri, fsProviders),
+		nativeFs: buildNativeFs()
 	};
-	// The raw namespace serves the host-call dispatch (its internal `__`-members are the
-	// shim's own wiring); the package-facing one carries the upgrade-safety probe — an
-	// absent member logs its name instead of failing silently deep in the bundle (see
-	// vscodeNamespaceProbe.ts). Values are identical either way.
+	// Only wrap `vscode` in the compatibility-probe Proxy when explicitly requested
+	// (`GGS_VSCODE_PROBE=1`); direct object access avoids Proxy trap overhead on Boa.
 	const raw = createVscodeApi(context, bridge);
 	installed = raw;
-	const api = probeVscodeNamespace(raw);
+	const api = shim.process?.env?.GGS_VSCODE_PROBE === '1' ? probeVscodeNamespace(raw) : raw;
 	shim.vscode = api;
 	// The dispatcher installs eagerly: a package that registers only a content provider -
 	// never a command - must still answer the host's provide call.

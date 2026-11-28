@@ -641,6 +641,25 @@ pub(super) fn ggs_host_request_async(
     Ok(promise.into())
 }
 
+/// One-way host notification — `(method, argsJson) -> undefined` — for high-frequency
+/// fire-and-forget calls (`webview.postMessage`, `output.append`, `diagnostics.set`, etc.)
+/// that need no RPC reply from the workbench.
+pub(super) fn ggs_host_notify(
+    _this: &JsValue,
+    args: &[JsValue],
+    context: &mut Context,
+) -> JsResult<JsValue> {
+    let method = string_arg(args, 0, context);
+    let args_json = string_arg(args, 1, context);
+    let emitter = with_state(|state| state.emitter.clone());
+    let Some(emitter) = emitter else {
+        return Ok(JsValue::undefined());
+    };
+    let parsed: Value = serde_json::from_str(&args_json).unwrap_or(Value::Null);
+    crate::host_notify(&emitter, &method, parsed);
+    Ok(JsValue::undefined())
+}
+
 pub(super) fn on_request(
     _this: &JsValue,
     args: &[JsValue],

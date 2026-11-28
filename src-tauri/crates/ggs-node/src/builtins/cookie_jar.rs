@@ -133,7 +133,7 @@ pub(crate) fn cookie_header_for(request_url: &Url, explicit_cookies: &[String]) 
         let mut state = jar().lock().unwrap();
         state
             .cookies
-            .retain(|_, c| c.expires_at.map_or(true, |exp| exp > now));
+            .retain(|_, c| c.expires_at.is_none_or(|exp| exp > now));
         state
             .cookies
             .values()
