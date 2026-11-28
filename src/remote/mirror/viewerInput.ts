@@ -33,12 +33,74 @@ export interface ViewerInputOptions {
 
 const EDITABLE = 'input, textarea, [contenteditable]:not([contenteditable="false"]), [role="textbox"], .cm-content, .xterm';
 const NON_OVERLAY_CONTROL = 'button, a[href], select, label, summary, [role="button"], [role="link"], [role="menuitem"], [role="tab"], [role="option"]';
+const SCROLLBAR_NON_CONTAINER = 'button, a[href], input, select, textarea, [role="button"], [role="slider"], [contenteditable]:not([contenteditable="false"])';
+const OVERLAY_SCROLLBAR_EDGE_PX = 16;
 
 /** Elements the page itself put into the copy — the transfer entries the mirror appends to a
  *  mirrored menu (explorerTransfer.ts). Their touches and clicks stay here, native: never
  *  prevented, never replayed onto the PC. */
 function localTarget(target: EventTarget | null): boolean {
 	return Boolean((target as Element | null)?.closest?.('[data-ggs-local]'));
+}
+
+function isNativeRange(target: EventTarget | null): HTMLInputElement | null {
+	const el = target as Element | null;
+	if (el?.nodeName === 'INPUT' && (el as HTMLInputElement).type === 'range') return el as HTMLInputElement;
+	return null;
+}
+
+/** Whether a primary mouse press in a fluid embedded copy landed on a native scrollbar
+ *  (classic/custom-width or macOS overlay). Preventing default on that mousedown kills the
+ *  browser's native thumb drag, while replaying synthetic pointer events to the PC never
+ *  drives a native scrollbar there. */
+function isNativeScrollbarHit(event: MouseEvent, doc: Document): boolean {
+	if (event.button !== 0) return false;
+	const target = event.target as Element | null;
+	if (!target || target.nodeType !== 1) return false;
+	const win = doc.defaultView;
+	if (target === doc.documentElement || target === doc.body) {
+		const root = doc.documentElement;
+		const scroller = doc.scrollingElement ?? root;
+		const rtl = win?.getComputedStyle(root).direction === 'rtl';
+		if (win && root.clientWidth > 0 && win.innerWidth > root.clientWidth) {
+			if (rtl ? event.clientX < win.innerWidth - root.clientWidth : event.clientX >= root.clientWidth) return true;
+		}
+		if (win && root.clientHeight > 0 && win.innerHeight > root.clientHeight && event.clientY >= root.clientHeight) return true;
+		if (win && scroller.scrollHeight > scroller.clientHeight + 1) {
+			if (rtl ? event.clientX <= OVERLAY_SCROLLBAR_EDGE_PX : event.clientX >= win.innerWidth - OVERLAY_SCROLLBAR_EDGE_PX) return true;
+		}
+		if (win && scroller.scrollWidth > scroller.clientWidth + 1 && event.clientY >= win.innerHeight - OVERLAY_SCROLLBAR_EDGE_PX) return true;
+		return false;
+	}
+	const el = target as HTMLElement;
+	const rect = el.getBoundingClientRect();
+	if (rect.width <= 0 || rect.height <= 0) return false;
+	const style = win?.getComputedStyle(el);
+	const rtl = style?.direction === 'rtl';
+	const canY = el.scrollHeight > el.clientHeight + 1;
+	const canX = el.scrollWidth > el.clientWidth + 1;
+	// Classic or ::-webkit-scrollbar with layout width/height.
+	if (canY && el.offsetWidth > el.clientWidth) {
+		if (rtl ? event.clientX >= rect.left && event.clientX < rect.left + el.clientLeft : event.clientX >= rect.left + el.clientLeft + el.clientWidth && event.clientX <= rect.right) {
+			return true;
+		}
+	}
+	if (canX && el.offsetHeight > el.clientHeight && event.clientY >= rect.top + el.clientTop + el.clientHeight && event.clientY <= rect.bottom) {
+		return true;
+	}
+	// Overlay scrollbar (macOS default): zero layout gutter, hit lands on the scroller itself.
+	if (el.matches(SCROLLBAR_NON_CONTAINER)) return false;
+	const overflowY = style?.overflowY || el.style.overflowY;
+	const overflowX = style?.overflowX || el.style.overflowX;
+	if (canY && /auto|scroll|overlay/.test(overflowY)) {
+		if (rtl ? event.clientX >= rect.left && event.clientX <= rect.left + OVERLAY_SCROLLBAR_EDGE_PX : event.clientX >= rect.right - OVERLAY_SCROLLBAR_EDGE_PX && event.clientX <= rect.right) {
+			return true;
+		}
+	}
+	if (canX && /auto|scroll|overlay/.test(overflowX) && event.clientY >= rect.bottom - OVERLAY_SCROLLBAR_EDGE_PX && event.clientY <= rect.bottom) {
+		return true;
+	}
+	return false;
 }
 
 function isEditableHit(hit: Element): boolean {
@@ -76,7 +138,8 @@ export function isSpecialKey(event: { key: string; ctrlKey: boolean; metaKey: bo
 export class ViewerInput {
 	private readonly proxy: HTMLTextAreaElement;
 	private lastTouch = 0;
-	private touch: { x: number; y: number; lastX: number; lastY: number; spot: Spot; target: Element; moved: boolean; long: boolean; timer: ReturnType<typeof setTimeout> | null } | null = null;
+	private touch: { x: number; y: number; lastX: number; lastY: number; spot: Spot; target: Element; doc: Document; slider: boolean; moved: boolean; long: boolean; timer: ReturnType<typeof setTimeout> | null } | null = null;
+	private nativeScrollDrag = false;
 	private lastTap: { at: number; x: number; y: number } | null = null;
 	private lastMove = 0;
 	private pendingMove: (() => void) | null = null;
@@ -167,9 +230,14 @@ export class ViewerInput {
 		const opts = { capture: true, passive: false } as const;
 		const echo = () => Date.now() - this.lastTouch < TOUCH_ECHO_MS;
 		doc.addEventListener('mousedown', (event) => {
+			this.nativeScrollDrag = false;
 			if (localTarget(event.target)) return;
 			const target = event.target as Element | null;
-			if (target?.closest?.('select')) return;
+			if (target?.closest?.('select') || isNativeRange(target)) return;
+			if (this.embedded && isNativeScrollbarHit(event, doc)) {
+				this.nativeScrollDrag = true;
+				return;
+			}
 			event.preventDefault();
 			if (echo()) return;
 			const spot = this.spot(event, doc);
@@ -177,6 +245,10 @@ export class ViewerInput {
 			if (!this.coarse) this.proxy.focus({ preventScroll: true });
 		}, opts);
 		doc.addEventListener('mousemove', (event) => {
+			if (this.nativeScrollDrag) {
+				if (event.buttons === 0) this.nativeScrollDrag = false;
+				return;
+			}
 			if (echo()) return;
 			if (event.buttons === 0) return;
 			this.throttleMove(() => {
@@ -185,16 +257,20 @@ export class ViewerInput {
 			});
 		}, opts);
 		doc.addEventListener('mouseover', (event) => {
-			if (localTarget(event.target) || echo() || event.buttons !== 0) return;
+			if (this.nativeScrollDrag || localTarget(event.target) || echo() || event.buttons !== 0) return;
 			const spot = this.spot(event, doc);
 			if (!spot || spot.i === this.hoverId) return;
 			this.hoverId = spot.i;
 			this.send({ k: 'ptr', ev: 'hover', b: 0, m: modsOf(event), d: 0, ...spot });
 		}, opts);
 		doc.addEventListener('mouseup', (event) => {
+			if (this.nativeScrollDrag) {
+				this.nativeScrollDrag = false;
+				return;
+			}
 			if (localTarget(event.target)) return;
 			const target = event.target as Element | null;
-			if (target?.closest?.('select')) return;
+			if (target?.closest?.('select') || isNativeRange(target)) return;
 			event.preventDefault();
 			if (echo()) return;
 			this.flushMove();
@@ -211,16 +287,27 @@ export class ViewerInput {
 		doc.addEventListener('click', (event) => {
 			if (localTarget(event.target)) return;
 			const target = event.target as Element | null;
-			if (!target?.closest?.('select')) event.preventDefault();
+			if (target?.closest?.('select') || isNativeRange(target)) return;
+			if (this.embedded && isNativeScrollbarHit(event, doc)) return;
+			event.preventDefault();
 		}, opts);
 		doc.addEventListener('dblclick', (event) => event.preventDefault(), opts);
 		doc.addEventListener('submit', (event) => event.preventDefault(), opts);
 		doc.addEventListener('dragstart', (event) => event.preventDefault(), opts);
+		doc.addEventListener('input', (event) => {
+			const range = isNativeRange(event.target);
+			if (!range) return;
+			const id = this.viewer.idOf(range);
+			if (id === undefined) return;
+			this.throttleMove(() => this.send({ k: 'sel', i: id, v: range.value }));
+		}, opts);
 		doc.addEventListener('change', (event) => {
 			const target = event.target as Element | null;
-			if (target?.nodeName !== 'SELECT') return;
-			const id = this.viewer.idOf(target);
-			if (id !== undefined) this.send({ k: 'sel', i: id, v: (target as HTMLSelectElement).value });
+			const range = isNativeRange(target);
+			if (target?.nodeName !== 'SELECT' && !range) return;
+			if (range) this.flushMove();
+			const id = this.viewer.idOf(target!);
+			if (id !== undefined) this.send({ k: 'sel', i: id, v: (target as HTMLSelectElement | HTMLInputElement).value });
 		}, opts);
 		doc.addEventListener('wheel', (event) => {
 			// Embedded: the copy scrolls itself.
@@ -278,7 +365,7 @@ export class ViewerInput {
 
 	private touchStart(event: TouchEvent, doc: Document): void {
 		this.lastTouch = Date.now();
-		if (localTarget(event.target)) return;
+		if (localTarget(event.target) || isNativeRange(event.target)) return;
 		if (event.touches.length !== 1) {
 			// Two fingers: the browser's pinch-zoom; whatever one finger began is off.
 			this.cancelTouch();
@@ -287,12 +374,18 @@ export class ViewerInput {
 		const point = event.touches[0];
 		const spot = this.spot({ clientX: point.clientX, clientY: point.clientY, target: event.target }, doc);
 		if (!spot) return;
-		const touch = { x: point.clientX, y: point.clientY, lastX: point.clientX, lastY: point.clientY, spot, target: event.target as Element, moved: false, long: false, timer: null as ReturnType<typeof setTimeout> | null };
-		touch.timer = setTimeout(() => {
-			if (this.touch !== touch || touch.moved) return;
-			touch.long = true;
-			this.send({ k: 'ptr', ev: 'ctx', b: 2, m: 0, d: 1, ...spot });
-		}, LONG_PRESS_MS);
+		const slider = Boolean((event.target as Element | null)?.closest?.('[role="slider"]'));
+		const touch = { x: point.clientX, y: point.clientY, lastX: point.clientX, lastY: point.clientY, spot, target: event.target as Element, doc, slider, moved: false, long: false, timer: null as ReturnType<typeof setTimeout> | null };
+		if (slider) {
+			event.preventDefault();
+			this.send({ k: 'ptr', ev: 'down', b: 0, m: 0, d: 1, ...spot });
+		} else {
+			touch.timer = setTimeout(() => {
+				if (this.touch !== touch || touch.moved) return;
+				touch.long = true;
+				this.send({ k: 'ptr', ev: 'ctx', b: 2, m: 0, d: 1, ...spot });
+			}, LONG_PRESS_MS);
+		}
 		this.touch = touch;
 	}
 
@@ -301,6 +394,19 @@ export class ViewerInput {
 		const touch = this.touch;
 		if (!touch || event.touches.length !== 1) return;
 		const point = event.touches[0];
+		if (touch.slider) {
+			event.preventDefault();
+			touch.moved = true;
+			touch.lastX = point.clientX;
+			touch.lastY = point.clientY;
+			const hit = touch.doc.elementFromPoint?.(point.clientX, point.clientY) ?? touch.target;
+			const nextSpot = this.spot({ clientX: point.clientX, clientY: point.clientY, target: hit }, touch.doc);
+			if (nextSpot) {
+				touch.spot = nextSpot;
+				this.throttleMove(() => this.send({ k: 'ptr', ev: 'move', b: 0, m: 0, d: 0, ...nextSpot }));
+			}
+			return;
+		}
 		if (!touch.moved && Math.hypot(point.clientX - touch.x, point.clientY - touch.y) < TAP_SLOP) return;
 		touch.moved = true;
 		if (touch.timer !== null) clearTimeout(touch.timer);
@@ -320,6 +426,12 @@ export class ViewerInput {
 		this.touch = null;
 		if (!touch) return;
 		if (touch.timer !== null) clearTimeout(touch.timer);
+		if (touch.slider) {
+			event.preventDefault();
+			this.flushMove();
+			this.send({ k: 'ptr', ev: 'up', b: 0, m: 0, d: 1, ...touch.spot });
+			return;
+		}
 		this.flushWheel();
 		if (touch.moved || touch.long) {
 			if (!this.embedded || touch.long) event.preventDefault();
@@ -340,6 +452,10 @@ export class ViewerInput {
 
 	private cancelTouch(): void {
 		if (this.touch?.timer) clearTimeout(this.touch.timer);
+		if (this.touch?.slider) {
+			this.flushMove();
+			this.send({ k: 'ptr', ev: 'up', b: 0, m: 0, d: 1, ...this.touch.spot });
+		}
 		this.touch = null;
 	}
 

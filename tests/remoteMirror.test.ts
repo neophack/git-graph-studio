@@ -1494,4 +1494,136 @@ describe('a loopback-staged webview — the mirror runs inside the frame', () =>
 		recorder.stop();
 	});
 
+	it('allows native scrollbar dragging in embedded webview copies without calling preventDefault or sending synthetic pointer events', () => {
+		const page = document.implementation.createHTMLDocument('remote');
+		const copyDoc = document.implementation.createHTMLDocument('copy');
+		copyDoc.body.innerHTML = '<div id="classic" style="overflow-y:auto">content</div><div id="overlay" style="overflow-y:auto">overlay</div>';
+		const classic = copyDoc.getElementById('classic') as HTMLElement;
+		const overlay = copyDoc.getElementById('overlay') as HTMLElement;
+
+		// Classic / custom-width scrollbar: offsetWidth (200) > clientWidth (185).
+		Object.defineProperty(classic, 'scrollHeight', { value: 1000, configurable: true });
+		Object.defineProperty(classic, 'clientHeight', { value: 300, configurable: true });
+		Object.defineProperty(classic, 'offsetWidth', { value: 200, configurable: true });
+		Object.defineProperty(classic, 'clientWidth', { value: 185, configurable: true });
+		Object.defineProperty(classic, 'clientLeft', { value: 0, configurable: true });
+		classic.getBoundingClientRect = () => ({ left: 0, top: 0, right: 200, bottom: 300, width: 200, height: 300, x: 0, y: 0, toJSON: () => ({}) });
+
+		// macOS overlay scrollbar: offsetWidth === clientWidth (200), hit lands within 16px of right edge.
+		Object.defineProperty(overlay, 'scrollHeight', { value: 1000, configurable: true });
+		Object.defineProperty(overlay, 'clientHeight', { value: 300, configurable: true });
+		Object.defineProperty(overlay, 'offsetWidth', { value: 200, configurable: true });
+		Object.defineProperty(overlay, 'clientWidth', { value: 200, configurable: true });
+		overlay.getBoundingClientRect = () => ({ left: 0, top: 320, right: 200, bottom: 620, width: 200, height: 300, x: 0, y: 320, toJSON: () => ({}) });
+
+		const sent: unknown[] = [];
+		const input = new ViewerInput({ idOf: (n: Node) => (n === classic ? 1 : n === overlay ? 2 : undefined) } as unknown as MirrorViewer, (msg) => sent.push(msg), page, { embedded: true });
+		input.attach(copyDoc);
+
+		// Dragging classic scrollbar gutter (x=192 >= 185) is NOT prevented and sends no ptr events.
+		const downClassic = new MouseEvent('mousedown', { bubbles: true, cancelable: true, button: 0, buttons: 1, clientX: 192, clientY: 50 });
+		classic.dispatchEvent(downClassic);
+		expect(downClassic.defaultPrevented).toBe(false);
+		classic.dispatchEvent(new MouseEvent('mousemove', { bubbles: true, cancelable: true, buttons: 1, clientX: 192, clientY: 140 }));
+		const upClassic = new MouseEvent('mouseup', { bubbles: true, cancelable: true, button: 0, buttons: 0, clientX: 192, clientY: 140 });
+		classic.dispatchEvent(upClassic);
+		expect(upClassic.defaultPrevented).toBe(false);
+		expect(sent).toHaveLength(0);
+
+		// Dragging macOS overlay scrollbar edge (x=194, within 16px of right=200) is also allowed natively.
+		const downOverlay = new MouseEvent('mousedown', { bubbles: true, cancelable: true, button: 0, buttons: 1, clientX: 194, clientY: 360 });
+		overlay.dispatchEvent(downOverlay);
+		expect(downOverlay.defaultPrevented).toBe(false);
+		overlay.dispatchEvent(new MouseEvent('mouseup', { bubbles: true, cancelable: true, button: 0, buttons: 0, clientX: 194, clientY: 420 }));
+		expect(sent).toHaveLength(0);
+
+		// Clicking inside content area (x=50) still prevents default and replays pointer events.
+		const downContent = new MouseEvent('mousedown', { bubbles: true, cancelable: true, button: 0, buttons: 1, clientX: 50, clientY: 50 });
+		classic.dispatchEvent(downContent);
+		expect(downContent.defaultPrevented).toBe(true);
+		expect(sent).toHaveLength(1);
+		expect(sent[0]).toMatchObject({ k: 'ptr', ev: 'down', i: 1 });
+
+		input.dispose();
+	});
+
+	it('forwards native range slider drags from remote ViewerInput to PC InputReplayer', () => {
+		document.body.innerHTML = '<input id="r" type="range" min="0" max="100" value="20">';
+		const pcRange = document.getElementById('r') as HTMLInputElement;
+		const recorder = new DomRecorder(document, () => undefined);
+		recorder.snapshot();
+		const replayer = new InputReplayer(recorder, document);
+		const rangeId = recorder.idOf(pcRange)!;
+
+		const events: string[] = [];
+		pcRange.addEventListener('input', () => events.push(`input:${pcRange.value}`));
+		pcRange.addEventListener('change', () => events.push(`change:${pcRange.value}`));
+
+		const page = document.implementation.createHTMLDocument('remote');
+		const copyDoc = document.implementation.createHTMLDocument('copy');
+		copyDoc.body.innerHTML = '<input id="r" type="range" min="0" max="100" value="20">';
+		const copyRange = copyDoc.getElementById('r') as HTMLInputElement;
+		const input = new ViewerInput(
+			{ idOf: (n: Node) => (n === copyRange ? rangeId : undefined) } as unknown as MirrorViewer,
+			(msg) => { replayer.handle({ from: 'remote/1', ...msg } as UpMessage); },
+			page,
+			{ embedded: true }
+		);
+		input.attach(copyDoc);
+
+		// Native mousedown on range input is NOT prevented so the browser drags the thumb.
+		const down = new MouseEvent('mousedown', { bubbles: true, cancelable: true, button: 0, clientX: 50, clientY: 10 });
+		copyRange.dispatchEvent(down);
+		expect(down.defaultPrevented).toBe(false);
+
+		copyRange.value = '75';
+		copyRange.dispatchEvent(new Event('change', { bubbles: true }));
+		expect(pcRange.value).toBe('75');
+		expect(events).toEqual(['input:75', 'change:75']);
+
+		input.dispose();
+		recorder.stop();
+	});
+
+	it('replays touch drags on custom [role="slider"] controls as pointer down/move/up instead of swallowing them as scroll', () => {
+		const page = document.implementation.createHTMLDocument('remote');
+		const copyDoc = document.implementation.createHTMLDocument('copy');
+		copyDoc.body.innerHTML = '<div id="track"><div id="thumb" role="slider" aria-valuenow="50"></div></div>';
+		const track = copyDoc.getElementById('track') as HTMLElement;
+		const thumb = copyDoc.getElementById('thumb') as HTMLElement;
+		track.getBoundingClientRect = () => ({ left: 0, top: 0, right: 200, bottom: 20, width: 200, height: 20, x: 0, y: 0, toJSON: () => ({}) });
+		thumb.getBoundingClientRect = () => ({ left: 90, top: 0, right: 110, bottom: 20, width: 20, height: 20, x: 90, y: 0, toJSON: () => ({}) });
+		copyDoc.elementFromPoint = () => track;
+
+		const sent: Array<{ k: string; ev?: string; i?: number; fx?: number }> = [];
+		const input = new ViewerInput(
+			{ idOf: (n: Node) => (n === track ? 10 : n === thumb ? 11 : undefined) } as unknown as MirrorViewer,
+			(msg) => sent.push(msg as { k: string; ev?: string; i?: number; fx?: number }),
+			page,
+			{ embedded: true }
+		);
+		input.attach(copyDoc);
+
+		const makeTouch = (type: string, clientX: number, clientY: number) => {
+			const ev = new Event(type, { bubbles: true, cancelable: true }) as unknown as TouchEvent;
+			Object.defineProperty(ev, 'touches', { value: type === 'touchend' ? [] : [{ clientX, clientY }] });
+			return ev;
+		};
+
+		const start = makeTouch('touchstart', 100, 10);
+		thumb.dispatchEvent(start);
+		expect(start.defaultPrevented).toBe(true);
+
+		const move = makeTouch('touchmove', 160, 10);
+		thumb.dispatchEvent(move);
+		expect(move.defaultPrevented).toBe(true);
+
+		const end = makeTouch('touchend', 160, 10);
+		thumb.dispatchEvent(end);
+		expect(end.defaultPrevented).toBe(true);
+
+		expect(sent.map((m) => `${m.k}:${m.ev}:${m.i}`)).toEqual(['ptr:down:11', 'ptr:move:10', 'ptr:up:10']);
+		expect(sent[1].fx).toBeCloseTo(0.8);
+		input.dispose();
+	});
 });

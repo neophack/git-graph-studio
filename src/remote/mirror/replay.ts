@@ -708,13 +708,19 @@ export class InputReplayer {
 
 	private select(id: number, value: string): void {
 		const node = this.recorder.nodeOf(id);
-		if (!node || node.nodeName !== 'SELECT') return;
-		const select = node as HTMLSelectElement;
-		const win = winOf(select);
+		if (!node) return;
+		const isSelect = node.nodeName === 'SELECT';
+		const isRange = node.nodeName === 'INPUT' && (node as HTMLInputElement).type === 'range';
+		if (!isSelect && !isRange) return;
+		const control = node as HTMLSelectElement | HTMLInputElement;
+		const win = winOf(control);
 		if (!win) return;
-		select.value = value;
-		select.dispatchEvent(new win.Event('input', { bubbles: true }));
-		select.dispatchEvent(new win.Event('change', { bubbles: true }));
+		const proto = isSelect ? win.HTMLSelectElement?.prototype : win.HTMLInputElement?.prototype;
+		const setter = proto ? Object.getOwnPropertyDescriptor(proto, 'value')?.set : undefined;
+		if (setter) setter.call(control, value);
+		else control.value = value;
+		control.dispatchEvent(new win.Event('input', { bubbles: true, composed: true }));
+		control.dispatchEvent(new win.Event('change', { bubbles: true, composed: true }));
 	}
 
 	/** A fluid copy scrolled its own layout of the page (§22.6): put this page's scroller at
