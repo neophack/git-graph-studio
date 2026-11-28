@@ -33,7 +33,7 @@ export interface ViewerInputOptions {
 
 const EDITABLE = 'input, textarea, [contenteditable]:not([contenteditable="false"]), [role="textbox"], .cm-content, .xterm';
 const NON_OVERLAY_CONTROL = 'button, a[href], select, label, summary, [role="button"], [role="link"], [role="menuitem"], [role="tab"], [role="option"]';
-const SCROLLBAR_NON_CONTAINER = 'button, a[href], input, select, textarea, [role="button"], [role="slider"], [contenteditable]:not([contenteditable="false"])';
+const SCROLLBAR_NON_CONTAINER = 'button, a[href], input, select, textarea, [role="button"], [role="slider"], [role="scrollbar"], [data-radix-scroll-area-scrollbar], [data-radix-scroll-area-thumb], [contenteditable]:not([contenteditable="false"])';
 const OVERLAY_SCROLLBAR_EDGE_PX = 16;
 
 /** Elements the page itself put into the copy — the transfer entries the mirror appends to a
@@ -49,56 +49,81 @@ function isNativeRange(target: EventTarget | null): HTMLInputElement | null {
 	return null;
 }
 
-/** Whether a primary mouse press in a fluid embedded copy landed on a native scrollbar
- *  (classic/custom-width or macOS overlay). Preventing default on that mousedown kills the
- *  browser's native thumb drag, while replaying synthetic pointer events to the PC never
- *  drives a native scrollbar there. */
-function isNativeScrollbarHit(event: MouseEvent, doc: Document): boolean {
-	if (event.button !== 0) return false;
-	const target = event.target as Element | null;
-	if (!target || target.nodeType !== 1) return false;
+function hitsDocumentScrollbar(event: MouseEvent, doc: Document, allowOverlay: boolean): boolean {
 	const win = doc.defaultView;
-	if (target === doc.documentElement || target === doc.body) {
-		const root = doc.documentElement;
-		const scroller = doc.scrollingElement ?? root;
-		const rtl = win?.getComputedStyle(root).direction === 'rtl';
-		if (win && root.clientWidth > 0 && win.innerWidth > root.clientWidth) {
-			if (rtl ? event.clientX < win.innerWidth - root.clientWidth : event.clientX >= root.clientWidth) return true;
-		}
-		if (win && root.clientHeight > 0 && win.innerHeight > root.clientHeight && event.clientY >= root.clientHeight) return true;
-		if (win && scroller.scrollHeight > scroller.clientHeight + 1) {
-			if (rtl ? event.clientX <= OVERLAY_SCROLLBAR_EDGE_PX : event.clientX >= win.innerWidth - OVERLAY_SCROLLBAR_EDGE_PX) return true;
-		}
-		if (win && scroller.scrollWidth > scroller.clientWidth + 1 && event.clientY >= win.innerHeight - OVERLAY_SCROLLBAR_EDGE_PX) return true;
-		return false;
+	if (!win) return false;
+	const root = doc.documentElement;
+	const scroller = doc.scrollingElement ?? root;
+	const rtl = win.getComputedStyle(root).direction === 'rtl';
+	if (root.clientWidth > 0 && win.innerWidth > root.clientWidth) {
+		if (rtl ? event.clientX < win.innerWidth - root.clientWidth : event.clientX >= root.clientWidth) return true;
 	}
-	const el = target as HTMLElement;
+	if (root.clientHeight > 0 && win.innerHeight > root.clientHeight && event.clientY >= root.clientHeight) return true;
+	if (!allowOverlay) return false;
+	if (scroller.scrollHeight > scroller.clientHeight + 1) {
+		if (rtl ? event.clientX <= OVERLAY_SCROLLBAR_EDGE_PX : event.clientX >= win.innerWidth - OVERLAY_SCROLLBAR_EDGE_PX) return true;
+	}
+	if (scroller.scrollWidth > scroller.clientWidth + 1 && event.clientY >= win.innerHeight - OVERLAY_SCROLLBAR_EDGE_PX) return true;
+	return false;
+}
+
+function hitsElementScrollbar(event: MouseEvent, el: HTMLElement, win: Window | null, allowOverlay: boolean): boolean {
 	const rect = el.getBoundingClientRect();
 	if (rect.width <= 0 || rect.height <= 0) return false;
-	const style = win?.getComputedStyle(el);
-	const rtl = style?.direction === 'rtl';
+	if (event.clientX < rect.left || event.clientX > rect.right || event.clientY < rect.top || event.clientY > rect.bottom) return false;
 	const canY = el.scrollHeight > el.clientHeight + 1;
 	const canX = el.scrollWidth > el.clientWidth + 1;
+	if (!canY && !canX) return false;
+	const style = win?.getComputedStyle(el);
+	const rtl = style?.direction === 'rtl';
+	const borderLeft = parseFloat(style?.borderLeftWidth || '0') || 0;
+	const borderRight = parseFloat(style?.borderRightWidth || '0') || 0;
+	const borderTop = parseFloat(style?.borderTopWidth || '0') || 0;
+	const borderBottom = parseFloat(style?.borderBottomWidth || '0') || 0;
 	// Classic or ::-webkit-scrollbar with layout width/height.
-	if (canY && el.offsetWidth > el.clientWidth) {
-		if (rtl ? event.clientX >= rect.left && event.clientX < rect.left + el.clientLeft : event.clientX >= rect.left + el.clientLeft + el.clientWidth && event.clientX <= rect.right) {
+	if (canY && el.offsetWidth - el.clientWidth > borderLeft + borderRight) {
+		if (rtl ? event.clientX >= rect.left + borderLeft && event.clientX < rect.left + el.clientLeft
+			: event.clientX >= rect.left + el.clientLeft + el.clientWidth && event.clientX <= rect.right - borderRight) {
 			return true;
 		}
 	}
-	if (canX && el.offsetHeight > el.clientHeight && event.clientY >= rect.top + el.clientTop + el.clientHeight && event.clientY <= rect.bottom) {
+	if (canX && el.offsetHeight - el.clientHeight > borderTop + borderBottom && event.clientY >= rect.top + el.clientTop + el.clientHeight && event.clientY <= rect.bottom - borderBottom) {
 		return true;
 	}
-	// Overlay scrollbar (macOS default): zero layout gutter, hit lands on the scroller itself.
-	if (el.matches(SCROLLBAR_NON_CONTAINER)) return false;
+	// Overlay scrollbar (macOS default): zero layout gutter, so the hit often lands on a
+	// descendant sitting under the floating thumb as well as on the scroller itself.
+	if (!allowOverlay) return false;
 	const overflowY = style?.overflowY || el.style.overflowY;
 	const overflowX = style?.overflowX || el.style.overflowX;
 	if (canY && /auto|scroll|overlay/.test(overflowY)) {
-		if (rtl ? event.clientX >= rect.left && event.clientX <= rect.left + OVERLAY_SCROLLBAR_EDGE_PX : event.clientX >= rect.right - OVERLAY_SCROLLBAR_EDGE_PX && event.clientX <= rect.right) {
+		if (rtl ? event.clientX >= rect.left && event.clientX <= rect.left + OVERLAY_SCROLLBAR_EDGE_PX
+			: event.clientX >= rect.right - OVERLAY_SCROLLBAR_EDGE_PX && event.clientX <= rect.right) {
 			return true;
 		}
 	}
 	if (canX && /auto|scroll|overlay/.test(overflowX) && event.clientY >= rect.bottom - OVERLAY_SCROLLBAR_EDGE_PX && event.clientY <= rect.bottom) {
 		return true;
+	}
+	return false;
+}
+
+/** Whether a primary mouse press in a fluid embedded copy landed on a native scrollbar
+ *  (classic/custom-width or macOS overlay, including when the overlay thumb floats over
+ *  a descendant inside a scrollable container or document). Preventing default on that
+ *  mousedown kills the browser's native thumb drag, while replaying synthetic pointer
+ *  events to the PC never drives a native scrollbar there. */
+function isNativeScrollbarHit(event: MouseEvent, doc: Document): boolean {
+	if (event.button !== 0) return false;
+	const target = event.target as Element | null;
+	if (!target || target.nodeType !== 1) return false;
+	const win = doc.defaultView;
+	const allowOverlay = !target.closest(SCROLLBAR_NON_CONTAINER);
+	for (let cur: Element | null = target; cur; cur = cur.parentElement) {
+		if (cur === doc.documentElement || cur === doc.body) {
+			if (hitsDocumentScrollbar(event, doc, allowOverlay)) return true;
+			continue;
+		}
+		if (hitsElementScrollbar(event, cur as HTMLElement, win, allowOverlay)) return true;
 	}
 	return false;
 }
@@ -150,6 +175,10 @@ export class ViewerInput {
 	private composing = false;
 	private readonly coarse: boolean;
 	private readonly embedded: boolean;
+	private readonly pageView: Window | null;
+	private readonly onHostRelease = (): void => {
+		if (this.nativeScrollDrag) this.setNativeScrollDrag(false);
+	};
 
 	constructor(
 		private readonly viewer: MirrorViewer,
@@ -158,6 +187,7 @@ export class ViewerInput {
 		options: ViewerInputOptions = {}
 	) {
 		this.embedded = options.embedded === true;
+		this.pageView = page.defaultView;
 		this.coarse = typeof matchMedia === 'function' && matchMedia('(pointer: coarse)').matches;
 		const proxy = page.createElement('textarea');
 		proxy.className = 'mirror-proxy';
@@ -169,10 +199,21 @@ export class ViewerInput {
 		(options.parent ?? page.body).appendChild(proxy);
 		this.proxy = proxy;
 		this.wireProxy();
+		this.pageView?.addEventListener('mouseup', this.onHostRelease, true);
+		this.pageView?.addEventListener('blur', this.onHostRelease);
 		if (!this.coarse && !this.embedded) proxy.focus({ preventScroll: true });
 	}
 
+	private setNativeScrollDrag(active: boolean): void {
+		if (this.nativeScrollDrag === active) return;
+		this.nativeScrollDrag = active;
+		this.viewer.setNativeScrollDrag?.(active);
+	}
+
 	dispose(): void {
+		this.setNativeScrollDrag(false);
+		this.pageView?.removeEventListener('mouseup', this.onHostRelease, true);
+		this.pageView?.removeEventListener('blur', this.onHostRelease);
 		this.cancelTouch();
 		this.proxy.remove();
 	}
@@ -230,12 +271,12 @@ export class ViewerInput {
 		const opts = { capture: true, passive: false } as const;
 		const echo = () => Date.now() - this.lastTouch < TOUCH_ECHO_MS;
 		doc.addEventListener('mousedown', (event) => {
-			this.nativeScrollDrag = false;
+			this.setNativeScrollDrag(false);
 			if (localTarget(event.target)) return;
 			const target = event.target as Element | null;
 			if (target?.closest?.('select') || isNativeRange(target)) return;
 			if (this.embedded && isNativeScrollbarHit(event, doc)) {
-				this.nativeScrollDrag = true;
+				this.setNativeScrollDrag(true);
 				return;
 			}
 			event.preventDefault();
@@ -246,7 +287,7 @@ export class ViewerInput {
 		}, opts);
 		doc.addEventListener('mousemove', (event) => {
 			if (this.nativeScrollDrag) {
-				if (event.buttons === 0) this.nativeScrollDrag = false;
+				if (event.buttons === 0) this.setNativeScrollDrag(false);
 				return;
 			}
 			if (echo()) return;
@@ -265,7 +306,7 @@ export class ViewerInput {
 		}, opts);
 		doc.addEventListener('mouseup', (event) => {
 			if (this.nativeScrollDrag) {
-				this.nativeScrollDrag = false;
+				this.setNativeScrollDrag(false);
 				return;
 			}
 			if (localTarget(event.target)) return;

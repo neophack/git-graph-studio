@@ -116,7 +116,7 @@ function scrollable(el: Element): boolean {
 	if (el.scrollHeight <= el.clientHeight + 1) return false;
 	if (el === el.ownerDocument.scrollingElement) return true;
 	const overflow = el.ownerDocument.defaultView?.getComputedStyle(el).overflowY ?? '';
-	return overflow === 'auto' || overflow === 'scroll';
+	return overflow === 'auto' || overflow === 'scroll' || overflow === 'overlay';
 }
 
 /** An empty standards-mode document (a frame's initial about:blank is in quirks mode, which
@@ -223,6 +223,7 @@ export class MirrorViewer {
 	 *  (§9.2). A WeakMap: the marked elements die with their document. */
 	private ownScrolls = new WeakMap<Element, number>();
 	private scrollTimer: ReturnType<typeof setTimeout> | null = null;
+	private nativeScrollDrag = false;
 	private readonly onResize = () => this.layout();
 
 	constructor(
@@ -237,6 +238,11 @@ export class MirrorViewer {
 	/** The id of a node of the copy (what input reports name). */
 	idOf(node: Node): number | undefined {
 		return this.ids.get(node);
+	}
+
+	/** Pause end-follow pinning while the viewer is actively dragging a native scrollbar. */
+	setNativeScrollDrag(active: boolean): void {
+		this.nativeScrollDrag = active;
 	}
 
 	get scale(): number {
@@ -697,8 +703,9 @@ export class MirrorViewer {
 				const el = this.need(op.i) as Element;
 				if (this.deps.fluid) {
 					// Laid out at another width, the PC's offsets mean nothing here; its
-					// page scrolling to the end (a chat following its stream) does.
-					if (op.e) this.stuck.add(el);
+					// page scrolling to the end (a chat following its stream) does — unless
+					// the viewer is actively dragging a native scrollbar right now.
+					if (op.e && !this.nativeScrollDrag) this.stuck.add(el);
 					return;
 				}
 				el.scrollLeft = op.l;
@@ -978,7 +985,7 @@ export class MirrorViewer {
 	 * restored at the PC's offset, git-graph-rs among them) is left where the PC had it,
 	 * never dragged into the unrendered space its spacers stand in for. */
 	private stick(): void {
-		if (!this.deps.fluid) return;
+		if (!this.deps.fluid || this.nativeScrollDrag) return;
 		const doc = this.root;
 		if (!doc) return;
 		const now = Date.now();

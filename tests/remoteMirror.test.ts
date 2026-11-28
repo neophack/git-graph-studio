@@ -1742,6 +1742,62 @@ describe('a loopback-staged webview — the mirror runs inside the frame', () =>
 		input.dispose();
 	});
 
+	it('allows macOS overlay scrollbar dragging when mousedown lands on a descendant inside a scrollable container or document, while still replaying edge buttons and custom scrollbars', () => {
+		const page = document.implementation.createHTMLDocument('remote');
+		const copyDoc = document.implementation.createHTMLDocument('copy');
+		copyDoc.body.innerHTML =
+			'<div id="chat" style="overflow-y:auto"><div id="msg"><p id="text">hello</p></div><button id="edgeBtn">x</button><div id="customBar" role="scrollbar"></div></div>';
+		const chat = copyDoc.getElementById('chat') as HTMLElement;
+		const text = copyDoc.getElementById('text') as HTMLElement;
+		const edgeBtn = copyDoc.getElementById('edgeBtn') as HTMLElement;
+		const customBar = copyDoc.getElementById('customBar') as HTMLElement;
+
+		// Scrollable ancestor with zero-width macOS overlay scrollbar; child covers full width.
+		Object.defineProperty(chat, 'scrollHeight', { value: 1200, configurable: true });
+		Object.defineProperty(chat, 'clientHeight', { value: 300, configurable: true });
+		Object.defineProperty(chat, 'offsetWidth', { value: 300, configurable: true });
+		Object.defineProperty(chat, 'clientWidth', { value: 300, configurable: true });
+		chat.getBoundingClientRect = () => ({ left: 0, top: 0, right: 300, bottom: 300, width: 300, height: 300, x: 0, y: 0, toJSON: () => ({}) });
+		text.getBoundingClientRect = () => ({ left: 0, top: 20, right: 300, bottom: 80, width: 300, height: 60, x: 0, y: 20, toJSON: () => ({}) });
+		edgeBtn.getBoundingClientRect = () => ({ left: 280, top: 100, right: 298, bottom: 120, width: 18, height: 20, x: 280, y: 100, toJSON: () => ({}) });
+		customBar.getBoundingClientRect = () => ({ left: 290, top: 0, right: 300, bottom: 300, width: 10, height: 300, x: 290, y: 0, toJSON: () => ({}) });
+
+		const sent: unknown[] = [];
+		const dragStates: boolean[] = [];
+		const ids = new Map<Node, number>([[chat, 1], [text, 2], [edgeBtn, 3], [customBar, 4]]);
+		const input = new ViewerInput(
+			{ idOf: (n: Node) => ids.get(n), setNativeScrollDrag: (active: boolean) => dragStates.push(active) } as unknown as MirrorViewer,
+			(msg) => sent.push(msg),
+			page,
+			{ embedded: true }
+		);
+		input.attach(copyDoc);
+
+		// Clicking overlay scrollbar over a descendant <p> (x=294 within 16px of chat right=300)
+		// is allowed natively — NOT prevented and sends no synthetic ptr events.
+		const downDesc = new MouseEvent('mousedown', { bubbles: true, cancelable: true, button: 0, buttons: 1, clientX: 294, clientY: 50 });
+		text.dispatchEvent(downDesc);
+		expect(downDesc.defaultPrevented).toBe(false);
+		expect(dragStates).toEqual([true]);
+		expect(sent).toHaveLength(0);
+		text.dispatchEvent(new MouseEvent('mouseup', { bubbles: true, cancelable: true, button: 0, buttons: 0, clientX: 294, clientY: 120 }));
+		expect(dragStates).toEqual([true, false]);
+
+		// Clicking an interactive button near the right edge still replays pointer events to the PC.
+		const downBtn = new MouseEvent('mousedown', { bubbles: true, cancelable: true, button: 0, buttons: 1, clientX: 292, clientY: 110 });
+		edgeBtn.dispatchEvent(downBtn);
+		expect(downBtn.defaultPrevented).toBe(true);
+		expect(sent.at(-1)).toMatchObject({ k: 'ptr', ev: 'down', i: 3 });
+
+		// Dragging a custom [role="scrollbar"] near the right edge also replays to the PC.
+		const downCustom = new MouseEvent('mousedown', { bubbles: true, cancelable: true, button: 0, buttons: 1, clientX: 295, clientY: 160 });
+		customBar.dispatchEvent(downCustom);
+		expect(downCustom.defaultPrevented).toBe(true);
+		expect(sent.at(-1)).toMatchObject({ k: 'ptr', ev: 'down', i: 4 });
+
+		input.dispose();
+	});
+
 	it('forwards native range slider drags from remote ViewerInput to PC InputReplayer', () => {
 		document.body.innerHTML = '<input id="r" type="range" min="0" max="100" value="20">';
 		const pcRange = document.getElementById('r') as HTMLInputElement;
