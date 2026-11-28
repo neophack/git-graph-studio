@@ -28,10 +28,11 @@ const REGISTER_LOCALS_LIMIT: u32 = 4096;
 
 /// The bytecode cache's wire-format version — part of every cache key, so a change to
 /// the bytecode encoding OR to the opcode numbering (fixed-width u32 operands and the
-/// `CallRegister` fusion, 2026-09-30) never decodes an older blob as the new format:
-/// the old entries simply miss and recompile once. Any change that re-lays an
-/// instruction or re-numbers an opcode must bump this.
-const BYTECODE_CACHE_FORMAT: &str = "v4-";
+/// `CallRegister` fusion, 2026-09-30) or scope-escape analysis (per-function register
+/// cap, v5) never decodes an older blob as the new format: the old entries simply miss
+/// and recompile once. Any change that re-lays an instruction or re-numbers an opcode
+/// must bump this.
+const BYTECODE_CACHE_FORMAT: &str = "v6-";
 
 /// The extension→kind table `require` dispatches on, in Node's own order. A `.node` is a
 /// native addon: it loads through its NAPI registration (`native.rs` + `napi_host.rs` —

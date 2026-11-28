@@ -77,6 +77,7 @@ where
         scope,
         direct_eval: in_eval,
         with: false,
+        fn_local_budget: 0,
         interner,
     };
 
@@ -86,11 +87,37 @@ where
     }
 }
 
+/// GGS-patch: maximum cumulative register-local bindings allowed in a single function frame
+/// (including all nested blocks/loops/catches inside that function) before ONLY oversized
+/// scopes in that function degrade to environment-backed bindings. Without this per-frame
+/// cap, a single mega-bundle IIFE (e.g. Antigravity's 4.65 MB wrapper with >4096 top-level
+/// locals) exceeds `REGISTER_LOCALS_LIMIT` and forces the loader to recompile the entire
+/// file all-escaping — stripping register locals from all 10,000+ inner hot loops.
+const MAX_LOCAL_BINDINGS_PER_FUNCTION: u32 = 1024;
+
 struct BindingEscapeAnalyzer<'interner> {
     scope: Scope,
     direct_eval: bool,
     with: bool,
+    fn_local_budget: u32,
     interner: &'interner Interner,
+}
+
+impl BindingEscapeAnalyzer<'_> {
+    #[inline]
+    fn account_scope_locals(&mut self, scope: &Scope) {
+        let local_count = scope
+            .num_bindings()
+            .saturating_sub(scope.num_bindings_non_local());
+        if local_count == 0 {
+            return;
+        }
+        if self.fn_local_budget.saturating_add(local_count) > MAX_LOCAL_BINDINGS_PER_FUNCTION {
+            scope.escape_all_bindings();
+        } else {
+            self.fn_local_budget += local_count;
+        }
+    }
 }
 
 impl<'ast> VisitorMut<'ast> for BindingEscapeAnalyzer<'_> {
@@ -116,6 +143,7 @@ impl<'ast> VisitorMut<'ast> for BindingEscapeAnalyzer<'_> {
         self.visit_statement_list_mut(&mut node.statements)?;
         if let Some(scope) = &mut node.scope {
             std::mem::swap(&mut self.scope, scope);
+            self.account_scope_locals(scope);
             scope.reorder_binding_indices();
         }
         self.direct_eval = direct_eval_old;
@@ -562,6 +590,8 @@ impl BindingEscapeAnalyzer<'_> {
         contains_direct_eval: bool,
     ) -> ControlFlow<&'static str> {
         let direct_eval_old = self.direct_eval;
+        let saved_budget = self.fn_local_budget;
+        self.fn_local_budget = 0;
         self.direct_eval = contains_direct_eval || self.direct_eval;
         if self.direct_eval {
             scopes.escape_all_bindings();
@@ -582,7 +612,20 @@ impl BindingEscapeAnalyzer<'_> {
                     .access_binding(&name.to_js_string(self.interner), true);
             }
         }
+        // GGS-patch: if this single function (including its nested blocks) exceeds
+        // MAX_LOCAL_BINDINGS_PER_FUNCTION, escape ONLY this function's own scopes so its
+        // register file stays well below `REGISTER_LOCALS_LIMIT`, while all inner functions
+        // keep fast register locals.
+        let local_bindings = |s: &Scope| s.num_bindings().saturating_sub(s.num_bindings_non_local());
+        let fn_locals = local_bindings(&scopes.function_scope)
+            + scopes.parameters_eval_scope.as_ref().map_or(0, local_bindings)
+            + scopes.parameters_scope.as_ref().map_or(0, local_bindings)
+            + scopes.lexical_scope.as_ref().map_or(0, local_bindings);
+        if self.fn_local_budget.saturating_add(fn_locals) > MAX_LOCAL_BINDINGS_PER_FUNCTION {
+            scopes.escape_all_bindings();
+        }
         scopes.reorder_binding_indices();
+        self.fn_local_budget = saved_budget;
         self.direct_eval = direct_eval_old;
         ControlFlow::Continue(())
     }
