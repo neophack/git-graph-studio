@@ -531,54 +531,157 @@ fn run_http(
     cancelled: &AtomicBool,
     pump: &Pump,
 ) -> Result<(), (String, String)> {
-    let method = spec["method"].as_str().unwrap_or("GET").to_uppercase();
-    let url = spec["url"].as_str().unwrap_or_default().to_owned();
+    let mut method = spec["method"].as_str().unwrap_or("GET").to_uppercase();
+    let initial_url_str = spec["url"].as_str().unwrap_or_default().to_owned();
+    let mut current_url = url::Url::parse(&initial_url_str).map_err(|e| {
+        (
+            "ERR_INVALID_URL".to_owned(),
+            format!("invalid request URL {initial_url_str}: {e}"),
+        )
+    })?;
+    let mut current_body = body;
+    let redirect_mode = spec["redirect"].as_str().unwrap_or("follow");
     let timeout = spec["timeoutMs"]
         .as_u64()
         .filter(|ms| *ms > 0)
         .map(Duration::from_millis);
+    // Disable ureq's built-in redirect following so we capture Set-Cookie headers on every
+    // intermediate 3xx hop and attach matching cookies to each subsequent hop.
     let agent: ureq::Agent = ureq::Agent::config_builder()
         .http_status_as_error(false)
         .timeout_global(timeout)
         .proxy(ureq::Proxy::try_from_env())
-        .max_redirects(if spec["redirect"].as_str() == Some("manual") {
-            0
-        } else {
-            10
-        })
+        .max_redirects(0)
         .build()
         .into();
-    let mut builder = ureq::http::Request::builder()
-        .method(method.as_str())
-        .uri(url.as_str());
+
+    let mut base_headers: Vec<(String, String)> = Vec::new();
+    let mut explicit_cookies: Vec<String> = Vec::new();
     if let Some(headers) = spec["headers"].as_array() {
         for pair in headers {
             if let (Some(name), Some(value)) = (pair[0].as_str(), pair[1].as_str()) {
-                // The transport's own framing headers are ureq's to write.
                 let lower = name.to_ascii_lowercase();
                 if lower == "content-length" || lower == "host" || lower == "connection" {
                     continue;
                 }
-                builder = builder.header(name, value);
+                if lower == "cookie" {
+                    explicit_cookies.push(value.to_owned());
+                    continue;
+                }
+                base_headers.push((name.to_owned(), value.to_owned()));
             }
         }
     }
-    let request = builder.body(body.unwrap_or_default()).map_err(|e| {
-        (
-            "ERR_INVALID_URL".to_owned(),
-            format!("invalid request: {e}"),
-        )
-    })?;
-    let response = agent.run(request).map_err(|e| {
-        let code = match &e {
-            ureq::Error::Timeout(_) => "ETIMEDOUT",
-            ureq::Error::HostNotFound => "ENOTFOUND",
-            ureq::Error::ConnectionFailed => "ECONNREFUSED",
-            ureq::Error::Io(io) => code_of(io),
-            _ => "ECONNRESET",
+
+    let max_hops = if redirect_mode == "manual" { 0 } else { 10 };
+    let initial_origin = (
+        current_url.scheme().to_owned(),
+        current_url.host_str().unwrap_or_default().to_owned(),
+        current_url.port_or_known_default(),
+    );
+    let mut hops = 0usize;
+
+    let response = loop {
+        if cancelled.load(Ordering::SeqCst) {
+            return Ok(());
+        }
+        let mut builder = ureq::http::Request::builder()
+            .method(method.as_str())
+            .uri(current_url.as_str());
+
+        let same_origin = (
+            current_url.scheme().to_owned(),
+            current_url.host_str().unwrap_or_default().to_owned(),
+            current_url.port_or_known_default(),
+        ) == initial_origin;
+
+        for (name, value) in &base_headers {
+            let lower = name.to_ascii_lowercase();
+            if !same_origin && lower == "authorization" {
+                continue;
+            }
+            if current_body.is_none() && lower == "content-type" && hops > 0 {
+                continue;
+            }
+            builder = builder.header(name.as_str(), value.as_str());
+        }
+
+        let jar_explicit = if hops == 0 {
+            explicit_cookies.as_slice()
+        } else {
+            &[]
         };
-        (code.to_owned(), format!("request to {url} failed: {e}"))
-    })?;
+        if let Some(cookie_hdr) = super::cookie_jar::cookie_header_for(&current_url, jar_explicit) {
+            builder = builder.header("Cookie", cookie_hdr);
+        }
+
+        let request = builder
+            .body(current_body.clone().unwrap_or_default())
+            .map_err(|e| {
+                (
+                    "ERR_INVALID_URL".to_owned(),
+                    format!("invalid request: {e}"),
+                )
+            })?;
+
+        let resp = agent.run(request).map_err(|e| {
+            let code = match &e {
+                ureq::Error::Timeout(_) => "ETIMEDOUT",
+                ureq::Error::HostNotFound => "ENOTFOUND",
+                ureq::Error::ConnectionFailed => "ECONNREFUSED",
+                ureq::Error::Io(io) => code_of(io),
+                _ => "ECONNRESET",
+            };
+            (
+                code.to_owned(),
+                format!("request to {current_url} failed: {e}"),
+            )
+        })?;
+
+        let set_cookies: Vec<&str> = resp
+            .headers()
+            .get_all(ureq::http::header::SET_COOKIE)
+            .iter()
+            .filter_map(|v| v.to_str().ok())
+            .collect();
+        if !set_cookies.is_empty() {
+            super::cookie_jar::store_from_headers(&current_url, set_cookies);
+        }
+
+        let status_u16 = resp.status().as_u16();
+        let is_redirect = matches!(status_u16, 301 | 302 | 303 | 307 | 308);
+        if is_redirect && hops < max_hops {
+            if let Some(loc) = resp
+                .headers()
+                .get(ureq::http::header::LOCATION)
+                .and_then(|v| v.to_str().ok())
+            {
+                if redirect_mode == "error" {
+                    return Err((
+                        "ERR_FR_TOO_MANY_REDIRECTS".to_owned(),
+                        format!("redirect disallowed for {current_url}"),
+                    ));
+                }
+                let next_url = current_url.join(loc).map_err(|e| {
+                    (
+                        "ERR_INVALID_URL".to_owned(),
+                        format!("invalid redirect location {loc}: {e}"),
+                    )
+                })?;
+                if status_u16 == 303
+                    || ((status_u16 == 301 || status_u16 == 302) && method == "POST")
+                {
+                    method = "GET".to_owned();
+                    current_body = None;
+                }
+                current_url = next_url;
+                hops += 1;
+                continue;
+            }
+        }
+        break resp;
+    };
+
     let status = response.status();
     let headers: Vec<Value> = response
         .headers()
@@ -593,7 +696,8 @@ fn run_http(
             "status": status.as_u16(),
             "statusText": status.canonical_reason().unwrap_or(""),
             "headers": headers,
-            "url": url,
+            "url": current_url.as_str(),
+            "redirected": hops > 0,
         }),
         None,
     );
@@ -607,7 +711,7 @@ fn run_http(
             Ok(0) => return Ok(()),
             Ok(n) => send(pump, id, "data", Value::Null, Some(buffer[..n].to_vec())),
             Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
-            Err(e) => return Err((code_of(&e).to_owned(), format!("read {url}: {e}"))),
+            Err(e) => return Err((code_of(&e).to_owned(), format!("read {current_url}: {e}"))),
         }
     }
 }

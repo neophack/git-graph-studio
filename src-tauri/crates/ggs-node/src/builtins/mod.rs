@@ -11,6 +11,7 @@
 //! [`os`], [`core`] (the prelude's natives), [`support`] (shared helpers).
 
 mod child;
+mod cookie_jar;
 mod core;
 mod fs;
 mod net;

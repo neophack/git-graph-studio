@@ -3344,3 +3344,73 @@ module.exports.dispatch = (cmd) => ({ mac, multi, okm, stringInputs, threw });
         "{result:?}"
     );
 }
+#[test]
+fn cookie_jar_persists_across_redirects_and_requests() {
+    let tmp = tempfile::tempdir().unwrap();
+    let entry = make_package(
+        tmp.path(),
+        &[(
+            "main.js",
+            r#"
+const http = require('http');
+ggs.onRequest(async () => {
+    const server = http.createServer((req, res) => {
+        if (req.url === '/login') {
+            res.writeHead(302, {
+                Location: '/profile',
+                'Set-Cookie': ['sid=s123; Path=/; HttpOnly', 'theme=dark; Path=/'],
+            });
+            res.end();
+            return;
+        }
+        if (req.url === '/manual') {
+            res.writeHead(302, {
+                Location: '/profile',
+                'Set-Cookie': 'm=1; Path=/',
+            });
+            res.end();
+            return;
+        }
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ url: req.url, cookie: req.headers.cookie || '' }));
+    });
+    await new Promise((resolve, reject) => { server.once('error', reject); server.listen(0, '127.0.0.1', resolve); });
+    const base = `http://127.0.0.1:${server.address().port}`;
+
+    const loginRes = await fetch(`${base}/login`);
+    const loginBody = await loginRes.json();
+
+    const profileRes = await fetch(`${base}/profile`);
+    const profileBody = await profileRes.json();
+
+    const manualRes = await fetch(`${base}/manual`, { redirect: 'manual' });
+    const setCookies = manualRes.headers.getSetCookie();
+
+    await new Promise((resolve) => server.close(resolve));
+    return {
+        redirected: loginRes.redirected,
+        loginBody,
+        profileBody,
+        manualStatus: manualRes.status,
+        manualRedirected: manualRes.redirected,
+        setCookies,
+    };
+});
+"#,
+        )],
+    )
+    .join("main.js");
+    let answers = serve(entry, &[initialize(), run_command("cookies", json!([]))]);
+    let res = answers[1].as_ref().expect("cookie probe answered");
+    assert_eq!(res["redirected"], json!(true), "{res}");
+    assert_eq!(res["loginBody"]["url"], json!("/profile"), "{res}");
+    let login_cookie = res["loginBody"]["cookie"].as_str().unwrap_or("");
+    assert!(login_cookie.contains("sid=s123"), "{res}");
+    assert!(login_cookie.contains("theme=dark"), "{res}");
+    let profile_cookie = res["profileBody"]["cookie"].as_str().unwrap_or("");
+    assert!(profile_cookie.contains("sid=s123"), "{res}");
+    assert!(profile_cookie.contains("theme=dark"), "{res}");
+    assert_eq!(res["manualStatus"], json!(302), "{res}");
+    assert_eq!(res["manualRedirected"], json!(false), "{res}");
+    assert_eq!(res["setCookies"], json!(["m=1; Path=/"]), "{res}");
+}

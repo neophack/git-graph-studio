@@ -25,6 +25,8 @@ boa_engine = { workspace = true }
 libloading = { workspace = true }
 # The HTTP(S) client under fetch and http(s).request (rustls).
 ureq = { workspace = true }
+cookie = { workspace = true }
+url = { workspace = true }
 # The os builtin's networkInterfaces().
 if-addrs = { workspace = true }
 # The crypto builtin's cipher and KDF: the AES-GCM pair stays RustCrypto (an AEAD is

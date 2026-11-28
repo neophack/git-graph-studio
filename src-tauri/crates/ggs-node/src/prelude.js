@@ -5051,7 +5051,7 @@ for (const name of ['dispose', 'asyncDispose']) {
 				this.statusText = init.statusText ?? '';
 				this.headers = new Headers(init.headers);
 				this.url = init.url ?? '';
-				this.redirected = false;
+				this.redirected = Boolean(init.redirected);
 				this.type = 'default';
 				this.__initBody(body);
 				const type = bodyContentType(body);
@@ -5131,7 +5131,7 @@ for (const name of ['dispose', 'asyncDispose']) {
 								nativeRoutes.delete(id);
 							}
 						});
-						const response = new Response(request.method === 'HEAD' || [101, 204, 205, 304].includes(data.status) ? null : stream, { status: data.status, statusText: data.statusText, headers: data.headers, url: data.url });
+						const response = new Response(request.method === 'HEAD' || [101, 204, 205, 304].includes(data.status) ? null : stream, { status: data.status, statusText: data.statusText, headers: data.headers, url: data.url, redirected: Boolean(data.redirected) });
 						settled = true;
 						resolve(response);
 					} else if (event === 'data') {

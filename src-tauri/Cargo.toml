@@ -53,6 +53,8 @@ regex = "1"
 zip = { version = "2", default-features = false, features = ["deflate", "deflate64"] }
 # The ggs:// page-serving core's response types (tauri::http re-exports this crate).
 http = "1"
+cookie = "0.18"
+url = "2"
 # `default-fancy` swaps syntect's Oniguruma (C) engine for the pure-Rust fancy-regex
 # engine — the whole viewer stack stays free of C bindings (plan §3.1). The explicit
 # list is that set minus plist-load, default-themes and html: the viewer loads its

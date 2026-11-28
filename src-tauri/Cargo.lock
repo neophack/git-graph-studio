@@ -2163,6 +2163,7 @@ dependencies = [
  "base64 0.23.1",
  "bincode",
  "boa_engine",
+ "cookie",
  "getrandom 0.3.4",
  "ggs-codec",
  "ggs-proto",
@@ -2171,6 +2172,7 @@ dependencies = [
  "serde_json",
  "tempfile",
  "ureq",
+ "url",
 ]
 
 [[package]]
