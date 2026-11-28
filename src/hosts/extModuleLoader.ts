@@ -99,11 +99,88 @@ function dirnameOf(path: string): string {
 	return at === -1 ? '' : path.slice(0, at);
 }
 
+/** Browser globals that do not exist in Node's extension host and whose WebKit `Window`
+ *  getters throw (`The Window.document getter can only be used on instances of Window`) when
+ *  touched through a derived object or proxy. */
+const BROWSER_DOM_GLOBALS = new Set<PropertyKey>(['window', 'document', 'self']);
+
+/** A Node-shaped `global` / `globalThis` view over the frame's real global object: hides
+ *  browser DOM globals (`window`, `document`, `self`) and forwards every `Reflect.get` with
+ *  the real global as receiver (binding non-constructor `Window` methods like `setTimeout`
+ *  and `fetch`), so extensions probing or proxying `globalThis` in WKWebView never trigger
+ *  WebKit's `Window` brand-check `TypeError`. */
+function createNodeGlobal(): Record<string | symbol, unknown> {
+	const realGlobal = globalThis as unknown as Record<string | symbol, unknown>;
+	const shadowOverrides = new Map<string | symbol, unknown>();
+	const boundMethods = new WeakMap<Function, Function>();
+	const proxy: Record<string | symbol, unknown> = new Proxy(Object.create(null) as Record<string | symbol, unknown>, {
+		get(_target, prop) {
+			if (prop === 'global' || prop === 'globalThis') return proxy;
+			if (BROWSER_DOM_GLOBALS.has(prop)) return shadowOverrides.get(prop);
+			const value = Reflect.get(realGlobal, prop, realGlobal);
+			// Native WebIDL methods on Window (setTimeout, fetch, atob, …) have no `.prototype`
+			// and throw Illegal Invocation when called with the proxy as `this`; constructors
+			// (Buffer, URL, Error, Promise, Uint8Array, …) carry `.prototype` and stay unbound.
+			if (typeof value === 'function' && value.prototype === undefined) {
+				const fn = value as Function;
+				const cached = boundMethods.get(fn);
+				if (cached !== undefined) return cached;
+				const bound = fn.bind(realGlobal) as Function;
+				boundMethods.set(fn, bound);
+				return bound;
+			}
+			return value;
+		},
+		set(_target, prop, value) {
+			if (BROWSER_DOM_GLOBALS.has(prop)) {
+				shadowOverrides.set(prop, value);
+				return true;
+			}
+			return Reflect.set(realGlobal, prop, value, realGlobal);
+		},
+		has(_target, prop) {
+			if (prop === 'global' || prop === 'globalThis') return true;
+			if (BROWSER_DOM_GLOBALS.has(prop)) return shadowOverrides.has(prop);
+			return Reflect.has(realGlobal, prop);
+		},
+		deleteProperty(_target, prop) {
+			if (BROWSER_DOM_GLOBALS.has(prop)) {
+				shadowOverrides.delete(prop);
+				return true;
+			}
+			return Reflect.deleteProperty(realGlobal, prop);
+		},
+		getOwnPropertyDescriptor(_target, prop) {
+			if (BROWSER_DOM_GLOBALS.has(prop)) {
+				if (!shadowOverrides.has(prop)) return undefined;
+				return { value: shadowOverrides.get(prop), writable: true, enumerable: true, configurable: true };
+			}
+			const desc = Reflect.getOwnPropertyDescriptor(realGlobal, prop);
+			if (desc === undefined) return undefined;
+			if (desc.get !== undefined) {
+				try {
+					return { value: Reflect.get(realGlobal, prop, realGlobal), writable: true, enumerable: desc.enumerable, configurable: true };
+				} catch {
+					return undefined;
+				}
+			}
+			return { ...desc, configurable: true };
+		},
+		ownKeys() {
+			const keys = Reflect.ownKeys(realGlobal).filter((key) => !BROWSER_DOM_GLOBALS.has(key));
+			for (const key of shadowOverrides.keys()) keys.push(key);
+			return keys;
+		}
+	});
+	return proxy;
+}
+
 class ModuleLoader {
 	private readonly cache = new Map<string, NodeModule>();
 	/** Lowercase key index — the install sits on a case-insensitive filesystem on Windows,
 	 *  and a `require` spelled with different case must still hit. */
 	private readonly byLower = new Map<string, string>();
+	private readonly nodeGlobal = createNodeGlobal();
 	readonly require: NodeRequire;
 	/** The entry module once it ran (null until then) — `require.main`. */
 	main: NodeModule | null = null;
@@ -285,10 +362,19 @@ class ModuleLoader {
 			// host log then points at `<package>/out/extension.js:line:col` (asynchronous
 			// failures too, which the catch below never sees), not an anonymous eval.
 			const sourceUrl = `ggs-ext://${this.host.extensionPath.replace(/\\/g, '/').split('/').filter(Boolean).pop() ?? 'extension'}/${resolved || 'entry.js'}`;
-			new Function('require', 'module', 'exports', '__filename', '__dirname', `${text}\n//# sourceURL=${sourceUrl}`)(
+			// Bind `this` to `module.exports` (Node CommonJS semantics) and shadow browser DOM
+			// globals (`window`, `document`, `self`) plus `global`/`globalThis` with the Node
+			// global proxy so bundles never hit WKWebView's Window.document getter brand check.
+			new Function(
+				'require', 'module', 'exports', '__filename', '__dirname',
+				'window', 'document', 'self', 'global', 'globalThis',
+				`${text}\n//# sourceURL=${sourceUrl}`
+			).call(
+				module.exports,
 				localRequire, module, module.exports,
 				this.host.extensionPath.replace(/[\\/]+$/, '') + '/' + resolved,
-				absolute
+				absolute,
+				undefined, undefined, undefined, this.nodeGlobal, this.nodeGlobal
 			);
 		} catch (error) {
 			this.cache.delete(resolved);

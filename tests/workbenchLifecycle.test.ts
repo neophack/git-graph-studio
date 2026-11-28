@@ -9,6 +9,8 @@ import { applyContributions, localizeAssetRoots, removeContributions } from '../
 import type { Editor } from '../src/features/editor';
 import { commands } from '../src/platform/commands';
 import { ExtensionHost } from '../src/features/extensions';
+import { createNodeRequire } from '../src/hosts/extModuleLoader';
+import { createVscodeApi, Uri } from '../src/hosts/vscodeApi';
 import * as state from '../src/platform/state';
 import { hook, provideHook } from '../src/platform/hooks';
 import { FS_CHANGED_EVENT, OPEN_PATHS_EVENT, Workbench } from '../src/workbench';
@@ -1023,6 +1025,38 @@ describe('extension view containers follow setContext', () => {
 
 		removeContributions('moonshot-ai.kimi-code');
 		workbench.extensionHost.onViewsChanged!();
+	});
+
+	it('extModuleLoader shields browser DOM globals (Window.document) and binds CJS this to module.exports', () => {
+		const { runEntry } = createNodeRequire({
+			files: {
+				'extension.js': [
+					'exports.thisIsExports = (this === module.exports);',
+					'exports.windowType = typeof window;',
+					'exports.documentType = typeof document;',
+					'exports.selfType = typeof self;',
+					'exports.globalDocType = typeof global.document;',
+					'exports.globalThisDocType = typeof globalThis.document;',
+					'exports.derivedDoc = Object.create(globalThis).document;',
+					'exports.timerWorks = typeof globalThis.setTimeout === "function";'
+				].join('\n')
+			},
+			truncated: false,
+			extensionPath: '/ext/google.google-antigravity',
+			vscode: {},
+			builtin: () => undefined
+		});
+		const mod = runEntry('./extension.js') as { exports: Record<string, unknown> };
+		expect(mod.exports).toEqual({
+			thisIsExports: true,
+			windowType: 'undefined',
+			documentType: 'undefined',
+			selfType: 'undefined',
+			globalDocType: 'undefined',
+			globalThisDocType: 'undefined',
+			derivedDoc: undefined,
+			timerWorks: true
+		});
 	});
 
 	it('retries webviewView.resolve once webviewView.register arrives after the view was already shown', async () => {
