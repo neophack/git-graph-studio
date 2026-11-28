@@ -568,7 +568,10 @@ export class MirrorViewer {
 		}
 		if (el.nodeName === 'IFRAME') {
 			el.setAttribute('sandbox', COPY_SANDBOX);
-			el.setAttribute('scrolling', 'no');
+			// A window copy scrolls nothing inside its frames (the copy is scaled to the PC's
+			// viewport); a fluid one is laid out at its own size, where a nested page's own
+			// document scroll is the page's (a staged webview's agent page fills its frame).
+			if (!this.deps.fluid) el.setAttribute('scrolling', 'no');
 			const inner = s.doc;
 			later.push(() => {
 				const target = (el as HTMLIFrameElement).contentDocument;

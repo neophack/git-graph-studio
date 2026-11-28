@@ -174,6 +174,10 @@ export interface RecorderOptions {
 	/** The pre-economy wire: full values every change, every flush, no holds. For the A/B
 	 *  traffic tests only — the app always runs the economy. */
 	legacy?: boolean;
+	/** This recorder runs INSIDE a loopback-staged webview document (frameAgent.ts): its
+	 *  world is loopback — its own origin and the nested agent page's — so every loopback
+	 *  URL crosses as the copy's loopback-asset route (protocol's `LOOPBACK_ASSET`). */
+	loopback?: boolean;
 }
 
 export class DomRecorder {
@@ -230,6 +234,16 @@ export class DomRecorder {
 
 	private get legacy(): boolean {
 		return this.options.legacy === true;
+	}
+
+	/** A URL and a style sheet the way THIS recorder's world spells them on the wire (the
+	 *  loopback form for the in-frame agent, the app/package roots otherwise). */
+	private canon(raw: string, base: string): string {
+		return canonicalize(raw, base, this.appRoot, this.options.loopback === true);
+	}
+
+	private canonCss(css: string, base: string): string {
+		return canonicalizeCss(css, base, this.appRoot, this.options.loopback === true);
 	}
 
 	get active(): boolean {
@@ -499,7 +513,7 @@ export class DomRecorder {
 	}
 
 	private adoptedText(doc: Document): string {
-		return canonicalizeCss(this.adoptedSheets(doc).map((sheet) => rulesText(sheet)).join('\n'), doc.baseURI, this.appRoot);
+		return this.canonCss(this.adoptedSheets(doc).map((sheet) => rulesText(sheet)).join('\n'), doc.baseURI);
 	}
 
 	private serializeDoc(doc: Document): SDoc {
@@ -540,14 +554,14 @@ export class DomRecorder {
 	}
 
 	private attrValue(name: string, value: string, base: string): string {
-		if (URL_ATTRS.has(name)) return canonicalize(value, base, this.appRoot);
-		if (name === 'style') return canonicalizeCss(value, base, this.appRoot);
+		if (URL_ATTRS.has(name)) return this.canon(value, base);
+		if (name === 'style') return this.canonCss(value, base);
 		if (name === 'srcset') {
 			return value
 				.split(',')
 				.map((part) => {
 					const [url, ...rest] = part.trim().split(/\s+/);
-					return [canonicalize(url ?? '', base, this.appRoot), ...rest].join(' ');
+					return [this.canon(url ?? '', base), ...rest].join(' ');
 				})
 				.join(', ');
 		}
@@ -559,7 +573,7 @@ export class DomRecorder {
 			case 3: {
 				const parent = node.parentNode?.nodeName;
 				const text = node.nodeValue ?? '';
-				const value = parent === 'STYLE' ? canonicalizeCss(text, node.ownerDocument?.baseURI ?? '', this.appRoot) : text;
+				const value = parent === 'STYLE' ? this.canonCss(text, node.ownerDocument?.baseURI ?? '') : text;
 				this.sentTexts.set(node, value);
 				return { i: this.assign(node), t: 'x', n: value };
 			}
@@ -600,7 +614,7 @@ export class DomRecorder {
 		if (tag === 'STYLE') {
 			const style = el as HTMLStyleElement;
 			if ((style.textContent ?? '').trim() === '' && ruleCount(style.sheet) > 0) {
-				out.css = canonicalizeCss(rulesText(style.sheet), el.ownerDocument.baseURI, this.appRoot);
+				out.css = this.canonCss(rulesText(style.sheet), el.ownerDocument.baseURI);
 				this.cssomStyles.set(style, { rules: ruleCount(style.sheet), text: out.css });
 			} else if ((style.textContent ?? '').trim() === '') {
 				this.cssomStyles.set(style, { rules: 0, text: '' });
@@ -835,7 +849,7 @@ export class DomRecorder {
 			const id = this.ids.get(node);
 			if (id === undefined || !node.isConnected) continue;
 			const text = node.nodeValue ?? '';
-			const value = node.parentNode?.nodeName === 'STYLE' ? canonicalizeCss(text, node.ownerDocument?.baseURI ?? '', this.appRoot) : text;
+			const value = node.parentNode?.nodeName === 'STYLE' ? this.canonCss(text, node.ownerDocument?.baseURI ?? '') : text;
 			const base = this.sentTexts.get(node);
 			if (!this.legacy && base === value) continue;
 			this.sentTexts.set(node, value);
@@ -1095,7 +1109,7 @@ export class DomRecorder {
 			// base re-seeded by the next snapshot the following delta would apply against
 			// text no viewer holds. The set is small (CSSOM-only style elements), so the
 			// canonical text is compared beside the count.
-			const text = canonicalizeCss(rulesText(style.sheet), style.ownerDocument.baseURI, this.appRoot);
+			const text = this.canonCss(rulesText(style.sheet), style.ownerDocument.baseURI);
 			const rules = ruleCount(style.sheet);
 			if (rules === entry.rules && text === entry.text) continue;
 			entry.rules = rules;

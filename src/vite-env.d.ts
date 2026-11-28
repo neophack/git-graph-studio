@@ -19,3 +19,11 @@ declare module 'virtual:builtin-settings' {
 	import type { ManifestContributes } from './features/extensions';
 	export const builtinSettings: { extId: string; configuration: ManifestContributes['configuration']; nls: Record<string, string> }[];
 }
+
+/** The DOM mirror's in-frame agent (src/remote/mirror/frameAgent.ts and the modules it
+ *  pulls in) as one classic script's text — bundled by scripts/mirror-frame-agent.mjs for
+ *  `virtual:mirror-frame-agent` and inlined beside the composed webview boot (webviews.ts). */
+declare module 'virtual:mirror-frame-agent' {
+	const source: string;
+	export default source;
+}

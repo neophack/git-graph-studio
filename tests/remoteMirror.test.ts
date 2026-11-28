@@ -16,7 +16,7 @@ import { MirrorHost, fitFor } from '../src/remote/mirror/host';
 import { isSpecialKey, ViewerInput } from '../src/remote/mirror/viewerInput';
 import { modeUrl, requestedMode } from '../src/remote/mirror/uiMode';
 import { coarsePointer } from '../src/remote/responsive';
-import { APP_TOKEN, GGS_TOKEN, canonicalize, canonicalizeCss, localizeTokens, panelStream, viewStream, type DownMessage, type MirrorOp, type UpMessage } from '../src/remote/mirror/protocol';
+import { APP_TOKEN, GGS_TOKEN, LOOPBACK_ASSET, canonicalize, canonicalizeCss, localizeTokens, panelStream, viewStream, type DownMessage, type MirrorAgentMessage, type MirrorOp, type UpMessage } from '../src/remote/mirror/protocol';
 import { parseStream, setWebviewFrameSource } from '../src/remote/mirror/webviewFrames';
 import { WebviewShare } from '../src/remote/mirror/webviewShare';
 import { mountScrollHint, mountWebviewCopy } from '../src/remote/mirror/webviewCopy';
@@ -93,6 +93,28 @@ describe('the replica protocol', () => {
 		expect(canonicalize('data:image/png;base64,AA', app, app)).toBe('data:image/png;base64,AA');
 		expect(canonicalizeCss('a{background:url(/theme/x.svg)}', 'http://tauri.localhost/', app)).toBe(`a{background:url("${APP_TOKEN}theme/x.svg")}`);
 		expect(localizeTokens(`${APP_TOKEN}a.css ${GGS_TOKEN}b.js`, 'https://p/main/', 'https://p/ggs/t/')).toBe('https://p/main/a.css https://p/ggs/t/b.js');
+	});
+
+	it('spells a loopback-staged page\'s own world as the copy\'s loopback-asset route — and nothing else does (the in-frame agent\'s recorder alone)', () => {
+		// A webview staged on http://127.0.0.1:<port>/ is cross-origin to the workbench; the
+		// recorder that runs inside it (frameAgent.ts) sees its own package files and the nested
+		// agent page's as loopback URLs. Each crosses under the package token with its port in
+		// the path: the remote page already owns that route, and the PC answers the path off
+		// the listener that owns the port — never another loopback server's.
+		const staged = 'http://127.0.0.1:43110/';
+		expect(canonicalize('/jetbox.css', `${staged}?extensionView=true`, staged, true)).toBe(`${GGS_TOKEN}${LOOPBACK_ASSET}43110/jetbox.css`);
+		expect(canonicalize('http://127.0.0.1:63783/api/x?id=2', staged, staged, true)).toBe(`${GGS_TOKEN}${LOOPBACK_ASSET}63783/api/x?id=2`);
+		expect(canonicalize('http://localhost:43110/font.woff2', staged, staged, true)).toBe(`${GGS_TOKEN}${LOOPBACK_ASSET}43110/font.woff2`);
+		expect(canonicalizeCss('.brand{background:url("/logo.svg")}', `${staged}jetbox.css`, staged, true)).toBe(`.brand{background:url("${GGS_TOKEN}${LOOPBACK_ASSET}43110/logo.svg")}`);
+		// The same URLs in an ordinary recorder (the workbench window, a srcdoc webview) keep
+		// the audit's rule: a loopback origin the page does not own is foreign, and drops.
+		expect(canonicalize('http://127.0.0.1:43110/jetbox.css', 'http://tauri.localhost/', 'http://tauri.localhost/')).toBe('');
+		// The loopback form changes nothing else: app and package roots as before, foreign
+		// origins still dropped, bytes still kept.
+		expect(canonicalize('https://attacker.example/x.gif', staged, staged, true)).toBe('');
+		expect(canonicalize('data:image/png;base64,AA', staged, staged, true)).toBe('data:image/png;base64,AA');
+		expect(canonicalize('javascript:alert(1)', staged, staged, true)).toBe('');
+		expect(localizeTokens(`${GGS_TOKEN}${LOOPBACK_ASSET}43110/jetbox.css`, 'https://p/main/', 'https://p/ggs/t/')).toBe('https://p/ggs/t/__loopback__/43110/jetbox.css');
 	});
 
 	it('drops foreign absolute URLs — a copy never loads an origin the PC page did not control', () => {
@@ -1294,6 +1316,179 @@ describe('a loopback-staged webview — the mirror runs inside the frame', () =>
 	/** The frame's answer, as the composed boot would deliver it to the workbench window. */
 	const answer = (window_: Window, message: MirrorAgentMessage) =>
 		window.dispatchEvent(new MessageEvent('message', { data: { __ggsWebview: true, kind: 'mirror', message }, source: window_ }));
+
+	it('hands the stream to the agent inside the frame: started until it answers, snapshots on request, input forwarded, let go with the last viewer', () => {
+		// jsdom cannot hold a cross-origin document: the frame is an attached one whose
+		// `src` reads the staged URL and whose window takes the mirror's envelopes.
+		const frame = document.createElement('iframe');
+		document.body.appendChild(frame);
+		const win = frame.contentWindow!;
+		const realGet = frame.getAttribute.bind(frame);
+		vi.spyOn(frame, 'getAttribute').mockImplementation((name: string) => (name === 'src' ? STAGED : realGet(name)));
+		const posted: Array<[unknown, string]> = [];
+		win.postMessage = ((data: unknown, origin: string) => { posted.push([data, origin]); }) as never;
+		setWebviewFrameSource({ frameFor: (key) => (key === stream ? frame : null), ensure: () => undefined });
+		const sent: DownMessage[] = [];
+		const share = new WebviewShare(stream, { send: (message) => sent.push(message), now: () => 0 });
+		const requests = () => posted.map(([envelope]) => (envelope as { op: string }).op);
+		const snap = (seq: number): MirrorAgentMessage => ({ kind: 'snap', seq, root: 7, doc: { d: 7, html: { i: 8, t: 'e', n: 'html' }, adopted: '' }, vp: { w: 420, h: 760 } });
+		// §9.2's ownership notes ride along with every input; the stream's own answers are
+		// read without them.
+		const crossing = () => sent.filter((message) => message.k !== 'own');
+
+		share.receive({ k: 'hello', from: 'remote/1', w: stream, vw: 390, vh: 700, touch: true });
+		// The agent is told to start, into its document's origin alone; nothing crosses to a
+		// viewer until it answers.
+		expect(posted).toEqual([[{ __ggsWebviewHost: true, type: 'mirror', op: 'start' }, ORIGIN]]);
+		expect(sent).toEqual([]);
+		// Before the answer the page is nobody's to replay into; a copy answers empty rather than hanging.
+		share.receive({ k: 'text', from: 'remote/1', w: stream, v: 'hi' });
+		share.receive({ k: 'copy', from: 'remote/1', w: stream });
+		expect(crossing()).toEqual([{ k: 'clip', to: 'remote/1', w: stream, text: '' }]);
+		expect(requests()).toEqual(['start']);
+		// A follow tick asks again until the frame's agent answers…
+		(share as unknown as { follow(): boolean }).follow();
+		expect(requests()).toEqual(['start', 'start']);
+		// …and its ready serves every viewer: a snapshot is a request, its answer goes back to the asker.
+		answer(win, { kind: 'ready' });
+		expect(requests()).toEqual(['start', 'start', 'snapshot']);
+		expect(crossing()).toEqual([{ k: 'clip', to: 'remote/1', w: stream, text: '' }]);
+		answer(win, { kind: 'ops', seq: 4, ops: [{ o: 'vp', w: 420, h: 760 }] });
+		expect(crossing()[1]).toEqual({ k: 'ops', to: '*', w: stream, seq: 4, ops: [{ o: 'vp', w: 420, h: 760 }] });
+		answer(win, snap(4));
+		expect(crossing()[2]).toMatchObject({ k: 'snap', to: 'remote/1', w: stream, seq: 4, root: 7 });
+		// An agent that answers is asked nothing new by a tick or a re-attach — a re-attach asks
+		// for its own snapshot, and no second viewer is queued twice.
+		expect((share as unknown as { follow(): boolean }).follow()).toBe(false);
+		share.receive({ k: 'resnap', from: 'remote/1', w: stream });
+		share.receive({ k: 'resnap', from: 'remote/1', w: stream });
+		expect(requests()).toEqual(['start', 'start', 'snapshot', 'snapshot']);
+		share.receive({ k: 'hello', from: 'remote/2', w: stream, vw: 390, vh: 700, touch: true });
+		expect(requests().at(-1)).toBe('snapshot');
+		// Answers come back in the order the requests went: the head of the queue asked.
+		answer(win, snap(4));
+		answer(win, snap(5));
+		expect(crossing().filter((message) => message.k === 'snap').map((message) => message.to)).toEqual(['remote/1', 'remote/1', 'remote/2']);
+		// Input replays into the frame, and the clipboard comes back to the viewer that asked.
+		share.receive({ k: 'text', from: 'remote/2', w: stream, v: 'why?' });
+		expect(posted.at(-1)).toEqual([{ __ggsWebviewHost: true, type: 'mirror', op: 'input', message: { k: 'text', from: 'remote/2', w: stream, v: 'why?' } }, ORIGIN]);
+		answer(win, { kind: 'clip', to: 'remote/2', text: 'copied' });
+		expect(crossing().at(-1)).toEqual({ k: 'clip', to: 'remote/2', w: stream, text: 'copied' });
+		// The PC user's own input on the page is the agent's word to pass on, and takes the scroll.
+		answer(win, { kind: 'localInput' });
+		expect(sent.at(-1)).toMatchObject({ k: 'own', to: '*', w: stream, who: 'main' });
+		// A mirror envelope from some OTHER window is nobody's answer.
+		window.dispatchEvent(new MessageEvent('message', { data: { __ggsWebview: true, kind: 'mirror', message: { kind: 'localInput' } }, source: null }));
+		expect(requests().at(-1)).toBe('input');
+		// The frame loaded a new document: its agent is a new one — asked to start again, and
+		// asked nothing else until it answers.
+		frame.dispatchEvent(new Event('load'));
+		expect(requests().at(-1)).toBe('start');
+		share.receive({ k: 'resnap', from: 'remote/2', w: stream });
+		expect(requests().at(-1)).toBe('start');
+		answer(win, { kind: 'ready' });
+		expect(requests().slice(-3)).toEqual(['start', 'snapshot', 'snapshot']);
+		// The last viewer leaves: the agent is let go.
+		share.receive({ k: 'bye', from: 'remote/1', w: stream });
+		expect(requests().at(-1)).toBe('snapshot');
+		share.receive({ k: 'bye', from: 'remote/2', w: stream });
+		expect(requests().at(-1)).toBe('stop');
+	});
+
+	it('a stream that returns to a srcdoc document records the workbench\'s way again', () => {
+		const frame = document.createElement('iframe');
+		document.body.appendChild(frame);
+		frame.contentDocument!.body.innerHTML = '<div id="log">srcdoc page</div>';
+		const realGet = frame.getAttribute.bind(frame);
+		vi.spyOn(frame, 'getAttribute').mockImplementation((name: string) => (name === 'src' && staged ? STAGED : realGet(name)));
+		let staged = true;
+		setWebviewFrameSource({ frameFor: () => frame, ensure: () => undefined });
+		const sent: DownMessage[] = [];
+		const share = new WebviewShare(stream, { send: (message) => sent.push(message), now: () => 0 });
+		share.receive({ k: 'hello', from: 'remote/1', w: stream, vw: 390, vh: 700, touch: true });
+		expect(sent).toEqual([]);
+		// The extension set a page without a nested iframe: the frame is a srcdoc one now, and
+		// the same-origin recorder roots in it as for any webview.
+		staged = false;
+		(share as unknown as { follow(): boolean }).follow();
+		expect(sent).toEqual([expect.objectContaining({ k: 'snap', to: 'remote/1', w: stream })]);
+		const pane = document.body.appendChild(document.createElement('div'));
+		const viewer = new MirrorViewer(pane, 'remote/1', { appBase: 'https://p/main/', ggsBase: 'https://p/ggs/', resnap: () => undefined, stream, fluid: true });
+		viewer.receive(sent[0]);
+		expect(viewer.root?.getElementById('log')?.textContent).toBe('srcdoc page');
+		viewer.dispose();
+		pane.remove();
+		share.receive({ k: 'bye', from: 'remote/1', w: stream });
+	});
+
+	it('runs the real agent inside a loopback document and copies the nested agent page it alone can read', async () => {
+		const agentSource: string = (await import('virtual:mirror-frame-agent')).default;
+		// The text is inlined into an HTML script element: nothing in it may close or escape it.
+		expect(agentSource).not.toMatch(/<\/script/i);
+		expect(agentSource).not.toContain('<!--');
+		// The staged document's window: the composed boot's mirror door, then the agent bundle
+		// evaluated in that window the way the inline script would run there. Its page embeds
+		// the agent iframe — same-origin inside the frame, unreadable from the workbench.
+		const frame = document.createElement('iframe');
+		document.body.appendChild(frame);
+		const pc = frame.contentWindow as Window & typeof globalThis;
+		// The document's address is the staged one (its URLs resolve against it).
+		pc.document.head.innerHTML = `<base href="${STAGED}">`;
+		pc.document.body.innerHTML = '<div id="shell"><iframe id="jetski"></iframe></div>';
+		const realGet = frame.getAttribute.bind(frame);
+		vi.spyOn(frame, 'getAttribute').mockImplementation((name: string) => (name === 'src' ? STAGED : realGet(name)));
+		const nestedFrame = pc.document.getElementById('jetski') as HTMLIFrameElement;
+		const nested = nestedFrame.contentDocument!;
+		nested.head.innerHTML = '<link rel="stylesheet" href="/jetbox.css">';
+		nested.body.innerHTML = '<div id="chat"><p>agent answer</p></div><textarea id="composer"></textarea><img src="/logo.svg">';
+		const hosts: Array<(request: unknown) => void> = [];
+		(pc as unknown as { __ggsMirrorHost: unknown }).__ggsMirrorHost = {
+			onHost: (listener: (request: unknown) => void) => hosts.push(listener),
+			send: (message: MirrorAgentMessage) => answer(pc, message)
+		};
+		pc.eval(agentSource);
+		expect((pc as unknown as { __ggsMirrorAgent?: unknown }).__ggsMirrorAgent).toEqual({ version: 1 });
+		// The workbench posts into the frame: here the envelope goes straight to the agent.
+		pc.postMessage = ((envelope: unknown) => { for (const listener of hosts) listener(envelope); }) as never;
+
+		setWebviewFrameSource({ frameFor: (key) => (key === stream ? frame : null), ensure: () => undefined });
+		const sent: DownMessage[] = [];
+		const share = new WebviewShare(stream, { send: (message) => sent.push(message), now: () => 0 });
+		const pane = document.createElement('div');
+		document.body.appendChild(pane);
+		const copy = new MirrorViewer(pane, 'remote/1', { appBase: 'https://p/main/', ggsBase: 'https://p/ggs/t/', resnap: () => undefined, stream, fluid: true });
+		share.receive({ k: 'hello', from: 'remote/1', w: stream, vw: 390, vh: 700, touch: true });
+		await vi.waitFor(() => expect(sent.some((message) => message.k === 'snap')).toBe(true));
+		for (const message of sent.splice(0)) copy.receive(message);
+		// The copy carries the nested page — the one document the workbench's own recorder
+		// could never have read — and its files name the copy's loopback-asset route.
+		const copyFrame = copy.root!.querySelector('iframe')!;
+		expect(copyFrame.getAttribute('scrolling')).toBeNull();
+		const copyNested = copyFrame.contentDocument!;
+		expect(copyNested.getElementById('chat')?.textContent).toBe('agent answer');
+		expect((copyNested.querySelector('link') as HTMLLinkElement | null)?.href).toBe('https://p/ggs/t/__loopback__/43110/jetbox.css');
+		// (The copy spells its tokens as its own routes — the viewer's localize pass.)
+		expect((copyNested.querySelector('img') as HTMLImageElement | null)?.getAttribute('src')).toBe('https://p/ggs/t/__loopback__/43110/logo.svg');
+		// The page streams on: the copy follows, through the agent.
+		nested.getElementById('chat')!.insertAdjacentHTML('beforeend', '<p>streaming…</p>');
+		await vi.waitFor(() => expect(sent.some((message) => message.k === 'ops')).toBe(true));
+		for (const message of sent.splice(0)) copy.receive(message);
+		expect(copyNested.getElementById('chat')?.textContent).toBe('agent answerstreaming…');
+		// The remote user taps the composer and types: both land in the frame's nested page.
+		const composerId = copy.idOf(copyNested.getElementById('composer')!)!;
+		share.receive({ k: 'ptr', from: 'remote/1', w: stream, ev: 'down', b: 0, m: 0, d: 1, i: composerId, fx: 0.5, fy: 0.5 });
+		share.receive({ k: 'ptr', from: 'remote/1', w: stream, ev: 'up', b: 0, m: 0, d: 1, i: composerId, fx: 0.5, fy: 0.5 });
+		share.receive({ k: 'text', from: 'remote/1', w: stream, v: 'why?' });
+		await vi.waitFor(() => expect(sent.some((message) => message.k === 'ops')).toBe(true));
+		for (const message of sent.splice(0)) copy.receive(message);
+		expect((nested.getElementById('composer') as HTMLTextAreaElement).value).toBe('why?');
+		expect((copyNested.getElementById('composer') as HTMLTextAreaElement).value).toBe('why?');
+		// The last viewer leaves: the agent inside the frame is told to stop.
+		share.receive({ k: 'bye', from: 'remote/1', w: stream });
+		expect(hosts).toHaveLength(1);
+		copy.dispose();
+		pane.remove();
+	});
 
 	it('suppresses PC CSS animations on hidden/unfocused mirrored webviews without leaking the style to viewers', () => {
 		const stream = 'view:kimi.webview';

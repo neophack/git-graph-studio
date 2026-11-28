@@ -2303,6 +2303,34 @@
 					postReport(false);
 				}
 
+				/* ---------- Phase 1¾: Antigravity's nested webview (when ?antigravity=1) ---------- */
+				// jsdom can pin the routing decision, but only a real webview proves the
+				// composed document's loopback origin and the nested agent frame's load.
+				const ANTIGRAVITY = 'google.google-antigravity';
+				if (fullParams.has('antigravity')) {
+					await check('antigravity', 'the package and its view are installed', async () => {
+						const installed = await invoke('ext_list').catch(() => []);
+						const extension = installed.find((entry) => entry.id === ANTIGRAVITY);
+						if (!extension) throw new Error(ANTIGRAVITY + ' is not in ext_list');
+						return extension.version + ' installed';
+					});
+					await check('antigravity', 'the nested agent iframe loads through the loopback outer document', async () => {
+						const wb = (await import('/src/workbench/workbench.ts')).currentWorkbench;
+						await withTimeout(wb.showView('ext-container:' + ANTIGRAVITY + '.antigravity-sidebar'), 20000, 'showView(antigravity-sidebar)');
+						const frame = await waitFor(() => {
+							const candidate = [...document.querySelectorAll('#sidebar iframe.ext-page-frame')].find((node) => node.title === ANTIGRAVITY + ': antigravity.panel');
+							return candidate && /^http:\/\/127\.0\.0\.1:\d+\/webview\/[a-f0-9]{48}$/.test(candidate.getAttribute('src') || '') ? candidate : null;
+						}, 90000);
+						if (frame.getAttribute('srcdoc') !== null) throw new Error('the nested webview still uses srcdoc');
+						await waitFor(() => frame.contentWindow && frame.contentWindow.length === 1, 90000);
+						const { extLogEntries } = await import('/src/features/extensions/extLog.ts');
+						await waitFor(() => extLogEntries().some((entry) => entry.message.includes('webview view:' + ANTIGRAVITY + '/antigravity.panel: load event fired')), 90000);
+						return frame.src + ' with one nested agent frame';
+					});
+					report.push({ group: 'antigravity', name: 'pass complete', status: 'pass', ms: 0, detail: 'antigravity mode: the other extension phases are out of scope' });
+					postReport(true);
+					await new Promise(() => undefined);
+				}
 				// The kimi pass is the ONLY extension under test in its sandbox HOME — the
 				// git-graph-rs and claude phases would fail on a missing package there.
 				if (fullParams.has('kimi')) {

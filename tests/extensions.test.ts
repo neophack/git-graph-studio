@@ -1360,6 +1360,116 @@ describe('the extension host UI surfaces (status bar, output, webview tabs)', ()
 			dispose();
 		}
 	});
+
+	it('a webview containing a nested iframe loads from the trusted loopback document origin', async () => {
+		const { host } = hostWithFrame();
+		backend.on('ext_webview_document', ({ owner, html }) => {
+			expect(owner).toBe('acme.demo#1');
+			expect(String(html)).toContain('acquireVsCodeApi');
+			expect(String(html)).toContain('<iframe id="agent"');
+			return 'http://127.0.0.1:58923/webview/test-document';
+		});
+		await host['serve']('webview.create', [1, 'demo.view', 'Demo Panel'], 'acme.demo', {} as never);
+		await host['serve']('webview.setHtml', [1, '<html><body><iframe id="agent" src="http://127.0.0.1:58922/"></iframe></body></html>'], 'acme.demo', {} as never);
+		const pane = document.body.appendChild(document.createElement('div'));
+		const dispose = host.mountWebview('acme.demo', 1, pane);
+		const frame = pane.querySelector('iframe')!;
+		expect(frame.getAttribute('srcdoc')).toBe(null);
+		await until(() => frame.getAttribute('src') === 'http://127.0.0.1:58923/webview/test-document');
+		expect(frame.getAttribute('srcdoc')).toBe(null);
+		expect(backend.callsTo('ext_webview_document')).toHaveLength(1);
+		dispose();
+	});
+
+	it('a staged webview carries the DOM mirror\'s agent, and its boot lets the parent alone drive it (2026-11-28: antigravity 远程界面是空的)', async () => {
+		// A loopback-staged document is cross-origin to the workbench page: the mirror's
+		// recorder has to run inside it (module 19's frameAgent), inlined after the composed
+		// boot — whose mirror door takes the workbench's requests and hides them from the page.
+		const { host } = hostWithFrame();
+		let staged = '';
+		backend.on('ext_webview_document', ({ html }) => {
+			staged = String(html);
+			return 'http://127.0.0.1:58923/webview/test-document';
+		});
+		await host['serve']('webview.create', [1, 'demo.view', 'Demo Panel'], 'acme.demo', {} as never);
+		await host['serve']('webview.setHtml', [1, '<html><head></head><body><iframe id="agent" src="http://127.0.0.1:58922/"></iframe></body></html>'], 'acme.demo', {} as never);
+		const pane = document.body.appendChild(document.createElement('div'));
+		const dispose = host.mountWebview('acme.demo', 1, pane);
+		try {
+			await until(() => pane.querySelector('iframe')?.getAttribute('src') === 'http://127.0.0.1:58923/webview/test-document');
+			// Chromium bars a cross-origin frame from moving focus by script before a real click
+			// lands in it: the staged frame's container policy admits the mirror's replayed press.
+			expect(pane.querySelector('iframe')?.getAttribute('allow')).toBe('focus-without-user-activation; clipboard-read; clipboard-write');
+			// The agent rides its own script element, after the boot it subscribes to.
+			const scripts = staged.match(/<script[^>]*>[\s\S]*?<\/script>/g) ?? [];
+			const boot = scripts.find((script) => script.includes('acquireVsCodeApi'));
+			const agent = scripts.find((script) => script.includes('__ggsMirrorAgent'));
+			expect(boot).toBeTruthy();
+			expect(agent).toBeTruthy();
+			expect(boot).toContain('window.__ggsMirrorHost');
+			expect(staged.indexOf(boot!)).toBeLessThan(staged.indexOf(agent!));
+			const strip = (script: string) => script.replace(/^<script[^>]*>/, '').replace(/<\/script>$/, '');
+			// The text is inlined into an HTML script element: nothing in it closes or escapes
+			// one, and no control character rides raw through the document.
+			expect(strip(agent!)).not.toMatch(/<\/script/i);
+			expect(strip(agent!)).not.toContain('<!--');
+			expect(strip(agent!)).not.toMatch(/[\u0000-\u0008\u000b\u000c\u000e-\u001f]/);
+			expect(strip(agent!)).toContain('\\u0001ggs/');
+
+			// The two scripts as they run in a document of their own — a frame's window: this
+			// test window carries the boots earlier tests evaluated, and a boot stops its
+			// envelopes at the first listener. The boot first, the agent after it.
+			const frame = document.body.appendChild(document.createElement('iframe'));
+			const win = frame.contentWindow as Window & typeof globalThis & Record<string, unknown>;
+			try {
+				win.eval(strip(boot!));
+				win.eval(strip(agent!));
+				expect(win.__ggsMirrorAgent).toEqual({ version: 1 });
+				// The envelope as a real postMessage from the parent delivers it, built in the
+				// document's own realm (`null`: some other window is no parent).
+				win.eval('window.__from = function (other, data) { window.dispatchEvent(new MessageEvent("message", { data: data, source: other ? null : window.parent })); };');
+				const from = win.__from as (other: boolean, data: unknown) => void;
+				const requests: unknown[] = [];
+				const unwrapped: unknown[] = [];
+				// A page's own listener (Antigravity's bridge) must never see the mirror's traffic.
+				const page = (event: MessageEvent) => {
+					if ((event.data as { __ggsWebviewHost?: boolean } | null)?.__ggsWebviewHost !== true) unwrapped.push(event.data);
+				};
+				win.addEventListener('message', page);
+				try {
+					// The agent subscribed to the boot's door; the door answers the parent alone.
+					(win.__ggsMirrorHost as { onHost(listener: (request: unknown) => void): void }).onHost((request) => requests.push(request));
+					const envelope = { __ggsWebviewHost: true, type: 'mirror', op: 'start' };
+					from(true, envelope);
+					expect(requests).toEqual([]);
+					from(false, envelope);
+					expect(requests).toEqual([envelope]);
+				} finally {
+					win.removeEventListener('message', page);
+				}
+				expect(unwrapped).toEqual([]);
+				// The agent's answers go up to the workbench under the mirror envelope — the
+				// parent's own postMessage, read the way this document reads its parent.
+				win.eval('window.__posted = []; window.__restore = window.parent.postMessage; window.parent.postMessage = function (data, origin) { window.__posted.push([data, origin]); };');
+				try {
+					// The start answers ready (a repeat start answers again — it changes nothing).
+					from(false, { __ggsWebviewHost: true, type: 'mirror', op: 'start' });
+					expect(win.__posted).toEqual([[{ __ggsWebview: true, kind: 'mirror', message: { kind: 'ready' } }, '*']]);
+					// The last viewer's leave releases the recorder the document runs.
+					from(false, { __ggsWebviewHost: true, type: 'mirror', op: 'stop' });
+					expect(win.__posted).toHaveLength(1);
+				} finally {
+					win.eval('window.parent.postMessage = window.__restore;');
+				}
+			} finally {
+				frame.remove();
+			}
+		} finally {
+			dispose();
+			pane.remove();
+		}
+	});
+
 	it('webview.create resolves the create\'s ViewColumn into the tab open\'s placement and focus', async () => {
 		const { host } = hostWithFrame();
 		const opened: [number, string, string, unknown, boolean | undefined][] = [];
@@ -1897,6 +2007,7 @@ describe('the extension host UI surfaces (status bar, output, webview tabs)', ()
 		await host['serve']('terminal.kill', [42], 'acme.demo', {} as never);
 		expect(killed).toEqual([42]);
 	});
+
 	it('ggs.claudeChat types a prompt into the session’s Claude Code tab — or a new one — and sends it from there', async () => {
 		const { host } = hostWithFrame();
 		host['declaredCommandIds'].set('acme.demo', ['claude-vscode.editor.open']);

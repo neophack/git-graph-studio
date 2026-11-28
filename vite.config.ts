@@ -4,6 +4,7 @@ import { resolve } from 'node:path';
 
 import { checkSeams } from './scripts/check-seams.mjs';
 import { buildBuiltinContributions, buildBuiltinSettings } from './scripts/builtin-contributions.mjs';
+import { mirrorFrameAgentPlugin } from './scripts/mirror-frame-agent.mjs';
 
 // The seam rules (scripts/check-seams.mjs) gate every compile: a module that reaches around
 // the designated interface files fails the dev-server start and the production build alike.
@@ -51,7 +52,7 @@ const { version } = JSON.parse(readFileSync(resolve(__dirname, 'package.json'), 
 
 export default defineConfig({
 	define: { __APP_VERSION__: JSON.stringify(version) },
-	plugins: [checkSeamsPlugin(), firstPaintPlugin()],
+	plugins: [checkSeamsPlugin(), firstPaintPlugin(), mirrorFrameAgentPlugin()],
 	clearScreen: false,
 	publicDir: resolve(studio, 'public'),
 	build: {

@@ -1306,7 +1306,22 @@ page shows the integration's state (`claude_mcp_status`).
   handle/interface vocabulary — frames without a Node runtime, remote handles over ggs-ext/1 with one;
   the page host, the process-command dispatch, and the host services behind the
   `vscode` API — webview panels, webview views, status bar items, output channels, progress
-  toasts, memento persistence, tree views, activationEvents; the activation policy also
+  toasts, memento persistence, tree views, activationEvents; a webview containing a nested
+  iframe loads from `ext_webview_document`'s unguessable loopback URL on the desktop (the
+  nested page's `frame-ancestors` policy rejects `about:srcdoc`; package assets cross onto
+  the same token-confined origin because an HTTP outer document cannot load `ggs://`
+  subresources; a nested agent URL's bootstrap `#t=` token is also written as the loopback
+  `csrfToken` cookie before its main script loads; since 2026-11-28 the document is served
+  by the nested server's own proxy listener — one origin for the page and the agent iframe
+  inside it, which is what lets the DOM mirror's recorder run inside that document and read
+  the nested page: `src/remote/mirror/frameAgent.ts`, bundled by `scripts/mirror-frame-agent.mjs`
+  into the virtual module `virtual:mirror-frame-agent` (a lazy chunk — the first paint carries
+  none of it) and inlined as a second `<script>` right after the boot, whose `__ggsMirrorHost`
+  door admits the workbench parent's mirror envelopes alone — module 19's replica paragraph),
+  while ordinary webviews and remote sessions keep `srcdoc`; the composed boot consumes its private host envelope
+  before re-dispatching only the extension's protocol message, so nested bridges never see
+  GGS's transport wrapper (and single-quoted data-JSON attributes are apostrophe-escaped,
+  so a `when` clause inside Office's `data-config` cannot close the attribute early); the activation policy also
   derives the implicit `onLanguage` events VS Code 1.74 reads off `contributes.languages` /
   `contributes.grammars`) + `ext-host.html` +
   `src/hosts/extHostBoot.ts` (one sandboxed frame per extension), `src/hosts/vscodeApi/` (the `vscode`
@@ -2779,6 +2794,44 @@ one password only — plan §20.14): through a Hub, the login page and the passw
   jsdom lays nothing out, so the cause was read off the real page in a standalone WebKit
   probe (the recorder, the viewer and the page under test, outside the app); the dev
   harness's `?mirrorcaret=1` surface stages the same shape for eyeballing.
+  **A loopback-staged webview's stream — the mirror runs inside the frame** (2026-11-28, the
+  owner's report: antigravity 远程界面是空的 — the remote page stayed on "Setting up
+  Antigravity server...", the last same-origin document the workbench could see): a webview
+  that embeds an agent iframe is staged on the backend's loopback origin (module 12), which
+  is cross-origin to the workbench page where `WebviewShare` roots its recorder —
+  `contentDocument` is null there, the copy froze on the phase before it. The recorder and
+  the input replayer therefore run INSIDE that document (`frameAgent.ts`: the same
+  `DomRecorder` with `{ loopback: true }` and the same `InputReplayer`, rooted at the frame's
+  document, which can descend into the nested agent page because the backend serves the
+  page from that server's own listener — one origin), and only postMessage crosses:
+  `WebviewShare` posts the composed boot's envelope (`{ __ggsWebviewHost: true, type:
+  'mirror', op }`: `start` until the agent answers `ready` — re-asked by the follow tick
+  and after the frame's own `load`, since a navigation takes the agent with it; `snapshot`
+  per asking viewer, answered in order; `input`, the clipboard answered back as `clip` to
+  the asking viewer; `stop` with the last viewer), into the document's origin alone, and
+  the agent's `{ __ggsWebview: true, kind: 'mirror' }` messages — `ready`, `ops`, `snap`,
+  `clip`, and `localInput` (the PC user's own trusted wheel / pointer / key, §9.2's
+  ownership, which the page can no longer observe from outside) — arrive on one window
+  listener and are matched to the share by the frame's window. The staged frame element
+  carries `allow="focus-without-user-activation; clipboard-read; clipboard-write"`
+  (`STAGED_FRAME_POLICY`): Chromium — WebView2 — bars a frame cross-origin to its parent
+  from moving focus by script until a real click lands in it, and the replayed press into
+  the nested agent page is exactly that (the standalone probe reproduced the refusal in
+  Chrome and its lift under the policy). The copy reads like any
+  other: the viewer is untouched, the nested page is a nested document of the stream. Every
+  loopback URL of that page (its package files, the agent page's own) crosses as
+  `GGS_TOKEN` + `__loopback__/<port>/<path>` (`LOOPBACK_ASSET`; the app root itself is a
+  loopback one there, so the rule comes first) and the remote page's existing package route
+  fetches it — the daemon asks the instance, `remote_host::ext_asset` answers off the
+  staged listener (`ggs-ext`'s `loopback_asset`, never another loopback port). A fluid
+  copy no longer sets `scrolling="no"` on its nested frames: a staged agent page fills its
+  frame with its own document scroll. Limit: the whole-WINDOW copy (a desktop-class viewer)
+  still shows such a frame empty — its recorder is the workbench page's own. Tests: three
+  cases under "a loopback-staged webview" in `tests/remoteMirror.test.ts` (the share's
+  contract with the agent; the srcdoc return; the REAL agent bundle evaluated in a frame's
+  window, copying the nested page and replaying a tap and typing into it), the staged
+  document's two scripts and the boot's parent-only door in `tests/extensions.test.ts`, and
+  ggs-ext `webview`'s same-origin staging and the asset route's port gate.
   **The replica's wire economy** (2026-10-13, the owner's direction: 1/10 of the mirror
   traffic — "animations the page itself draws need no syncing; sync the core data and
   operations"; plan §22.8): the copy is a picture, not a renderer, so intermediate states
@@ -2880,7 +2933,10 @@ optimize the traffic toward the minimum —
   viewer (laid out at the pane's own size, scrolled locally, following a scroller's end)
   in the pane, its up messages carry the stream (`view:<id>` / `panel:<ext>#<id>`), and
   `webviewShare.ts` on the PC records that one frame's document and replays the copy's
-  taps and keys into it; `webviewFrames.ts` is the lookup the desktop's extension host
+  taps and keys into it — or, for a frame staged on the loopback origin (a webview that
+  embeds an agent iframe, module 12), drives the recorder that runs inside it
+  (`frameAgent.ts`, postMessage both ways; the replica paragraph above tells it);
+  `webviewFrames.ts` is the lookup the desktop's extension host
   registers (and the resolve of a view nobody showed yet) — so a question asked on
   either side streams on both. **The copy IS the chat UI** (2026-10-16, the owner's
   fifth-round direction, superseding the S2 session bridge of the same day: the remote Claude

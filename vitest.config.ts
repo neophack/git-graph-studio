@@ -1,6 +1,7 @@
 import { defineConfig } from 'vitest/config';
 import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
+import { mirrorFrameAgentPlugin } from './scripts/mirror-frame-agent.mjs';
 
 // The UI tests run the workbench modules in jsdom with the Tauri APIs mocked (tests/tauriMock.ts):
 // every `invoke` is recorded and answered from a scripted backend, so each view, menu, dialog and
@@ -9,6 +10,9 @@ const { version } = JSON.parse(readFileSync(resolve(__dirname, 'package.json'), 
 
 export default defineConfig({
 	define: { __APP_VERSION__: JSON.stringify(version) },
+	// The webview boot inlines the in-frame mirror agent from `virtual:mirror-frame-agent`
+	// (scripts/mirror-frame-agent.mjs — the same plugin vite.config.ts registers).
+	plugins: [mirrorFrameAgentPlugin()],
 	coverage: {
 		provider: 'v8',
 		include: ['src/**/*.ts'],

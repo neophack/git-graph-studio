@@ -7,7 +7,7 @@ import { extAssetBase, jsonForScript } from './pages';
 import type { ExtensionHost } from './extensionHost';
 
 import { extLog, extLogOnce } from '../extLog';
-import { extWebviewHosted } from '../../../platform/ipc/extProcess';
+import { extWebviewDocument, extWebviewHosted } from '../../../platform/ipc/extProcess';
 import { hook } from '../../../platform/hooks';
 import { el, showContextMenu, type MenuEntry } from '../../../platform/ui/index';
 import { menuItems } from '../contributions';
@@ -126,6 +126,15 @@ function webviewBoot(nonce: string | null, fileRoot: string, stateKey: string): 
 		var reason = event.reason;
 		parent.postMessage({ __ggsWebview: true, kind: 'pageError', message: { message: 'unhandled rejection', source: String(reason && reason.message || reason), stack: reason && reason.stack } }, '*');
 	});
+		// The DOM mirror's door into this document (module 19's frameAgent.ts, inlined right
+		// after this boot): a webview staged on the backend's loopback origin is cross-origin
+		// to the workbench page, so the mirror's recorder runs in HERE and only postMessage
+		// crosses. The agent subscribes below; its batches go up under the mirror envelope.
+		var mirrorHosts = [];
+		window.__ggsMirrorHost = {
+			onHost: function (fn) { mirrorHosts.push(fn); },
+			send: function (message) { parent.postMessage({ __ggsWebview: true, kind: 'mirror', message: message }, '*'); }
+		};
 		var messageQueue = [];
 		var messageBurst = false;
 	var dispatchHostMessage = function (message) {
@@ -150,6 +159,12 @@ function webviewBoot(nonce: string | null, fileRoot: string, stateKey: string): 
 		// The transport envelope is private to this boot: an extension's own message
 		// listener (Antigravity's bridge) sees only the unwrapped protocol message.
 		event.stopImmediatePropagation();
+		// The mirror's requests never reach the page at all, and the parent alone may
+		// drive them: a nested page holding this window can post, but is not the parent.
+		if (data.type === 'mirror') {
+			if (event.source === window.parent) for (var m = 0; m < mirrorHosts.length; m++) mirrorHosts[m](data);
+			return;
+		}
 		// The re-dispatch carries the page's own origin: a synthetic MessageEvent's origin
 		// is "" otherwise, and claude-code 2.1.330's client (uUn) drops every host message
 		// whose origin is not the page's own — the chat's replies, the sessions list's
@@ -330,7 +345,11 @@ function composeWebview(html: string, theme: { kind: 'vscode-dark' | 'vscode-lig
 	const themeHead = theme === null
 		? ''
 		: `<style id="__ggsTheme"${nonce ? ` nonce="${nonce}"` : ''}>${theme.css}</style><script${nonce ? ` nonce="${nonce}"` : ''}>document.documentElement.classList.add('${theme.kind}');document.documentElement.setAttribute('data-vscode-theme-kind','${theme.kind}');var s=document.documentElement.style,v=${jsonForScript(theme.vars)};for(var k in v)s.setProperty(k,v[k]);(function(){var k='${theme.kind}',a=function(){if(!document.body)return false;document.body.classList.remove('vscode-dark','vscode-light');document.body.classList.add(k);document.body.setAttribute('data-vscode-theme-kind',k);return true;};if(!a()){var o=new MutationObserver(function(){if(a())o.disconnect();});o.observe(document.documentElement,{childList:true});document.addEventListener('DOMContentLoaded',function(){a();o.disconnect();},{once:true});}})();</script>`;
-	const boot = themeHead + webviewBoot(nonce, fileRoot, owner);
+	// The mirror's in-frame agent rides only a document staged on the loopback origin
+	// (loadFrameDoc), under the boot's own nonce — or 'unsafe-inline', whichever admits the
+	// boot admits it.
+	const agent = mirrorAgent === null ? '' : `<script${nonce ? ` nonce="${nonce}"` : ''}>${mirrorAgent}</script>`;
+	const boot = themeHead + webviewBoot(nonce, fileRoot, owner) + agent;
 	for (const marker of ['</head>', '</HEAD>']) {
 		const at = preparedHtml.indexOf(marker);
 		if (at !== -1) return `${preparedHtml.slice(0, at)}${boot}${preparedHtml.slice(at)}`;
@@ -396,18 +415,97 @@ export function localizeAssetRoots(html: string): string {
  *  lands in the extension host log — the intermittent-blank causal chain is read from
  *  there, not guessed. */
 
+interface FrameLoadState {
+	generation: number;
+	pendingNavigation: boolean;
+	staleDoc: Document | null;
+}
+
+const FRAME_LOAD_STATES = new WeakMap<HTMLIFrameElement, FrameLoadState>();
+
+/** The DOM mirror's in-frame agent as one script (virtual:mirror-frame-agent — bundled by
+ *  scripts/mirror-frame-agent.mjs). Loaded with the first webview that embeds an iframe on
+ *  the desktop: a lazy chunk, so the first paint carries none of it; '' when it failed to
+ *  load (the document is then staged without it and its remote copy cannot follow it). */
+let mirrorAgentSource: Promise<string> | null = null;
+/** The container policy of a loopback-staged webview frame. Chromium (WebView2) bars a frame
+ *  that is cross-origin to its parent from moving focus by script until a real click landed
+ *  in it, and the mirror's replayed press into the nested agent page is exactly that; the
+ *  clipboard the nested page asks for in its own `allow` is capped by this container's. */
+const STAGED_FRAME_POLICY = 'focus-without-user-activation; clipboard-read; clipboard-write';
+function mirrorAgent(): Promise<string> {
+	mirrorAgentSource ??= import('virtual:mirror-frame-agent')
+		.then((module) => module.default)
+		.catch((error) => {
+			mirrorAgentSource = null;
+			extLog('warn', 'host', `the mirror frame agent did not load: ${String(error)}`);
+			return '';
+		});
+	return mirrorAgentSource;
+}
+
 export function loadFrameDoc(frame: HTMLIFrameElement, html: string, theme: { kind: 'vscode-dark' | 'vscode-light'; css: string; vars: Record<string, string> } | null, owner: string, fileRoot: string): void {
+	// A page that embeds an iframe is staged on the backend's loopback origin (in `assign`)
+	// — and that document is cross-origin to this page, so the DOM mirror's recorder for it
+	// runs inside the frame: the staged document carries the agent, the srcdoc one does not.
+	const staged = hook('session').frontendClass() === 'main' && /<iframe\b/i.test(html);
 	const compose = (agent: string | null): string => composeWebview(localizeAssetRoots(html), theme, fileRoot, owner, agent);
 	const composed = compose(null);
 	const started = performance.now();
+	let staleDoc: Document | null = null;
+	try {
+		const current = frame.contentDocument;
+		if (current !== null && current.querySelector('script, style, link') !== null) {
+			staleDoc = current;
+		}
+	} catch { /* cross-origin previous document: cannot match a same-origin settle check */ }
+	const navState: FrameLoadState = {
+		generation: (FRAME_LOAD_STATES.get(frame)?.generation ?? 0) + 1,
+		pendingNavigation: true,
+		staleDoc
+	};
+	FRAME_LOAD_STATES.set(frame, navState);
 	let done = false;
-	const finish = (path: string) => {
+	const finish = (path: string, text: string) => {
 		if (done) return;
 		done = true;
-		extLog('info', 'host', `webview ${owner}: document ${path} (${Math.round(performance.now() - started)} ms, ${composed.length} chars)`);
+		extLog('info', 'host', `webview ${owner}: document ${path} (${Math.round(performance.now() - started)} ms, ${text.length} chars)`);
 	};
 	const assign = () => {
-		finish(frame.isConnected ? 'assigned' : 'ASSIGNED INTO A DETACHED FRAME (the navigation will drop)');
+		if (FRAME_LOAD_STATES.get(frame) !== navState) return;
+		// A nested agent page checks the OUTER document's origin against its own
+		// frame-ancestors policy (Antigravity admits loopback and vscode-webview:,
+		// not about:srcdoc). Serve these composed documents from the backend's
+		// unguessable loopback route on the desktop — carrying the mirror's in-frame
+		// agent, since only code inside that document can read it; a remote browser cannot
+		// reach the PC's loopback and keeps the ordinary srcdoc path.
+		if (staged) {
+			void mirrorAgent()
+				.then((agent) => (FRAME_LOAD_STATES.get(frame) !== navState ? null : compose(agent === '' ? null : agent)))
+				.then((text) => (text === null ? null : extWebviewDocument(owner, text).then((url) => [text, url] as const)))
+				.then((answer) => {
+					if (answer === null || FRAME_LOAD_STATES.get(frame) !== navState) return;
+					const [text, url] = answer;
+					finish('assigned from the loopback document origin', text);
+					frame.setAttribute('allow', STAGED_FRAME_POLICY);
+					frame.removeAttribute('srcdoc');
+					navState.pendingNavigation = false;
+					frame.src = url;
+					frame.addEventListener('load', () => {
+						extLog('info', 'host', `webview ${owner}: load event fired (${Math.round(performance.now() - started)} ms)`);
+					}, { once: true });
+				}, (error) => {
+					if (FRAME_LOAD_STATES.get(frame) !== navState) return;
+					extLog('warn', 'host', `webview ${owner}: loopback document failed (${String(error)}) — falling back to srcdoc`);
+					finish('assigned as srcdoc after the loopback failure', composed);
+					navState.pendingNavigation = false;
+					frame.srcdoc = composed;
+					armLoadWatchdog(frame, composed, owner, started);
+				});
+			return;
+		}
+		finish(frame.isConnected ? 'assigned' : 'ASSIGNED INTO A DETACHED FRAME (the navigation will drop)', composed);
+		navState.pendingNavigation = false;
 		frame.srcdoc = composed;
 		armLoadWatchdog(frame, composed, owner, started);
 	};
@@ -503,9 +601,12 @@ function armLoadWatchdog(frame: HTMLIFrameElement, composed: string, owner: stri
  *  delivery gate asks the same question, or such a page would hold its messages forever. */
 
 function frameDocumentSettled(frame: HTMLIFrameElement): boolean {
+	const nav = FRAME_LOAD_STATES.get(frame);
+	if (nav?.pendingNavigation) return false;
 	try {
 		const doc = frame.contentDocument;
-		return doc !== null && doc.readyState === 'complete' && doc.querySelector('script, style, link') !== null;
+		if (doc === null || doc === nav?.staleDoc) return false;
+		return doc.readyState === 'complete' && doc.querySelector('script, style, link') !== null;
 	} catch {
 		return false; // cross-origin to the host: nothing to inspect
 	}

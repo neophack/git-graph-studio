@@ -16,6 +16,14 @@ export const MIRROR_UP = 'studio://mirror-up';
 export const APP_TOKEN = '\u0001app/';
 /** A package-asset root inside the copy. */
 export const GGS_TOKEN = '\u0001ggs/';
+/** A loopback-staged webview's own files, as the copy addresses them (module 12 stages a page
+ *  that embeds an agent iframe on `http://127.0.0.1:<port>/`): every loopback URL of such a
+ *  page — its package assets, the nested agent page's own, on that port or the upstream's —
+ *  crosses as `GGS_TOKEN` + this prefix + the port, and the PC serves the path off the
+ *  listener that owns the port (ggs-ext `webview::loopback_asset`; no other loopback port
+ *  of the PC answers). A remote page needs nothing new: `GGS_TOKEN` is its package route. */
+export const LOOPBACK_ASSET = '__loopback__/';
+const LOOPBACK_ORIGIN = /^http:\/\/(?:127\.0\.0\.1|localhost):(\d+)\/(.*)$/i;
 
 /** A viewer says hello again this often; the PC forgets one it has not heard for `VIEWER_TTL_MS`. */
 export const HELLO_EVERY_MS = 10_000;
@@ -231,6 +239,32 @@ type UpBody =
 /** An up message before the viewer stamps its `from` on it. */
 export type UpPayload = UpMessage extends infer M ? (M extends unknown ? Omit<M, 'from'> : never) : never;
 
+/** A webview that embeds an agent iframe is staged on the backend's loopback origin (module
+ *  12) — cross-origin to the workbench page, where the replica's recorder would otherwise
+ *  root. The recorder and the input replayer run INSIDE that document instead
+ *  (frameAgent.ts) and only postMessage crosses. Workbench → frame rides the composed boot's
+ *  own envelope (`{ __ggsWebviewHost: true, type: 'mirror', … }`); frame → workbench is
+ *  `{ __ggsWebview: true, kind: 'mirror', message }`. */
+export type MirrorAgentRequest =
+	/** Start (idempotent) the recorder and the replayer; the agent answers `ready`. */
+	| { op: 'start' }
+	/** Stop them: the last viewer left. */
+	| { op: 'stop' }
+	/** A snapshot for a viewer that asked (or re-asked). */
+	| { op: 'snapshot' }
+	/** One viewer's input to replay into the page. */
+	| { op: 'input'; message: UpMessage };
+
+export type MirrorAgentMessage =
+	| { kind: 'ready' }
+	| { kind: 'ops'; seq: number; ops: MirrorOp[] }
+	| ({ kind: 'snap'; seq: number; root: number; doc: SDoc; vp: Viewport; caret?: CaretState; focus?: FocusEntry[] })
+	/** The text a replayed `copy` read off the page, for the viewer that asked. */
+	| { kind: 'clip'; to: string; text: string }
+	/** The PC user's own trusted wheel, pointer or key landed on the page (§9.2's ownership:
+	 *  `main` takes the stream's scroll outright). */
+	| { kind: 'localInput' };
+
 export function modsOf(event: { ctrlKey: boolean; shiftKey: boolean; altKey: boolean; metaKey: boolean }): Mods {
 	return (event.ctrlKey ? 1 : 0) | (event.shiftKey ? 2 : 0) | (event.altKey ? 4 : 0) | (event.metaKey ? 8 : 0);
 }
@@ -258,8 +292,14 @@ function collapsePathSlashes(rel: string): string {
  *  PC's own content, and a URL the PC page never controlled the origin of would only ever
  *  be a channel out (exfil encoded in query strings, remote CSS on the copy) or tracking
  *  (2026-10-13 audit F11). `data:`/`blob:` stay: they carry bytes, not origins.
- */
-export function canonicalUrl(absolute: string, appRoot: string): string {
+ *  `loopback` is the recorder that runs INSIDE a loopback-staged document (frameAgent.ts):
+ *  there the loopback origins are the page's own world, so they cross first — the app root
+ *  itself is one of them. */
+export function canonicalUrl(absolute: string, appRoot: string, loopback = false): string {
+	if (loopback) {
+		const own = LOOPBACK_ORIGIN.exec(absolute);
+		if (own) return `${GGS_TOKEN}${LOOPBACK_ASSET}${own[1]}/${collapsePathSlashes(own[2])}`;
+	}
 	// Check package/workspace asset roots BEFORE `appRoot`: a webview that declares
 	// `<base href="ggs://localhost/...">` must never have its `ggs://` assets misclassified
 	// as workbench app assets (`/v/<ver>/main/...`).
@@ -271,7 +311,7 @@ export function canonicalUrl(absolute: string, appRoot: string): string {
 }
 
 /** Resolve a URL as the document that holds it would, then canonicalize it. */
-export function canonicalize(raw: string, base: string, appRoot: string): string {
+export function canonicalize(raw: string, base: string, appRoot: string, loopback = false): string {
 	const value = raw.trim();
 	if (value === '' || value.startsWith('#') || /^(?:data|blob|mailto):/i.test(value)) return raw;
 	// `javascript:` executes in the COPY's frame, and the copy's sandbox carries
@@ -281,7 +321,7 @@ export function canonicalize(raw: string, base: string, appRoot: string): string
 	if (scriptUrl(value)) return '';
 	try {
 		const href = new URL(value, base).href;
-		return scriptUrl(href) ? '' : canonicalUrl(href, appRoot);
+		return scriptUrl(href) ? '' : canonicalUrl(href, appRoot, loopback);
 	} catch {
 		return raw;
 	}
@@ -296,10 +336,10 @@ export function scriptUrl(value: string): boolean {
 }
 
 /** Every `url(...)` inside a piece of CSS, canonicalized against `base`. */
-export function canonicalizeCss(css: string, base: string, appRoot: string): string {
+export function canonicalizeCss(css: string, base: string, appRoot: string, loopback = false): string {
 	if (!css.includes('url(')) return css;
 	return css.replace(/url\(\s*(['"]?)([^'")]*)\1\s*\)/g, (whole, quote: string, url: string) => {
-		const next = canonicalize(url, base, appRoot);
+		const next = canonicalize(url, base, appRoot, loopback);
 		return next === url ? whole : `url(${quote || '"'}${next}${quote || '"'})`;
 	});
 }
