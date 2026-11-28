@@ -5,7 +5,7 @@ import type { ExtensionHost } from './extensionHost';
 
 import { extProcessRun } from '../../../platform/ipc/extProcess';
 import { commands } from '../../../platform/commands';
-import { declaredCommand, registerContextProvider } from '../contributions';
+import { declaredCommand, extensionViewContributions, registerContextProvider } from '../contributions';
 import { extLog, extLogOnce } from '../extLog';
 import { t, tf } from '../../../platform/i18n';
 import { notify } from '../../../platform/ui/index';
@@ -152,6 +152,36 @@ export const dispatchMethods: ThisType<ExtensionHost> = {
 			extLog('error', entry.extId, `command ${id} failed: ${String(error)}`, error instanceof Error ? error : undefined);
 			throw error;
 		});
+		// VS Code synthesizes `<viewId>.focus` and `<containerId>.focus` as built-in workbench
+		// commands even when an extension also lists them in `contributes.commands` for titles
+		// or menus without registering a JS handler; route to the workbench registration first.
+		if (id.endsWith('.focus')) {
+			const targetId = id.slice(0, -'.focus'.length);
+			if (commands.all().some((command) => command.id === id)) return commands.execute(id);
+			for (const contribution of extensionViewContributions()) {
+				const matchedView = contribution.views.find((view) => view.viewId === targetId);
+				if (matchedView) {
+					const container = contribution.containers.find((c) => c.id === matchedView.container) ?? contribution.containers[0];
+					if (container) this.onShowView?.(`ext:${container.id}`);
+					return Promise.resolve(undefined);
+				}
+				const matchedContainer = contribution.containers.find((container) => container.id === targetId);
+				if (matchedContainer) {
+					this.onShowView?.(`ext:${matchedContainer.id}`);
+					return Promise.resolve(undefined);
+				}
+			}
+			// Secondary-sidebar views (e.g. `claudeVSCodeSidebarSecondary.focus`) may not be in
+			// the primary activity-bar container list; fall back cleanly to the owning extension.
+			if (caller) {
+				const owner = this.extIdForHandle(caller);
+				const ownerContainer = extensionViewContributions().find((c) => c.extId === owner)?.containers[0];
+				if (ownerContainer) {
+					this.onShowView?.(`ext:${ownerContainer.id}`);
+					return Promise.resolve(undefined);
+				}
+			}
+		}
 		const extId = this.declaringExtension(id);
 		if (!extId) {
 			if (!commands.all().some((command) => command.id === id)) {

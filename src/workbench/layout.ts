@@ -9,9 +9,8 @@ import { mountProviderPaneGate } from '../features/providers';
 import { commands } from '../platform/commands';
 import { tf } from '../platform/i18n';
 import * as state from '../platform/state';
-import { el, icon, tooltip } from '../platform/ui/index';
-import { ExtensionTreeView } from '../features/extensions';
-import { evaluateWhen, extensionViewContributions } from '../features/extensions';
+import { el, icon, showMenuBelow, tooltip } from '../platform/ui/index';
+import { ExtensionTreeView, commandIconContent, evaluateWhen, extensionViewContributions, resolvedMenuEntries, runMenuEntry } from '../features/extensions';
 import { extFileDataUrl } from '../platform/extAssets';
 import { ViewId } from './workbench';
 
@@ -315,7 +314,29 @@ export const layoutMethods: ThisType<Workbench> = {
 				// (`cmd_providers` says whose — `bridgedExtIds` — so the app names no
 				// extension id here); every other extension's slot stays empty.
 				const chipSlot = el('span', 'provider-chip-slot');
-				section.appendChild(el('div', 'sidebar-title', [el('span', 'label', [name]), chipSlot]));
+				const titleActions = el('span', 'ext-tree-title-actions');
+				const entries = resolvedMenuEntries('view/title', { view: viewId });
+				for (const entry of entries.filter((candidate) => candidate.group === 'navigation')) {
+					const button = el('button', 'action-btn', commandIconContent(entry, entry.label, extFileDataUrl));
+					button.title = entry.label;
+					button.setAttribute('aria-label', entry.label);
+					button.addEventListener('click', (event) => {
+						event.stopPropagation();
+						runMenuEntry(entry, []);
+					});
+					titleActions.appendChild(button);
+				}
+				const rest = entries.filter((candidate) => candidate.group !== 'navigation');
+				if (rest.length > 0) {
+					const more = el('button', 'action-btn', [icon('ellipsis')]);
+					more.title = '…';
+					more.addEventListener('click', (event) => {
+						event.stopPropagation();
+						showMenuBelow(more, rest.map((entry) => ({ label: entry.label, run: () => runMenuEntry(entry, []) })));
+					});
+					titleActions.appendChild(more);
+				}
+				section.appendChild(el('div', 'sidebar-title', [el('span', 'label', [name]), chipSlot, titleActions]));
 				const pane = el('div', 'view-pane ext-webview-view-pane');
 				section.appendChild(pane);
 				this.extWebviewViewDisposers.push(this.extensionHost.mountWebviewView(viewId, extId, pane));

@@ -976,4 +976,52 @@ describe('extension view containers follow setContext', () => {
 		workbench.extensionHost.onViewsChanged!();
 		expect(commands.isEnabled('acmeChat.focus')).toBe(false);
 	});
+
+	it('renders SVG activity-bar icons as currentColor masks, keeps active extension views across rebuilds, and mounts view/title actions on webview views', async () => {
+		const ran: string[] = [];
+		backend.handlers.set('ext_read_file_base64', ({ path }) => {
+			if (String(path).endsWith('.svg')) return btoa('<svg xmlns="http://www.w3.org/2000/svg"><rect stroke="currentColor"/></svg>');
+			return btoa('pngbytes');
+		});
+		applyContributions('moonshot-ai.kimi-code', {
+			commands: [
+				{ command: 'kimi.openInTab', title: 'Kimi Code: Open in New Tab', icon: '$(link-external)' },
+				{ command: 'kimi.newConversation', title: 'Kimi Code: New Conversation', icon: '$(add)' }
+			],
+			viewsContainers: { activitybar: [{ id: 'kimi-sidebar', title: 'Kimi Code', icon: 'resources/kimi-icon.svg' }] },
+			views: { 'kimi-sidebar': [{ id: 'kimi.webview', name: 'Kimi Code', type: 'webview' }] },
+			menus: {
+				'view/title': [
+					{ command: 'kimi.openInTab', when: 'view == kimi.webview', group: 'navigation' },
+					{ command: 'kimi.newConversation', when: 'view == kimi.webview', group: 'navigation' }
+				]
+			}
+		}, {}, (cmd) => { ran.push(cmd); }, () => true);
+		workbench.extensionHost.onViewsChanged!();
+		await flush(6);
+
+		const kimiItem = document.querySelector<HTMLElement>('#activitybar .activity-item[aria-label="Kimi Code"]')!;
+		expect(kimiItem).not.toBeNull();
+		expect(kimiItem.dataset.iconMask).toBe('1');
+		expect(kimiItem.querySelector('.activity-icon-mask')).not.toBeNull();
+		expect(kimiItem.querySelector('img')).toBeNull();
+
+		// Opening the Kimi sidebar view and rebuilding extension views keeps Kimi active.
+		await commands.execute('kimi.webview.focus');
+		expect(kimiItem.classList.contains('active')).toBe(true);
+		workbench.extensionHost.onViewsChanged!();
+		await flush(6);
+		const rebuiltItem = document.querySelector<HTMLElement>('#activitybar .activity-item[aria-label="Kimi Code"]')!;
+		expect(rebuiltItem.classList.contains('active')).toBe(true);
+
+		// Webview view header carries the declared `view/title` navigation actions.
+		const openInTabBtn = document.querySelector<HTMLButtonElement>('#sidebar .ext-webview-view-section .ext-tree-title-actions button[aria-label="Kimi Code: Open in New Tab"]');
+		expect(openInTabBtn).not.toBeNull();
+		click(openInTabBtn!);
+		await flush(4);
+		expect(ran).toEqual(['kimi.openInTab']);
+
+		removeContributions('moonshot-ai.kimi-code');
+		workbench.extensionHost.onViewsChanged!();
+	});
 });
