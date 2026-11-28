@@ -115,6 +115,37 @@ fn current_install_dir(home: &Path, requested: &str) -> Option<String> {
     best.map(|(_, dir)| dir)
 }
 
+/// Serve a workspace or storage file requested via `webview.asWebviewUri(...)` under the
+/// reserved `/__workspace__/<encoded-path>` route on the `ggs://` protocol. Every path is
+/// strictly confined to `roots` (`confine_to_roots`), so webviews can fetch workspace
+/// documents (PDF, DOCX, XLSX, PPTX, fonts, Markdown images, etc.) without escaping the
+/// open folders or extension storage.
+pub fn serve_workspace_asset(roots: &[String], uri_path: &str) -> http::Response<Vec<u8>> {
+    let trimmed = uri_path.trim_start_matches('/');
+    let Some(raw_target) = trimmed.strip_prefix("__workspace__/") else {
+        return ext_not_found(trimmed);
+    };
+    let mut decoded = percent_decode(raw_target);
+    let is_win_drive = decoded.as_bytes().get(1) == Some(&b':')
+        && decoded.as_bytes().first().is_some_and(u8::is_ascii_alphabetic);
+    if !is_win_drive && !decoded.starts_with('/') && !decoded.starts_with('\\') {
+        decoded.insert(0, '/');
+    }
+    let Ok(resolved) = crate::fsapi::confine_to_roots(roots, &decoded) else {
+        return ext_not_found(trimmed);
+    };
+    let Ok(bytes) = std::fs::read(&resolved) else {
+        return ext_not_found(trimmed);
+    };
+    http::Response::builder()
+        .header(http::header::CONTENT_TYPE, content_type(&resolved))
+        .header(http::header::CONTENT_LENGTH, bytes.len())
+        .header(http::header::CACHE_CONTROL, "no-cache")
+        .header(http::header::ACCESS_CONTROL_ALLOW_ORIGIN, "*")
+        .body(bytes)
+        .expect("a response with a valid header value")
+}
+
 pub fn content_type(file: &Path) -> &'static str {
     let Some(ext) = file.extension().and_then(|e| e.to_str()) else {
         return "application/octet-stream";
@@ -124,6 +155,9 @@ pub fn content_type(file: &Path) -> &'static str {
         "js" | "mjs" => "text/javascript; charset=utf-8",
         "css" => "text/css; charset=utf-8",
         "json" | "map" => "application/json; charset=utf-8",
+        "xml" => "application/xml; charset=utf-8",
+        "txt" | "md" | "markdown" | "csv" | "tsv" => "text/plain; charset=utf-8",
+        "pdf" => "application/pdf",
         "svg" => "image/svg+xml",
         "png" => "image/png",
         "gif" => "image/gif",
@@ -131,10 +165,18 @@ pub fn content_type(file: &Path) -> &'static str {
         "jpg" | "jpeg" => "image/jpeg",
         "bmp" => "image/bmp",
         "ico" => "image/x-icon",
+        "tif" | "tiff" => "image/tiff",
+        "heic" | "heif" => "image/heic",
         "woff" => "font/woff",
         "woff2" => "font/woff2",
         "ttf" => "font/ttf",
+        "otf" => "font/otf",
         "wasm" => "application/wasm",
+        "epub" => "application/epub+zip",
+        "zip" => "application/zip",
+        "docx" => "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+        "xlsx" => "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        "pptx" => "application/vnd.openxmlformats-officedocument.presentationml.presentation",
         _ => "application/octet-stream",
     }
 }

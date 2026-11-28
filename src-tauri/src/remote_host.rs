@@ -555,7 +555,13 @@ pub fn ext_asset(app: &AppHandle, path: &str) -> (u16, String, Vec<u8>) {
     else {
         return (400, "text/plain".into(), Vec::new());
     };
-    let response = crate::cmd_ext::serve_ext_asset(&request, &app.asset_resolver());
+    let mut roots = folders(app);
+    if let Some(single) = app.state::<crate::state::LaunchState>().single_file() {
+        if let Some(parent) = Path::new(&single).parent() {
+            roots.push(parent.to_string_lossy().into_owned());
+        }
+    }
+    let response = crate::cmd_ext::serve_ext_asset(&request, &app.asset_resolver(), &roots);
     let content_type = response
         .headers()
         .get(tauri::http::header::CONTENT_TYPE)

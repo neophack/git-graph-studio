@@ -51,7 +51,7 @@ pub use fsapi::{
 pub use loadcode::{load_code_from, ExtCodeBundle};
 pub use log::{append_bounded_log, append_host_log, host_log_path, log_extensions};
 pub use nodeenv::{node_env, ExtNodeEnv};
-pub use page::{compose_page, content_type, ext_not_found, serve_ext_asset_from};
+pub use page::{compose_page, content_type, ext_not_found, serve_ext_asset_from, serve_workspace_asset};
 pub use store::{
     bundled_offer, bundled_packages_in, bundled_vsix_packages_in, find_installed,
     host_platform_key, install_from_vsix_into, install_missing_bundled_in, installed_dir,

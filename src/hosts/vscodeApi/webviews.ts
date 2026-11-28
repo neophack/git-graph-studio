@@ -7,25 +7,61 @@ import { Disposable, EventEmitter } from './types/events';
 import { ViewColumn } from './types/enums';
 import { Uri } from './types/uri';
 
-/** The `asWebviewUri` both webview kinds serve: a package-local path onto the host's
- *  resource base, in package-relative form. The extension path crosses with the host
- *  platform's separators (backslashes on Windows) while the incoming path is
- *  forward-slash normalized — normalize both or the root-prefix test fails and the whole
- *  absolute path is appended to the resource base, a URL nothing serves. */
-function webviewUriFor(ctx: HostContext, local: Uri | string): Uri {
-	const path = typeof local === 'string' ? local : local.fsPath;
-	const root = ctx.extensionPath.replace(/[\\/]+$/, '').replace(/\\/g, '/');
-	const rel = path.replace(/\\/g, '/').startsWith(root + '/')
-		? path.replace(/\\/g, '/').slice(root.length + 1)
-		: path.replace(/\\/g, '/').replace(/^\.\//, '');
-	return Uri.parse(ctx.webviewResourceBase + rel);
+/** Strip the trailing `{extId}-{version}/` segment from `webviewResourceBase` so workspace
+ *  files share the exact same origin/prefix (`ggs://localhost/`, `http://ggs.localhost/`,
+ *  or a remote session's `/w/<instance>/ggs/<token>/` route). */
+function webviewOriginRoot(resourceBase: string): string {
+	return resourceBase.replace(/[^/]+\/?$/, '');
 }
 
-/** `${cspSource}` composes the page's own CSP directives, so `data:` rides along: a
- *  page inlining its icon font as a data: URL (claude-code's codicons) dies under its
- *  own `font-src ${cspSource}` without it. (Both webview kinds carry it.) */
+/** Encode each path segment while keeping `/` separators intact and avoiding trailing or
+ *  duplicate slashes (so `${asWebviewUri(dir)}/file` never produces `//`). */
+function encodePathSegments(normPath: string): string {
+	return normPath
+		.replace(/^\/+/, '')
+		.replace(/\/+$/, '')
+		.split('/')
+		.filter((segment) => segment.length > 0)
+		.map((segment) => encodeURIComponent(segment))
+		.join('/');
+}
+
+/** The `asWebviewUri` both webview kinds serve: a package-local path onto the host's
+ *  resource base, in package-relative form, and a workspace/storage path outside the
+ *  extension directory onto the host's confined `__workspace__/` route on the same origin.
+ *  The extension path crosses with the host platform's separators (backslashes on Windows)
+ *  while the incoming path is forward-slash normalized — normalize both or the root-prefix
+ *  test fails and the whole absolute path is appended to the resource base, a URL nothing serves. */
+function webviewUriFor(ctx: HostContext, local: Uri | string): Uri {
+	const query = typeof local === 'string' ? '' : (local.query ?? '');
+	const fragment = typeof local === 'string' ? '' : (local.fragment ?? '');
+	const withSuffix = (base: Uri): Uri => (query || fragment ? base.with({ query, fragment }) : base);
+	const path = typeof local === 'string' ? local : local.fsPath;
+	const root = ctx.extensionPath.replace(/[\\/]+$/, '').replace(/\\/g, '/');
+	const trimmed = path.replace(/[\\/]+$/, '').replace(/\\/g, '/');
+	if (trimmed === root) return withSuffix(Uri.parse(ctx.webviewResourceBase.replace(/\/+$/, '')));
+	const slashed = path.replace(/\\/g, '/');
+	if (slashed.startsWith(root + '/')) {
+		return withSuffix(Uri.parse(ctx.webviewResourceBase + encodePathSegments(slashed.slice(root.length + 1))));
+	}
+	// An absolute filesystem path outside the extension directory (e.g. a workspace PDF,
+	// DOCX, XLSX, PPTX, font, or Markdown image): serve via the confined `__workspace__/`
+	// route on the same `ggs://` origin.
+	if (slashed.startsWith('/') || /^[A-Za-z]:\//.test(slashed)) {
+		return withSuffix(Uri.parse(webviewOriginRoot(ctx.webviewResourceBase) + '__workspace__/' + encodePathSegments(slashed)));
+	}
+	const rel = slashed.replace(/^\.\//, '');
+	return withSuffix(Uri.parse(ctx.webviewResourceBase + encodePathSegments(rel)));
+}
+
+/** `${cspSource}` composes the page's own CSP directives, so the origin root (covering both
+ *  extension assets and `__workspace__/` files) plus `data:` and `blob:` ride along: pages
+ *  inlining icon fonts as `data:` URLs (claude-code's codicons) or spawning PDF/HEIC worker
+ *  blobs (vscode-office) die under their own CSP without them. (Both webview kinds carry it.) */
 function webviewCspSource(ctx: HostContext): string {
-	return ctx.webviewResourceBase + ' data:';
+	const originRoot = webviewOriginRoot(ctx.webviewResourceBase).replace(/\/+$/, '');
+	const base = originRoot || ctx.webviewResourceBase;
+	return base + ' data: blob:';
 }
 
 /** A live webview panel the extension created; the host owns the tab and the iframe, the

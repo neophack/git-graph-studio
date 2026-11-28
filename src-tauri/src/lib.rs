@@ -363,7 +363,14 @@ mod desktop {
             // page iframes (cmd_ext.rs confines every request to the extensions home) — the
             // extension-platform counterpart of the public dir the Git Graph page loads from.
             .register_uri_scheme_protocol("ggs", |ctx, request| {
-                cmd_ext::serve_ext_asset(&request, &ctx.app_handle().asset_resolver())
+                use tauri::Manager as _;
+                let mut roots = ctx.app_handle().state::<WorkspaceRoots>().list();
+                if let Some(single) = ctx.app_handle().state::<crate::state::LaunchState>().single_file() {
+                    if let Some(parent) = std::path::Path::new(&single).parent() {
+                        roots.push(parent.to_string_lossy().into_owned());
+                    }
+                }
+                cmd_ext::serve_ext_asset(&request, &ctx.app_handle().asset_resolver(), &roots)
             })
             // The media viewer's streaming protocol (module 7): the file's bytes with HTTP
             // Range support, confined to the open workspace roots (media_command in

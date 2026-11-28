@@ -436,6 +436,7 @@ pub fn ext_storage_paths(
 pub fn serve_ext_asset(
     request: &tauri::http::Request<Vec<u8>>,
     assets: &tauri::AssetResolver<tauri::Wry>,
+    workspace_roots: &[String],
 ) -> tauri::http::Response<Vec<u8>> {
     // Diagnostics for the page-loading seam: every asset request and its status, so a frame
     // that never renders can be attributed (never reached the handler / 404 / served).
@@ -443,6 +444,14 @@ pub fn serve_ext_asset(
     let path = ggs_base::fsx::percent_decode(request.uri().path().trim_start_matches('/'));
     let response = if is_app_asset_path(&path) {
         serve_app_asset(assets, &path).unwrap_or_else(|| ggs_ext::ext_not_found(&path))
+    } else if path.starts_with("__workspace__/") {
+        let mut allowed: Vec<String> = workspace_roots.to_vec();
+        if let Ok(ext_home) = extensions_home_dir() {
+            if let Some(parent) = ext_home.parent() {
+                allowed.push(parent.join("extension-data").to_string_lossy().into_owned());
+            }
+        }
+        ggs_ext::serve_workspace_asset(&allowed, request.uri().path())
     } else {
         match extensions_home_dir() {
             Ok(home) => ggs_ext::serve_ext_asset_from(&home, request.uri().path()),
