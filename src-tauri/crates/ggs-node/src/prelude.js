@@ -752,31 +752,97 @@ for (const name of ['dispose', 'asyncDispose']) {
 /* ---------- url: the URL class and the classic resolve, parsing-only ---------- */
 (() => {
 	class URLSearchParams {
-		constructor(init) {
+		constructor(init, onChange) {
 			this._pairs = [];
-			if (typeof init === 'string' && init.length > 0) {
-				for (const pair of init.split('&')) {
+			this._onChange = typeof onChange === 'function' ? onChange : null;
+			if (init === undefined || init === null) return;
+			if (init instanceof URLSearchParams) {
+				for (const [k, v] of init._pairs) this._pairs.push([k, v]);
+			} else if (typeof init === 'object') {
+				if (typeof init[Symbol.iterator] === 'function') {
+					for (const entry of init) {
+						const pair = Array.from(entry);
+						if (pair.length !== 2) throw new TypeError('URLSearchParams: each sequence entry must have 2 elements');
+						this._pairs.push([String(pair[0]), String(pair[1])]);
+					}
+				} else {
+					for (const [k, v] of Object.entries(init)) this._pairs.push([String(k), String(v)]);
+				}
+			} else {
+				const text = String(init);
+				if (text.length === 0) return;
+				const raw = text.startsWith('?') ? text.slice(1) : text;
+				const decode = (part) => {
+					const spaced = part.replace(/\+/g, ' ');
+					try {
+						return decodeURIComponent(spaced);
+					} catch {
+						return spaced.replace(/%([0-9a-fA-F]{2})/g, (_, hex) => String.fromCharCode(parseInt(hex, 16)));
+					}
+				};
+				for (const pair of raw.split('&')) {
 					if (!pair) continue;
 					const at = pair.indexOf('=');
 					const key = at === -1 ? pair : pair.slice(0, at);
 					const value = at === -1 ? '' : pair.slice(at + 1);
-					const decode = (text) => {
-						return text.replace(/\+/g, ' ').replace(/%([0-9a-fA-F]{2})/g, (_, hex) => String.fromCharCode(parseInt(hex, 16)));
-					};
 					this._pairs.push([decode(key), decode(value)]);
 				}
 			}
 		}
-		append(key, value) { this._pairs.push([String(key), String(value)]); }
+		append(key, value) {
+			this._pairs.push([String(key), String(value)]);
+			if (this._onChange) this._onChange();
+		}
 		set(key, value) {
-			this._pairs = this._pairs.filter(([k]) => k !== String(key));
-			this.append(key, value);
+			const k = String(key);
+			const v = String(value);
+			let replaced = false;
+			const next = [];
+			for (const pair of this._pairs) {
+				if (pair[0] === k) {
+					if (!replaced) {
+						next.push([k, v]);
+						replaced = true;
+					}
+				} else {
+					next.push(pair);
+				}
+			}
+			if (!replaced) next.push([k, v]);
+			this._pairs = next;
+			if (this._onChange) this._onChange();
+		}
+		delete(key, value) {
+			const k = String(key);
+			if (value === undefined) this._pairs = this._pairs.filter(([name]) => name !== k);
+			else {
+				const v = String(value);
+				this._pairs = this._pairs.filter(([name, val]) => name !== k || val !== v);
+			}
+			if (this._onChange) this._onChange();
 		}
 		get(key) { const found = this._pairs.find(([k]) => k === String(key)); return found === undefined ? null : found[1]; }
-		has(key) { return this._pairs.some(([k]) => k === String(key)); }
-		forEach(visitor) { this._pairs.forEach(([k, v]) => visitor(v, k, this)); }
+		getAll(key) { return this._pairs.filter(([k]) => k === String(key)).map(([, value]) => value); }
+		has(key, value) {
+			const k = String(key);
+			return value === undefined
+				? this._pairs.some(([name]) => name === k)
+				: this._pairs.some(([name, val]) => name === k && val === String(value));
+		}
+		sort() {
+			this._pairs.sort((a, b) => (a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0));
+			if (this._onChange) this._onChange();
+		}
+		get size() { return this._pairs.length; }
+		entries() { return this._pairs[Symbol.iterator](); }
+		keys() { return this._pairs.map(([key]) => key)[Symbol.iterator](); }
+		values() { return this._pairs.map(([, value]) => value)[Symbol.iterator](); }
+		[Symbol.iterator]() { return this.entries(); }
+		forEach(visitor, thisArg) { this._pairs.forEach(([k, v]) => visitor.call(thisArg, v, k, this)); }
 		toString() {
-			const encode = (text) => String(text).replace(/[^a-zA-Z0-9-_.~]/g, (ch) => '%' + ch.charCodeAt(0).toString(16).toUpperCase().padStart(2, '0'));
+			const encode = (text) => encodeURIComponent(String(text))
+				.replace(/[!'()~]/g, (ch) => '%' + ch.charCodeAt(0).toString(16).toUpperCase().padStart(2, '0'))
+				.replace(/%20/g, '+');
 			return this._pairs.map(([k, v]) => encode(k) + '=' + encode(v)).join('&');
 		}
 	}
@@ -816,9 +882,34 @@ for (const name of ['dispose', 'asyncDispose']) {
 				});
 				this.pathname = '/' + out.join('/');
 			}
+			let searchValue = '';
+			const syncSearchFromParams = () => {
+				const serialized = this.searchParams.toString();
+				searchValue = serialized ? '?' + serialized : '';
+			};
+			Object.defineProperty(this, 'search', {
+				enumerable: true,
+				configurable: true,
+				get: () => searchValue,
+				set: (value) => {
+					const text = String(value ?? '');
+					const stripped = text.startsWith('?') ? text.slice(1) : text;
+					searchValue = stripped ? '?' + stripped : '';
+					this.searchParams = new URLSearchParams(stripped, syncSearchFromParams);
+				}
+			});
 			this.search = match[6] !== undefined ? '?' + match[6] : '';
+			let hashValue = '';
+			Object.defineProperty(this, 'hash', {
+				enumerable: true,
+				configurable: true,
+				get: () => hashValue,
+				set: (value) => {
+					const text = String(value);
+					hashValue = text === '' || text === '#' ? '' : text.startsWith('#') ? text : '#' + text;
+				}
+			});
 			this.hash = match[8] !== undefined ? '#' + match[8] : '';
-			this.searchParams = new URLSearchParams(match[6] ?? '');
 		}
 		get origin() {
 			return this.protocol + '//' + this.host;

@@ -310,6 +310,115 @@ module.exports = {{ dispatch: async () => {{
     }
 }
 #[test]
+fn url_hash_and_search_params_match_nodes_bootstrap_token_behavior() {
+    let tmp = tempfile::tempdir().unwrap();
+    let entry = make_package(
+        tmp.path(),
+        &[
+            (
+                "package.json",
+                r#"{"name":"urls","publisher":"acme","version":"1.0.0","main":"main.js"}"#,
+            ),
+            (
+                "main.js",
+                r#"
+const { URL, URLSearchParams } = require('node:url');
+const url = new URL('http://127.0.0.1:1234/extensionView=true');
+url.hash = 't=bootstrap';
+const withToken = url.toString();
+const params = new URLSearchParams(url.hash.slice(1));
+const token = params.get('t');
+params.delete('t');
+url.hash = params.toString();
+const withoutToken = url.toString();
+url.hash = '#t=again';
+const withPrefixedToken = url.toString();
+module.exports = { dispatch: () => ({
+    withToken, token, withoutToken, withPrefixedToken,
+    hash: url.hash,
+    size: params.size,
+    keys: [...params.keys()],
+    values: [...params.values()]
+}) };
+"#,
+            ),
+        ],
+    )
+    .join("main.js");
+
+    let answers = serve(entry, &[initialize(), run_command("probe", json!([]))]);
+    let result = answers[1].clone().expect("URL behavior answers");
+    assert_eq!(
+        result["withToken"],
+        "http://127.0.0.1:1234/extensionView=true#t=bootstrap"
+    );
+    assert_eq!(result["token"], "bootstrap");
+    assert_eq!(
+        result["withoutToken"],
+        "http://127.0.0.1:1234/extensionView=true"
+    );
+    assert_eq!(
+        result["withPrefixedToken"],
+        "http://127.0.0.1:1234/extensionView=true#t=again"
+    );
+    assert_eq!(result["hash"], "#t=again");
+    assert_eq!(result["size"], 0);
+    assert_eq!(result["keys"], json!([]));
+    assert_eq!(result["values"], json!([]));
+}
+
+#[test]
+fn url_search_params_accepts_objects_iterables_and_utf8() {
+    let tmp = tempfile::tempdir().unwrap();
+    let entry = make_package(
+        tmp.path(),
+        &[
+            (
+                "package.json",
+                r#"{"name":"usp","publisher":"acme","version":"1.0.0","main":"main.js"}"#,
+            ),
+            (
+                "main.js",
+                r#"
+const fromObj = new URLSearchParams({
+    client_id: 'kimi-client',
+    grant_type: 'refresh_token',
+    refresh_token: 'tok+1/2=3'
+});
+const fromPairs = new URLSearchParams([['b', '2'], ['a', '1'], ['a', '3']]);
+const fromCopy = new URLSearchParams(fromObj);
+const utf8 = new URLSearchParams({ q: '你好 world!' });
+const parsedUtf8 = new URLSearchParams(utf8.toString());
+fromPairs.set('a', 'updated');
+fromPairs.sort();
+module.exports = { dispatch: () => ({
+    objStr: fromObj.toString(),
+    copyStr: fromCopy.toString(),
+    grantType: fromObj.get('grant_type'),
+    pairsStr: fromPairs.toString(),
+    utf8Str: utf8.toString(),
+    utf8Decoded: parsedUtf8.get('q'),
+}) };
+"#,
+            ),
+        ],
+    )
+    .join("main.js");
+
+    let answers = serve(entry, &[initialize(), run_command("probe", json!([]))]);
+    let result = answers[1].clone().expect("URLSearchParams init answers");
+    assert_eq!(
+        result["objStr"],
+        "client_id=kimi-client&grant_type=refresh_token&refresh_token=tok%2B1%2F2%3D3"
+    );
+    assert_eq!(result["copyStr"], result["objStr"]);
+    assert_eq!(result["grantType"], "refresh_token");
+    assert_eq!(result["pairsStr"], "a=updated&b=2");
+    assert_eq!(result["utf8Str"], "q=%E4%BD%A0%E5%A5%BD+world%21");
+    assert_eq!(result["utf8Decoded"], "你好 world!");
+}
+
+#[test]
 fn an_extensionless_main_activates_as_a_frame_program() {
     // VSIX `main` is frequently extension-less (`./out/extension`) — Node and VS Code
     // resolve it with the JavaScript extensions. The bare path failed the frame-program
