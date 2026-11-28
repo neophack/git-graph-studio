@@ -5,7 +5,7 @@
 
 import { afterEach, beforeAll, beforeEach, describe, expect, it } from 'vitest';
 
-import { applyContributions, removeContributions } from '../src/features/extensions';
+import { applyContributions, localizeAssetRoots, removeContributions } from '../src/features/extensions';
 import type { Editor } from '../src/features/editor';
 import { commands } from '../src/platform/commands';
 import { ExtensionHost } from '../src/features/extensions';
@@ -1065,6 +1065,27 @@ describe('extension view containers follow setContext', () => {
 		} finally {
 			removeContributions('moonshot-ai.kimi-code');
 			handle.frame.remove();
+		}
+	});
+
+	it('asWebviewUri handles exact extensionUri root and localizeAssetRoots keeps trailing slash', () => {
+		const api = createVscodeApi(
+			{ extensionId: 'moonshot-ai.kimi-code', extensionPath: '/ext/moonshot-ai.kimi-code-0.9.0', workspaceFolders: [], settings: {}, language: 'en', webviewResourceBase: 'ggs://localhost/moonshot-ai.kimi-code-0.9.0/' },
+			{ request: async () => undefined, registerCommandHandler: () => undefined }
+		);
+		const panel = api.window.createWebviewPanel('kimi.chat', 'Kimi', undefined);
+		expect(panel.webview.asWebviewUri(Uri.file('/ext/moonshot-ai.kimi-code-0.9.0')).toString())
+			.toBe('ggs://localhost/moonshot-ai.kimi-code-0.9.0');
+		expect(panel.webview.asWebviewUri(Uri.file('/ext/moonshot-ai.kimi-code-0.9.0/dist/webview.js')).toString())
+			.toBe('ggs://localhost/moonshot-ai.kimi-code-0.9.0/dist/webview.js');
+
+		const prev = hook('assetUrl');
+		provideHook('assetUrl', () => 'ggs://localhost');
+		try {
+			const out = localizeAssetRoots('<script src="ggs://localhost/moonshot-ai.kimi-code-0.9.0/dist/webview.js"></script>');
+			expect(out).toBe('<script src="ggs://localhost/moonshot-ai.kimi-code-0.9.0/dist/webview.js"></script>');
+		} finally {
+			provideHook('assetUrl', prev);
 		}
 	});
 });

@@ -9,6 +9,7 @@ import { EditorArea, EditorGroup } from '../src/features/editor';
 import { applyContributions, applyExtensionSettings, evaluateWhen, extensionSettingDefs, registerContextProvider, removeContributions, resolvedMenuEntries } from '../src/features/extensions';
 import { extLog, extLogEntries, flushExtLog, resetExtLog } from '../src/features/extensions';
 import { ExtensionsPanel } from '../src/features/extensions';
+import { escapeDataJsonAttributes } from '../src/features/extensions/host/webviews';
 import { commandForBinding, commands } from '../src/platform/commands';
 import { activationContext, createVscodeApi, applyTextEditsToText, Position, rehydrateUris, Range, readLocalDocProvider, RelativePattern, setUriPlatform, Uri, ViewColumn, watcherGlobMatches } from '../src/hosts/vscodeApi';
 import { createNodeBuiltins } from '../src/hosts/nodeShims';
@@ -1137,7 +1138,14 @@ describe('the extension host UI surfaces (status bar, output, webview tabs)', ()
 		}
 	});
 
-	it('the composed boot re-dispatches host messages with the page\'s own origin', async () => {
+	it('single-quoted data JSON keeps apostrophes through the DOM round trip', () => {
+		const html = escapeDataJsonAttributes(`<meta id="office-configs" data-config='{"when":"editorLangId == 'http' && !office.extensionHost.web"}'>`);
+		const doc = new DOMParser().parseFromString(html, 'text/html');
+		const raw = doc.getElementById('office-configs')!.getAttribute('data-config')!;
+		expect(JSON.parse(raw)).toEqual({ when: 'editorLangId == \'http\' && !office.extensionHost.web' });
+	});
+
+	it('the composed boot re-dispatches host messages with the page\'s own origin and the parent as source', async () => {
 		// claude-code 2.1.330's client drops every from-extension message whose
 		// `event.origin` is not the page's own (the uUn guard beside its message
 		// listener). The boot's re-dispatch used to construct a bare MessageEvent,

@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import { CodeAction, CodeActionKind, CodeLens, EnvironmentVariableMutatorType, Range, TextEdit, Uri, createVscodeApi, serveHostCall, type HostBridge, type HostContext } from '../src/hosts/vscodeApi';
 import { probeVscodeNamespace } from '../src/hosts/vscodeNamespaceProbe';
+import { escapeDataJsonAttributes } from '../src/features/extensions/host/webviews';
 import { applyContributions, defaultCustomEditorForFile, matchingCustomEditors, removeContributions } from '../src/features/extensions/contributions';
 
 function makeApi() {
@@ -169,6 +170,14 @@ describe('Kimi & Antigravity VS Code API compatibility', () => {
 		expect(JSON.parse(json)).toEqual({ route: 'excel', config: { editorTheme: 'One Dark', editMode: 'wysiwyg' } });
 	});
 
+	it('escapes apostrophes inside single-quoted JSON data-* attributes', () => {
+		const html = `<meta id="office-configs" data-config='{"title":"Bob's Report","route":"excel"}'>`;
+		const escaped = escapeDataJsonAttributes(html);
+		expect(escaped).toBe(`<meta id="office-configs" data-config='{"title":"Bob&#39;s Report","route":"excel"}'>`);
+
+		const selfClosing = `<meta data-config='{"name":"it's"}' id="office-configs" />`;
+		expect(escapeDataJsonAttributes(selfClosing)).toBe(`<meta data-config='{"name":"it&#39;s"}' id="office-configs" />`);
+	});
 
 	it('matches file:-prefixed customEditor filenamePattern selectors and ignores remote schemes', () => {
 		const extId = 'test.office-selector';

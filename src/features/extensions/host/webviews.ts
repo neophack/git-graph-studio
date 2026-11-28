@@ -51,13 +51,18 @@ export const SRCDOC_HISTORY_SHIM = `(function () {
 	patch('pushState');
 })();`;
 
-function webviewBoot(nonce: string | null, fileRoot: string): string {
+function webviewBoot(nonce: string | null, fileRoot: string, stateKey: string): string {
 	return `<script${nonce ? ` nonce="${nonce}"` : ''}>
 (function () {
 	${SRCDOC_HISTORY_SHIM}
 	if (globalThis._VSCODE_FILE_ROOT === undefined) globalThis._VSCODE_FILE_ROOT = ${jsonForScript(fileRoot)};
 	var api = null;
-	var state = null;
+	var storageKey = '__ggs_wv_state:' + ${jsonForScript(stateKey)};
+	var state = undefined;
+	try {
+		var raw = window.sessionStorage && window.sessionStorage.getItem(storageKey);
+		if (raw !== null && raw !== undefined) state = JSON.parse(raw);
+	} catch (e) {}
 	var describeConsoleValue = function (value) {
 		if (typeof value === 'string') return value;
 		if (value instanceof Error) return value.stack || value.name + ': ' + value.message;
@@ -100,7 +105,16 @@ function webviewBoot(nonce: string | null, fileRoot: string): string {
 		api = {
 			postMessage: function (message) { parent.postMessage({ __ggsWebview: true, kind: 'message', message: message }, '*'); },
 			getState: function () { return state; },
-			setState: function (value) { state = value; return value; }
+			setState: function (value) {
+				state = value;
+				try {
+					if (window.sessionStorage) {
+						if (value === undefined) window.sessionStorage.removeItem(storageKey);
+						else window.sessionStorage.setItem(storageKey, JSON.stringify(value));
+					}
+				} catch (e) {}
+				return value;
+			}
 		};
 		return api;
 	};
@@ -225,26 +239,109 @@ function webviewBoot(nonce: string | null, fileRoot: string): string {
  *  in a package's own CSS is undefined, and widgets (dropdown menus above all) render with
  *  no background at all. */
 
-function composeWebview(html: string, theme: { kind: 'vscode-dark' | 'vscode-light'; css: string; vars: Record<string, string> } | null, fileRoot: string): string {
+const CSP_META_CONTENT_ATTR = /(\bcontent=)(["'])([\s\S]*?)\2/i;
+
+/** Ensure the host's injected inline boot/theme scripts can run under a strict page CSP
+ *  (e.g. `script-src ${webview.cspSource};` with neither `'unsafe-inline'` nor a page nonce):
+ *  when the page declares its own nonce we reuse it; when it allows `'unsafe-inline'` we leave
+ *  the policy untouched (adding a nonce would disable `'unsafe-inline'`); otherwise we mint a
+ *  boot nonce and allow it in `script-src`. */
+function ensureBootScriptCspNonce(html: string, existingNonce: string | null): { html: string; nonce: string | null } {
+	if (existingNonce !== null) return { html, nonce: existingNonce };
+	let needsScriptNonce = false;
+	let needsStyleNonce = false;
+	html.replace(CSP_META_TAG, (tag) => {
+		const contentMatch = CSP_META_CONTENT_ATTR.exec(tag);
+		if (!contentMatch) return tag;
+		const directives = contentMatch[3].split(';').map((part) => part.trim()).filter(Boolean);
+		const defaultDir = directives.find((d) => /^default-src\b/i.test(d));
+		const scriptDir = directives.find((d) => /^script-src\b/i.test(d)) ?? defaultDir;
+		const styleDir = directives.find((d) => /^style-src\b/i.test(d)) ?? defaultDir;
+		if (scriptDir && !/'unsafe-inline'/i.test(scriptDir)) needsScriptNonce = true;
+		if (styleDir && !/'unsafe-inline'/i.test(styleDir)) needsStyleNonce = true;
+		return tag;
+	});
+	if (!needsScriptNonce && !needsStyleNonce) return { html, nonce: null };
+	const bootNonce = `ggs-boot-${Math.random().toString(36).slice(2)}${Date.now().toString(36)}`;
+	const patched = html.replace(CSP_META_TAG, (tag) => tag.replace(CSP_META_CONTENT_ATTR, (_m, prefix: string, quote: string, policy: string) => {
+		const directives = policy.split(';').map((part) => part.trim()).filter(Boolean);
+		let patchedScript = false;
+		let patchedStyle = false;
+		const updated = directives.map((directive) => {
+			if (needsScriptNonce && /^script-src\b/i.test(directive)) {
+				patchedScript = true;
+				return /'unsafe-inline'/i.test(directive) ? directive : `${directive} 'nonce-${bootNonce}'`;
+			}
+			if (needsStyleNonce && /^style-src\b/i.test(directive)) {
+				patchedStyle = true;
+				return /'unsafe-inline'/i.test(directive) ? directive : `${directive} 'nonce-${bootNonce}'`;
+			}
+			return directive;
+		});
+		const defaultDir = directives.find((d) => /^default-src\b/i.test(d));
+		if (needsScriptNonce && !patchedScript && defaultDir && !/'unsafe-inline'/i.test(defaultDir)) {
+			const inherited = defaultDir.replace(/^default-src\b/i, '').trim();
+			updated.push(`script-src ${inherited ? `${inherited} ` : ''}'nonce-${bootNonce}'`);
+		}
+		if (needsStyleNonce && !patchedStyle && defaultDir && !/'unsafe-inline'/i.test(defaultDir)) {
+			const inherited = defaultDir.replace(/^default-src\b/i, '').trim();
+			updated.push(`style-src ${inherited ? `${inherited} ` : ''}'nonce-${bootNonce}'`);
+		}
+		return `${prefix}${quote}${updated.join('; ')}${quote}`;
+	}));
+	return { html: patched, nonce: bootNonce };
+}
+
+/** JSON inside a single-quoted data attribute must entity-escape its apostrophes. The
+ *  DOM decodes them on read, so `JSON.parse(getAttribute(...))` sees the original text. */
+export function escapeDataJsonAttributes(html: string): string {
+	return html.replace(/(\bdata-[\w-]+=')([\s\S]*?)('(?:\s*\/?>|\s+[\w:-]+=))/g, (whole, prefix: string, value: string, suffix: string) => {
+		if (!/^\s*[\[{]/.test(value)) return whole;
+		return `${prefix}${value.replace(/'/g, '&#39;')}${suffix}`;
+	});
+}
+
+/** Remove Chromium-only `interactive-widget=...` from `<meta name="viewport">` tags on
+ *  non-Chromium engines (WKWebView/WebKit logs an error for unrecognized viewport keys). */
+export function stripUnsupportedViewportKeys(html: string, userAgent = typeof navigator === 'undefined' ? '' : navigator.userAgent): string {
+	if (/(?:Chrome|Chromium)\//.test(userAgent) || !/interactive-widget/i.test(html)) return html;
+	return html.replace(/<meta\b[^>]*>/gi, (tag) => {
+		if (!/\bname\s*=\s*(?:["']viewport["']|viewport\b)/i.test(tag)) return tag;
+		return tag.replace(/(\bcontent\s*=\s*)(["'])([\s\S]*?)\2/i, (_m, prefix: string, quote: string, content: string) => {
+			const kept = content
+				.split(',')
+				.map((part) => part.trim())
+				.filter((part) => part !== '' && !/^interactive-widget(?:=|$)/i.test(part));
+			return `${prefix}${quote}${kept.join(', ')}${quote}`;
+		});
+	});
+}
+
+function composeWebview(html: string, theme: { kind: 'vscode-dark' | 'vscode-light'; css: string; vars: Record<string, string> } | null, fileRoot: string, owner: string, mirrorAgent: string | null = null): string {
 	// The extension's own CSP nonce (VS Code's convention: the html declares one nonce and
 	// the injected api script reuses it) — without it a `script-src 'nonce-…'` policy
-	// blocks the boot and the webview can never speak.
-	const nonce = /nonce="([A-Za-z0-9+/=_-]+)"/.exec(html)?.[1] ?? null;
+	// blocks the boot and the webview can never speak. When a page sets a strict `script-src`
+	// or `style-src` without a nonce or `'unsafe-inline'`, we mint a boot nonce for host tags.
+	const existingNonce = /nonce="([A-Za-z0-9+/=_-]+)"/.exec(html)?.[1] ?? null;
+	const { html: preparedHtml, nonce } = ensureBootScriptCspNonce(
+		stripUnsupportedViewportKeys(escapeDataJsonAttributes(html)),
+		existingNonce
+	);
 	const themeHead = theme === null
 		? ''
-		: `<style id="__ggsTheme">${theme.css}</style><script${nonce ? ` nonce="${nonce}"` : ''}>document.documentElement.classList.add('${theme.kind}');var s=document.documentElement.style,v=${jsonForScript(theme.vars)};for(var k in v)s.setProperty(k,v[k]);</script>`;
-	const boot = themeHead + webviewBoot(nonce, fileRoot);
+		: `<style id="__ggsTheme"${nonce ? ` nonce="${nonce}"` : ''}>${theme.css}</style><script${nonce ? ` nonce="${nonce}"` : ''}>document.documentElement.classList.add('${theme.kind}');document.documentElement.setAttribute('data-vscode-theme-kind','${theme.kind}');var s=document.documentElement.style,v=${jsonForScript(theme.vars)};for(var k in v)s.setProperty(k,v[k]);(function(){var k='${theme.kind}',a=function(){if(!document.body)return false;document.body.classList.remove('vscode-dark','vscode-light');document.body.classList.add(k);document.body.setAttribute('data-vscode-theme-kind',k);return true;};if(!a()){var o=new MutationObserver(function(){if(a())o.disconnect();});o.observe(document.documentElement,{childList:true});document.addEventListener('DOMContentLoaded',function(){a();o.disconnect();},{once:true});}})();</script>`;
+	const boot = themeHead + webviewBoot(nonce, fileRoot, owner);
 	for (const marker of ['</head>', '</HEAD>']) {
-		const at = html.indexOf(marker);
-		if (at !== -1) return `${html.slice(0, at)}${boot}${html.slice(at)}`;
+		const at = preparedHtml.indexOf(marker);
+		if (at !== -1) return `${preparedHtml.slice(0, at)}${boot}${preparedHtml.slice(at)}`;
 	}
-	const at = html.indexOf('<html');
+	const at = preparedHtml.indexOf('<html');
 	if (at !== -1) {
-		const end = html.indexOf('>', at);
-		const cut = end === -1 ? html.length : end + 1;
-		return `${html.slice(0, cut)}${boot}${html.slice(cut)}`;
+		const end = preparedHtml.indexOf('>', at);
+		const cut = end === -1 ? preparedHtml.length : end + 1;
+		return `${preparedHtml.slice(0, cut)}${boot}${preparedHtml.slice(cut)}`;
 	}
-	return boot + html;
+	return boot + preparedHtml;
 }
 
 /** The package-asset roots a webview's HTML can carry from ANOTHER frontend: a backend
@@ -275,7 +372,8 @@ const CSP_META_TAG = /<meta\b[^>]*http-equiv=["']?Content-Security-Policy["']?[^
 const VSCODE_WEBVIEW_CSP_SCHEME = /\bvscode-(?:webview|resource):(?![\w/:.])/g;
 
 export function localizeAssetRoots(html: string): string {
-	const own = hook('assetUrl')('', 'ggs');
+	const rawOwn = hook('assetUrl')('', 'ggs');
+	const own = rawOwn.endsWith('/') ? rawOwn : `${rawOwn}/`;
 	// The bare-origin pass runs after the root pass, so the slashed URL forms are already
 	// rewritten and only the policy's source expressions remain to carry the desktop
 	// origin. `own` ends in `/`, which a CSP source may — it scopes the policy to that
@@ -299,7 +397,8 @@ export function localizeAssetRoots(html: string): string {
  *  there, not guessed. */
 
 export function loadFrameDoc(frame: HTMLIFrameElement, html: string, theme: { kind: 'vscode-dark' | 'vscode-light'; css: string; vars: Record<string, string> } | null, owner: string, fileRoot: string): void {
-	const composed = composeWebview(localizeAssetRoots(html), theme, fileRoot);
+	const compose = (agent: string | null): string => composeWebview(localizeAssetRoots(html), theme, fileRoot, owner, agent);
+	const composed = compose(null);
 	const started = performance.now();
 	let done = false;
 	const finish = (path: string) => {
