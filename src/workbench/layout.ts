@@ -304,18 +304,6 @@ export const layoutMethods: ThisType<Workbench> = {
 		this.extTreeViews.clear();
 		this.extBuiltinSections.length = 0;
 		this.extWebviewViewDisposers.length = 0;
-		// The stale-active-view guard runs AFTER the rebuild, and only when the key is
-		// really gone: resetting first — then rebuilding the same container key — left
-		// every sidebar section hidden with nothing re-shown (any install/uninstall/
-		// activation while the user was viewing an extension's sidebar blanked the bar).
-		if (this.isExtensionView(this.activeView) && !this.extContainers.has(this.activeView)) {
-			this.activeView = 'explorer';
-			this.showView('explorer');
-		} else if (this.isExtensionView(this.activeView)) {
-			// The container survived the rebuild: its section element is brand new, so
-			// re-apply the visibility the old one had.
-			this.showView(this.activeView);
-		}
 
 		// One sidebar section per declared view: a tree view renders through the generic
 		// tree host (its provider feeds it); a `type: "webview"` view mounts the extension
@@ -427,6 +415,19 @@ export const layoutMethods: ThisType<Workbench> = {
 				const host = declared.container === 'scm' ? this.views.scm : declared.container === 'explorer' ? this.views.explorer : null;
 				if (host) makeSection(declared.viewId, declared.name, contribution.extId, declared.type ?? 'tree', host);
 			}
+		}
+
+		// The stale-active-view guard runs AFTER the rebuild, and only when the key is
+		// really gone: resetting first — then rebuilding the same container key — left
+		// every sidebar section hidden with nothing re-shown (any install/uninstall/
+		// activation while the user was viewing an extension's sidebar blanked the bar).
+		if (this.isExtensionView(this.activeView) && !this.extContainers.has(this.activeView)) {
+			this.activeView = 'explorer';
+			this.showView('explorer');
+		} else if (this.isExtensionView(this.activeView)) {
+			// The container survived the rebuild: its section element is brand new, so
+			// re-apply the visibility the old one had.
+			this.showView(this.activeView);
 		}
 	},
 };
