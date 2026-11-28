@@ -443,7 +443,23 @@ for (const name of ['dispose', 'asyncDispose']) {
 		platform: meta.platform,
 		arch: meta.arch,
 		version: meta.version,
-		versions: { node: meta.version, ggs: 'node-runtime' },
+		versions: {
+			node: String(meta.version).replace(/^v/, ''),
+			v8: '12.4.254.21-node.21',
+			uv: '1.49.1',
+			zlib: '1.3.0.1-motley',
+			brotli: '1.1.0',
+			ares: '1.34.2',
+			modules: '127',
+			nghttp2: '1.63.0',
+			napi: '9',
+			llhttp: '9.2.1',
+			openssl: '3.0.15',
+			unicode: '15.1',
+			icu: '74.2',
+			electron: '34.3.2',
+			chrome: '132.0.6834.210'
+		},
 		execPath: meta.execPath,
 		cwd: __ggsProcessCwd,
 		exit(code) {
@@ -6718,11 +6734,11 @@ for (const name of ['dispose', 'asyncDispose']) {
 	process.features = { inspector: false, ipv6: true, tls: true, typescript: false };
 	process.noDeprecation = false;
 	process.throwDeprecation = false;
-	process.release = { name: 'node' };
+	process.release = { name: 'node', lts: 'Jod' };
 	process.config = { variables: {} };
 	process.execArgv = [];
 	process.exitCode = undefined;
-	process.title = 'ggs-node';
+	process.title = 'node';
 	process.emitWarning = (warning, type) => {
 		const text = warning instanceof Error ? `${warning.name}: ${warning.message}` : `${type ?? 'Warning'}: ${String(warning)}`;
 		console.warn(text);

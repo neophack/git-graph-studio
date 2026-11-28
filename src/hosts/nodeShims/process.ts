@@ -36,9 +36,10 @@ export function makeProcess(host: ShimHost): Record<string, unknown> {
 		pid: 1,
 		ppid: 0,
 		title: 'node',
-		version: 'v20.11.1',
-		versions: { node: '20.11.1', v8: '11.3.414.16-node.15', uv: '1.46.0', zlib: '1.2.13' },
-		features: { uv: true, worker: false, inspector: false },
+		version: 'v22.0.0',
+		versions: { node: '22.0.0', v8: '13.2.152.36-electron.0', uv: '1.49.2', zlib: '1.3.0.1', openssl: '3.0.15', nghttp2: '1.63.0', electron: '34.3.2', chrome: '132.0.6834.210' },
+		release: { name: 'node', lts: 'Jod' },
+		features: { uv: true, tls: true, worker: false, inspector: false },
 		nextTick: (fn: (...args: unknown[]) => void, ...args: unknown[]) => {
 			queueMicrotask(() => fn(...args));
 		},

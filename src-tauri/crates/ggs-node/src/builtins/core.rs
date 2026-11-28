@@ -529,7 +529,7 @@ pub(super) fn process_meta(
         "pid": std::process::id(),
         "platform": platform,
         "arch": arch,
-        "version": "22.0.0-ggs",
+        "version": "v22.0.0",
         "execPath": std::env::current_exe()
             .map(|p| p.display().to_string())
             .unwrap_or_default(),

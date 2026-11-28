@@ -3585,6 +3585,45 @@ module.exports.dispatch = (cmd) => ({ mac, multi, okm, stringInputs, threw });
     );
 }
 #[test]
+fn runtime_identity_matches_vscode_and_node_22() {
+    let tmp = tempfile::tempdir().unwrap();
+    let entry = make_package(
+        tmp.path(),
+        &[(
+            "main.js",
+            r#"
+const Module = require('module');
+ggs.onRequest(() => ({
+    version: process.version,
+    nghttp2: process.versions.nghttp2,
+    electron: process.versions.electron,
+    chrome: process.versions.chrome,
+    openssl: process.versions.openssl,
+    title: process.title,
+    tls: process.features.tls,
+    builtinBare: Module.isBuiltin('http2'),
+    builtinNode: Module.isBuiltin('node:http2'),
+    builtinList: Module.builtinModules.includes('http2'),
+}));
+"#,
+        )],
+    )
+    .join("main.js");
+    let answers = serve(entry, &[initialize(), run_command("probe", json!([]))]);
+    let res = answers[1].as_ref().expect("identity probe answered");
+    assert_eq!(res["version"], json!("v22.0.0"));
+    assert_eq!(res["nghttp2"], json!("1.63.0"));
+    assert_eq!(res["electron"], json!("34.3.2"));
+    assert_eq!(res["chrome"], json!("132.0.6834.210"));
+    assert_eq!(res["openssl"], json!("3.0.15"));
+    assert_eq!(res["title"], json!("node"));
+    assert_eq!(res["tls"], json!(true));
+    assert_eq!(res["builtinBare"], json!(true));
+    assert_eq!(res["builtinNode"], json!(true));
+    assert_eq!(res["builtinList"], json!(true));
+}
+
+#[test]
 fn cookie_jar_persists_across_redirects_and_requests() {
     let tmp = tempfile::tempdir().unwrap();
     let entry = make_package(
