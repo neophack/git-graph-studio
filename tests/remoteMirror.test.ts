@@ -1321,4 +1321,49 @@ describe('a loopback-staged webview — the mirror runs inside the frame', () =>
 		pane.remove();
 		frame.remove();
 	});
+
+	it('keeps hidden sidebar and overlay webview hosts laid out and focusable while watched remotely, and cleans up when the last viewer leaves', () => {
+		const sidebar = document.createElement('div');
+		sidebar.id = 'sidebar';
+		sidebar.hidden = true;
+		const containerA = document.createElement('div');
+		containerA.className = 'view ext-container-view';
+		containerA.setAttribute('data-view-hidden', '1');
+		const frameA = document.createElement('iframe');
+		containerA.appendChild(frameA);
+		const containerB = document.createElement('div');
+		containerB.className = 'view ext-container-view';
+		containerB.setAttribute('data-view-hidden', '1');
+		const frameB = document.createElement('iframe');
+		containerB.appendChild(frameB);
+		sidebar.append(containerA, containerB);
+		document.body.appendChild(sidebar);
+
+		const streamA = 'view:kimi.webview';
+		const streamB = 'view:antigravity.panel';
+		setWebviewFrameSource({
+			frameFor: (key) => (key === streamA ? frameA : key === streamB ? frameB : null),
+			ensure: () => undefined
+		});
+		const shareA = new WebviewShare(streamA, { send: () => undefined, now: () => 0 });
+		const shareB = new WebviewShare(streamB, { send: () => undefined, now: () => 0 });
+
+		shareA.receive({ k: 'hello', from: 'remote/1', w: streamA, vw: 480, vh: 820, touch: false });
+		expect(containerA.classList.contains('mirror-live-hidden')).toBe(true);
+		expect(sidebar.classList.contains('mirror-live-hidden')).toBe(true);
+		expect(containerA.style.getPropertyValue('--mirror-vw')).toBe('480px');
+		expect(containerA.style.getPropertyValue('--mirror-vh')).toBe('820px');
+
+		// A second hidden stream sharing #sidebar keeps #sidebar live until BOTH leave.
+		shareB.receive({ k: 'hello', from: 'remote/2', w: streamB, vw: 390, vh: 700, touch: true });
+		expect(containerB.classList.contains('mirror-live-hidden')).toBe(true);
+		shareA.receive({ k: 'bye', from: 'remote/1', w: streamA });
+		expect(containerA.classList.contains('mirror-live-hidden')).toBe(false);
+		expect(sidebar.classList.contains('mirror-live-hidden')).toBe(true);
+		shareB.receive({ k: 'bye', from: 'remote/2', w: streamB });
+		expect(containerB.classList.contains('mirror-live-hidden')).toBe(false);
+		expect(sidebar.classList.contains('mirror-live-hidden')).toBe(false);
+		sidebar.remove();
+	});
+
 });

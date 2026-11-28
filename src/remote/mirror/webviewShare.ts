@@ -21,6 +21,12 @@ const FOLLOW_MS = 1000;
 /** How long the last interaction holds a stream's scroll ownership (§9.2: 3 seconds). */
 const SCROLL_LEASE_MS = 3000;
 
+/** Ancestors kept laid out and focusable while one or more remote viewers watch a
+ *  webview whose sidebar view, sidebar, or editor tab is hidden on the PC (reference
+ *  counted per element so shared ancestors like #sidebar stay live until the last share
+ *  stops). */
+const liveHiddenHosts = new Map<HTMLElement, Set<WebviewShare>>();
+const LIVE_HOST_SELECTOR = '.ext-container-view, .view, #sidebar, .ext-overlay-host';
 /** The events that count as the PC user interacting with this frame (§9.2: wheel, touch,
  *  key). Observed, capture-phase, passive — the page's own handling is untouched. */
 const LOCAL_INPUTS = ['wheel', 'pointerdown', 'keydown'] as const;
@@ -42,6 +48,8 @@ export class WebviewShare {
 	private recorder: DomRecorder | null = null;
 	private replayer: InputReplayer | null = null;
 	private followTimer: ReturnType<typeof setInterval> | null = null;
+	private liveHosts: HTMLElement[] = [];
+	private viewerSize: { w: number; h: number } = { w: 420, h: 760 };
 	/** The stream's scroll owner (§9.2): who last interacted — `main` (the PC user's own
 	 *  wheel, touch or key on this frame) or a viewer id — and when the lease lapses.
 	 *  Only the owner's `scroll` replays; another end's scroll is dropped until it holds. */
@@ -72,6 +80,13 @@ export class WebviewShare {
 			case 'hello':
 				this.viewers.set(message.from, this.deps.now());
 				if (message.device) this.viewerDevices.set(message.from, message.device);
+				if (message.vw > 0 && message.vh > 0) {
+					this.viewerSize = {
+						w: Math.max(360, Math.min(1280, Math.round(message.vw))),
+						h: Math.max(500, Math.min(1200, Math.round(message.vh)))
+					};
+					this.syncLiveHostSize();
+				}
 				if (known) return;
 				webviewFrameSource()?.ensure(this.stream);
 				if (this.followTimer === null) this.followTimer = setInterval(() => void this.follow(), FOLLOW_MS);
@@ -160,6 +175,7 @@ export class WebviewShare {
 		if (this.followTimer !== null) clearInterval(this.followTimer);
 		this.followTimer = null;
 		this.frame?.removeEventListener('load', this.onLoad);
+		this.keepFrameLive(null);
 		syncMirrorAnimationPolicy(this.doc, false);
 		this.wireVisibilityHooks(false);
 		this.frame = null;
@@ -193,6 +209,7 @@ export class WebviewShare {
 			frame?.addEventListener('load', this.onLoad);
 			this.frame = frame;
 		}
+		this.keepFrameLive(frame);
 		let doc: Document | null = null;
 		try {
 			doc = frame?.contentDocument ?? null;
@@ -223,6 +240,41 @@ export class WebviewShare {
 		window[op]('focus', this.onVisibilityOrFocus);
 		window[op]('blur', this.onVisibilityOrFocus);
 		document[op]('visibilitychange', this.onVisibilityOrFocus);
+	}
+	private keepFrameLive(frame: HTMLIFrameElement | null): void {
+		const next: HTMLElement[] = [];
+		for (let up = frame?.parentElement ?? null; up; up = up.parentElement) {
+			if (up.matches?.(LIVE_HOST_SELECTOR)) next.push(up);
+		}
+		for (const prev of this.liveHosts) {
+			if (next.includes(prev)) continue;
+			const holders = liveHiddenHosts.get(prev);
+			holders?.delete(this);
+			if (holders && holders.size === 0) {
+				liveHiddenHosts.delete(prev);
+				prev.classList.remove('mirror-live-hidden');
+				prev.style.removeProperty('--mirror-vw');
+				prev.style.removeProperty('--mirror-vh');
+			}
+		}
+		for (const host of next) {
+			let holders = liveHiddenHosts.get(host);
+			if (!holders) {
+				holders = new Set();
+				liveHiddenHosts.set(host, holders);
+			}
+			holders.add(this);
+			host.classList.add('mirror-live-hidden');
+		}
+		this.liveHosts = next;
+		this.syncLiveHostSize();
+	}
+
+	private syncLiveHostSize(): void {
+		for (const host of this.liveHosts) {
+			host.style.setProperty('--mirror-vw', `${this.viewerSize.w}px`);
+			host.style.setProperty('--mirror-vh', `${this.viewerSize.h}px`);
+		}
 	}
 	private syncAnimations(): void {
 		if (!this.doc) return;

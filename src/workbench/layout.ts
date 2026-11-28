@@ -143,11 +143,17 @@ export const layoutMethods: ThisType<Workbench> = {
 		state.layout.sidebarVisible = true;
 		this.sidebar.hidden = false;
 		this.sidebarSash.hidden = false;
-		for (const [id, element] of Object.entries(this.views)) element.style.display = id === view ? 'flex' : 'none';
+		for (const [id, element] of Object.entries(this.views)) {
+			const hidden = id !== view;
+			element.style.display = hidden ? 'none' : 'flex';
+			element.toggleAttribute('data-view-hidden', hidden);
+		}
 		let visibleExtViews: string[] = [];
 		for (const [id, container] of this.extContainers) {
-			container.element.style.display = id === view ? 'flex' : 'none';
-			if (id === view) visibleExtViews = container.viewIds;
+			const hidden = id !== view;
+			container.element.style.display = hidden ? 'none' : 'flex';
+			container.element.toggleAttribute('data-view-hidden', hidden);
+			if (!hidden) visibleExtViews = container.viewIds;
 		}
 		for (const [id, item] of Object.entries(this.activityItems)) if (id === 'explorer' || id === 'search' || id === 'scm' || id === 'analysis' || id === 'symbolWindow' || id === 'extensions' || this.isExtensionView(id)) item.classList.toggle('active', id === view);
 		// The views of the container just left stop being visible; the selected one's start.
@@ -357,6 +363,7 @@ export const layoutMethods: ThisType<Workbench> = {
 				const key = `ext-container:${contribution.extId}.${container.id}`;
 				const element = el('div', 'view ext-container-view');
 				element.style.display = 'none';
+				element.setAttribute('data-view-hidden', '1');
 				const viewIds: string[] = [];
 				const viewNames = new Map<string, string>();
 				for (const declared of visibleViews.filter((view) => view.container === container.id)) {

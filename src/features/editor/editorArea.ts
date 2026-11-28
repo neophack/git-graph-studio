@@ -1012,8 +1012,10 @@ export class EditorArea {
 		if (!placeholder.isConnected || placeholder.hidden) {
 			host.style.visibility = 'hidden';
 			host.style.pointerEvents = 'none';
+			host.setAttribute('data-overlay-hidden', '1');
 			return;
 		}
+		host.removeAttribute('data-overlay-hidden');
 		const base = this.overlayLayer.getBoundingClientRect();
 		const box = placeholder.getBoundingClientRect();
 		host.style.visibility = 'visible';

@@ -744,6 +744,33 @@ body.resizing iframe { pointer-events: none; }
  * sizes a lone view to the whole container) - content-sized, Claude Code's sessions list sat
  * in a 220px strip. Tree sections stay content-sized; stacked webviews share the rest. */
 .ext-container-view > .ext-webview-view-section { flex: 1 1 0; }
+/* A webview watched by a remote viewer (WebviewShare) must keep a real, focusable layout
+ * box while its sidebar view, sidebar, or editor tab is hidden on the PC: display:none
+ * collapses every element inside the iframe to 0x0 and blocks focus(), and visibility:hidden
+ * still blocks focus() — breaking remote typing, caret display, and Radix/Floating UI clicks
+ * in Kimi Code and Antigravity when the PC is on another view. */
+.mirror-live-hidden[data-view-hidden],
+#sidebar.mirror-live-hidden[hidden] {
+	display: flex !important;
+	position: fixed !important;
+	left: 0 !important;
+	top: 0 !important;
+	width: var(--mirror-vw, 420px) !important;
+	height: var(--mirror-vh, 760px) !important;
+	opacity: 0 !important;
+	pointer-events: none !important;
+	z-index: -1 !important;
+	visibility: visible !important;
+}
+.ext-overlay-host.mirror-live-hidden[data-overlay-hidden] {
+	display: block !important;
+	visibility: visible !important;
+	opacity: 0 !important;
+	pointer-events: none !important;
+	z-index: -1 !important;
+	min-width: var(--mirror-vw, 420px);
+	min-height: var(--mirror-vh, 760px);
+}
 .status-left { display: flex; align-items: center; padding-left: 4px; overflow: hidden; }
 .status-right { display: flex; align-items: center; margin-left: auto; padding-right: 4px; }
 
