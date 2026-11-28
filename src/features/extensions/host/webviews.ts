@@ -164,8 +164,15 @@ function webviewBoot(nonce: string | null, fileRoot: string): string {
 				var inline = document.documentElement.style;
 				for (var name in data.vars) inline.setProperty(name, data.vars[name]);
 			}
+			var kind = data.kind === 'vscode-light' ? 'vscode-light' : 'vscode-dark';
 			document.documentElement.classList.remove('vscode-dark', 'vscode-light');
-			document.documentElement.classList.add(data.kind === 'vscode-light' ? 'vscode-light' : 'vscode-dark');
+			document.documentElement.classList.add(kind);
+			document.documentElement.setAttribute('data-vscode-theme-kind', kind);
+			if (document.body) {
+				document.body.classList.remove('vscode-dark', 'vscode-light');
+				document.body.classList.add(kind);
+				document.body.setAttribute('data-vscode-theme-kind', kind);
+			}
 		}
 		if (data.type === 'edit') {
 			// The workbench menu's Cut / Paste land back where the right-click was: the
