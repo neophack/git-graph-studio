@@ -179,6 +179,98 @@ fn run_command(command: &str, args: Value) -> Value {
 }
 
 #[test]
+fn fsync_callbacks_support_kimis_atomic_session_writes() {
+    let tmp = tempfile::tempdir().unwrap();
+    let entry = make_package(
+        tmp.path(),
+        &[
+            (
+                "package.json",
+                r#"{"name":"fsync","publisher":"acme","version":"1.0.0","main":"main.js"}"#,
+            ),
+            (
+                "main.js",
+                r#"
+const fs = require('node:fs');
+const path = require('node:path');
+const file = path.join(process.cwd(), 'session.json');
+const fd = fs.openSync(file, 'w');
+fs.writeSync(fd, '{}');
+let sync = 'pending';
+let data = 'pending';
+fs.fsync(fd, (error) => { sync = error ? String(error) : 'ok'; });
+fs.fdatasync(fd, (error) => { data = error ? String(error) : 'ok'; });
+fs.closeSync(fd);
+module.exports = { dispatch: () => ({ sync, data, contents: fs.readFileSync(file, 'utf8') }) };
+"#,
+            ),
+        ],
+    )
+    .join("main.js");
+
+    let answers = serve(entry, &[initialize(), run_command("probe", json!([]))]);
+    let result = answers[1].clone().expect("fsync callbacks answer");
+    assert_eq!(result["sync"], "ok");
+    assert_eq!(result["data"], "ok");
+    assert_eq!(result["contents"], "{}");
+}
+
+#[test]
+fn utimes_support_proper_lockfiles_directory_probe() {
+    let tmp = tempfile::tempdir().unwrap();
+    let lock = tmp.path().join("project.lock");
+    let main = format!(
+        r#"
+const fs = require('node:fs');
+const lock = {};
+fs.mkdirSync(lock);
+module.exports = {{ dispatch: async () => {{
+    const first = new Date(Math.ceil(Date.now() / 1000) * 1000 + 5);
+    const second = new Date(first.getTime() + 1);
+    const third = new Date(first.getTime() + 2);
+    fs.utimesSync(lock, first, first);
+    const sync = fs.statSync(lock).mtime.getTime();
+    await fs.promises.utimes(lock, second, second);
+    const promised = fs.statSync(lock).mtime.getTime();
+    await new Promise((resolve, reject) => fs.utimes(lock, third, third, (error) => error ? reject(error) : resolve()));
+    const callback = fs.statSync(lock).mtime.getTime();
+    return {{ sync, promised, callback, expected: [first.getTime(), second.getTime(), third.getTime()] }};
+}} }};
+"#,
+        serde_json::to_string(&lock.display().to_string()).unwrap()
+    );
+    let entry = make_package(
+        tmp.path(),
+        &[
+            (
+                "package.json",
+                r#"{"name":"utimes","publisher":"acme","version":"1.0.0","main":"main.js"}"#,
+            ),
+            ("main.js", main.as_str()),
+        ],
+    )
+    .join("main.js");
+
+    let answers = serve(entry, &[initialize(), run_command("probe", json!([]))]);
+    let result = answers[1]
+        .clone()
+        .expect("utimes answers in every calling form");
+    let actual = [
+        result["sync"].as_f64().unwrap(),
+        result["promised"].as_f64().unwrap(),
+        result["callback"].as_f64().unwrap(),
+    ];
+    for (actual, expected) in actual
+        .into_iter()
+        .zip(result["expected"].as_array().unwrap())
+    {
+        assert!(
+            (actual - expected.as_f64().unwrap()).abs() < 2.0,
+            "mtime {actual} does not match {expected}"
+        );
+    }
+}
+#[test]
 fn an_extensionless_main_activates_as_a_frame_program() {
     // VSIX `main` is frequently extension-less (`./out/extension`) — Node and VS Code
     // resolve it with the JavaScript extensions. The bare path failed the frame-program

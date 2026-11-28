@@ -1228,34 +1228,54 @@ for (const name of ['dispose', 'asyncDispose']) {
 	 * answers the numeric fields as BigInts, as Node does; `dev` / `ino` are a constant pair
 	 * (std has no stable file identity on Windows), so a path's lstat and its open handle's
 	 * stat compare equal - the identity check claude-code's transcript probe makes. */
-	const toStats = (raw, options) => {
-		const kind = raw.kind;
-		const n = options && options.bigint ? (value) => BigInt(Math.trunc(value)) : (value) => value;
-		return {
-			dev: n(0),
-			ino: n(0),
-			nlink: n(1),
-			uid: n(0),
-			gid: n(0),
-			size: n(raw.size),
-			mtimeMs: n(raw.mtimeMs),
-			ctimeMs: n(raw.ctimeMs),
-			birthtimeMs: n(raw.birthtimeMs),
-			atimeMs: n(raw.mtimeMs),
-			mtime: new Date(raw.mtimeMs),
-			ctime: new Date(raw.ctimeMs),
-			birthtime: new Date(raw.birthtimeMs),
-			atime: new Date(raw.mtimeMs),
-			mode: n(kind === 'dir' ? 0o40755 : kind === 'symlink' ? 0o120777 : 0o100644),
-			isFile: () => kind === 'file',
-			isDirectory: () => kind === 'dir',
-			isSymbolicLink: () => kind === 'symlink',
-			isBlockDevice: () => false,
-			isCharacterDevice: () => false,
-			isFIFO: () => false,
-			isSocket: () => false
-		};
-	};
+	class GgsStats {
+		constructor(raw, asBigInt) {
+			const kind = raw.kind;
+			this._kind = kind;
+			this._mtimeMs = raw.mtimeMs;
+			this._ctimeMs = raw.ctimeMs;
+			this._birthtimeMs = raw.birthtimeMs;
+			if (asBigInt) {
+				this.dev = 0n; this.ino = 0n; this.nlink = 1n; this.uid = 0n; this.gid = 0n;
+				this.size = BigInt(Math.trunc(raw.size));
+				this.mtimeMs = BigInt(Math.trunc(raw.mtimeMs));
+				this.ctimeMs = BigInt(Math.trunc(raw.ctimeMs));
+				this.birthtimeMs = BigInt(Math.trunc(raw.birthtimeMs));
+				this.atimeMs = this.mtimeMs;
+				this.mode = BigInt(kind === 'dir' ? 0o40755 : kind === 'symlink' ? 0o120777 : 0o100644);
+			} else {
+				this.dev = 0; this.ino = 0; this.nlink = 1; this.uid = 0; this.gid = 0;
+				this.size = raw.size;
+				this.mtimeMs = raw.mtimeMs;
+				this.ctimeMs = raw.ctimeMs;
+				this.birthtimeMs = raw.birthtimeMs;
+				this.atimeMs = raw.mtimeMs;
+				this.mode = kind === 'dir' ? 0o40755 : kind === 'symlink' ? 0o120777 : 0o100644;
+			}
+		}
+		get mtime() { return new Date(this._mtimeMs); }
+		get ctime() { return new Date(this._ctimeMs); }
+		get birthtime() { return new Date(this._birthtimeMs); }
+		get atime() { return new Date(this._mtimeMs); }
+		isFile() { return this._kind === 'file'; }
+		isDirectory() { return this._kind === 'dir'; }
+		isSymbolicLink() { return this._kind === 'symlink'; }
+		isBlockDevice() { return false; }
+		isCharacterDevice() { return false; }
+		isFIFO() { return false; }
+		isSocket() { return false; }
+	}
+	class GgsDirent {
+		constructor(name, kind) { this.name = name; this._kind = kind; }
+		isFile() { return this._kind === 'file'; }
+		isDirectory() { return this._kind === 'dir'; }
+		isSymbolicLink() { return this._kind === 'symlink'; }
+		isBlockDevice() { return false; }
+		isCharacterDevice() { return false; }
+		isFIFO() { return false; }
+		isSocket() { return false; }
+	}
+	const toStats = (raw, options) => new GgsStats(raw, Boolean(options && options.bigint));
 	/* Stats reads honour Node's `throwIfNoEntry: false`: a missing path answers undefined. */
 	const statOf = (path, options, lstat) => {
 		try {
@@ -1312,18 +1332,7 @@ for (const name of ['dispose', 'asyncDispose']) {
 		readdirSync(path, options) {
 			const withTypes = Boolean(options && typeof options === 'object' && options.withFileTypes);
 			const entries = withTypes ? raw.readdirDirents(path) : raw.readdir(path);
-			return withTypes
-				? entries.map((entry) => ({
-					name: entry.name,
-					isFile: () => entry.kind === 'file',
-					isDirectory: () => entry.kind === 'dir',
-					isSymbolicLink: () => entry.kind === 'symlink',
-					isBlockDevice: () => false,
-					isCharacterDevice: () => false,
-					isFIFO: () => false,
-					isSocket: () => false
-				}))
-				: entries;
+			return withTypes ? entries.map((entry) => new GgsDirent(entry.name, entry.kind)) : entries;
 		},
 		statSync: (path, options) => statOf(path, options, false),
 		lstatSync: (path, options) => statOf(path, options, true),
@@ -1332,8 +1341,27 @@ for (const name of ['dispose', 'asyncDispose']) {
 		unlinkSync: (path) => raw.unlinkSync(path),
 		renameSync: (from, to) => raw.renameSync(from, to),
 		copyFileSync: (from, to) => raw.copyFileSync(from, to),
+		linkSync: (existingPath, newPath) => raw.linkSync(existingPath, newPath),
 		realpathSync: (path) => raw.realpathSync(path),
 		readlinkSync: (path) => raw.readlinkSync(path),
+		utimesSync(path, atime, mtime) {
+			const millis = (value) => value instanceof Date ? value.getTime() : Number(value) * 1000;
+			raw.utimesSync(path, millis(atime), millis(mtime));
+		},
+		mkdtempSync(prefix) {
+			const base = String(prefix ?? '');
+			for (let attempt = 0; attempt < 32; attempt += 1) {
+				const suffix = globalThis.crypto.randomBytes(6).toString('hex').slice(0, 6);
+				const candidate = base + suffix;
+				try {
+					raw.mkdirSync(candidate, false);
+					return candidate;
+				} catch (error) {
+					if (!String(error).includes('EEXIST')) throw error;
+				}
+			}
+			throw new Error(`EEXIST: could not create temporary directory for '${base}'`);
+		},
 		// Permission bits mean nothing to the platform surfaces this runtime serves; the
 		// callback-style no-op keeps the extension's own activation flow (the askpass
 		// helper scripts, never executed here) running.
@@ -1341,8 +1369,67 @@ for (const name of ['dispose', 'asyncDispose']) {
 			if (typeof callback === 'function') queueMicrotask(() => callback(null));
 		},
 		chmodSync() { },
-		createWriteStream: () => {
-			throw new Error('write streams are not supported by the ggs-node runtime — write with writeFile');
+		createWriteStream(path, options) {
+			const settings = typeof options === 'string' ? { encoding: options } : { ...(options ?? {}) };
+			const flags = settings.flags ?? 'w';
+			const { Writable } = globalThis.__ggsBuiltins.stream;
+			let fd = null;
+			let closed = false;
+			const closeFd = () => {
+				if (closed) return;
+				closed = true;
+				if (fd !== null) {
+					const handle = fd;
+					fd = null;
+					try { fs.closeSync(handle); } catch { /* closing an already-closed fd */ }
+				}
+			};
+			const stream = new Writable({
+				write(chunk, encoding, callback) {
+					try {
+						if (fd === null) fd = fs.openSync(String(path), flags);
+						const data = typeof chunk === 'string'
+							? globalThis.__ggsBufferClass.from(chunk, encoding || settings.encoding || 'utf8')
+							: chunk;
+						fs.writeSync(fd, data);
+						callback();
+					} catch (error) {
+						closeFd();
+						callback(withCode(error));
+					}
+				},
+				final(callback) {
+					try {
+						if (fd === null && !closed) fd = fs.openSync(String(path), flags);
+						closeFd();
+						callback();
+					} catch (error) {
+						closeFd();
+						callback(withCode(error));
+					}
+				}
+			});
+			stream.path = path;
+			const origDestroy = stream.destroy.bind(stream);
+			stream.destroy = (error) => {
+				closeFd();
+				return origDestroy(error);
+			};
+			stream.close = (cb) => {
+				closeFd();
+				if (typeof cb === 'function') Promise.resolve().then(() => cb(null));
+			};
+			Promise.resolve().then(() => {
+				if (closed || stream.destroyed || fd !== null) return;
+				try {
+					fd = fs.openSync(String(path), flags);
+					stream.emit('open', fd);
+					stream.emit('ready');
+				} catch (error) {
+					stream.destroy(withCode(error));
+				}
+			});
+			return stream;
 		}
 	};
 	for (const name of Object.keys(fs)) {
@@ -1465,6 +1552,41 @@ for (const name of ['dispose', 'asyncDispose']) {
 		let done = false;
 		stream.readable = true;
 		stream.path = path;
+		stream[Symbol.asyncIterator] = async function* () {
+			const pending = [];
+			let ended = false;
+			let failure = null;
+			let wake = null;
+			const notify = () => {
+				if (wake) wake();
+				wake = null;
+			};
+			stream.on('data', (chunk) => {
+				pending.push(chunk);
+				notify();
+			});
+			stream.once('end', () => {
+				ended = true;
+				notify();
+			});
+			stream.once('error', (error) => {
+				failure = error;
+				notify();
+			});
+			try {
+				while (true) {
+					if (pending.length > 0) {
+						yield pending.shift();
+						continue;
+					}
+					if (failure !== null) throw failure;
+					if (ended) return;
+					await new Promise((resolve) => (wake = resolve));
+				}
+			} finally {
+				if (!done) stream.destroy();
+			}
+		};
 		const pump = () => {
 			if (done || paused) return;
 			try {
@@ -1535,9 +1657,11 @@ for (const name of ['dispose', 'asyncDispose']) {
 		queueMicrotask(() => callback(null, result));
 	};
 	for (const name of ['readFile', 'writeFile', 'appendFile', 'stat', 'lstat', 'fstat', 'readdir', 'mkdir',
-		'unlink', 'rename', 'copyFile', 'rm', 'rmdir', 'realpath', 'readlink', 'access', 'open', 'close']) {
+		'unlink', 'rename', 'copyFile', 'link', 'rm', 'rmdir', 'realpath', 'readlink', 'mkdtemp', 'access', 'open', 'close', 'utimes']) {
 		fs[name] = callbackForm(fs[`${name}Sync`]);
 	}
+	fs.fsync = callbackForm(fs.fsyncSync);
+	fs.fdatasync = callbackForm(fs.fdatasyncSync);
 	fs.realpath.native = fs.realpath;
 	fs.read = (fd, buffer, offset, length, position, callback) => {
 		try {
@@ -1563,7 +1687,7 @@ for (const name of ['dispose', 'asyncDispose']) {
 	const promise = {};
 	/* Promise forms: a synchronous throw becomes the rejection, never an escape. */
 	const promised = (sync) => (...args) => new Promise((resolve) => resolve(sync(...args)));
-	for (const name of ['mkdir', 'stat', 'lstat', 'unlink', 'rename', 'realpath', 'readlink', 'chmod']) {
+	for (const name of ['mkdir', 'stat', 'lstat', 'unlink', 'rename', 'link', 'realpath', 'readlink', 'mkdtemp', 'chmod']) {
 		promise[name] = promised(fs[`${name}Sync`]);
 	}
 	promise.readFile = promised(fs.readFileSync);
@@ -1580,9 +1704,6 @@ for (const name of ['dispose', 'asyncDispose']) {
 			reject(error);
 		}
 	});
-	promise.mkdtemp = () => {
-		throw new Error('mkdtemp is not supported by the ggs-node runtime');
-	};
 	/* FileHandle — `fs.promises.open`'s answer over the descriptors above: stat, positional
 	 * read / write, readFile / writeFile / appendFile, a read stream (readline iterates it)
 	 * and close. */
@@ -1611,7 +1732,14 @@ for (const name of ['dispose', 'asyncDispose']) {
 			return promised(() => fs.readFileSync(pathOf(this.fd), options))();
 		}
 		writeFile(data, options) {
-			return promised(() => fs.writeFileSync(pathOf(this.fd), data, options))();
+			return promised(() => {
+				if (descriptorOf(this.fd).append) {
+					const bytes = typeof data === 'string' ? globalThis.__ggsBufferClass.from(data, encodingOf(options, 'utf8')) : data;
+					raw.writeRangeBytes(pathOf(this.fd), bytes, null);
+					return;
+				}
+				return fs.writeFileSync(pathOf(this.fd), data, options);
+			})();
 		}
 		appendFile(data, options) {
 			return promised(() => {
@@ -1619,17 +1747,17 @@ for (const name of ['dispose', 'asyncDispose']) {
 				raw.writeRangeBytes(pathOf(this.fd), bytes, null);
 			})();
 		}
-		/* Permission bits, ownership and times mean nothing to the platform surfaces this
-		 * runtime serves (the module's chmod is the same no-op); an atomic writer
-		 * re-applying a mode must not fail on them. */
+		/* Permission bits and ownership mean nothing to the platform surfaces this runtime
+		 * serves (the module's chmod is the same no-op); an atomic writer re-applying a
+		 * mode must not fail on them. */
 		chmod() {
 			return Promise.resolve();
 		}
 		chown() {
 			return Promise.resolve();
 		}
-		utimes() {
-			return Promise.resolve();
+		utimes(atime, mtime) {
+			return promised(() => fs.utimesSync(pathOf(this.fd), atime, mtime))();
 		}
 		truncate(length) {
 			return promised(() => {
@@ -1672,7 +1800,7 @@ for (const name of ['dispose', 'asyncDispose']) {
 		}
 		copy(String(source), String(destination));
 	};
-	promise.utimes = async (path, atime, mtime) => undefined;
+	promise.utimes = promised(fs.utimesSync);
 	promise.constants = fs.constants;
 	fs.promises = promise;
 	// GGS-patch: the watch family as no-ops — an ESM `import { unwatchFile } from 'fs'`

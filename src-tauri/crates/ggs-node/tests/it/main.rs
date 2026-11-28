@@ -4,4 +4,5 @@
 //! needs a live reference to stay in the image, and one link serves both suites.
 
 mod node_runtime;
+mod runtime_compat;
 mod vscode_shim_boa;

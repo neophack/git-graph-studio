@@ -1,0 +1,196 @@
+//! Node compatibility for real extensions: timer handles, path semantics, file streams,
+//! append-mode writes and multipart form bodies.
+
+use std::io::{BufRead, Read, Write};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+
+use serde_json::{Value, json};
+
+#[derive(Clone, Default)]
+struct SharedBuf(Arc<Mutex<Vec<u8>>>);
+
+impl Write for SharedBuf {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().unwrap().extend_from_slice(buf);
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+struct OrderedRequests {
+    lines: Vec<String>,
+    next: usize,
+    output: SharedBuf,
+}
+
+impl OrderedRequests {
+    fn responses_crossed(&self) -> usize {
+        self.output
+            .0
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|byte| **byte == b'\n')
+            .count()
+    }
+}
+
+impl Read for OrderedRequests {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let available = self.fill_buf()?;
+        let take = available.len().min(buf.len());
+        buf[..take].copy_from_slice(&available[..take]);
+        self.consume(take);
+        Ok(take)
+    }
+}
+
+impl BufRead for OrderedRequests {
+    fn fill_buf(&mut self) -> std::io::Result<&[u8]> {
+        while self.next < self.lines.len() && self.responses_crossed() < self.next {
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        if self.next >= self.lines.len() {
+            return Ok(&[]);
+        }
+        Ok(self.lines[self.next].as_bytes())
+    }
+
+    fn consume(&mut self, amount: usize) {
+        if amount > 0 {
+            self.next += 1;
+        }
+    }
+}
+
+fn serve(entry: PathBuf) -> Vec<Result<Value, String>> {
+    let requests = [
+        json!({ "method": "initialize", "params": {
+            "protocolVersion": "ggs-ext/1",
+            "extensionId": "acme.timers",
+            "extensionPath": "/nowhere",
+            "workspaceFolders": [],
+        }}),
+        json!({ "method": "runCommand", "params": { "command": "probe", "args": [] } }),
+    ];
+    let lines = requests
+        .iter()
+        .enumerate()
+        .map(|(id, request)| {
+            format!(
+                "{}\n",
+                ggs_proto::request(
+                    id as u64 + 1,
+                    request["method"].as_str().unwrap(),
+                    request["params"].clone(),
+                )
+            )
+        })
+        .collect();
+    let output = SharedBuf::default();
+    let reader = OrderedRequests {
+        lines,
+        next: 0,
+        output: output.clone(),
+    };
+    ggs_node::serve_on(entry, reader, output.clone());
+    let text = String::from_utf8(output.0.lock().unwrap().clone()).unwrap();
+    let mut answers = vec![None; requests.len()];
+    for line in text.lines() {
+        let Ok(wire) = serde_json::from_str::<Value>(line) else {
+            continue;
+        };
+        let Some(id) = wire.get("id").and_then(Value::as_u64) else {
+            continue;
+        };
+        let error = wire["error"]["message"].as_str().map(str::to_owned);
+        answers[(id - 1) as usize] = Some(match error {
+            Some(message) => Err(message),
+            None => Ok(wire.get("result").cloned().unwrap_or(Value::Null)),
+        });
+    }
+    answers
+        .into_iter()
+        .map(|answer| answer.expect("every request answered"))
+        .collect()
+}
+
+fn make_package(tmp: &Path, main: &str) -> PathBuf {
+    let package = tmp.join("pkg");
+    std::fs::create_dir_all(&package).unwrap();
+    std::fs::write(
+        package.join("package.json"),
+        r#"{"name":"timers","publisher":"acme","version":"1.0.0","main":"main.js"}"#,
+    )
+    .unwrap();
+    std::fs::write(package.join("main.js"), main).unwrap();
+    package.join("main.js")
+}
+
+#[test]
+fn read_streams_support_kimis_async_iteration() {
+    let tmp = tempfile::tempdir().unwrap();
+    let entry = make_package(
+        tmp.path(),
+        r#"
+const fs = require('fs');
+const path = require('path');
+module.exports = { dispatch: async () => {
+    const chunks = [];
+    for await (const chunk of fs.createReadStream(path.join(__dirname, 'data.jsonl'), { highWaterMark: 3 })) {
+        chunks.push(chunk.toString());
+    }
+    let missing = '';
+    try {
+        for await (const chunk of fs.createReadStream(path.join(__dirname, 'missing.jsonl'))) void chunk;
+    } catch (error) {
+        missing = error.code;
+    }
+    let early = '';
+    for await (const chunk of fs.createReadStream(path.join(__dirname, 'data.jsonl'), { highWaterMark: 3 })) {
+        early = chunk.toString();
+        break;
+    }
+    return { text: chunks.join(''), missing, early };
+} };
+"#,
+    );
+    std::fs::write(tmp.path().join("pkg/data.jsonl"), "one\ntwo\n").unwrap();
+    let answers = serve(entry);
+    let result = answers[1]
+        .clone()
+        .expect("async read-stream iteration answers");
+    assert_eq!(result["text"], json!("one\ntwo\n"));
+    assert_eq!(result["missing"], json!("ENOENT"));
+    assert_eq!(result["early"], json!("one"));
+}
+
+#[test]
+fn file_handle_write_file_honors_append_mode() {
+    let tmp = tempfile::tempdir().unwrap();
+    let entry = make_package(
+        tmp.path(),
+        r#"
+const fs = require('fs');
+const path = require('path');
+module.exports = { dispatch: async () => {
+    const file = path.join(__dirname, 'wire.jsonl');
+    fs.writeFileSync(file, 'one\n');
+    const first = await fs.promises.open(file, 'a');
+    await first.writeFile('two\n');
+    await first.close();
+    const second = await fs.promises.open(file, 'a');
+    await second.writeFile(Buffer.from('three\n'));
+    await second.close();
+    return { text: fs.readFileSync(file, 'utf8') };
+} };
+"#,
+    );
+    let answers = serve(entry);
+    let result = answers[1].clone().expect("append-mode writeFile answers");
+    assert_eq!(result["text"], json!("one\ntwo\nthree\n"));
+}

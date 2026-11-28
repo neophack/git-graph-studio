@@ -76,6 +76,7 @@ pub(super) fn fs_module(context: &mut Context) -> JsResult<JsObject> {
             NativeFunction::from_fn_ptr(fs_readdir_dirents),
         ),
         ("stat", 2, NativeFunction::from_fn_ptr(fs_stat)),
+        ("utimesSync", 3, NativeFunction::from_fn_ptr(fs_utimes_sync)),
         ("rmSync", 3, NativeFunction::from_fn_ptr(fs_rm_sync)),
         ("unlinkSync", 1, NativeFunction::from_fn_ptr(fs_unlink_sync)),
         ("renameSync", 2, NativeFunction::from_fn_ptr(fs_rename_sync)),
@@ -84,6 +85,7 @@ pub(super) fn fs_module(context: &mut Context) -> JsResult<JsObject> {
             2,
             NativeFunction::from_fn_ptr(fs_copy_file_sync),
         ),
+        ("linkSync", 2, NativeFunction::from_fn_ptr(fs_link_sync)),
         (
             "readlinkSync",
             1,
@@ -379,6 +381,42 @@ fn fs_stat(_this: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult
     JsValue::from_json(&stat, context)
 }
 
+fn fs_utimes_sync(_this: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
+    fn timestamp(value: &JsValue, context: &mut Context) -> JsResult<SystemTime> {
+        let millis = value.to_number(context)?;
+        if !millis.is_finite() {
+            return Err(error("EINVAL: invalid file timestamp"));
+        }
+        let elapsed = std::time::Duration::from_millis(millis.abs() as u64);
+        if millis >= 0.0 {
+            UNIX_EPOCH.checked_add(elapsed)
+        } else {
+            UNIX_EPOCH.checked_sub(elapsed)
+        }
+        .ok_or_else(|| error("EINVAL: file timestamp is out of range"))
+    }
+
+    let path = string_arg(args, 0, context);
+    let accessed = timestamp(args.get_or_undefined(1), context)?;
+    let modified = timestamp(args.get_or_undefined(2), context)?;
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(windows)]
+    {
+        // A lock directory needs a handle too; backup semantics let Windows open one.
+        use std::os::windows::fs::OpenOptionsExt;
+        options.custom_flags(0x0200_0000);
+    }
+    let file = options.open(&path).map_err(|e| io_error(&path, &e))?;
+    file.set_times(
+        std::fs::FileTimes::new()
+            .set_accessed(accessed)
+            .set_modified(modified),
+    )
+    .map_err(|e| io_error(&path, &e))?;
+    Ok(JsValue::undefined())
+}
+
 fn fs_rm_sync(_this: &JsValue, args: &[JsValue], _context: &mut Context) -> JsResult<JsValue> {
     let path = string_arg(args, 0, _context);
     let recursive = args.get_or_undefined(1).to_boolean();
@@ -422,6 +460,14 @@ fn fs_copy_file_sync(
     let from = string_arg(args, 0, _context);
     let to = string_arg(args, 1, _context);
     std::fs::copy(&from, &to).map_err(|e| io_error(&format!("{from} -> {to}"), &e))?;
+    Ok(JsValue::undefined())
+}
+
+fn fs_link_sync(_this: &JsValue, args: &[JsValue], _context: &mut Context) -> JsResult<JsValue> {
+    let existing = string_arg(args, 0, _context);
+    let new_path = string_arg(args, 1, _context);
+    std::fs::hard_link(&existing, &new_path)
+        .map_err(|e| io_error(&format!("{existing} -> {new_path}"), &e))?;
     Ok(JsValue::undefined())
 }
 

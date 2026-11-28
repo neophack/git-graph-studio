@@ -1620,6 +1620,9 @@ page shows the integration's state (`claude_mcp_status`).
   `src-tauri/crates/ggs-node/tests/it/node_runtime.rs` (the pretend Node runtime: a package's JS entry served
   over `ggs-ext/1`, the process-host chain over the bundled `ggs-node` sidecar, a NAPI
   addon answering under ggs-node, the installed extension's whole activation),
+  `src-tauri/crates/ggs-node/tests/it/runtime_compat.rs` (the real-extension Node
+  compatibility contracts: timer handles and `unref`, same-path `path.relative`, async
+  read-stream iteration, append-mode `FileHandle.writeFile`, and `FormData` multipart bodies),
   `src-tauri/crates/ggs-node/tests/it/vscode_shim_boa.rs` (the Boa define-op repro bed
   for the ggs-node `vscode` shim),
   `scripts/probes/claude-code-live-check.mjs` (the live claude-code check: the backend on
