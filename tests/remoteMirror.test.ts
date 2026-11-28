@@ -18,6 +18,7 @@ import { modeUrl, requestedMode } from '../src/remote/mirror/uiMode';
 import { coarsePointer } from '../src/remote/responsive';
 import { APP_TOKEN, GGS_TOKEN, canonicalize, canonicalizeCss, localizeTokens, panelStream, viewStream, type DownMessage, type MirrorOp, type UpMessage } from '../src/remote/mirror/protocol';
 import { parseStream, setWebviewFrameSource } from '../src/remote/mirror/webviewFrames';
+import { WebviewShare } from '../src/remote/mirror/webviewShare';
 import { mountScrollHint, mountWebviewCopy } from '../src/remote/mirror/webviewCopy';
 import { noteCopyInteraction, recentCopyInteraction, resetCopyInteractions } from '../src/remote/mirror/copyInteraction';
 import { setRemoteEnv } from '../src/remote/session';
@@ -1275,5 +1276,49 @@ describe('webview streams (§22.6)', () => {
 			hint.dispose();
 			host.remove();
 		});
+	});
+});
+
+// A webview that embeds an agent iframe (Antigravity) is staged on the backend's loopback
+// origin — cross-origin to the workbench page, where the recorder would otherwise root — so
+// the mirror's recorder and replayer run INSIDE the frame (frameAgent.ts) and only postMessage
+// crosses. 2026-11-28, the owner's report: the remote Antigravity page stayed on "Setting up
+// Antigravity server...", the last same-origin document the workbench could see.
+describe('a loopback-staged webview — the mirror runs inside the frame', () => {
+	const TOKEN = 'ab'.repeat(24);
+	const ORIGIN = 'http://127.0.0.1:43110';
+	const STAGED = `${ORIGIN}/webview/${TOKEN}`;
+	const stream = viewStream('antigravity.panel');
+	afterEach(() => setWebviewFrameSource(null));
+
+	/** The frame's answer, as the composed boot would deliver it to the workbench window. */
+	const answer = (window_: Window, message: MirrorAgentMessage) =>
+		window.dispatchEvent(new MessageEvent('message', { data: { __ggsWebview: true, kind: 'mirror', message }, source: window_ }));
+
+	it('suppresses PC CSS animations on hidden/unfocused mirrored webviews without leaking the style to viewers', () => {
+		const stream = 'view:kimi.webview';
+		const frame = document.createElement('iframe');
+		document.body.appendChild(frame);
+		const pcDoc = frame.contentDocument!;
+		pcDoc.body.innerHTML = '<button id="history">History</button><div id="popover" data-state="open">Sessions</div>';
+		setWebviewFrameSource({ frameFor: (key) => (key === stream ? frame : null), ensure: () => undefined });
+		const sent: DownMessage[] = [];
+		const share = new WebviewShare(stream, { send: (message) => sent.push(message), now: () => 0 });
+		const pane = document.createElement('div');
+		document.body.appendChild(pane);
+		const copy = new MirrorViewer(pane, 'remote/1', { appBase: 'https://p/main/', ggsBase: 'https://p/ggs/t/', resnap: () => undefined, stream, fluid: true });
+		share.receive({ k: 'hello', from: 'remote/1', w: stream, vw: 390, vh: 700, touch: false });
+		for (const message of sent.splice(0)) copy.receive(message);
+		// In jsdom, frame.getBoundingClientRect() is 0x0 (same as a display:none sidebar view),
+		// so the PC document receives the internal no-anim style so Radix Presence unmounts
+		// immediately instead of hanging on animationend — and DomRecorder never ships it.
+		expect(pcDoc.querySelector('style[data-ggs-mirror-internal="no-anim"]')).not.toBeNull();
+		expect(copy.root!.querySelector('style[data-ggs-mirror-internal="no-anim"]')).toBeNull();
+		// Leaving cleans up the PC-side internal style.
+		share.receive({ k: 'bye', from: 'remote/1', w: stream });
+		expect(pcDoc.querySelector('style[data-ggs-mirror-internal="no-anim"]')).toBeNull();
+		copy.dispose();
+		pane.remove();
+		frame.remove();
 	});
 });

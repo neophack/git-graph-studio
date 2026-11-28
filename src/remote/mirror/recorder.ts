@@ -57,6 +57,33 @@ const STORM_HOLD_MS = 600;
 const URL_ATTRS = new Set(['src', 'href', 'poster', 'action', 'data', 'xlink:href', 'background']);
 /** Elements whose content never crosses: inert in the copy, bytes for nothing. */
 const EMPTIED = new Set(['SCRIPT', 'NOSCRIPT', 'TEMPLATE']);
+/** Marker attribute for mirror-internal DOM nodes injected on the PC (e.g. animation
+ *  suppression in hidden/unfocused webviews) that must never be serialized to viewers. */
+export const MIRROR_INTERNAL_ATTR = 'data-ggs-mirror-internal';
+const NO_ANIM_VALUE = 'no-anim';
+const NO_ANIM_CSS = '*,*::before,*::after{animation:none!important;transition:none!important}';
+
+/** Suppress or restore CSS animations/transitions in a mirrored PC document. Radix UI
+ *  Presence (used by Kimi Code's History popover and dialogs) waits for `animationend`
+ *  before unmounting when `getComputedStyle(node).animationName !== "none"`; in a hidden,
+ *  unfocused, or `display: none` sidebar webview WKWebView suspends CSS animations so
+ *  `animationend` never fires and popovers stay stuck open forever. Setting `animation:
+ *  none !important` makes Presence unmount synchronously without affecting remote copies
+ *  (DomRecorder skips `MIRROR_INTERNAL_ATTR` nodes). */
+export function syncMirrorAnimationPolicy(doc: Document | null, disable: boolean): void {
+	if (!doc) return;
+	const selector = `style[${MIRROR_INTERNAL_ATTR}="${NO_ANIM_VALUE}"]`;
+	const existing = doc.querySelector(selector);
+	if (!disable) {
+		existing?.remove();
+		return;
+	}
+	if (existing) return;
+	const style = doc.createElement('style');
+	style.setAttribute(MIRROR_INTERNAL_ATTR, NO_ANIM_VALUE);
+	style.textContent = NO_ANIM_CSS;
+	(doc.head ?? doc.documentElement)?.appendChild(style);
+}
 
 interface Watched {
 	observer: MutationObserver;
@@ -536,6 +563,7 @@ export class DomRecorder {
 				return null;
 		}
 		const el = node as Element;
+		if (el.hasAttribute(MIRROR_INTERNAL_ATTR)) return null;
 		const tag = el.nodeName.toUpperCase();
 		const out: SNode = { i: this.assign(el), t: 'e', n: el.namespaceURI === XHTML ? el.localName : el.tagName };
 		if (el.namespaceURI && el.namespaceURI !== XHTML) {
@@ -768,6 +796,7 @@ export class DomRecorder {
 		}
 		for (const node of added) {
 			if (!node.isConnected || this.ids.has(node)) continue;
+			if (node.nodeType === 1 && (node as Element).hasAttribute(MIRROR_INTERNAL_ATTR)) continue;
 			const parent = node.parentNode;
 			if (!parent || this.ids.get(parent) === undefined) continue;
 			// An emptied element stays empty: a script's code most often arrives AFTER the

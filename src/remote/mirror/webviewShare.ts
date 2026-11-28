@@ -10,7 +10,7 @@
 // composer included (2026-10-16, the owner's direction: the remote Claude uses the original
 // UI — no hand-written remote chat UI), so every control in it replays through the same input path.
 
-import { DomRecorder } from './recorder';
+import { DomRecorder, syncMirrorAnimationPolicy } from './recorder';
 import { InputReplayer } from './replay';
 import { VIEWER_TTL_MS, type DownMessage, type UpMessage } from './protocol';
 import { webviewFrameSource } from './webviewFrames';
@@ -55,6 +55,7 @@ export class WebviewShare {
 	private readonly onLocalInput = (event: Event): void => {
 		if ((this.deps.trusted ?? ((e) => e.isTrusted))(event)) this.setScrollOwner('main');
 	};
+	private readonly onVisibilityOrFocus = (): void => this.syncAnimations();
 
 	constructor(
 		readonly stream: string,
@@ -90,6 +91,7 @@ export class WebviewShare {
 				if (!known || !this.replayer || !this.recorder) return;
 				this.viewers.set(message.from, this.deps.now());
 				if (!this.gateScroll(message)) return;
+				this.syncAnimations();
 				const text = this.replayer.handle(message);
 				if (message.k === 'copy') this.deps.send({ k: 'clip', to: message.from, w: this.stream, text: text ?? '' });
 				this.recorder.flush();
@@ -158,8 +160,16 @@ export class WebviewShare {
 		if (this.followTimer !== null) clearInterval(this.followTimer);
 		this.followTimer = null;
 		this.frame?.removeEventListener('load', this.onLoad);
+		syncMirrorAnimationPolicy(this.doc, false);
+		this.wireVisibilityHooks(false);
 		this.frame = null;
 		this.wireLocalInput(null);
+		this.stopRecording();
+		this.doc = null;
+		this.scrollOwner = null;
+	}
+
+	private stopRecording(): void {
 		this.recorder?.stop();
 		this.recorder = null;
 		this.replayer = null;
@@ -189,16 +199,37 @@ export class WebviewShare {
 		} catch {
 			doc = null;
 		}
-		if (doc === this.doc) return false;
-		this.recorder?.stop();
+		if (doc === this.doc) {
+			this.syncAnimations();
+			return false;
+		}
+		syncMirrorAnimationPolicy(this.doc, false);
+		this.stopRecording();
 		// Unwire before the field moves: wireLocalInput removes from this.doc, which must
 		// still be the OLD document — a swap to another live frame's document would
 		// otherwise leave the wheel/pointer/key listeners armed on it.
 		this.wireLocalInput(doc);
 		this.doc = doc;
+		this.wireVisibilityHooks(doc !== null);
+		this.syncAnimations();
 		this.makeRecorder();
 		for (const viewer of this.viewers.keys()) this.snapshotTo(viewer);
 		return true;
+	}
+
+	private wireVisibilityHooks(enable: boolean): void {
+		if (typeof window === 'undefined' || typeof document === 'undefined') return;
+		const op = enable ? 'addEventListener' : 'removeEventListener';
+		window[op]('focus', this.onVisibilityOrFocus);
+		window[op]('blur', this.onVisibilityOrFocus);
+		document[op]('visibilitychange', this.onVisibilityOrFocus);
+	}
+	private syncAnimations(): void {
+		if (!this.doc) return;
+		const rect = this.frame?.getBoundingClientRect();
+		const frameHidden = !rect || rect.width === 0 || rect.height === 0 || Boolean(this.frame?.closest('[data-view-hidden], [data-overlay-hidden], [hidden]'));
+		const hostHidden = typeof document !== 'undefined' && (document.hidden || !document.hasFocus());
+		syncMirrorAnimationPolicy(this.doc, frameHidden || hostHidden || this.doc.hidden);
 	}
 
 	private makeRecorder(): void {
