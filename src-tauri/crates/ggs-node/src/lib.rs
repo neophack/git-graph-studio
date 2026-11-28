@@ -1154,6 +1154,13 @@ fn resolve_entry(entry: &Path) -> PathBuf {
         .unwrap_or_else(|| entry.to_path_buf())
 }
 
+fn is_frame_program_source(source: &str) -> bool {
+    source.contains("(\"vscode\")")
+        || source.contains("('vscode')")
+        || source.contains("from \"vscode\"")
+        || source.contains("from 'vscode'")
+}
+
 fn bootstrap(context: &mut Context, entry: &Path) -> Result<(), String> {
     builtins::register_natives(context).map_err(|e| e.to_string())?;
     napi_host::install(context as *mut Context);
@@ -1167,16 +1174,12 @@ fn bootstrap(context: &mut Context, entry: &Path) -> Result<(), String> {
     // for the activation job (`initialize`'s), so a handshake that must turn around in
     // milliseconds never pays it. Without the shim bundle on disk the activation job logs
     // the honest skip.
-    // Both module systems count: `require('vscode')` and an ES module's
-    // `import … from "vscode"` (prettier-vscode's `main` is ESM).
+    // Both module systems count: `require('vscode')`, aliased bundler requires such as
+    // `const r = require; r('vscode')` (Google Antigravity's Closure/esbuild bundle),
+    // dynamic `import('vscode')`, and an ES module's `import … from "vscode"`.
     let entry = resolve_entry(entry);
     let frame_program = std::fs::read_to_string(&entry)
-        .map(|source| {
-            source.contains("require(\"vscode\")")
-                || source.contains("require('vscode')")
-                || source.contains("from \"vscode\"")
-                || source.contains("from 'vscode'")
-        })
+        .map(|source| is_frame_program_source(&source))
         .unwrap_or(false);
     if frame_program {
         with_state(|state| state.frame_program = true);
@@ -2235,5 +2238,18 @@ mod tests {
         // A package without a manifest answers with the entry's own directory.
         let bare = tmp.path().join("bare.js");
         assert_eq!(find_package_root(&bare), tmp.path());
+    }
+
+    #[test]
+    fn frame_program_detection_recognizes_aliased_vscode_requires() {
+        assert!(is_frame_program_source("const v = require('vscode');"));
+        assert!(is_frame_program_source("const v = require(\"vscode\");"));
+        // Google Antigravity's Closure/esbuild bundle aliases `require` before calling it.
+        assert!(is_frame_program_source(
+            "const r = require;\nObject.assign(exports, r('vscode'));"
+        ));
+        assert!(is_frame_program_source("import * as vscode from 'vscode';"));
+        assert!(is_frame_program_source("import * as vscode from \"vscode\";"));
+        assert!(!is_frame_program_source("const fs = require('fs');"));
     }
 }
