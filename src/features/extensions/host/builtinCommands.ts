@@ -1,5 +1,6 @@
 // The built-in command surface the host itself serves: vscode.diff / vscode.open over provider schemes, VS Code's placement shapes.
 
+import { openUrl } from '@tauri-apps/plugin-opener';
 import { ExtensionHost } from './extensionHost';
 
 
@@ -47,6 +48,15 @@ export const builtinCommandsMethods: ThisType<ExtensionHost> = {
 
 	async openVscodeDocument(uri: unknown, column: unknown, extId?: string): Promise<void> {
 		if (!uri) return;
+		const raw = typeof uri === 'string' ? uri : null;
+		const scheme = raw !== null
+			? (/^([a-z][a-z0-9+.-]*):/i.exec(raw)?.[1]?.toLowerCase() ?? '')
+			: String((uri as { scheme?: unknown }).scheme ?? '').toLowerCase();
+		if (scheme === 'http' || scheme === 'https' || scheme === 'mailto') {
+			const target = raw ?? String((uri as { external?: unknown; toString?: () => string }).external ?? (typeof (uri as { path?: unknown }).path === 'string' ? `${scheme}://${String((uri as { authority?: unknown }).authority ?? '')}${String((uri as { path?: unknown }).path)}${(uri as { query?: unknown }).query ? `?${String((uri as { query?: unknown }).query)}` : ''}${(uri as { fragment?: unknown }).fragment ? `#${String((uri as { fragment?: unknown }).fragment)}` : ''}` : ''));
+			if (target) await openUrl(target);
+			return;
+		}
 		const placement = ExtensionHost.placementOf(column);
 		const resolved = await this.resolveVscodeUri(uri);
 		if (resolved.local === true) {

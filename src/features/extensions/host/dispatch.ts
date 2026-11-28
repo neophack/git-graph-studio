@@ -28,6 +28,16 @@ const VSCODE_COMMAND_ALIASES: Record<string, string> = {
 	'workbench.action.terminal.new': 'terminal.new',
 	'workbench.action.terminal.kill': 'terminal.kill',
 	'workbench.action.splitEditor': 'workbench.splitEditor',
+	'workbench.action.splitEditorRight': 'workbench.splitEditor',
+	'workbench.action.splitEditorLeft': 'workbench.splitEditor',
+	'workbench.action.splitEditorDown': 'workbench.splitEditor',
+	'workbench.action.splitEditorUp': 'workbench.splitEditor',
+	'workbench.action.newGroupRight': 'workbench.splitEditor',
+	'workbench.action.newGroupLeft': 'workbench.splitEditor',
+	'workbench.action.newGroupBelow': 'workbench.splitEditor',
+	'workbench.action.newGroupAbove': 'workbench.splitEditor',
+	'workbench.action.moveEditorToNewWindow': 'workbench.splitEditor',
+	'workbench.action.openWalkthrough': 'help.welcome',
 	'workbench.action.navigateBack': 'workbench.goBack',
 	'workbench.action.navigateForward': 'workbench.goForward',
 	'workbench.action.gotoLine': 'workbench.gotoLine',
@@ -140,6 +150,13 @@ export const dispatchMethods: ThisType<ExtensionHost> = {
 		if (id === 'ggs.claudeTap.unsubscribe') return Promise.resolve(this.claudeTapUnsubscribe(caller));
 		if (id === 'workbench.view.scm' || id === 'workbench.view.explorer' || id === 'workbench.view.search' || id === 'workbench.view.extensions') {
 			this.onShowView?.(id.slice('workbench.view.'.length));
+			return Promise.resolve(undefined);
+		}
+		if (id === 'workbench.extensions.action.showExtensionsWithIds') {
+			this.onShowView?.('extensions');
+			return Promise.resolve(undefined);
+		}
+		if (id === 'workbench.action.toggleEditorGroupLayout' || id === 'workbench.action.keepEditor' || id === 'workbench.action.toggleDevTools') {
 			return Promise.resolve(undefined);
 		}
 		if (id === 'workbench.action.openSettings' || id === 'workbench.action.openSettingsJson' || id === 'workbench.action.openGlobalSettings') {
