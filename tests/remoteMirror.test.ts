@@ -86,6 +86,9 @@ describe('the replica protocol', () => {
 		expect(canonicalize('/assets/index-1.css', 'http://tauri.localhost/index.html', app)).toBe(`${APP_TOKEN}assets/index-1.css`);
 		expect(canonicalize('ggs://localhost/pkg/webview/index.css', 'about:srcdoc', app)).toBe(`${GGS_TOKEN}pkg/webview/index.css`);
 		expect(canonicalize('http://ggs.localhost/pkg/a.png', 'about:srcdoc', app)).toBe(`${GGS_TOKEN}pkg/a.png`);
+		expect(canonicalize('ggs://localhost/__workspace__/Users/u/repo//img/a.png?v=1', 'about:srcdoc', app)).toBe(`${GGS_TOKEN}__workspace__/Users/u/repo/img/a.png?v=1`);
+		// Even if appRoot is mistakenly a ggs origin, ggs:// URLs always map to GGS_TOKEN, never APP_TOKEN.
+		expect(canonicalize('ggs://localhost/pkg/dist/index.css', 'ggs://localhost/__workspace__/repo/', 'ggs://localhost/')).toBe(`${GGS_TOKEN}pkg/dist/index.css`);
 		expect(canonicalize('data:image/png;base64,AA', app, app)).toBe('data:image/png;base64,AA');
 		expect(canonicalizeCss('a{background:url(/theme/x.svg)}', 'http://tauri.localhost/', app)).toBe(`a{background:url("${APP_TOKEN}theme/x.svg")}`);
 		expect(localizeTokens(`${APP_TOKEN}a.css ${GGS_TOKEN}b.js`, 'https://p/main/', 'https://p/ggs/t/')).toBe('https://p/main/a.css https://p/ggs/t/b.js');
@@ -490,6 +493,36 @@ describe('the recorder and the viewer', () => {
 		const recorder = new DomRecorder(pc, () => undefined);
 		viewer.receive({ k: 'snap', to: 'remote/1', ...recorder.snapshot() });
 		expect(viewer.root!.querySelector('link')?.getAttribute('href')).toBe('https://p/ggs/t/anthropic.claude-code/webview/index.css');
+	});
+
+	it('keeps ggs:// package & workspace assets on the ggs route and strips <base href> when a webview declares <base href="ggs://...">', () => {
+		const pc = pcDocument('<img id="pic" src="images/diagram.png"><link id="dup" rel="stylesheet" href="ggs://localhost/__workspace__/Users/u/repo//style.css">');
+		const base = pc.createElement('base');
+		base.setAttribute('href', 'ggs://localhost/__workspace__/Users/u/repo/');
+		const distCss = pc.createElement('link');
+		distCss.id = 'dist-css';
+		distCss.rel = 'stylesheet';
+		distCss.setAttribute('href', 'ggs://localhost/some.ext-1.0.0/resource/dist/index.css');
+		const mainCss = pc.createElement('link');
+		mainCss.id = 'main-css';
+		mainCss.rel = 'stylesheet';
+		mainCss.setAttribute('href', 'ggs://localhost/some.ext-1.0.0/resource/index.css');
+		pc.head.append(distCss, mainCss, base);
+		const host = document.createElement('div');
+		document.body.appendChild(host);
+		const viewer = new MirrorViewer(host, 'remote/1', { appBase: 'https://p/v/1/main/', ggsBase: 'https://p/ggs/t/', resnap: () => undefined });
+		const recorder = new DomRecorder(pc, () => undefined);
+		viewer.receive({ k: 'snap', to: 'remote/1', ...recorder.snapshot() });
+		const copy = viewer.root!;
+		// Extension stylesheets must route through ggsBase, NEVER appBase (/v/<ver>/main/...).
+		expect(copy.getElementById('dist-css')?.getAttribute('href')).toBe('https://p/ggs/t/some.ext-1.0.0/resource/dist/index.css');
+		expect(copy.getElementById('main-css')?.getAttribute('href')).toBe('https://p/ggs/t/some.ext-1.0.0/resource/index.css');
+		// Relative workspace URLs resolved against the PC's <base> route through ggsBase too.
+		expect(copy.getElementById('pic')?.getAttribute('src')).toBe('https://p/ggs/t/__workspace__/Users/u/repo/images/diagram.png');
+		// Duplicate slashes in ggs:// paths are collapsed so remote asset routes accept them.
+		expect(copy.getElementById('dup')?.getAttribute('href')).toBe('https://p/ggs/t/__workspace__/Users/u/repo/style.css');
+		// <base href> is stripped in the copy so it cannot hijack #fragments or relative URLs.
+		expect(copy.querySelector('base')?.hasAttribute('href')).toBe(false);
 	});
 
 	it('drops a copied content-security policy, which would govern the viewer', () => {

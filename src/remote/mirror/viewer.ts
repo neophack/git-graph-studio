@@ -521,6 +521,7 @@ export class MirrorViewer {
 
 	private setAttr(el: Element, name: string, value: string): void {
 		if (el.nodeName === 'IFRAME' && (name === 'src' || name === 'srcdoc' || name === 'sandbox')) return;
+		if (el.nodeName === 'BASE' && (name === 'href' || name === 'target')) return;
 		// The copy's own lock, whatever the wire carries: no handler, no refresh, no URL
 		// that runs script (an `href`, a `formaction`, an SVG animation's `to`/`values`).
 		if (/^on/i.test(name) || name.toLowerCase() === 'http-equiv' || scriptUrl(value)) {

@@ -25,7 +25,7 @@
 //    traffic coalesces at `STREAM_FLUSH_MS`; replayed input still flushes immediately, so
 //    interactivity keeps the fast floor.
 
-import { canonicalize, canonicalizeCss, stringDelta, type CaretState, type FocusEntry, type MirrorOp, type SDoc, type SNode, type Viewport } from './protocol';
+import { canonicalize, canonicalizeCss, isGgsRoot, stringDelta, type CaretState, type FocusEntry, type MirrorOp, type SDoc, type SNode, type Viewport } from './protocol';
 
 const XHTML = 'http://www.w3.org/1999/xhtml';
 /** A quiet period's first change crosses this fast (the responsive floor). */
@@ -90,11 +90,14 @@ function ruleCount(sheet: CSSStyleSheet | null | undefined): number {
 }
 
 /** The app's own asset root (`http://tauri.localhost/`); none for a document without a
- *  hierarchical base (an `about:blank` one). */
+ *  hierarchical base (an `about:blank` one) or whose base points at a `ggs` asset origin
+ *  (e.g. a webview declaring `<base href="ggs://localhost/__workspace__/.../">`). */
 function appRootOf(doc: Document): string {
 	try {
-		const root = new URL('/', doc.baseURI);
-		return root.protocol === 'about:' ? '' : root.href;
+		const loc = doc.location?.href ?? '';
+		const source = loc && !loc.startsWith('about:') ? loc : doc.baseURI;
+		const root = new URL('/', source);
+		return root.protocol === 'about:' || isGgsRoot(root.href) ? '' : root.href;
 	} catch {
 		return '';
 	}
@@ -488,6 +491,10 @@ export class DomRecorder {
 			const name = attr.name;
 			if (/^on/i.test(name)) continue;
 			if (tag === 'IFRAME' && (name === 'src' || name === 'srcdoc' || name === 'sandbox')) continue;
+			// All URLs are already resolved against the PC document's `baseURI` and canonicalized;
+			// carrying `<base href>` into the copy would retarget `#fragment` links and any
+			// relative URLs in the copy document.
+			if (tag === 'BASE' && (name === 'href' || name === 'target')) continue;
 			// An SVG script names its source in `href` / `xlink:href`, an HTML one in `src`.
 			if (tag === 'SCRIPT' && (name === 'src' || name === 'href' || name === 'xlink:href')) continue;
 			if (tag === 'META' && name === 'http-equiv') return undefined;
@@ -803,6 +810,7 @@ export class DomRecorder {
 			for (const name of names) {
 				if (!name || /^on/i.test(name)) continue;
 				if (el.nodeName === 'IFRAME' && (name === 'src' || name === 'srcdoc' || name === 'sandbox')) continue;
+				if (el.nodeName.toUpperCase() === 'BASE' && (name === 'href' || name === 'target')) continue;
 				if (el.nodeName.toUpperCase() === 'SCRIPT' && (name === 'src' || name === 'href' || name === 'xlink:href')) continue;
 				const heat = this.heatFor(el, name);
 				heat.at = this.flushSeq;

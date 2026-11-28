@@ -238,6 +238,21 @@ export function modsOf(event: { ctrlKey: boolean; shiftKey: boolean; altKey: boo
 /** The package-asset roots a copied URL can carry (the same set `extHost.ts` localizes). */
 const GGS_ROOT = /^(?:ggs:\/\/localhost\/|https?:\/\/ggs\.localhost\/|https?:\/\/[^\s"'<>/]+(?:\/u\/[^\s"'<>/]+)?\/w\/[^\s"'<>/]+\/ggs\/[^\s"'<>/]+\/)/;
 
+/** Whether `url` starts with a `ggs` package/workspace asset root (never the workbench's own app root). */
+export function isGgsRoot(url: string): boolean {
+	return GGS_ROOT.test(url);
+}
+
+/** Collapse duplicate slashes in the path part of a relative asset tail (leaving any query
+ *  or fragment untouched) so remote asset routes that reject empty path segments still serve
+ *  extension URLs constructed with a trailing-slash base (e.g. `${baseUrl}/file.css`). */
+function collapsePathSlashes(rel: string): string {
+	const cut = rel.search(/[?#]/);
+	const path = cut === -1 ? rel : rel.slice(0, cut);
+	const suffix = cut === -1 ? '' : rel.slice(cut);
+	return path.replace(/\/{2,}/g, '/').replace(/^\/+/, '') + suffix;
+}
+
 /** One absolute URL in canonical form: the app root and the package roots become tokens;
  *  any OTHER absolute http(s) URL is dropped (an empty value) — a copied document is the
  *  PC's own content, and a URL the PC page never controlled the origin of would only ever
@@ -245,9 +260,12 @@ const GGS_ROOT = /^(?:ggs:\/\/localhost\/|https?:\/\/ggs\.localhost\/|https?:\/\
  *  (2026-10-13 audit F11). `data:`/`blob:` stay: they carry bytes, not origins.
  */
 export function canonicalUrl(absolute: string, appRoot: string): string {
-	if (appRoot && absolute.startsWith(appRoot)) return APP_TOKEN + absolute.slice(appRoot.length);
+	// Check package/workspace asset roots BEFORE `appRoot`: a webview that declares
+	// `<base href="ggs://localhost/...">` must never have its `ggs://` assets misclassified
+	// as workbench app assets (`/v/<ver>/main/...`).
 	const ggs = GGS_ROOT.exec(absolute);
-	if (ggs) return GGS_TOKEN + absolute.slice(ggs[0].length);
+	if (ggs) return GGS_TOKEN + collapsePathSlashes(absolute.slice(ggs[0].length));
+	if (appRoot && absolute.startsWith(appRoot)) return APP_TOKEN + collapsePathSlashes(absolute.slice(appRoot.length));
 	if (/^https?:/i.test(absolute)) return '';
 	return absolute;
 }
