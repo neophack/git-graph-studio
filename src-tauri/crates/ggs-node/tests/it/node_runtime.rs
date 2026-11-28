@@ -7,12 +7,11 @@
 //! host exactly as the app does: install → spawn the bundled `ggs-node` sidecar →
 //! handshake → command → stop.
 
-
 use std::io::{BufRead, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 
 const ID: &str = "acme.js-demo";
 
@@ -141,11 +140,7 @@ fn serve_with_logs(
             let host_id = wire["id"].as_u64().unwrap_or_default();
             let mut output = output.0.lock().unwrap();
             use std::io::Write as _;
-            let _ = writeln!(
-                output,
-                "{}",
-                ggs_proto::response(host_id, Ok(Value::Null))
-            );
+            let _ = writeln!(output, "{}", ggs_proto::response(host_id, Ok(Value::Null)));
             continue;
         }
         let Some(id) = wire.get("id").and_then(Value::as_u64) else {
@@ -298,10 +293,7 @@ module.exports.activate = function () {
         if wire.get("method").and_then(Value::as_str) == Some("ggs.hostRequest") {
             let id = wire["id"].as_u64().unwrap_or_default();
             requests_tx
-                .send(ggs_proto::response(
-                    id,
-                    Ok(Value::Null),
-                ))
+                .send(ggs_proto::response(id, Ok(Value::Null)))
                 .unwrap();
             continue;
         }
@@ -440,10 +432,7 @@ module.exports.activate = function () {
         if wire.get("method").and_then(Value::as_str) == Some("ggs.hostRequest") {
             let id = wire["id"].as_u64().unwrap_or_default();
             requests_tx
-                .send(ggs_proto::response(
-                    id,
-                    Ok(Value::Null),
-                ))
+                .send(ggs_proto::response(id, Ok(Value::Null)))
                 .unwrap();
             continue;
         }
@@ -607,10 +596,7 @@ vscode.workspace.registerTextDocumentContentProvider('ggsfix', {
             let id = wire["id"].as_u64().unwrap_or_default();
             let inner = wire["params"]["method"].as_str().unwrap_or_default();
             requests_tx
-                .send(ggs_proto::response(
-                    id,
-                    Ok(answer_host_request(inner)),
-                ))
+                .send(ggs_proto::response(id, Ok(answer_host_request(inner))))
                 .unwrap();
             continue;
         }
@@ -643,10 +629,7 @@ vscode.workspace.registerTextDocumentContentProvider('ggsfix', {
         if wire.get("method").and_then(Value::as_str) == Some("ggs.hostRequest") {
             let id = wire["id"].as_u64().unwrap_or_default();
             requests_tx
-                .send(ggs_proto::response(
-                    id,
-                    Ok(Value::Null),
-                ))
+                .send(ggs_proto::response(id, Ok(Value::Null)))
                 .unwrap();
             continue;
         }
@@ -754,9 +737,9 @@ vscode.commands.registerCommand('chat.openOutput', async () => {
      -> Result<Value, String> {
         let inner = wire["params"]["method"].as_str().unwrap_or_default();
         assert_ne!(
-                inner, "docProvider.read",
-                "an own-scheme read must be answered by this side's own registration, not the host round-trip whose answer reenters the parked JS thread"
-            );
+            inner, "docProvider.read",
+            "an own-scheme read must be answered by this side's own registration, not the host round-trip whose answer reenters the parked JS thread"
+        );
         match inner {
             "host.env" => Ok(json!({
                 "settings": {},
@@ -783,9 +766,7 @@ vscode.commands.registerCommand('chat.openOutput', async () => {
         if wire.get("method").and_then(Value::as_str) == Some("ggs.hostRequest") {
             let id = wire["id"].as_u64().unwrap_or_default();
             let answer = answer_host_request(&wire, &mut opened_tab);
-            requests_tx
-                .send(ggs_proto::response(id, answer))
-                .unwrap();
+            requests_tx.send(ggs_proto::response(id, answer)).unwrap();
             continue;
         }
         if wire["id"].as_u64() == Some(next_id) {
@@ -814,9 +795,7 @@ vscode.commands.registerCommand('chat.openOutput', async () => {
         if wire.get("method").and_then(Value::as_str) == Some("ggs.hostRequest") {
             let id = wire["id"].as_u64().unwrap_or_default();
             let answer = answer_host_request(&wire, &mut opened_tab);
-            requests_tx
-                .send(ggs_proto::response(id, answer))
-                .unwrap();
+            requests_tx.send(ggs_proto::response(id, answer)).unwrap();
             continue;
         }
         if wire["id"].as_u64() == Some(clicked) {
@@ -972,10 +951,7 @@ module.exports.activate = function () {
                 break;
             }
             requests_tx
-                .send(ggs_proto::response(
-                    id,
-                    Ok(Value::Null),
-                ))
+                .send(ggs_proto::response(id, Ok(Value::Null)))
                 .unwrap();
             continue;
         }
@@ -1006,10 +982,7 @@ module.exports.activate = function () {
     // The release: the activation settles, registers probe.ready, and the queued command
     // answers through it.
     requests_tx
-        .send(ggs_proto::response(
-            held,
-            Ok(Value::Null),
-        ))
+        .send(ggs_proto::response(held, Ok(Value::Null)))
         .unwrap();
     let answered;
     loop {
@@ -1020,10 +993,7 @@ module.exports.activate = function () {
         if wire.get("method").and_then(Value::as_str) == Some("ggs.hostRequest") {
             let id = wire["id"].as_u64().unwrap_or_default();
             requests_tx
-                .send(ggs_proto::response(
-                    id,
-                    Ok(Value::Null),
-                ))
+                .send(ggs_proto::response(id, Ok(Value::Null)))
                 .unwrap();
             continue;
         }
@@ -1153,7 +1123,9 @@ ggs.onRequest((command) => ({ answer: command + ':' + n }));
     .join("main.js");
     let requests = || vec![initialize(), run_command("probe", json!([]))];
     let first = serve(entry.clone(), &requests());
-    let result = first[1].clone().expect("the first (compiling) start answers");
+    let result = first[1]
+        .clone()
+        .expect("the first (compiling) start answers");
     assert_eq!(result["answer"], "probe:18");
     let blobs = std::fs::read_dir(&root)
         .expect("the cache root lists")
@@ -1162,7 +1134,9 @@ ggs.onRequest((command) => ({ answer: command + ':' + n }));
         .count();
     assert!(blobs >= 1, "the entry's compiled blob was written");
     let second = serve(entry, &requests());
-    let result = second[1].clone().expect("the second start (cache hit) answers");
+    let result = second[1]
+        .clone()
+        .expect("the second start (cache hit) answers");
     assert_eq!(result["answer"], "probe:18");
     std::env::remove_var("GGS_BYTECODE_CACHE");
     let _ = std::fs::remove_dir_all(&root);
@@ -1218,9 +1192,8 @@ ggs.onRequest((command) => {
             ChannelWriter(output_tx),
         );
     });
-    let read_line = |timeout: std::time::Duration| -> Option<String> {
-        output_rx.recv_timeout(timeout).ok()
-    };
+    let read_line =
+        |timeout: std::time::Duration| -> Option<String> { output_rx.recv_timeout(timeout).ok() };
     // The held notify ask's id, read by the answerer and asserted by the test.
     let mut notify_id: Option<u64> = None;
     // Answer every host ask EXCEPT the notify one, which the test holds open.
@@ -1229,7 +1202,9 @@ ggs.onRequest((command) => {
         notify_id: &mut Option<u64>,
         requests_tx: &std::sync::mpsc::Sender<String>,
     ) -> bool {
-        let Ok(wire) = serde_json::from_str::<Value>(line) else { return false };
+        let Ok(wire) = serde_json::from_str::<Value>(line) else {
+            return false;
+        };
         if wire.get("method").and_then(Value::as_str) != Some("ggs.hostRequest") {
             return false;
         }
@@ -1276,7 +1251,11 @@ ggs.onRequest((command) => {
         if answer_host(&line, &mut notify_id, &requests_tx) {
             continue;
         }
-        if serde_json::from_str::<Value>(&line).ok().and_then(|w| w["id"].as_u64()) == Some(next_id) {
+        if serde_json::from_str::<Value>(&line)
+            .ok()
+            .and_then(|w| w["id"].as_u64())
+            == Some(next_id)
+        {
             break;
         }
     }
@@ -1296,14 +1275,21 @@ ggs.onRequest((command) => {
             if answer_host(&line, &mut notify_id, &requests_tx) {
                 continue;
             }
-            if serde_json::from_str::<Value>(&line).ok().and_then(|w| w["id"].as_u64()) == Some(next_id) {
+            if serde_json::from_str::<Value>(&line)
+                .ok()
+                .and_then(|w| w["id"].as_u64())
+                == Some(next_id)
+            {
                 box_answer = Some(line);
                 break;
             }
         }
     }
     assert!(notify_id.is_some(), "the message box crossed as a host ask");
-    assert!(box_answer.is_none(), "the box command did not finish while its box was open");
+    assert!(
+        box_answer.is_none(),
+        "the box command did not finish while its box was open"
+    );
 
     // The proof: with the box still unanswered, ANOTHER command answers promptly — the JS
     // thread never stopped serving.
@@ -1322,11 +1308,17 @@ ggs.onRequest((command) => {
         if answer_host(&line, &mut notify_id, &requests_tx) {
             continue;
         }
-        if serde_json::from_str::<Value>(&line).ok().and_then(|w| w["id"].as_u64()) == Some(next_id) {
+        if serde_json::from_str::<Value>(&line)
+            .ok()
+            .and_then(|w| w["id"].as_u64())
+            == Some(next_id)
+        {
             ping_answer = Some(line);
         }
     }
-    let ping = ping_answer.unwrap_or_else(|| panic!("ping answered while the box was open — the JS thread is not held"));
+    let ping = ping_answer.unwrap_or_else(|| {
+        panic!("ping answered while the box was open — the JS thread is not held")
+    });
     assert!(
         serde_json::from_str::<Value>(&ping).unwrap()["result"] == "pong",
         "ping's answer: {ping}"
@@ -1346,7 +1338,11 @@ ggs.onRequest((command) => {
         if answer_host(&line, &mut notify_id, &requests_tx) {
             continue;
         }
-        if serde_json::from_str::<Value>(&line).ok().and_then(|w| w["id"].as_u64()) == Some(2) {
+        if serde_json::from_str::<Value>(&line)
+            .ok()
+            .and_then(|w| w["id"].as_u64())
+            == Some(2)
+        {
             late = Some(line);
         }
     }
@@ -1458,7 +1454,6 @@ fn a_manifest_launcher_answers_open_page_through_the_runtime() {
         &json!({ "openPage": "view", "params": { "repo": "/somewhere" } })
     );
 }
-
 
 /// The engine `.node` of the git-graph-rs layout: the submodule's own prebuilt first, then
 /// an installed package's. `None` when neither is on the machine (the test skips).
@@ -1749,10 +1744,7 @@ fn the_installed_git_graph_extension_activates_under_ggs_node() {
             let id = wire["id"].as_u64().unwrap_or_default();
             let inner = wire["params"]["method"].as_str().unwrap_or_default();
             requests_tx
-                .send(ggs_proto::response(
-                    id,
-                    Ok(answer_host_request(inner)),
-                ))
+                .send(ggs_proto::response(id, Ok(answer_host_request(inner))))
                 .unwrap();
             continue;
         }
@@ -1801,10 +1793,7 @@ fn the_installed_git_graph_extension_activates_under_ggs_node() {
                 }
             }
             requests_tx
-                .send(ggs_proto::response(
-                    id,
-                    Ok(answer_host_request(inner)),
-                ))
+                .send(ggs_proto::response(id, Ok(answer_host_request(inner))))
                 .unwrap();
             continue;
         }
@@ -2952,10 +2941,7 @@ module.exports.activate = function () {
                     Value::Null
                 };
                 requests_tx
-                    .send(ggs_proto::response(
-                        host_id,
-                        Ok(answer),
-                    ))
+                    .send(ggs_proto::response(host_id, Ok(answer)))
                     .unwrap();
                 continue;
             }
@@ -3240,10 +3226,7 @@ module.exports.activate = function () {
             if wire.get("method").and_then(Value::as_str) == Some("ggs.hostRequest") {
                 let id = wire["id"].as_u64().unwrap_or_default();
                 requests_tx
-                    .send(ggs_proto::response(
-                        id,
-                        Ok(Value::Null),
-                    ))
+                    .send(ggs_proto::response(id, Ok(Value::Null)))
                     .unwrap();
                 continue;
             }
