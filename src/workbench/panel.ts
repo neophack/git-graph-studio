@@ -8,7 +8,7 @@ import { gitOutputClear, gitOutputLog } from '../platform/ipc/scm';
 import { listen } from '../platform/ipc/core';
 
 import { ContextView, DefinitionView, ReferencesView } from '../features/search';
-import { TerminalView } from '../features/terminal';
+import { TerminalView, type ExtTerminalOptions } from '../features/terminal';
 import { t } from '../platform/i18n';
 import { SETTINGS_EVENT } from '../platform/settings';
 import { actionButton, el, icon } from '../platform/ui/index';
@@ -266,6 +266,27 @@ export class Panel {
 	async openTerminal(cwd?: string): Promise<void> {
 		this.show('terminal');
 		await this.terminal.create(cwd);
+	}
+
+	/** An extension's `window.createTerminal(options)`: a REAL session carrying the
+	 *  requested cwd / shell / env / name, revealed in the panel. Answers the session id
+	 *  the extension's `sendText` writes to; null when the spawn was refused. */
+	async createExtensionTerminal(options: ExtTerminalOptions = {}): Promise<number | null> {
+		this.show('terminal');
+		return this.terminal.createExt(options);
+	}
+
+	/** Write to an extension terminal's own session (VS Code's `sendText` semantics —
+	 *  the terminal the extension created, never whatever terminal happens to be
+	 *  active). */
+	async writeToTerminal(id: number, text: string, pressEnter = true): Promise<boolean> {
+		return this.terminal.writeToSession(id, text, pressEnter);
+	}
+
+	/** An extension terminal's `dispose()`: its session goes the way the trash action's
+	 *  does. */
+	async killTerminal(id: number): Promise<void> {
+		await this.terminal.killSession(id);
 	}
 
 	private toggleMaximized(): void {

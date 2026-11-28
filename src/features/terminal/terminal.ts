@@ -11,7 +11,7 @@
 import type { Terminal } from '@xterm/xterm';
 import type { FitAddon } from '@xterm/addon-fit';
 import type { SearchAddon } from '@xterm/addon-search';
-import { ptyCreate, ptyKill, ptyList, ptyResize, ptyTail, ptyWrite, type PtySessionInfo } from '../../platform/ipc/pty';
+import { ptyCreate, ptyKill, ptyList, ptyResize, ptyTail, ptyWrite, type PtyEnvMutator, type PtySessionInfo } from '../../platform/ipc/pty';
 import { listen, type UnlistenFn } from '../../platform/ipc/core';
 import { openUrl } from '@tauri-apps/plugin-opener';
 import { readText, writeText } from '@tauri-apps/plugin-clipboard-manager';
@@ -26,6 +26,17 @@ import { OutputFollow, FOLLOW_GRACE_MS } from './outputFollow';
 import { planSessionSync, pickSessionId } from './sessionSync';
 import { attachTerminalLinks, copyLinkFallback, type TerminalLinkController, type DetectedLink } from './links';
 import { mountTerminalFindBar, type TerminalFindBar } from './findBar';
+
+/** The options an extension's `window.createTerminal(options)` carries (minus the custom
+ *  `pty`, which the frame hosts itself): the spawn's working directory, the shell
+ *  executable and its arguments, the environment mutators, the tab's display name. */
+export interface ExtTerminalOptions {
+	name?: string;
+	cwd?: string;
+	env?: PtyEnvMutator[];
+	shellPath?: string;
+	shellArgs?: string[];
+}
 
 interface Session {
 	id: number;
@@ -140,6 +151,8 @@ export class TerminalView {
 	 *  group. Unwired frontends (the remote shell has no editor group) copy the path
 	 *  instead — the desktop window wires this from the boot path. */
 	onOpenFile: ((path: string, line?: number, column?: number) => void) | null = null;
+	/** Extension-contributed terminal environment mutators (`EnvironmentVariableCollection`). */
+	provideEnv: (() => PtyEnvMutator[]) | null = null;
 	/** The find bar, mounted on first Ctrl+F and kept for the view's lifetime (it serves
 	 *  whichever session is active through its delegates). */
 	private find: TerminalFindBar | null = null;
@@ -481,7 +494,42 @@ export class TerminalView {
 	 *  base is read before `liveSessionIds` settles), request the SAME id twice, and
 	 *  the backend refused the second with "already owned by a running session". */
 	async create(cwd?: string): Promise<void> {
-		return this.enqueueCreate(() => this.createNow(cwd));
+		return this.enqueueCreate(async () => void await this.createNow(cwd));
+	}
+
+	/** An extension's `window.createTerminal(options)`: the same real session, carrying
+	 *  the options VS Code's contract names — the spawn's `cwd`, the shell executable
+	 *  (`shellPath`) and its arguments, the environment mutators, the tab's display
+	 *  name. Answers the session id the caller writes to (`writeToSession`) and kills
+	 *  (`killSession`); null when the spawn was refused. */
+	async createExt(options: ExtTerminalOptions = {}): Promise<number | null> {
+		return this.enqueueCreate(() => this.createNow(options.cwd, options));
+	}
+
+	/** Write to the session an extension terminal owns — its own shell's stdin, never
+	 *  whatever terminal happens to be active. A session this page does not hold (the
+	 *  backend's list is the instance's) still writes: the backend owns the pipe. False
+	 *  when the backend holds no such live session. */
+	async writeToSession(id: number, text: string, pressEnter = true): Promise<boolean> {
+		const session = this.sessions.find((candidate) => candidate.id === id);
+		if (session?.exited) return false;
+		try {
+			await ptyWrite(id, pressEnter ? text + '\r' : text);
+			return true;
+		} catch {
+			return false;
+		}
+	}
+
+	/** Kill the extension terminal's session: this page's own through the ordinary path
+	 *  (its row, its flush), a session only the backend holds straight through the pty. */
+	async killSession(id: number): Promise<void> {
+		const session = this.sessions.find((candidate) => candidate.id === id);
+		if (session) {
+			await this.kill(session);
+			return;
+		}
+		await ptyKill(id).catch(() => undefined);
 	}
 
 	/** The create queue: one create at a time, a task's failure swallowed so one refused
@@ -503,7 +551,7 @@ export class TerminalView {
 		});
 	}
 
-	private async createNow(cwd?: string): Promise<void> {
+	private async createNow(cwd?: string, options: ExtTerminalOptions = {}): Promise<number | null> {
 		const { term, fit, search, links, element } = await this.makeTerm();
 		const id = await this.nextFreeId();
 		const row = el('div', 'row');
@@ -526,19 +574,32 @@ export class TerminalView {
 		let shellName: string;
 		try {
 			// The Terminal Shell setting rides every creation, so a Settings change reaches
-			// the next terminal without a restart.
-			shellName = await ptyCreate(id, term.cols, term.rows, settings.terminalShell, cwd);
+			// the next terminal without a restart. An extension terminal's own options ride
+			// beside it: the requested mutators apply after the setting's, the requested
+			// executable wins over the setting's pick.
+			const env = [...(this.provideEnv?.() ?? []), ...(options.env ?? [])];
+			shellName = await ptyCreate(
+				id,
+				term.cols,
+				term.rows,
+				settings.terminalShell,
+				cwd,
+				env.length > 0 ? env : undefined,
+				options.shellPath,
+				options.shellArgs
+			);
 		} catch (error) {
 			notify('error', String(error));
 			term.write(`\x1b[31m${String(error)}\x1b[0m\r\n`);
 			session.exited = true;
 			this.renderList();
-			return;
+			return null;
 		}
-		session.name = shellName;
+		session.name = options.name || shellName;
 		this.wireShared(session);
 		this.renderList();
 		term.focus();
+		return id;
 	}
 
 	/** The next session id of this page: the random base stepped past every id the

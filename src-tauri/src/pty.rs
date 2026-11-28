@@ -49,6 +49,100 @@ pub struct PtySessionInfo {
     pub name: String,
 }
 
+/// One extension-contributed terminal environment mutation (VS Code
+/// `EnvironmentVariableCollection`: 1 = Replace, 2 = Append, 3 = Prepend,
+/// 4 = Remove — the `createTerminal({ env: { K: null } })` deletion).
+#[derive(Clone, Debug, serde::Deserialize)]
+pub struct PtyEnvMutator {
+    pub variable: String,
+    pub value: String,
+    #[serde(rename = "type")]
+    pub kind: u8,
+}
+
+/// Resolve extension environment mutations against a base lookup (process env in
+/// production). Answers the variables to SET with their values and the variables to
+/// REMOVE from the inherited environment — the kind-4 deletion never lands as an
+/// empty-string assignment.
+fn resolve_env_mutators(
+    mutators: &[PtyEnvMutator],
+    base_lookup: impl Fn(&str) -> Option<String>,
+) -> (Vec<(String, String)>, Vec<String>) {
+    let mut resolved: HashMap<String, String> = HashMap::new();
+    let mut removed: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut order: Vec<String> = Vec::new();
+    for m in mutators {
+        if m.variable.is_empty() {
+            continue;
+        }
+        if m.kind == 4 {
+            // The removal retires the variable outright; a later Append/Prepend reads
+            // empty rather than resurrecting the inherited value through the base.
+            resolved.remove(&m.variable);
+            removed.insert(m.variable.clone());
+            continue;
+        }
+        removed.remove(&m.variable);
+        let current = resolved
+            .get(&m.variable)
+            .cloned()
+            .or_else(|| {
+                if removed.contains(&m.variable) {
+                    None
+                } else {
+                    base_lookup(&m.variable)
+                }
+            })
+            .unwrap_or_default();
+        let next = match m.kind {
+            1 => m.value.clone(),
+            2 => format!("{current}{}", m.value),
+            3 => format!("{}{current}", m.value),
+            _ => continue,
+        };
+        if !resolved.contains_key(&m.variable) {
+            order.push(m.variable.clone());
+        }
+        resolved.insert(m.variable.clone(), next);
+    }
+    let set = order
+        .into_iter()
+        .filter(|k| !removed.contains(k))
+        .filter_map(|k| resolved.remove(&k).map(|v| (k, v)))
+        .collect();
+    (set, removed.into_iter().collect())
+}
+
+/// The spawn command for one terminal: an explicit `shell_path` (an extension's
+/// `createTerminal({ shellPath })`) wins over the Terminal Shell setting's pick, named
+/// for the session list by its file stem; the caller's `shell_args` replace the
+/// per-shell default arguments with the caller's own.
+fn build_shell_command(
+    shell: Option<&str>,
+    shell_path: Option<&str>,
+    shell_args: Option<&[String]>,
+) -> Result<(CommandBuilder, String), String> {
+    let custom_args = shell_args.filter(|args| !args.is_empty());
+    let (mut command, name) = match shell_path {
+        Some(path) => {
+            let mut command = CommandBuilder::new(path);
+            command.env("TERM", "xterm-256color");
+            let name = std::path::Path::new(path)
+                .file_stem()
+                .map(|stem| stem.to_string_lossy().into_owned())
+                .unwrap_or_else(|| path.to_owned());
+            (command, name)
+        }
+        None => shell_command(shell, custom_args.is_none())?,
+    };
+    if let Some(args) = custom_args {
+        for arg in args {
+            command.arg(arg);
+        }
+    }
+    Ok((command, name))
+}
+
 /// The payload of `studio://pty-resized-{id}`: the session's new size, so every frontend
 /// showing the terminal deforms with it (a shared terminal, one geometry).
 #[derive(Clone, serde::Serialize)]
@@ -141,8 +235,11 @@ fn refuse_live_replacement(existing: Option<&mut PtySession>, id: u32) -> Result
 /// `cwd` when it names an existing folder — the Explorer's "Open in Integrated
 /// Terminal". `shell` is the Terminal Shell setting's value (`"gitBash"` the default,
 /// `"ggsBash"` and `"powershell"` the alternatives); every new terminal re-reads it, so
-/// a Settings change reaches the next terminal without a restart.
+/// a Settings change reaches the next terminal without a restart. `shell_path` names an
+/// explicit executable (an extension's `createTerminal({ shellPath })`) and wins over
+/// the setting; `shell_args` replaces the per-shell default arguments with the caller's.
 #[tauri::command]
+#[allow(clippy::too_many_arguments)]
 pub fn pty_create(
     app: TauriAppHandle,
     id: u32,
@@ -150,6 +247,9 @@ pub fn pty_create(
     rows: u16,
     shell: Option<String>,
     cwd: Option<String>,
+    env: Option<Vec<PtyEnvMutator>>,
+    shell_path: Option<String>,
+    shell_args: Option<Vec<String>>,
 ) -> Result<String, String> {
     let workspace = app
         .state::<ggs_base::workspace::WorkspaceRoots>()
@@ -182,8 +282,18 @@ pub fn pty_create(
         })
         .map_err(|e| format!("Could not open a terminal: {e}"))?;
 
-    let (mut command, shell_name) = shell_command(shell.as_deref())?;
+    let (mut command, shell_name) =
+        build_shell_command(shell.as_deref(), shell_path.as_deref(), shell_args.as_deref())?;
     command.cwd(&cwd);
+    if let Some(mutators) = env.as_deref() {
+        let (set, removed) = resolve_env_mutators(mutators, |name| std::env::var(name).ok());
+        for (k, v) in set {
+            command.env(k, v);
+        }
+        for k in removed {
+            command.env_remove(k);
+        }
+    }
 
     let child = pair
         .slave
@@ -567,7 +677,7 @@ pub fn pty_kill(app: TauriAppHandle, id: u32) -> Result<(), String> {
 /// PowerShell is the fallback. Everywhere else neither bash of the setting exists
 /// (2026-10-13, the owner's direction): the terminal opens the system's own shell —
 /// `$SHELL`, `sh` when unset — whatever the stored setting says.
-fn shell_command(shell: Option<&str>) -> Result<(CommandBuilder, String), String> {
+fn shell_command(shell: Option<&str>, default_args: bool) -> Result<(CommandBuilder, String), String> {
     if !cfg!(windows) {
         let shell = std::env::var("SHELL").unwrap_or_else(|_| "sh".to_owned());
         let name = shell.rsplit('/').next().unwrap_or("sh").to_owned();
@@ -579,7 +689,9 @@ fn shell_command(shell: Option<&str>) -> Result<(CommandBuilder, String), String
         let path = ggs_base::sidecar::resolve_host("ggs-bash")
             .map_err(|error| format!("GGS Bash is not available: {error}"))?;
         let mut command = CommandBuilder::new(&path);
-        command.arg("-i");
+        if default_args {
+            command.arg("-i");
+        }
         command.env("TERM", "xterm-256color");
         return Ok((command, "ggs-bash".to_owned()));
     }
@@ -589,8 +701,10 @@ fn shell_command(shell: Option<&str>) -> Result<(CommandBuilder, String), String
             // Git Bash's own shortcut shape: a login shell, so its profile sets up
             // the prompt and the PATH the way a standalone Git Bash terminal shows
             // them.
-            command.arg("--login");
-            command.arg("-i");
+            if default_args {
+                command.arg("--login");
+                command.arg("-i");
+            }
             command.env("TERM", "xterm-256color");
             return Ok((command, "git-bash".to_owned()));
         }
@@ -600,12 +714,16 @@ fn shell_command(shell: Option<&str>) -> Result<(CommandBuilder, String), String
             format!("Git Bash was not found on this machine and GGS Bash is not available: {error}")
         })?;
         let mut command = CommandBuilder::new(&path);
-        command.arg("-i");
+        if default_args {
+            command.arg("-i");
+        }
         command.env("TERM", "xterm-256color");
         return Ok((command, "ggs-bash".to_owned()));
     }
     let mut command = CommandBuilder::new("powershell.exe");
-    command.arg("-NoLogo");
+    if default_args {
+        command.arg("-NoLogo");
+    }
     Ok((command, "powershell".to_owned()))
 }
 
@@ -768,7 +886,7 @@ mod tests {
     #[test]
     fn the_default_shell_is_the_platform_one_and_the_bashes_are_windows_only() {
         if cfg!(windows) {
-            let (.., name) = shell_command(None).unwrap();
+            let (.., name) = shell_command(None, true).unwrap();
             assert_eq!(name, "powershell");
             // GGS Bash resolves exactly where the extension backends find their
             // hosts: `GGS_ENGINE_HOST` is the test override.
@@ -776,17 +894,17 @@ mod tests {
             let binary = host.path().join("ggs-bash.exe");
             std::fs::write(&binary, b"").unwrap();
             std::env::set_var("GGS_ENGINE_HOST", host.path());
-            let (_command, name) = shell_command(Some("ggsBash")).unwrap();
+            let (_command, name) = shell_command(Some("ggsBash"), true).unwrap();
             assert_eq!(name, "ggs-bash");
             std::env::remove_var("GGS_ENGINE_HOST");
             // Without the override the sidecar still resolves in a build tree (cargo
             // test builds the bin beside the harness), and names itself.
-            let (_command, name) = shell_command(Some("ggsBash")).unwrap();
+            let (_command, name) = shell_command(Some("ggsBash"), true).unwrap();
             assert_eq!(name, "ggs-bash");
             // Git Bash opens when one is found on the machine, and where none is the
             // bundled GGS Bash stands in; only a machine with neither reports the
             // miss.
-            match shell_command(Some("gitBash")) {
+            match shell_command(Some("gitBash"), true) {
                 Ok((.., name)) => assert!(name == "git-bash" || name == "ggs-bash", "{name}"),
                 Err(error) => {
                     assert!(ggs_git::locate::find_git_bash().is_none());
@@ -796,9 +914,9 @@ mod tests {
         } else {
             // Off Windows neither bash of the setting exists (2026-10-13, the
             // owner's direction): every choice opens the system's own shell.
-            let (.., system) = shell_command(None).unwrap();
+            let (.., system) = shell_command(None, true).unwrap();
             for choice in ["ggsBash", "gitBash", "powershell"] {
-                let (.., name) = shell_command(Some(choice)).unwrap();
+                let (.., name) = shell_command(Some(choice), true).unwrap();
                 assert_eq!(name, system, "{choice} must open the system shell");
             }
         }
@@ -1057,5 +1175,119 @@ mod tests {
             "the shell outlived the close grace"
         );
         assert!(super::refuse_live_replacement(Some(&mut session), 9).is_ok());
+    }
+
+    #[test]
+    fn env_mutators_apply_replace_append_and_prepend_in_order() {
+        let mutators = vec![
+            super::PtyEnvMutator {
+                variable: "CLAUDE_CODE_SSE_PORT".to_owned(),
+                value: "54321".to_owned(),
+                kind: 1,
+            },
+            super::PtyEnvMutator {
+                variable: "PATH".to_owned(),
+                value: ":/extra/bin".to_owned(),
+                kind: 2,
+            },
+            super::PtyEnvMutator {
+                variable: "PATH".to_owned(),
+                value: "/front/bin:".to_owned(),
+                kind: 3,
+            },
+        ];
+        let (resolved, removed) = super::resolve_env_mutators(&mutators, |name| {
+            if name == "PATH" {
+                Some("/usr/bin".to_owned())
+            } else {
+                None
+            }
+        });
+        assert_eq!(
+            resolved,
+            vec![
+                ("CLAUDE_CODE_SSE_PORT".to_owned(), "54321".to_owned()),
+                ("PATH".to_owned(), "/front/bin:/usr/bin:/extra/bin".to_owned()),
+            ]
+        );
+        assert!(removed.is_empty());
+    }
+
+    #[test]
+    fn env_mutator_remove_retires_the_variable_and_a_later_set_restores_it() {
+        let mutators = vec![
+            super::PtyEnvMutator {
+                variable: "TOKEN".to_owned(),
+                value: String::new(),
+                kind: 4,
+            },
+            super::PtyEnvMutator {
+                variable: "PATH".to_owned(),
+                value: ":/late".to_owned(),
+                kind: 2,
+            },
+        ];
+        let (resolved, removed) = super::resolve_env_mutators(&mutators, |name| {
+            if name == "PATH" {
+                Some("/usr/bin".to_owned())
+            } else {
+                None
+            }
+        });
+        // The removed variable answers nothing (its inherited value never reaches the
+        // shell), and an append after the removal appends onto empty, not onto the
+        // inherited value.
+        assert_eq!(resolved, vec![("PATH".to_owned(), "/usr/bin:/late".to_owned())]);
+        assert_eq!(removed, vec!["TOKEN".to_owned()]);
+        // A Replace after the removal sets the variable again; it is no longer removed.
+        let restore = vec![
+            super::PtyEnvMutator {
+                variable: "TOKEN".to_owned(),
+                value: String::new(),
+                kind: 4,
+            },
+            super::PtyEnvMutator {
+                variable: "TOKEN".to_owned(),
+                value: "fresh".to_owned(),
+                kind: 1,
+            },
+        ];
+        let (resolved, removed) = super::resolve_env_mutators(&restore, |_| Some("stale".to_owned()));
+        assert_eq!(resolved, vec![("TOKEN".to_owned(), "fresh".to_owned())]);
+        assert!(removed.is_empty());
+    }
+
+    #[test]
+    fn shell_path_wins_over_the_setting_and_shell_args_replace_the_defaults() {
+        // An explicit shellPath spawns THAT executable, labeled by its file stem, bare
+        // unless the caller names arguments.
+        let (command, name) =
+            super::build_shell_command(Some("gitBash"), Some("/usr/bin/fish"), None).unwrap();
+        assert_eq!(name, "fish");
+        assert_eq!(command.get_argv(), &[std::ffi::OsString::from("/usr/bin/fish")]);
+        assert_eq!(command.get_env("TERM"), Some(std::ffi::OsStr::new("xterm-256color")));
+        let (command, name) = super::build_shell_command(
+            Some("gitBash"),
+            Some("/usr/bin/fish"),
+            Some(&["--login".to_owned(), "-i".to_owned()]),
+        )
+        .unwrap();
+        assert_eq!(name, "fish");
+        assert_eq!(
+            command.get_argv(),
+            &[
+                std::ffi::OsString::from("/usr/bin/fish"),
+                std::ffi::OsString::from("--login"),
+                std::ffi::OsString::from("-i"),
+            ]
+        );
+        // With the setting's shell, the caller's arguments replace the per-shell
+        // defaults rather than appending to them.
+        if cfg!(windows) {
+            let (command, _) =
+                super::build_shell_command(Some("gitBash"), None, Some(&["-x".to_owned()])).unwrap();
+            let argv = command.get_argv();
+            assert_eq!(argv, &[std::ffi::OsString::from("-x")], "defaults replaced: {argv:?}");
+        }
     }
 }

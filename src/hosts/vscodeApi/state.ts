@@ -69,6 +69,9 @@ export interface ShimState {
 	customEditorProviders: Map<string, { provider: { resolveCustomTextEditor?: (document: unknown, panel: unknown, token: unknown) => unknown; openCustomDocument?: (uri: unknown, openContext: unknown, token: unknown) => unknown; resolveCustomEditor?: (document: unknown, panel: unknown, token: unknown) => unknown }; options?: Record<string, unknown> }>;
 	customEditorPanels: Map<string, WebviewPanel>;
 	willSaveListeners: Set<{ listener: (event: { document: Record<string, unknown>; reason: number; waitUntil: (thenable: PromiseLike<unknown>) => void }) => unknown; thisArgs?: unknown }>;
+	terminalLinkProviders: Set<unknown>;
+	terminalProfileProviders: Map<string, unknown>;
+	terminalQuickFixProviders: Map<string, unknown>;
 	rememberDocument: (path: string, text: string, languageId: string, uri?: Uri) => { state: DocumentState; opened: boolean; changed: boolean; previous: string };
 	saveDocument: (path: string) => Promise<boolean>;
 	makeTextDocument: (path: string) => Record<string, unknown>;
@@ -193,6 +196,9 @@ export function createShimState(ctx: HostContext, bridge: HostBridge): ShimState
 	s.customEditorProviders = new Map();
 	s.customEditorPanels = new Map();
 	s.willSaveListeners = new Set();
+	s.terminalLinkProviders = new Set();
+	s.terminalProfileProviders = new Map();
+	s.terminalQuickFixProviders = new Map();
 
 	/** The document table entry for a path (created on first sight when `text` is given). */
 	s.rememberDocument = (path: string, text: string, languageId: string, uri?: Uri): { state: DocumentState; opened: boolean; changed: boolean; previous: string } => {

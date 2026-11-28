@@ -661,12 +661,29 @@ describe('the VS Code API surface, round one (messages, picks, progress, status 
 	function shim() {
 		const requests: { method: string; args: unknown[] }[] = [];
 		const answers = new Map<string, unknown>([['notify', 'Retry'], ['showQuickPick', 'second']]);
+		const oneShots = new Map<string, unknown[]>();
 		let nextId = 0;
+		/** The answer the NEXT request of the method carries (a session id, an applyEdit
+		 *  verdict) — the one-shot form the request-answer tests read back. */
+		const answerNext = (method: string, value: unknown) => {
+			const queue = oneShots.get(method) ?? [];
+			queue.push(value);
+			oneShots.set(method, queue);
+		};
 		const api = createVscodeApi(
 			{ extensionId: 'acme.demo', extensionPath: '/ext/acme.demo-2.0.0', workspaceFolders: [], settings: {}, language: 'en', webviewResourceBase: 'ggs://localhost/acme.demo-2.0.0/', state: { global: {}, workspace: {} } },
-			{ request: async (method, args) => { requests.push({ method, args }); if (method === 'progress.begin') return ++nextId; return answers.get(method); }, registerCommandHandler: () => undefined }
+			{
+				request: async (method, args) => {
+					requests.push({ method, args });
+					const queue = oneShots.get(method);
+					if (queue && queue.length > 0) return queue.shift();
+					if (method === 'progress.begin') return ++nextId;
+					return answers.get(method);
+				},
+				registerCommandHandler: () => undefined
+			}
 		);
-		return { api, requests };
+		return { api, requests, answerNext };
 	}
 
 	it('showInformationMessage returns the MessageItem object the user picked', async () => {
@@ -778,7 +795,8 @@ describe('the VS Code API surface, round one (messages, picks, progress, status 
 	});
 
 	it('a terminal sendText crosses its addNewLine flag (false writes the text without Enter)', async () => {
-		const { api, requests } = shim();
+		const { api, requests, answerNext } = shim();
+		answerNext('terminal.create', { id: 7 });
 		const terminal = api.window.createTerminal('build');
 		// The default (and the explicit true) press Enter, as VS Code's sendText does.
 		terminal.sendText('cargo build');
@@ -786,11 +804,48 @@ describe('the VS Code API surface, round one (messages, picks, progress, status 
 		// The false that once collapsed to the same wire line as the true: a typed-only
 		// text (the extension's own multi-line composing) must arrive without the Enter.
 		terminal.sendText('set CHOOSE=', false);
-		expect(requests.filter((request) => request.method === 'terminal.send')).toEqual([
-			{ method: 'terminal.send', args: ['cargo build', true] },
-			{ method: 'terminal.send', args: ['cargo test', true] },
-			{ method: 'terminal.send', args: ['set CHOOSE=', false] }
+		await vi.waitFor(() => expect(requests.filter((request) => request.method === 'terminal.write')).toHaveLength(3));
+		expect(requests.filter((request) => request.method === 'terminal.write')).toEqual([
+			{ method: 'terminal.write', args: [7, 'cargo build', true] },
+			{ method: 'terminal.write', args: [7, 'cargo test', true] },
+			{ method: 'terminal.write', args: [7, 'set CHOOSE=', false] }
 		]);
+		// The create itself crossed with the terminal's name, and nothing degraded into
+		// the active-terminal relay.
+		expect(requests.find((request) => request.method === 'terminal.create')).toEqual({
+			method: 'terminal.create',
+			args: [{ name: 'build', cwd: undefined, env: undefined, shellPath: undefined, shellArgs: undefined }]
+		});
+		expect(requests.some((request) => request.method === 'terminal.send')).toBe(false);
+	});
+
+	it('createTerminal carries its options whole — cwd, shellPath/shellArgs, and the env record where null deletes', async () => {
+		const { api, requests, answerNext } = shim();
+		answerNext('terminal.create', { id: 9 });
+		const terminal = api.window.createTerminal({
+			name: 'agent',
+			cwd: '/ws/sub',
+			env: { AGY_TOKEN: 'x' as string | null, AGY_OLD: null },
+			shellPath: '/usr/bin/fish',
+			shellArgs: ['-l']
+		});
+		terminal.sendText('fish -c "hi"');
+		await vi.waitFor(() => expect(requests.some((request) => request.method === 'terminal.write')).toBe(true));
+		expect(requests.find((request) => request.method === 'terminal.create')).toEqual({
+			method: 'terminal.create',
+			args: [{
+				name: 'agent',
+				cwd: '/ws/sub',
+				// The env record's string replaces (1), its null deletes (4) — the deletion
+				// never degrades to an empty-string assignment.
+				env: [
+					{ variable: 'AGY_TOKEN', value: 'x', type: 1 },
+					{ variable: 'AGY_OLD', value: '', type: 4 }
+				],
+				shellPath: '/usr/bin/fish',
+				shellArgs: ['-l']
+			}]
+		});
 	});
 
 	it('a configChanged host event refreshes the settings and fires onDidChangeConfiguration', async () => {
@@ -1617,6 +1672,56 @@ describe('the extension host UI surfaces (status bar, output, webview tabs)', ()
 		]);
 	});
 
+	it('terminal.create spawns a real extension terminal and its write/kill address that session', async () => {
+		const { host } = hostWithFrame();
+		const created: Record<string, unknown>[] = [];
+		const written: { id: number; text: string; pressEnter: boolean }[] = [];
+		const killed: number[] = [];
+		host.onCreateTerminal = async (options) => {
+			created.push(options as unknown as Record<string, unknown>);
+			return 42;
+		};
+		host.onWriteTerminal = async (id, text, pressEnter) => {
+			written.push({ id, text, pressEnter: pressEnter !== false });
+			return id !== 99;
+		};
+		host.onKillTerminal = async (id) => {
+			killed.push(id);
+		};
+		// The options VS Code's contract names cross whole (the shim's wire form): the
+		// cwd, the shell executable and its arguments, and the environment mutators where
+		// VS Code's null deleted the variable (wire mutator 4) and a string replaces it.
+		const answer = await host['serve']('terminal.create', [{
+			name: 'build',
+			cwd: '/ws/sub',
+			env: [{ variable: 'TOKEN', value: '', type: 4 }, { variable: 'PATH', value: '/extra', type: 1 }],
+			shellPath: '/usr/bin/fish',
+			shellArgs: ['-l']
+		}], 'acme.demo', {} as never);
+		expect(answer).toEqual({ id: 42 });
+		expect(created).toEqual([{
+			name: 'build',
+			cwd: '/ws/sub',
+			env: [
+				{ variable: 'TOKEN', value: '', type: 4 },
+				{ variable: 'PATH', value: '/extra', type: 1 }
+			],
+			shellPath: '/usr/bin/fish',
+			shellArgs: ['-l']
+		}]);
+		// sendText writes THIS terminal's session — the flag rides, and a session the
+		// backend no longer holds fails the write instead of rerouting the text into
+		// whatever terminal happens to be active.
+		await host['serve']('terminal.write', [42, 'cargo build', true], 'acme.demo', {} as never);
+		await host['serve']('terminal.write', [42, 'set CHOOSE=', false], 'acme.demo', {} as never);
+		expect(written).toEqual([
+			{ id: 42, text: 'cargo build', pressEnter: true },
+			{ id: 42, text: 'set CHOOSE=', pressEnter: false }
+		]);
+		await expect(host['serve']('terminal.write', [99, 'x'], 'acme.demo', {} as never)).rejects.toThrow('no longer running');
+		await host['serve']('terminal.kill', [42], 'acme.demo', {} as never);
+		expect(killed).toEqual([42]);
+	});
 	it('ggs.claudeChat types a prompt into the session’s Claude Code tab — or a new one — and sends it from there', async () => {
 		const { host } = hostWithFrame();
 		host['declaredCommandIds'].set('acme.demo', ['claude-vscode.editor.open']);
@@ -4614,7 +4719,7 @@ describe('VS Code API fidelity: value types, configuration, edits, diagnostics (
 		expect(again!.handle).toBe(item!.handle);
 	});
 
-	it('an unsupported API is accepted, logged once, and never throws', () => {
+	it('registered language, URI, and terminal link providers are real and emit no unsupported warnings', () => {
 		const { api, requests } = shim();
 		const first = api.languages.registerHoverProvider('ts', { provideHover: () => undefined });
 		const second = api.languages.registerHoverProvider('js', { provideHover: () => undefined });
@@ -4624,9 +4729,13 @@ describe('VS Code API fidelity: value types, configuration, edits, diagnostics (
 		expect(requests.filter((request) => request.method === 'uriHandler.register')).toHaveLength(1);
 		uriHandler.dispose();
 		expect(requests.filter((request) => request.method === 'uriHandler.unregister')).toHaveLength(1);
+		const termLink = api.window.registerTerminalLinkProvider({});
+		expect(termLink.dispose).toBeInstanceOf(Function);
+		termLink.dispose();
 		const logs = requests.filter((request) => request.method === 'log').map((request) => String(request.args[1]));
 		expect(logs.filter((line) => line.includes('registerHoverProvider'))).toHaveLength(0);
 		expect(logs.some((line) => line.includes('registerUriHandler'))).toBe(false);
+		expect(logs.some((line) => line.includes('registerTerminalLinkProvider'))).toBe(false);
 		expect(typeof new api.Hover('x').contents).toBe('object');
 		expect(new api.SemanticTokensBuilder().build().data).toBeInstanceOf(Uint32Array);
 	});

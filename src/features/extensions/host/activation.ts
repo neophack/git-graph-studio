@@ -403,6 +403,7 @@ export const activationMethods: ThisType<ExtensionHost> = {
 		for (const [key, registration] of [...this.definitionProviders]) {
 			if (registration.extId === extId) this.definitionProviders.delete(key);
 		}
+		this.terminalEnvCollections.delete(extId);
 		for (const [viewType, registration] of [...this.webviewPanelSerializers]) {
 			if (registration.extId === extId) this.webviewPanelSerializers.delete(viewType);
 		}

@@ -156,7 +156,7 @@ export function createVscodeApi(ctx: HostContext, bridge: HostBridge) {
 		 *  ExtensionContext is built from (extHostBoot / nodeHost wire them in). */
 		__mementos: { global: s.globalState, workspace: s.workspaceState },
 		__secrets: new SecretStorage(s.bridge),
-		__environment: new EnvironmentVariableCollection(s.ctx.extensionId),
+		__environment: new EnvironmentVariableCollection(s.ctx.extensionId, s.bridge),
 
 		/** Not part of VS Code's `vscode` module either: the host's tree plumbing — the
 		 *  frame's answer to the host calls `tree.getChildren` / `treeView.setVisible` /

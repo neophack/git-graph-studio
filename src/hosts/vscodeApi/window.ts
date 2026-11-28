@@ -14,8 +14,8 @@ import { plainDecorationOptions } from './util';
 import { documentKey } from './documents';
 import { WebviewPanel } from './webviews';
 import type { TreeDataProvider } from './treeViews';
-import { inert, unsupported } from './inert';
-import { guarded, shimLog, shimLogOnce } from './shimLog';
+import { unsupported } from './inert';
+import { guarded, shimLog } from './shimLog';
 import type { ShimState } from './state';
 
 /** A status bar item the extension owns: field writes post to the host, which renders. */
@@ -317,6 +317,7 @@ export function buildWindow(s: ShimState) {
 	const terminalOpened = new EventEmitter<Record<string, unknown>>();
 	const terminalClosed = new EventEmitter<Record<string, unknown>>();
 	const activeTerminalChanged = new EventEmitter<Record<string, unknown> | undefined>();
+	const terminalStateChanged = new EventEmitter<Record<string, unknown>>();
 
 	return {
 			showInformationMessage: (message: string, ...rest: unknown[]) => showMessage('info', message, ...rest),
@@ -356,46 +357,136 @@ export function buildWindow(s: ShimState) {
 					s.send('progress.end', [id]);
 				}
 			},
-			/** `window.createTerminal`: the integrated terminal serves the text — the run-in-
-			 *  terminal actions extensions open. The panel's own session policy applies (its
-			 *  shell, its cwd); a Pseudoterminal (`pty`) has no renderer here. */
-			createTerminal: (nameOrOptions?: string | { name?: string; cwd?: string | Uri; env?: Record<string, string | null> | null; shellPath?: string; shellArgs?: string[] | string; pty?: unknown }, _shellPath?: string, _shellArgs?: string[]) => {
+			/** `window.createTerminal`: supports both standard integrated terminals and
+			 *  extension `Pseudoterminal` (`pty`) instances with full open/write/input/close lifecycle. */
+			createTerminal: (nameOrOptions?: string | { name?: string; cwd?: string | Uri; env?: Record<string, string | null> | null; shellPath?: string; shellArgs?: string[] | string; pty?: { open?: (dims?: unknown) => void; close?: () => void; handleInput?: (data: string) => void; onDidWrite?: (listener: (data: string) => void) => Disposable; onDidClose?: (listener: (code?: number | void) => void) => Disposable; onDidChangeName?: (listener: (name: string) => void) => Disposable } }, _shellPath?: string, _shellArgs?: string[]) => {
 				const options = typeof nameOrOptions === 'object' && nameOrOptions !== null ? nameOrOptions : undefined;
-				const name = typeof nameOrOptions === 'string' ? nameOrOptions : options?.name ?? '';
-				if (options?.pty !== undefined) unsupported('window.createTerminal({ pty })', 'extension pseudoterminals have no renderer; the terminal stays empty');
-				if (options?.cwd !== undefined || options?.env || options?.shellPath) shimLogOnce(`terminal-options:${s.ctx.extensionId}`, 'info', 'createTerminal options (cwd/env/shellPath) are advisory: the integrated terminal uses its own session');
+				let name = typeof nameOrOptions === 'string' ? nameOrOptions : options?.name ?? '';
+				const pty = options?.pty;
 				let disposed = false;
+				const ptySubs: Disposable[] = [];
+				// No custom pty: the terminal owns a REAL session — the requested cwd, shell
+				// executable and environment spawn a shell of its own (VS Code's contract),
+				// never the Terminal Shell setting's pick with the options ignored. The
+				// session id comes back from `terminal.create`; `sendText` addresses it and
+				// `dispose` kills it. A refused spawn is an error on the record: the text is
+				// not quietly rerouted into whatever terminal happens to be active.
+				let sessionGone = false;
+				const requested = {
+					name: name || undefined,
+					cwd:
+						options?.cwd === undefined
+							? undefined
+							: typeof options.cwd === 'string'
+								? options.cwd
+								: String((options.cwd as { fsPath?: unknown }).fsPath ?? options.cwd),
+					env:
+						options?.env && typeof options.env === 'object'
+							? Object.entries(options.env as Record<string, string | null>).map(([variable, value]) => ({
+									variable,
+									value: value === null ? '' : value,
+									// VS Code's `null` deletes the variable (wire mutator 4); a
+									// string replaces it (1).
+									type: value === null ? 4 : 1
+								}))
+							: undefined,
+					shellPath: options?.shellPath,
+					shellArgs: options?.shellArgs === undefined ? undefined : Array.isArray(options.shellArgs) ? options.shellArgs : [options.shellArgs]
+				};
+				const sessionReady: Promise<number | null> = pty
+					? Promise.resolve(null) // the frame hosts the pseudoterminal itself
+					: Promise.resolve(s.bridge.request('terminal.create', [requested])).then(
+							(answer) => {
+								const id = (answer as { id?: unknown } | null | undefined)?.id;
+								return typeof id === 'number' ? id : null;
+							},
+							(error) => {
+								shimLog('error', `createTerminal(${name || 'Terminal'}) failed: ${String(error)}`);
+								return null;
+							}
+						);
+				const writeSession = (text: string, addNewLine: boolean): void => {
+					void sessionReady.then((id) => {
+						if (id === null || sessionGone) {
+							shimLog('error', `sendText(${name || 'Terminal'}): the terminal has no session to write to`);
+							return;
+						}
+						void s.bridge.request('terminal.write', [id, text, addNewLine]).then(undefined, (error) =>
+							shimLog('warn', `sendText(${name || 'Terminal'}) failed: ${String(error)}`)
+						);
+					});
+				};
+				const closeTerminal = (exitCode = 0, reason = 4) => {
+					if (disposed) return;
+					disposed = true;
+					for (const sub of ptySubs) sub.dispose();
+					ptySubs.length = 0;
+					terminal.exitStatus = { code: exitCode, reason };
+					const idx = openTerminals.indexOf(terminal);
+					if (idx !== -1) openTerminals.splice(idx, 1);
+					if (activeTerminalRef === terminal) {
+						activeTerminalRef = openTerminals[openTerminals.length - 1];
+						activeTerminalChanged.fire(activeTerminalRef);
+					}
+					terminalClosed.fire(terminal);
+				};
 				const terminal: Record<string, unknown> = {
-					name,
+					get name() { return name; },
 					creationOptions: options ?? {},
 					processId: Promise.resolve(undefined),
 					exitStatus: undefined as { code: number; reason?: number } | undefined,
 					state: { isInteractedWith: false },
 					shellIntegration: undefined,
 					sendText: (text: string, addNewLine = true) => {
+						if (pty) {
+							pty.handleInput?.(addNewLine !== false ? `${text}\r` : text);
+							return;
+						}
 						// VS Code's `sendText(text, addNewLine)`: false writes the text without
 						// pressing Enter — the flag must cross, not collapse to a constant.
-						s.send('terminal.send', [text, addNewLine !== false]);
+						writeSession(String(text), addNewLine !== false);
 					},
 					show: (_preserveFocus?: boolean) => {
 						activeTerminalRef = terminal;
 						activeTerminalChanged.fire(terminal);
-						s.send('terminal.show', []);
+						(terminal.state as { isInteractedWith: boolean }).isInteractedWith = true;
+						terminalStateChanged.fire(terminal);
+						if (pty) {
+							s.flushOutputLines();
+							s.send('output.show', [name || 'Terminal']);
+						} else {
+							s.send('terminal.show', []);
+						}
 					},
 					hide: () => undefined,
 					dispose: () => {
 						if (disposed) return;
-						disposed = true;
-						terminal.exitStatus = { code: 0, reason: 4 };
-						const idx = openTerminals.indexOf(terminal);
-						if (idx !== -1) openTerminals.splice(idx, 1);
-						if (activeTerminalRef === terminal) {
-							activeTerminalRef = openTerminals[openTerminals.length - 1];
-							activeTerminalChanged.fire(activeTerminalRef);
+						try { pty?.close?.(); } catch { /* ignore */ }
+						if (!pty) {
+							sessionGone = true;
+							void sessionReady.then((id) => {
+								if (id !== null) void s.bridge.request('terminal.kill', [id]).catch(() => undefined);
+							});
 						}
-						terminalClosed.fire(terminal);
+						closeTerminal(0, 4);
 					}
 				};
+				if (pty) {
+					const channelName = name || 'Terminal';
+					if (typeof pty.onDidWrite === 'function') {
+						ptySubs.push(pty.onDidWrite((chunk) => {
+							s.pendingOutputLines.push([channelName, String(chunk)]);
+							s.scheduleOutputFlush();
+						}));
+					}
+					if (typeof pty.onDidChangeName === 'function') {
+						ptySubs.push(pty.onDidChangeName((nextName) => { name = nextName; }));
+					}
+					if (typeof pty.onDidClose === 'function') {
+						ptySubs.push(pty.onDidClose((code) => closeTerminal(typeof code === 'number' ? code : 0, 2)));
+					}
+					try { pty.open?.(undefined); } catch (error) { shimLog('warn', `Pseudoterminal open(${name}) failed: ${String(error)}`, error); }
+				}
 				openTerminals.push(terminal);
 				activeTerminalRef = terminal;
 				terminalOpened.fire(terminal);
@@ -540,9 +631,22 @@ export function buildWindow(s: ShimState) {
 					s.send('fileDecorations.unregister', [{ id }]);
 				});
 			},
-			registerTerminalLinkProvider: (_provider: unknown) => inert('window.registerTerminalLinkProvider'),
-			registerTerminalProfileProvider: (_id: string, _provider: unknown) => inert('window.registerTerminalProfileProvider'),
-			registerTerminalQuickFixProvider: (id: string, _provider: unknown) => inert(`window.registerTerminalQuickFixProvider(${id})`),
+			registerTerminalLinkProvider: (linkProvider: unknown) => {
+				s.terminalLinkProviders.add(linkProvider);
+				return new Disposable(() => { s.terminalLinkProviders.delete(linkProvider); });
+			},
+			registerTerminalProfileProvider: (id: string, profileProvider: unknown) => {
+				s.terminalProfileProviders.set(id, profileProvider);
+				return new Disposable(() => {
+					if (s.terminalProfileProviders.get(id) === profileProvider) s.terminalProfileProviders.delete(id);
+				});
+			},
+			registerTerminalQuickFixProvider: (id: string, quickFixProvider: unknown) => {
+				s.terminalQuickFixProviders.set(id, quickFixProvider);
+				return new Disposable(() => {
+					if (s.terminalQuickFixProviders.get(id) === quickFixProvider) s.terminalQuickFixProviders.delete(id);
+				});
+			},
 			registerTreeDataProvider: (viewId: string, treeDataProvider: TreeDataProvider<unknown>) => {
 				s.registerTree(viewId, treeDataProvider);
 				return new Disposable(() => s.send('treeView.dispose', [viewId]));
@@ -699,7 +803,7 @@ export function buildWindow(s: ShimState) {
 			onDidOpenTerminal: terminalOpened.event,
 			onDidCloseTerminal: terminalClosed.event,
 			onDidChangeActiveTerminal: activeTerminalChanged.event,
-			onDidChangeTerminalState: silentEvent() as never,
+			onDidChangeTerminalState: terminalStateChanged.event,
 			onDidStartTerminalShellExecution: silentEvent() as never,
 			onDidEndTerminalShellExecution: silentEvent() as never,
 			onDidChangeTerminalShellIntegration: silentEvent() as never,

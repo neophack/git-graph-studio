@@ -139,4 +139,23 @@ describe('Kimi & Antigravity VS Code API compatibility', () => {
 			removeContributions(extId);
 		}
 	});
+
+	it('syncs EnvironmentVariableCollection mutations to the host without warnings', () => {
+		const { api, requests, logs } = makeApi();
+		api.__environment.replace('CLAUDE_CODE_SSE_PORT', '54321');
+		api.__environment.append('PATH', ':/extra/bin');
+		api.__environment.prepend('PATH', '/front/bin:');
+		const envSets = requests.filter((r) => r.method === 'envCollection.set');
+		expect(envSets).toHaveLength(3);
+		expect(envSets[2]!.args[0]).toEqual([
+			{ variable: 'CLAUDE_CODE_SSE_PORT', value: '54321', type: EnvironmentVariableMutatorType.Replace },
+			{ variable: 'PATH', value: '/front/bin:', type: EnvironmentVariableMutatorType.Prepend }
+		]);
+		api.__environment.delete('CLAUDE_CODE_SSE_PORT');
+		api.__environment.clear();
+		const latest = requests.filter((r) => r.method === 'envCollection.set').at(-1);
+		expect(latest!.args[0]).toEqual([]);
+		expect(logs.filter((l) => l.level === 'warn')).toEqual([]);
+	});
+
 });

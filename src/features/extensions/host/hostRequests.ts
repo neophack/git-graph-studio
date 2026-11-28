@@ -7,6 +7,7 @@ import { FormatterSelector } from './sharedTypes';
 import { ExtStatusBarItem } from './sharedTypes';
 import { WEBVIEW_OPEN_PENDING_MS, loadFrameDoc } from './webviews';
 import { ExtensionHost } from './extensionHost';
+import type { ExtTerminalOptions } from '../../terminal';
 
 import { Channel } from '../../../platform/ipc/core';
 import { extChildEndStdin, extChildKill, extChildSpawn, extChildWrite, extNodeRuntimePath } from '../../../platform/ipc/extChild';
@@ -141,12 +142,71 @@ export const hostRequestsMethods: ThisType<ExtensionHost> = {
 				return Promise.resolve(undefined);
 			}
 			case 'terminal.send': {
-				// `window.createTerminal().sendText(text, addNewLine)`: the text runs in the
-				// integrated terminal (VS Code's semantics — the panel comes up with the
-				// run); `addNewLine: false` writes the text without pressing Enter.
+				// `window.createTerminal().sendText(text, addNewLine)` on a terminal WITHOUT a
+				// session of its own (a custom `pty`, or a create whose spawn was refused):
+				// the text runs in the integrated terminal (VS Code's semantics — the panel
+				// comes up with the run); `addNewLine: false` writes the text without
+				// pressing Enter. An extension terminal WITH a session writes through
+				// `terminal.write` below, to its own shell.
 				const pressEnter = args[1] !== false;
 				this.onRunInTerminal?.(String(args[0] ?? ''), pressEnter);
 				return Promise.resolve(undefined);
+			}
+			case 'terminal.create': {
+				// `window.createTerminal(options)` without a custom pty: a REAL session —
+				// the requested cwd / shell executable / env / name, VS Code's contract.
+				// The id comes back; the shim's sendText addresses it directly.
+				const raw = (args[0] ?? {}) as {
+					name?: unknown; cwd?: unknown; env?: unknown; shellPath?: unknown; shellArgs?: unknown;
+				};
+				const env = Array.isArray(raw.env)
+					? (raw.env as { variable: string; value: string | null; type: number }[]).map((m) => ({
+							variable: String(m.variable),
+							// VS Code's `null` deletes the variable; the wire's Remove mutator (4).
+							value: m.value === null || m.value === undefined ? '' : String(m.value),
+							type: m.value === null || m.value === undefined ? 4 : Number(m.type) || 1
+						}))
+					: raw.env && typeof raw.env === 'object'
+						// An object record (VS Code's createTerminal shape) normalizes the same way.
+						? Object.entries(raw.env as Record<string, string | null>).map(([variable, value]) => ({
+								variable,
+								value: value === null || value === undefined ? '' : String(value),
+								type: value === null || value === undefined ? 4 : 1
+							}))
+						: undefined;
+				const options: ExtTerminalOptions = {
+					name: typeof raw.name === 'string' && raw.name !== '' ? raw.name : undefined,
+					cwd: typeof raw.cwd === 'string' && raw.cwd !== '' ? raw.cwd : undefined,
+					env,
+					shellPath: typeof raw.shellPath === 'string' && raw.shellPath !== '' ? raw.shellPath : undefined,
+					shellArgs: Array.isArray(raw.shellArgs)
+						? (raw.shellArgs as unknown[]).map((a) => String(a))
+						: typeof raw.shellArgs === 'string' && raw.shellArgs !== ''
+							? [raw.shellArgs]
+							: undefined
+				};
+				if (!this.onCreateTerminal) throw new Error('terminal.create: the workbench terminal is not wired');
+				const id = await this.onCreateTerminal(options);
+				if (id === null || id === undefined) throw new Error('the integrated terminal refused to open the session');
+				return { id };
+			}
+			case 'terminal.write': {
+				// `sendText` on an extension's own session: the shell's stdin, VS Code's
+				// `addNewLine` flag riding along. A session the backend no longer holds
+				// fails the write — the caller learns its terminal is gone, and no other
+				// terminal is written in its place.
+				const [id, text, pressEnter] = args as [number, string, boolean | undefined];
+				if (!this.onWriteTerminal) throw new Error('terminal.write: the workbench terminal is not wired');
+				const written = await this.onWriteTerminal(Number(id), String(text ?? ''), pressEnter !== false);
+				if (!written) throw new Error(`terminal ${id} is no longer running`);
+				return undefined;
+			}
+			case 'terminal.kill': {
+				// `terminal.dispose()` on an extension terminal: its session dies.
+				const id = Number(args[0]);
+				if (!this.onKillTerminal) throw new Error('terminal.kill: the workbench terminal is not wired');
+				await this.onKillTerminal(id);
+				return undefined;
 			}
 			case 'terminal.show': {
 				this.onRevealTerminal?.();
@@ -379,6 +439,20 @@ export const hostRequestsMethods: ThisType<ExtensionHost> = {
 			case 'languages.unregisterDefinition': {
 				const [declaration] = args as [{ id: string }];
 				this.definitionProviders.delete(`${extId}/${declaration.id}`);
+				return Promise.resolve(undefined);
+			}
+			case 'envCollection.set': {
+				const raw = Array.isArray(args[0]) ? args[0] : [];
+				const entries = raw
+					.filter((item): item is { variable: string; value: string; type: number } =>
+						item !== null && typeof item === 'object'
+						&& typeof (item as { variable?: unknown }).variable === 'string'
+						&& typeof (item as { value?: unknown }).value === 'string'
+						&& typeof (item as { type?: unknown }).type === 'number'
+					)
+					.map((item) => ({ variable: item.variable, value: item.value, type: item.type }));
+				if (entries.length === 0) this.terminalEnvCollections.delete(extId);
+				else this.terminalEnvCollections.set(extId, entries);
 				return Promise.resolve(undefined);
 			}
 			case 'webviewSerializer.register': {

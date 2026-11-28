@@ -358,6 +358,10 @@ export class Workbench {
 		this.extensionHost.onOpenFolder = (path) => void this.openFolder(path);
 		this.extensionHost.onRevealTerminal = () => this.panel.show('terminal');
 		this.extensionHost.onRunInTerminal = (command, pressEnter) => void this.panel.runInTerminal(command, pressEnter !== false);
+		this.extensionHost.onCreateTerminal = (options) => this.panel.createExtensionTerminal(options);
+		this.extensionHost.onWriteTerminal = (id, text, pressEnter) => this.panel.writeToTerminal(id, text, pressEnter);
+		this.extensionHost.onKillTerminal = (id) => this.panel.killTerminal(id);
+		this.panel.terminal.provideEnv = () => this.extensionHost.terminalEnvMutators();
 		this.extensionHost.onRepoChanged = () => this.scheduleRefresh(0);
 		this.extensionHost.onForwardKey = (key) => document.dispatchEvent(new KeyboardEvent('keydown', key));
 

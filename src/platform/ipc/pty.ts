@@ -5,8 +5,23 @@
 // kills — the app's pty.rs over portable-pty behind the commands/pty adapters.
 import { invoke } from './core';
 
-export const ptyCreate = (id: number, cols: number, rows: number, shell: string, cwd?: string) =>
-	invoke<string>('pty_create', { id, cols, rows, shell, cwd });
+export interface PtyEnvMutator {
+	variable: string;
+	value: string;
+	/** VS Code EnvironmentVariableMutatorType: 1 = Replace, 2 = Append, 3 = Prepend. */
+	type: number;
+}
+
+export const ptyCreate = (
+	id: number,
+	cols: number,
+	rows: number,
+	shell: string,
+	cwd?: string,
+	env?: PtyEnvMutator[],
+	shellPath?: string,
+	shellArgs?: string[]
+) => invoke<string>('pty_create', { id, cols, rows, shell, cwd, env, shellPath, shellArgs });
 export const ptyWrite = (id: number, data: string) => invoke<void>('pty_write', { id, data });
 export const ptyResize = (id: number, cols: number, rows: number) => invoke<void>('pty_resize', { id, cols, rows });
 export const ptyKill = (id: number) => invoke<void>('pty_kill', { id });

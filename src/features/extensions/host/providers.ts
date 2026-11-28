@@ -113,6 +113,11 @@ export const providersMethods: ThisType<ExtensionHost> = {
 		return [];
 	},
 
+	terminalEnvMutators(): { variable: string; value: string; type: number }[] {
+		const out: { variable: string; value: string; type: number }[] = [];
+		for (const entries of this.terminalEnvCollections.values()) out.push(...entries);
+		return out;
+	},
 	async extensionCompletions(path: string, languageId: string, text: string, line: number, character: number, triggerCharacter?: string): Promise<{ label: string; kind?: number; detail?: string; documentation?: string; insertText?: string; sortText?: string; filterText?: string; range?: { start: { line: number; character: number }; end: { line: number; character: number } } }[]> {
 		const ranked = [...this.completionProviders.values()]
 			.map((registration) => ({ registration, score: formatterScore(registration.selectors, path, languageId) }))

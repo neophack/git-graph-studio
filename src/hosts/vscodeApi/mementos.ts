@@ -5,7 +5,6 @@ import type { HostBridge, HostContext } from './bridge';
 import { EventEmitter } from './types/events';
 import { EnvironmentVariableMutatorType } from './types/enums';
 import type { MarkdownString } from './types/values';
-import { shimLogOnce } from './shimLog';
 
 /** VS Code's Memento: key/value storage that survives restarts. `globalState` is shared by
  *  every window of the machine (as much as Studio's per-app localStorage is), `workspaceState`
@@ -63,28 +62,38 @@ export class SecretStorage {
 }
 
 /** `ExtensionContext.environmentVariableCollection`: the mutations an extension wants in
- *  the terminals it did not create. The integrated terminal has no per-extension env
- *  layer, so the collection keeps its state (reads back what was written) and the first
- *  mutation is logged as not applied. */
+ *  integrated terminals (e.g. Claude Code's `CLAUDE_CODE_SSE_PORT` and
+ *  `ENABLE_IDE_INTEGRATION`). Kept locally for synchronous reads and synced to the host so
+ *  newly spawned PTY sessions inherit the active mutators. */
 export class EnvironmentVariableCollection {
 	private readonly mutators = new Map<string, { value: string; type: EnvironmentVariableMutatorType; options: Record<string, unknown> }>();
 	persistent = true;
 	description: string | MarkdownString | undefined;
-	constructor(private readonly extensionId: string) {}
-	private note(): void {
-		shimLogOnce(`envcollection:${this.extensionId}`, 'warn', 'environmentVariableCollection mutations are kept but not applied to terminals in this host');
+	constructor(_extensionId: string, private readonly bridge?: HostBridge) {}
+	private sync(): void {
+		if (!this.bridge) return;
+		const entries = [...this.mutators.entries()].map(([variable, mutator]) => ({
+			variable,
+			value: mutator.value,
+			type: mutator.type
+		}));
+		try {
+			void Promise.resolve(this.bridge.request('envCollection.set', [entries])).catch(() => undefined);
+		} catch {
+			// Ignore sync errors in unit tests with partial mock bridges.
+		}
 	}
 	replace(variable: string, value: string, options: Record<string, unknown> = {}): void {
-		this.note();
 		this.mutators.set(variable, { value, type: EnvironmentVariableMutatorType.Replace, options });
+		this.sync();
 	}
 	append(variable: string, value: string, options: Record<string, unknown> = {}): void {
-		this.note();
 		this.mutators.set(variable, { value, type: EnvironmentVariableMutatorType.Append, options });
+		this.sync();
 	}
 	prepend(variable: string, value: string, options: Record<string, unknown> = {}): void {
-		this.note();
 		this.mutators.set(variable, { value, type: EnvironmentVariableMutatorType.Prepend, options });
+		this.sync();
 	}
 	get(variable: string): { value: string; type: EnvironmentVariableMutatorType; options: Record<string, unknown> } | undefined {
 		return this.mutators.get(variable);
@@ -94,9 +103,11 @@ export class EnvironmentVariableCollection {
 	}
 	delete(variable: string): void {
 		this.mutators.delete(variable);
+		this.sync();
 	}
 	clear(): void {
 		this.mutators.clear();
+		this.sync();
 	}
 	getScoped(_scope: unknown): EnvironmentVariableCollection {
 		return this;

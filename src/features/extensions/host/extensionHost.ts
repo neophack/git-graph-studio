@@ -25,6 +25,7 @@ import { listen, type Channel } from '../../../platform/ipc/core';
 import { commands } from '../../../platform/commands';
 import { type ManifestContributes } from '../contributions';
 import { extLog, flushExtLog, setExtLogOutput } from '../extLog';
+import type { ExtTerminalOptions } from '../../terminal';
 import type { EditorPlacement } from '../../editor/types';
 import { t } from '../../../platform/i18n';
 import * as state from '../../../platform/state';
@@ -77,6 +78,7 @@ export class ExtensionHost {
 
 	readonly definitionProviders = new Map<string, { extId: string; id: string; selectors: FormatterSelector[]; handle: FrameHandle }>();
 
+	readonly terminalEnvCollections = new Map<string, { variable: string; value: string; type: number }[]>();
 	readonly webviewPanelSerializers = new Map<string, { extId: string; handle: FrameHandle }>();
 	readonly uriHandlers = new Map<string, { extId: string; handle: FrameHandle }>();
 
@@ -122,6 +124,18 @@ export class ExtensionHost {
 	/** Workbench hook: run text in the integrated terminal (`terminal.sendText`). The
 	 *  `pressEnter` flag is VS Code's `addNewLine` — false writes the text alone. */
 	onRunInTerminal: ((command: string, pressEnter?: boolean) => void) | null = null;
+
+	/** Workbench hook: spawn a REAL session for `window.createTerminal(options)` — the
+	 *  requested cwd / shell / env / name, VS Code's contract. Answers the session id
+	 *  the terminal's `sendText` writes to; null when the spawn was refused. */
+	onCreateTerminal: ((options: ExtTerminalOptions) => Promise<number | null>) | null = null;
+
+	/** Workbench hook: write to an extension terminal's own session — never whatever
+	 *  terminal happens to be active. False when the session is gone. */
+	onWriteTerminal: ((id: number, text: string, pressEnter: boolean) => Promise<boolean>) | null = null;
+
+	/** Workbench hook: an extension terminal's `dispose()` — its session dies. */
+	onKillTerminal: ((id: number) => Promise<void>) | null = null;
 
 	onRepoChanged: (() => void) | null = null;
 
@@ -577,6 +591,7 @@ export class ExtensionHost {
 
 	declare extensionDefinition: (path: string, languageId: string, text: string, line: number, character: number) => Promise<{ path: string; startLine: number; startCharacter: number; endLine: number; endCharacter: number }[]> ;
 
+	declare terminalEnvMutators: () => { variable: string; value: string; type: number }[] ;
 	declare extensionCompletions: (path: string, languageId: string, text: string, line: number, character: number, triggerCharacter?: string) => Promise<{ label: string; kind?: number; detail?: string; documentation?: string; insertText?: string; sortText?: string; filterText?: string; range?: { start: { line: number; character: number }; end: { line: number; character: number } } }[]> ;
 
 	declare formatDocument: (path: string, languageId: string, text: string, tabSize: number, insertSpaces: boolean) => Promise<boolean> ;
