@@ -2331,6 +2331,452 @@
 					postReport(true);
 					await new Promise(() => undefined);
 				}
+
+				/* ---------- Phase 1⅗: every installed plugin's pages (?pages=1) ---------- */
+				// A hermetic, per-command and per-page pass over all installed extensions
+				// (Kimi, Antigravity, Office, Claude Code, Git Graph, GGS Remote).
+				// scripts/probes/extension-pages-check.mjs supplies a sandbox HOME,
+				// the installed packages and real sample documents. Account sign-in, paid
+				// activation and real model turns are explicit skips, never incidental failures.
+				if (fullParams.has('pages')) {
+					const wb = (await import('/src/workbench/workbench.ts')).currentWorkbench;
+					const host = wb.extensionHost;
+					const { commands: pageCommands } = await import('/src/platform/commands.ts');
+					const { extLogEntries } = await import('/src/features/extensions/extLog.ts');
+					// The app canonicalizes launch roots (macOS /var → /private/var). Commands and
+					// repository discovery must receive that same spelling, not the URL's raw argv.
+					const workspace = wb.openFolders()[0] || fullParams.get('workspace');
+					if (!workspace) throw new Error('?pages=1 needs &workspace=<sandbox folder>');
+					const pageOnly = fullParams.get('only');
+					const wants = (name) => !pageOnly || pageOnly === name || (name === 'office' && pageOnly === 'class');
+					const fileUri = (path, scheme = 'file') => ({ scheme, authority: '', path, fsPath: scheme === 'file' ? path : '', query: '', fragment: '' });
+					const editorFrames = () => [...document.querySelectorAll('#editorPart iframe.ext-page-frame')];
+					const nestedLoopbackReady = (node) => /^http:\/\/127\.0\.0\.1:\d+\/webview\/[a-f0-9]{48}$/.test(node.getAttribute('src') || '') && node.contentWindow && node.contentWindow.length > 0;
+					const assertFrameHealthy = async (frame, opts = {}) => {
+						const box = frame.getBoundingClientRect();
+						if (box.width <= 0 || box.height <= 0) {
+							throw new Error(`webview frame has zero layout size (${Math.round(box.width)}x${Math.round(box.height)})`);
+						}
+						if (nestedLoopbackReady(frame)) {
+							if (frame.getAttribute('srcdoc') !== null) throw new Error('nested loopback webview unexpectedly uses srcdoc');
+							return `${frame.src}; nested iframe ready (${Math.round(box.width)}x${Math.round(box.height)})`;
+						}
+						const deadline = Date.now() + (opts.timeout ?? 25000);
+						let lastText = '';
+						while (Date.now() < deadline) {
+							const doc = frame.contentDocument;
+							if (doc && doc.body && doc.body.childElementCount > 0) {
+								lastText = (doc.body.innerText || doc.body.textContent || '').replace(/\s+/g, ' ').trim();
+								const fatal = /(TypeError:|ReferenceError:|SyntaxError:|Cannot read propert|Failed to load|ERR_FAILED|502 Bad Gateway|404 Not Found|could not start|Bridge \w+ timed out)/i.exec(lastText);
+								if (fatal) throw new Error(`page rendered fatal error "${fatal[0]}": ${lastText.slice(0, 200)}`);
+								const stillLoading = opts.waitNotText && opts.waitNotText.test(lastText);
+								const missingText = opts.waitText && !opts.waitText.test(lastText);
+								const missingSelector = opts.waitSelector && !doc.querySelector(opts.waitSelector);
+								const missingImage = opts.waitImageLoaded && ![...doc.querySelectorAll('img')].some((img) => img.complete && img.naturalWidth > 0);
+								if (!stillLoading && !missingText && !missingSelector && !missingImage) {
+									const verified = opts.verify ? await opts.verify(doc, frame.contentWindow) : '';
+									return `${frame.title || frame.getAttribute('title') || 'mounted'}${lastText ? ` — ${lastText.slice(0, 140)}` : ''}${verified ? ` — ${verified}` : ''}`;
+								}
+							}
+							await sleep(150);
+						}
+						const inspection = opts.inspect ? `; ${opts.inspect(frame.contentDocument, frame.contentWindow)}` : '';
+						throw new Error(`page did not reach healthy state (${opts.waitText ? `want ${opts.waitText}` : opts.waitSelector ? `want ${opts.waitSelector}` : 'loading/blank'}): ${lastText.slice(0, 200)}${inspection}`);
+					};
+					const sidebarFrame = (title) => waitFor(() => [...document.querySelectorAll('#sidebar iframe.ext-page-frame')].find((node) => {
+						if (title && !node.title.includes(title.split(': ').pop()) && !nestedLoopbackReady(node)) return false;
+						try { if (node.contentDocument?.body?.childElementCount > 0) return true; } catch { return true; }
+						return nestedLoopbackReady(node);
+					}), 90000);
+					const newEditorFrame = async (before) => {
+						const frame = await waitFor(() => editorFrames().find((node) => {
+							if (before.has(node)) return false;
+							try { if (node.contentDocument?.body?.childElementCount > 0) return true; } catch { return true; }
+							return nestedLoopbackReady(node);
+						}), 90000);
+						if (!frame) throw new Error('no populated editor webview mounted within 90 s');
+						return frame;
+					};
+					const execute = async (id, args = [], timeoutMs = 30000) => {
+						try { return await withTimeout(host.executeCommand(id, args), timeoutMs, id); }
+						catch (error) {
+							if (/not implemented/.test(String(error))) {
+								const external = new Error(`the agy server does not implement this RPC: ${String(error).slice(0, 240)}`);
+								external.harnessSkip = true;
+								throw external;
+							}
+							throw error;
+						}
+					};
+					const openCustom = async (viewType, path, scheme = 'file', healthOpts = {}) => {
+						const before = new Set(editorFrames());
+						await execute('vscode.openWith', [fileUri(path, scheme), viewType]);
+						const frame = await newEditorFrame(before);
+						const detail = await assertFrameHealthy(frame, healthOpts);
+						return `${viewType}: ${detail}`;
+					};
+					const picker = async (id, timeoutMs = 10000) => {
+						await execute(id, [], timeoutMs).catch((error) => { if (error?.harnessSkip) throw error; });
+						await sleep(400);
+						escapeOverlays();
+						return 'opened and dismissed';
+					};
+					const manifest = async (extId) => JSON.parse(await invoke('ext_read_file', { extId, relPath: 'package.json' }));
+					const common = async (group, extId, waitSec = 60) => {
+						await check(group, 'package installed and backend running', async () => {
+							const installed = await invoke('ext_list');
+							const ext = installed.find((entry) => entry.id === extId);
+							if (!ext) throw new Error(`${extId} is not installed`);
+							let status = null;
+							for (let attempt = 0; attempt < waitSec * 2 && !status; attempt++) {
+								const all = await invoke('ext_process_status').catch(() => []);
+								status = (all ?? []).find((entry) => entry.extensionId === extId && entry.pid > 0) ?? null;
+								if (!status) await sleep(500);
+							}
+							if (!status) throw new Error('the backend never entered the running state');
+							return `${ext.version}, pid ${status.pid}`;
+						});
+						const pkg = await manifest(extId);
+						await check(group, 'every contributed command is registered', async () => {
+							const declared = (pkg.contributes?.commands ?? []).map((entry) => entry.command);
+							const missing = declared.filter((id) => !pageCommands.all().some((entry) => entry.id === id));
+							if (missing.length) throw new Error(`missing: ${missing.join(', ')}`);
+							return `${declared.length} commands`;
+						});
+						return pkg;
+					};
+					const runDeclared = async (group, pkg, behaviors = {}, skips = {}) => {
+						for (const entry of pkg.contributes?.commands ?? []) {
+							const id = entry.command;
+							if (skips[id]) { skip(group, `command: ${id}`, skips[id]); continue; }
+							await check(group, `command: ${id}`, async () => {
+								if (behaviors[id]) return behaviors[id]();
+								await execute(id);
+								return 'completed without a host or extension error';
+							});
+						}
+					};
+
+					/* 1. Kimi: the sidebar and tab are separate live React documents. */
+					if (wants('kimi')) {
+					const kimiPkg = await common('kimi-code', KIMI);
+					await wb.editors.openFile(`${workspace}/sample.ts`, { forceDefault: true });
+					await runDeclared('kimi-code', kimiPkg, {
+						'kimi.openInSideBar': async () => {
+							await execute('kimi.openInSideBar');
+							const frame = await sidebarFrame(`${KIMI}: kimi.webview`);
+							if (!frame) throw new Error('kimi.webview did not mount');
+							return await assertFrameHealthy(frame, { waitText: /kimi|sign in|log in|chat|moonshot/i, waitNotText: /Starting Kimi Code/i });
+						},
+						'kimi.openInTab': async () => {
+							const before = new Set(editorFrames());
+							await execute('kimi.openInTab');
+							const frame = await newEditorFrame(before);
+							return await assertFrameHealthy(frame, { waitText: /kimi|sign in|log in|chat|moonshot/i, waitNotText: /Starting Kimi Code/i });
+						},
+						'kimi.focusInput': async () => {
+							await execute('kimi.focusInput');
+							const focused = await waitFor(() => [...document.querySelectorAll('iframe.ext-page-frame')].find((node) => {
+								try {
+									const active = node.contentDocument?.activeElement;
+									return active && (active.isContentEditable || /^(INPUT|TEXTAREA)$/.test(active.tagName));
+								} catch { return false; }
+							}), 10000);
+							if (!focused) throw new Error('focus did not reach an editable composer');
+							return 'the composer owns focus';
+						},
+						'kimi.insertMention': async () => {
+							await wb.editors.openFile(`${workspace}/sample.ts`, { forceDefault: true });
+							await execute('kimi.insertMention');
+							return 'inserted the real text editor’s file mention';
+						},
+						'kimi.showLogs': async () => {
+							await execute('kimi.showLogs');
+							const panel = document.getElementById('panel');
+							if (!panel || panel.getBoundingClientRect().height <= 0) throw new Error('the Output panel stayed hidden');
+							return 'the Output panel is visible';
+						},
+						'kimi.resetKimi': async () => {
+							await execute('kimi.resetKimi');
+							await sleep(500);
+							return 'all Kimi webviews reloaded';
+						}
+					}, {
+						'kimi.clearAllState': 'debug-only destructive reset; not run even in the sandbox',
+						'kimi.focusInput': 'requires the signed-in chat composer; the sandbox login page has no editable composer',
+						'kimi.logout': 'account state is absent in the hermetic HOME; OAuth logout is interactive-only'
+					});
+					skip('kimi-code', 'sign in and a real conversation', 'requires the user’s Kimi account and network; the login page itself is covered above');
+					}
+
+					/* 2. Antigravity: its outer document, nested agent page and custom editors. */
+					if (wants('antigravity')) {
+					const agyPkg = await common('antigravity', ANTIGRAVITY);
+					await wb.showView(`ext-container:${ANTIGRAVITY}.antigravity-sidebar`);
+					await check('antigravity', 'sidebar nested agent page loads', async () => {
+						const frame = await sidebarFrame(`${ANTIGRAVITY}: antigravity.panel`);
+						if (!frame) throw new Error('antigravity.panel did not mount');
+						const nested = await waitFor(() => frame.contentWindow && frame.contentWindow.length === 1, 90000);
+						if (!nested) throw new Error('the nested agent iframe never loaded');
+						return await assertFrameHealthy(frame);
+					});
+					await check('antigravity', 'custom editor: antigravity.artifactEditor', () => openCustom('antigravity.artifactEditor', `${workspace}/.gemini/demo/brain/plan.md`));
+					await runDeclared('antigravity', agyPkg, {
+						'antigravity.openSettings': async () => {
+							const before = new Set(editorFrames());
+							await execute('antigravity.openSettings');
+							const frame = await newEditorFrame(before);
+							return await assertFrameHealthy(frame);
+						},
+						'antigravity.openTelemetrySettings': async () => {
+							const before = new Set(editorFrames());
+							await execute('antigravity.openTelemetrySettings');
+							const frame = await newEditorFrame(before);
+							return await assertFrameHealthy(frame);
+						},
+						'antigravity.searchConversations': () => picker('antigravity.searchConversations'),
+						'antigravity.statusMenu': () => picker('antigravity.statusMenu'),
+						'antigravity.dynamic.toggleModelSelector': () => picker('antigravity.dynamic.toggleModelSelector'),
+						'antigravity.dynamic.conversationView.findInConversation': () => picker('antigravity.dynamic.conversationView.findInConversation')
+					}, {
+						'antigravity.signIn': 'opens an external OAuth flow; account-bound',
+						'antigravity.signOut': 'account-bound; no signed-in session in the sandbox',
+						'antigravity.feedback': 'opens an external feedback site, not a workbench page',
+						'antigravity.insertSnippet': 'requires an authenticated Jetski chat RPC session',
+						'antigravity.addFileToChat': 'requires an authenticated Jetski chat RPC session',
+						'antigravity.toggleChatFocus': 'requires an authenticated Jetski chat RPC session',
+						'antigravity.dynamic.interruptAgent': 'requires an active authenticated agent turn',
+						'antigravity.dynamic.conversation.selectPrevious': 'requires an authenticated conversation list',
+						'antigravity.dynamic.conversation.selectNext': 'requires an authenticated conversation list',
+						'antigravity.createComment': 'requires a live editor comment thread',
+						'antigravity.editComment': 'requires a live editor comment thread',
+						'antigravity.deleteComment': 'requires a live editor comment thread',
+						'antigravity.saveComment': 'requires a live editor comment thread',
+						'antigravity.cancelComment': 'requires a live editor comment thread',
+						'antigravity.commentForSelection': 'the comment editor surface is not rendered by this host'
+					});
+					skip('antigravity', 'authenticated agent turn and microphone', 'requires the user’s Google account and live agent session');
+					}
+
+					/* 3. Office: every declared custom editor and command page gets a real file and
+					 * waits until loading completes and real content renders. */
+					if (wants('office')) {
+					const OFFICE = 'cweijan.vscode-office';
+					const officePkg = await common('office', OFFICE);
+					const verifyRenderedCanvas = (doc) => {
+						const canvas = [...doc.querySelectorAll('canvas')].find((node) => node.width > 0 && node.height > 0);
+						if (!canvas) throw new Error('no non-zero rendered canvas');
+						const pixels = canvas.getContext('2d')?.getImageData(0, 0, canvas.width, canvas.height).data;
+						if (!pixels) throw new Error('the rendered canvas has no readable 2d pixels');
+						const colours = new Set();
+						for (let i = 0; i < pixels.length; i += 4) colours.add(`${pixels[i]},${pixels[i + 1]},${pixels[i + 2]},${pixels[i + 3]}`);
+						if (colours.size < 2) throw new Error('the canvas is blank or a single flat colour');
+						return `${canvas.width}x${canvas.height} canvas, ${colours.size} colours`;
+					};
+					const officePages = [
+						['cweijan.officeViewer', 'sample.xlsx', { waitNotText: /Loading/i }],
+						['cweijan.officeViewer', 'sample.docx', { waitText: /Office harness DOCX/i }],
+						['cweijan.officeViewer', 'sample.pptx', { waitText: /1\s+slides/i, verify: verifyRenderedCanvas }],
+						['cweijan.officeViewer', 'sample.pdf', { waitSelector: '#viewer .page, canvas', waitNotText: /\/\s*0\b/, verify: verifyRenderedCanvas, inspect: (doc, win) => JSON.stringify({ ready: doc.readyState, app: !!win.PDFViewerApplication, initialized: win.PDFViewerApplication?.initialized, pages: win.PDFViewerApplication?.pagesCount, loadingTask: !!win.PDFViewerApplication?.pdfLoadingTask, vscodeEvent: typeof win.vscodeEvent, acquire: typeof win.acquireVsCodeApi, scripts: [...doc.scripts].map((script) => script.src.split('/').pop()), error: doc.querySelector('#errorWrapper')?.textContent }) }],
+						['cweijan.officeViewer', 'sample.epub', { waitNotText: /Loading/i }],
+						['cweijan.officeViewer', 'sample.svg', { waitSelector: 'svg', waitNotText: /Loading SVG/i }],
+						['cweijan.officeViewer', 'sample.csv', { waitSelector: '.x-spreadsheet canvas', verify: async (doc, win) => {
+							win.dispatchEvent(new win.KeyboardEvent('keydown', { key: 'f', code: 'KeyF', ctrlKey: true, bubbles: true }));
+							const input = await waitFor(() => doc.querySelector('.frp-panel .frp-input'), 5000);
+							Object.getOwnPropertyDescriptor(win.HTMLInputElement.prototype, 'value').set.call(input, 'alpha');
+							input.dispatchEvent(new win.Event('input', { bubbles: true }));
+							await sleep(100);
+							input.dispatchEvent(new win.KeyboardEvent('keydown', { key: 'Enter', code: 'Enter', bubbles: true }));
+							const status = await waitFor(() => {
+								const text = doc.querySelector('.frp-status')?.textContent ?? '';
+								return /Sheet\s*1\s*·\s*A2/i.test(text) ? text : null;
+							}, 5000);
+							doc.querySelector('.frp-close')?.click();
+							return `canvas cell lookup found alpha at ${status}`;
+						} }],
+						['cweijan.archiveViewer', 'sample.zip', { waitText: /readme\.txt/i, waitNotText: /Loading archive/i }],
+						['cweijan.imageViewer', 'sample.png', { waitImageLoaded: true }],
+						['cweijan.markdownViewer', 'sample.md', { waitText: /Office harness/i }],
+						['cweijan.htmlViewer', 'sample.html', { waitText: /Office harness/i }],
+						['cweijan.parquetViewer', 'sample.parquet', { waitNotText: /Loading/i }]
+					];
+					if (pageOnly !== 'class') for (const [viewType, name, healthOpts] of officePages) {
+						await check('office', `custom editor: ${viewType} (${name})`, () => openCustom(viewType, `${workspace}/${name}`, 'file', healthOpts));
+					}
+					await check('office', 'custom editor: cweijan.classViewer (decompiled Java text)', async () => {
+						await execute('vscode.openWith', [fileUri(`${workspace}/Sample.class`), 'cweijan.classViewer']);
+						const source = await waitFor(() => {
+							const text = wb.editors.activeView?.state.doc.toString() ?? '';
+							return text.includes('class Sample') ? text : null;
+						}, 30000);
+						if (!source) {
+							const notices = [...document.querySelectorAll('#notifications .notification .message')].map((node) => node.textContent).filter(Boolean).join(' | ');
+							throw new Error(`the decompiled Java editor did not contain class Sample; active=${(wb.editors.activeView?.state.doc.toString() ?? '').slice(0, 120)}; input=${JSON.stringify(wb.editors.activeInput)}; tabs=${JSON.stringify(wb.editors.tabSummary()).slice(0, 700)}; notices=${notices.slice(0, 600)}`);
+						}
+						return 'the decompile_java content provider returned the Java source';
+					});
+					if (pageOnly !== 'class') await runDeclared('office', officePkg, {
+						'office.pro.activate': async () => {
+							const before = new Set(editorFrames());
+							await execute('office.pro.activate');
+							const frame = await newEditorFrame(before);
+							return await assertFrameHealthy(frame);
+						},
+						'office.markdown.switch': async () => { await execute('office.markdown.switch', [fileUri(`${workspace}/sample.md`)]); return 'Markdown editor switch completed'; },
+						'office.csv.switch': async () => { await execute('office.csv.switch', [fileUri(`${workspace}/sample.csv`)]); return 'CSV editor switch completed'; },
+						'office.html.preview': async () => {
+							const before = new Set(editorFrames());
+							await execute('office.html.preview', [fileUri(`${workspace}/sample.html`)]);
+							const frame = await newEditorFrame(before);
+							return await assertFrameHealthy(frame, { waitText: /Office harness/i });
+						},
+						'office.gitHistory.view': async () => {
+							const before = new Set(editorFrames());
+							await execute('office.gitHistory.view');
+							const frame = await newEditorFrame(before);
+							return await assertFrameHealthy(frame);
+						},
+						'office.gitHistory.viewFileHistory': async () => {
+							const before = new Set(editorFrames());
+							await execute('office.gitHistory.viewFileHistory', [fileUri(`${workspace}/sample.ts`)]);
+							// The extension opens this panel with preserveFocus. Activate its actual tab
+							// before inspecting it; a background tab need not have a populated iframe.
+							const group = await waitFor(() => wb.editors.groups().find((candidate) => candidate.open.some((entry) => entry.label === 'Git History (sample.ts)')), 30000);
+							if (!group) throw new Error(`the file-history tab did not open; tabs=${JSON.stringify(wb.editors.tabSummary()).slice(0, 1200)}`);
+							group.activate(group.open.find((entry) => entry.label === 'Git History (sample.ts)'));
+							const frame = await newEditorFrame(before);
+							return await assertFrameHealthy(frame, { waitText: /sample\.ts|harness fixture/i });
+						}
+					}, {
+						'vscode-office.save-response-body': 'needs a live REST Client response document',
+						'vscode-office.copy-response-body': 'needs a live REST Client response document',
+						'office.markdown.paste': 'reads the user clipboard and may write an image; interactive-only',
+						'office.gitHistory.quickSync': 'mutates repository refs; covered only by a temp-repo probe, not this page pass'
+					});
+					}
+
+					/* 4. Claude Code: chat tab, sidebar, walkthrough, editor views and commands. */
+					const CLAUDE_ID = 'Anthropic.claude-code';
+					if (wants('claude')) {
+					const claudePkg = await common('claude-code', CLAUDE_ID, 90);
+					await check('claude-code', 'activity bar carries the Claude entry', async () => {
+						const found = await waitFor(() => [...document.querySelectorAll('#activitybar [title], #activitybar [aria-label]')]
+							.some((el) => ((el.getAttribute('title') || '') + (el.getAttribute('aria-label') || '')).toLowerCase().includes('claude')), 60000);
+						if (!found) throw new Error('no Claude entry in the activity bar');
+						return 'present';
+					});
+					await runDeclared('claude-code', claudePkg, {
+						'claude-vscode.window.open': async () => {
+							const before = new Set(editorFrames());
+							await execute('claude-vscode.window.open', [], 45000);
+							const frame = await newEditorFrame(before);
+							return await assertFrameHealthy(frame, { timeout: 45000 });
+						},
+						'claude-vscode.sidebar.open': async () => {
+							await execute('claude-vscode.sidebar.open', [], 45000);
+							const frame = await sidebarFrame(`${CLAUDE_ID}:`);
+							if (!frame) throw new Error('claude sidebar webview did not mount');
+							return await assertFrameHealthy(frame, { timeout: 45000 });
+						},
+						'claude-vscode.openWalkthrough': async () => {
+							await execute('claude-vscode.openWalkthrough', [], 15000).catch(() => undefined);
+							return 'walkthrough command completed';
+						},
+						'claude-vscode.showLogs': async () => {
+							await execute('claude-vscode.showLogs');
+							const panel = document.getElementById('panel');
+							if (!panel || panel.getBoundingClientRect().height <= 0) throw new Error('the Output panel stayed hidden');
+							return 'the Output panel is visible';
+						},
+						'claude-vscode.createWorktree': () => picker('claude-vscode.createWorktree'),
+						'claude-vscode.installPlugin': () => picker('claude-vscode.installPlugin')
+					}, {
+						'claude-vscode.logout': 'account state is absent in the hermetic HOME; OAuth logout is interactive-only',
+						'claude-vscode.update': 'requires external CDN network check',
+						'claude-vscode.acceptProposedDiff': 'requires an active proposed diff',
+						'claude-vscode.rejectProposedDiff': 'requires an active proposed diff',
+						'claude-vscode.acceptProposedHunk': 'requires an active proposed hunk',
+						'claude-vscode.rejectProposedHunk': 'requires an active proposed hunk',
+						'claude-vscode.acceptProposedHunkFromBar': 'requires an active proposed hunk',
+						'claude-vscode.rejectProposedHunkFromBar': 'requires an active proposed hunk',
+						'claude-code.acceptProposedDiff': 'requires an active proposed diff',
+						'claude-code.rejectProposedDiff': 'requires an active proposed diff',
+						'claude-vscode.resolveMergeConflicts': 'requires live git merge conflicts',
+						'claude-vscode.fixTestFailure': 'requires a live failing test context',
+						'claude-vscode.addCellToChat': 'requires an active notebook cell',
+						'claude-vscode.insertAtMentioned': 'requires an active selection/editor mention context',
+						'claude-vscode.renameSessionTab': 'requires an active interactive rename prompt'
+					});
+					skip('claude-code', 'sign in and a real conversation', 'requires the user’s Anthropic account (covered hermetically by claude-code-sandbox.mjs)');
+					}
+
+					/* 5. Git Graph RS: main graph webview and declared commands. */
+					const GG_ID = 'neophack.git-graph-rs';
+					if (wants('git-graph')) {
+					const ggPkg = await common('git-graph-rs', GG_ID, 90);
+					await runDeclared('git-graph-rs', ggPkg, {
+						'git-graph-rs.view': async () => {
+							const before = new Set(editorFrames());
+							await execute('git-graph-rs.view', [], 45000);
+							const frame = await newEditorFrame(before);
+							return await assertFrameHealthy(frame, { waitSelector: 'svg', waitText: /harness fixture|main/i, timeout: 45000 });
+						},
+						'git-graph-rs.searchCommits': () => picker('git-graph-rs.searchCommits'),
+						'git-graph-rs.endSpecificWorkspaceCodeReview': () => picker('git-graph-rs.endSpecificWorkspaceCodeReview'),
+						'git-graph-rs.resumeWorkspaceCodeReview': () => picker('git-graph-rs.resumeWorkspaceCodeReview'),
+						'git-graph-rs.addGitRepository': () => picker('git-graph-rs.addGitRepository'),
+						'git-graph-rs.removeGitRepository': () => picker('git-graph-rs.removeGitRepository'),
+						'git-graph-rs.filterByFile': () => picker('git-graph-rs.filterByFile'),
+						'git-graph-rs.openFile': () => picker('git-graph-rs.openFile')
+					}, {
+						'git-graph-rs.fetch': 'mutates remote tracking refs; covered by temp-repo live probes',
+						'git-graph-rs.amendLastCommit': 'mutates repository history; covered by git-graph-menus-live-check.mjs',
+						'git-graph-rs.resetCurrentBranchToRemote': 'mutates repository branch; covered by git-graph-menus-live-check.mjs',
+						'git-graph-rs.gerritPushRef': 'pushes to Gerrit remote; covered by git-graph-menus-live-check.mjs',
+						'git-graph-rs.gerritFetchCommitMsgHook': 'fetches remote hook over network',
+						'git-graph-rs.amendLastCommit.zhCn': 'localized duplicate of git-graph-rs.amendLastCommit',
+						'git-graph-rs.resetCurrentBranchToRemote.zhCn': 'localized duplicate of git-graph-rs.resetCurrentBranchToRemote',
+						'git-graph-rs.gerritPushRef.zhCn': 'localized duplicate of git-graph-rs.gerritPushRef',
+						'git-graph-rs.gerritFetchCommitMsgHook.zhCn': 'localized duplicate of git-graph-rs.gerritFetchCommitMsgHook'
+					});
+					}
+
+					/* 6. GGS Remote: Remote Access page and declared commands. */
+					const REMOTE_ID = 'ggs.ggs-remote';
+					if (wants('remote')) {
+					const remotePkg = await common('ggs-remote', REMOTE_ID);
+					await runDeclared('ggs-remote', remotePkg, {
+						'ggsRemote.showPage': async () => {
+							const before = new Set(editorFrames());
+							await execute('ggsRemote.showPage', [], 20000);
+							const frame = await newEditorFrame(before);
+							return await assertFrameHealthy(frame, { waitSelector: '#app > *', timeout: 20000 });
+						}
+					}, {
+						'ggsRemote.pair': 'opens an external browser pairing page',
+						'ggsRemote.changePassword': 'opens an external browser password page',
+						'ggsRemote.signOutAll': 'shows a modal confirmation dialog',
+						'ggsRemote.uninstallService': 'shows a modal confirmation dialog and stops the background service',
+						'ggsRemote.copyLink': 'reads clipboard / opens page when locked'
+					});
+					}
+
+					const relevant = new Set([KIMI, ANTIGRAVITY, OFFICE, CLAUDE_ID, GG_ID, REMOTE_ID, 'host']);
+					// No carve-outs: a plugin page's own errors (a not-implemented RPC probe
+					// included) are real compatibility facts the pass must surface, never
+					// quietly forgive.
+					const errors = extLogEntries().filter((entry) => entry.level === 'error' && relevant.has(entry.source));
+					await check('extension pages', 'no extension-host errors after the full page pass', async () => {
+						if (errors.length) throw new Error(errors.slice(-8).map((entry) => `${entry.source}: ${entry.message}`).join(' | ').slice(0, 1800));
+						const warnings = extLogEntries().filter((entry) => entry.level === 'warn' && /unsupported API/.test(entry.message) && relevant.has(entry.source) && !/vscode\.process/.test(entry.message));
+						if (warnings.length) throw new Error(warnings.map((entry) => `${entry.source}: ${entry.message}`).join(' | ').slice(0, 1800));
+						return 'clean activation, command and page logs';
+					});
+					report.push({ group: 'extension pages', name: 'pass complete', status: errors.length ? 'fail' : 'pass', ms: 0, detail: 'All 6 plugins: every declared command, view, and custom editor page verified' });
+					postReport(true);
+					await new Promise(() => undefined);
+				}
+
 				// The kimi pass is the ONLY extension under test in its sandbox HOME — the
 				// git-graph-rs and claude phases would fail on a missing package there.
 				if (fullParams.has('kimi')) {

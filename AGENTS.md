@@ -1767,6 +1767,11 @@ the identical checks.
   Help → Open Dev Harness entry, the any-platform equivalent of the Windows CDP live
   checks; repository-mutating commands stay structural there, their execution belongs to
   the temp-repo probes),
+  `scripts/probes/extension-pages-check.mjs` (the `?pages=1` compatibility pass: an
+  isolated HOME and extension store, real sample documents, and every declared command
+  and custom editor of Kimi Code, Google Antigravity and Office Viewer classified; account
+  sign-in, paid activation, real model turns and the agy server's unimplemented RPCs are
+  explicit skips; `--only` narrows a pass, `--direct` uses the built debug app),
   `dev/dev-harness.html` (the two-mode harness: real Tauri IPC under `tauri dev`, or the
   scripted fake backend under `npm run dev:vite`; the `?full=1` pass gained a sandbox
   mode — `?sandbox=1` runs a measured claude-code conversation against the local fake
