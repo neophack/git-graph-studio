@@ -1042,7 +1042,8 @@ and re-dispatches host→page messages with `origin: window.origin` — claude-c
 client drops every host message whose origin is not the page's own (its `uUn` gate), and a
 bare synthetic MessageEvent's `""` killed them all (2026-11-21, the dead chat panel); the
 stamped value is `window.origin`, never `location.origin` — an about:srcdoc URL's own
-origin is `"null"` while the document inherits the workbench's),
+origin is `"null"` while the document inherits the workbench's — and `source` is the real
+`window.parent`, which Antigravity's nested-agent ready/RPC gate requires),
 persisted `globalState`/`workspaceState` mementos, and `env.clipboard`; VS Code's
 own built-in commands (`vscode.diff` / `vscode.open` over a registered text-document content
 provider's scheme — the host asks the registering frame for the text and opens the diff

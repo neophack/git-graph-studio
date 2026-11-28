@@ -1164,9 +1164,9 @@ describe('the extension host UI surfaces (status bar, output, webview tabs)', ()
 		try {
 			const message = { type: 'from-extension', message: { requestId: 'r1', response: {} } };
 			const seen: MessageEvent[] = [];
+			let hostWrappers = 0;
 			const probe = (event: MessageEvent) => {
-				// The boot's own listener re-dispatches synchronously inside this
-				// dispatch, so the probe sees the wrapper and the inner message.
+				if ((event.data as { __ggsWebviewHost?: boolean } | null)?.__ggsWebviewHost === true) hostWrappers++;
 				if (event.data === message) seen.push(event);
 			};
 			window.addEventListener('message', probe);
@@ -1176,15 +1176,85 @@ describe('the extension host UI surfaces (status bar, output, webview tabs)', ()
 			window.removeEventListener('message', probe);
 			expect(seen).toHaveLength(1);
 			expect(seen[0].data).toBe(message);
+			// Antigravity's bridge listens to the same window: it must receive only the
+			// unwrapped protocol message, never GGS's private transport envelope.
+			expect(hostWrappers).toBe(0);
 			// An ""-origin re-dispatch is exactly what the client refuses — the origin
 			// must read as the page's own, the value a real parent postMessage carries
 			// into a srcdoc document.
 			expect(seen[0].origin).toBe(window.origin);
+			// Antigravity additionally rejects a message whose source is not its parent;
+			// a bare synthetic MessageEvent has source=null and never reaches ready/RPC.
+			expect(seen[0].source).toBe(window.parent);
 		} finally {
 			dispose();
 		}
 	});
 
+	it('the composed boot coalesces burst host messages onto macrotask turns so React streaming never trips #185', async () => {
+		// Streaming extensions (Kimi Code's streamChat) blast 50+ postMessage chunks faster
+		// than WKWebView drains React's DefaultLane MessageChannel tasks; dispatching each
+		// chunk in its own postMessage turn causes 51+ consecutive SyncLane commits with
+		// DefaultLane still pending, throwing React error #185. Coalescing burst messages
+		// onto a setTimeout(0) batch yields to React's scheduler between turns while keeping
+		// single idle messages synchronous and preserving strict FIFO order.
+		// Flush any real timer left by earlier boot evaluations on the shared jsdom window
+		// before switching to fake timers.
+		await new Promise((resolve) => setTimeout(resolve, 0));
+		vi.useFakeTimers();
+		const { host } = hostWithFrame();
+		await host['serve']('webview.create', [1, 'kimi.webview', 'Kimi'], 'acme.demo', {} as never);
+		await host['serve']('webview.setHtml', [1, '<html><head></head><body>hi</body></html>'], 'acme.demo', {} as never);
+		const pane = document.body.appendChild(document.createElement('div'));
+		const dispose = host.mountWebview('acme.demo', 1, pane);
+		const srcdoc = pane.querySelector('iframe')!.getAttribute('srcdoc')!;
+		const boot = (srcdoc.match(/<script[^>]*>[\s\S]*?<\/script>/g) ?? [])
+			.find((script) => script.includes('acquireVsCodeApi'))
+			?.replace(/^<script[^>]*>/, '')
+			.replace(/<\/script>$/, '');
+		expect(boot).toBeTruthy();
+		// Flush any timer left by earlier boot evaluations on the shared jsdom window.
+		await vi.advanceTimersByTimeAsync(10);
+		const added: EventListenerOrEventListenerObject[] = [];
+		const origAdd = window.addEventListener.bind(window);
+		const addSpy = vi.spyOn(window, 'addEventListener').mockImplementation((type, listener, options) => {
+			if (type === 'message') added.push(listener);
+			return origAdd(type, listener, options);
+		});
+		new Function(boot!)();
+		addSpy.mockRestore();
+		const seen: number[] = [];
+		const probe = (event: MessageEvent) => {
+			const payload = event.data as { __kimiBurstSeq?: number } | null;
+			if (typeof payload?.__kimiBurstSeq === 'number') seen.push(payload.__kimiBurstSeq);
+		};
+		window.addEventListener('message', probe);
+		try {
+			// Fire a 60-message streaming burst in one turn.
+			for (let i = 0; i < 60; i++) {
+				window.dispatchEvent(new MessageEvent('message', {
+					data: { __ggsWebviewHost: true, type: 'message', message: { __kimiBurstSeq: i } }
+				}));
+			}
+			// Message 0 dispatches immediately; messages 1..59 wait for the macrotask batch.
+			expect(seen).toEqual([0]);
+			await vi.advanceTimersByTimeAsync(0);
+			// All 60 messages arrive in strict FIFO order in one coalesced batch.
+			expect(seen).toEqual(Array.from({ length: 60 }, (_, i) => i));
+			// After one idle turn with no more messages, burst mode resets so the next
+			// isolated RPC message dispatches synchronously again.
+			await vi.advanceTimersByTimeAsync(1);
+			window.dispatchEvent(new MessageEvent('message', {
+				data: { __ggsWebviewHost: true, type: 'message', message: { __kimiBurstSeq: 99 } }
+			}));
+			expect(seen.at(-1)).toBe(99);
+		} finally {
+			window.removeEventListener('message', probe);
+			for (const listener of added) window.removeEventListener('message', listener);
+			dispose();
+			vi.useRealTimers();
+		}
+	});
 
 	it('the composed boot installs acquireVsCodeApi behind a cross-origin parent', async () => {
 		const { host } = hostWithFrame();

@@ -112,17 +112,47 @@ function webviewBoot(nonce: string | null, fileRoot: string): string {
 		var reason = event.reason;
 		parent.postMessage({ __ggsWebview: true, kind: 'pageError', message: { message: 'unhandled rejection', source: String(reason && reason.message || reason), stack: reason && reason.stack } }, '*');
 	});
+		var messageQueue = [];
+		var messageBurst = false;
+	var dispatchHostMessage = function (message) {
+		window.dispatchEvent(new MessageEvent('message', { data: message, origin: String(window.origin), source: window.parent }));
+	};
+	var drainHostMessages = function () {
+		if (messageQueue.length === 0) {
+			messageBurst = false;
+			return;
+		}
+		var batch = messageQueue.splice(0);
+		// Keep burst mode active across one more macrotask turn so messages arriving while
+		// this batch renders coalesce too and React's scheduler (MessageChannel) always gets
+		// a turn between bursts — preventing React #185 on rapid streaming postMessage floods.
+		setTimeout(drainHostMessages, 0);
+		for (var i = 0; i < batch.length; i++) dispatchHostMessage(batch[i]);
+	};
 	window.addEventListener('message', function (event) {
 		var data = event.data;
 		if (data && typeof data.source === 'string' && (data.channel || data.rpcPath)) parent.postMessage({ __ggsWebview: true, kind: 'trace', message: { source: data.source, type: data.type, channel: data.channel, rpcPath: data.rpcPath } }, '*');
 		if (!data || data.__ggsWebviewHost !== true) return;
+		// The transport envelope is private to this boot: an extension's own message
+		// listener (Antigravity's bridge) sees only the unwrapped protocol message.
+		event.stopImmediatePropagation();
 		// The re-dispatch carries the page's own origin: a synthetic MessageEvent's origin
 		// is "" otherwise, and claude-code 2.1.330's client (uUn) drops every host message
 		// whose origin is not the page's own — the chat's replies, the sessions list's
 		// answers, all of it. The value must be window.origin (the document origin this
 		// srcdoc page inherits from the workbench, what the client's gate compares
-		// against) — the location-based spelling is "null" for an about:srcdoc URL.
-		if (data.type === 'message') window.dispatchEvent(new MessageEvent('message', { data: data.message, origin: String(window.origin) }));
+		// against) — the location-based spelling is "null" for an about:srcdoc URL. The
+		// source must be the real parent too: Antigravity rejects source=null before its
+		// nested agent can announce ready or serve any RPC.
+		if (data.type === 'message') {
+			if (messageBurst) {
+				messageQueue.push(data.message);
+			} else {
+				messageBurst = true;
+				setTimeout(drainHostMessages, 0);
+				dispatchHostMessage(data.message);
+			}
+		}
 		if (data.type === 'theme') {
 			// VS Code defines the --vscode-* variables (and the kind class) in every webview
 			// document itself; the host pushes its theme here for the same effect. The
