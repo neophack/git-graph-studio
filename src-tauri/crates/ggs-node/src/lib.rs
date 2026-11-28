@@ -1378,7 +1378,12 @@ fn install_frame_program(context: &mut Context, params: &Value) -> Result<(), St
         .and_then(Value::as_str)
         .unwrap_or("unknown")
         .to_owned();
-    let extension_path = with_state(|state| state.package_root.display().to_string());
+    let package_root = with_state(|state| state.package_root.clone());
+    let extension_path = package_root.display().to_string();
+    let package_json = std::fs::read_to_string(package_root.join("package.json"))
+        .ok()
+        .and_then(|text| serde_json::from_str::<Value>(text.trim_start_matches('\u{feff}')).ok())
+        .filter(Value::is_object);
     let folders: Vec<String> = params
         .get("workspaceFolders")
         .and_then(Value::as_array)
@@ -1401,6 +1406,7 @@ fn install_frame_program(context: &mut Context, params: &Value) -> Result<(), St
             "extensionId": extension_id,
             "extensionPath": extension_path,
             "workspaceFolders": folders,
+            "packageJSON": package_json,
         }),
         context,
     )

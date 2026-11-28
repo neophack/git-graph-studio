@@ -27,6 +27,7 @@ interface InstallArgs {
 	extensionId: string;
 	extensionPath: string;
 	workspaceFolders?: string[];
+	packageJSON?: Record<string, unknown>;
 }
 
 interface InstalledVscode {
@@ -47,6 +48,10 @@ shim.__ggsVscodeShimInstall = function (args: InstallArgs): InstalledVscode {
 		settings?: Record<string, unknown>;
 		state?: { global: Record<string, unknown>; workspace: Record<string, unknown> };
 	};
+	const ownPackageJSON = args.packageJSON
+		?? env.packageJSON
+		?? env.extensions?.find((entry) => entry.id.toLowerCase() === args.extensionId.toLowerCase())?.packageJSON
+		?? {};
 	const context: HostContext = {
 		extensionId: args.extensionId,
 		extensionPath: args.extensionPath,
@@ -57,6 +62,7 @@ shim.__ggsVscodeShimInstall = function (args: InstallArgs): InstalledVscode {
 		themeKind: env.themeKind,
 		webviewResourceBase: env.webviewResourceBase ?? `ggs://localhost/${args.extensionId}/`,
 		state: { global: { ...(env.state?.global ?? {}) }, workspace: { ...(env.state?.workspace ?? {}) } },
+		packageJSON: ownPackageJSON,
 		// The same context extras the frame host gets (defaults, ~/.ggs storage, the
 		// installed list, the log threshold, the platform the host runs on).
 		defaults: env.defaults,
