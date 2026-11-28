@@ -14,7 +14,6 @@ import { plainDecorationOptions } from './util';
 import { documentKey } from './documents';
 import { WebviewPanel } from './webviews';
 import type { TreeDataProvider } from './treeViews';
-import { unsupported } from './inert';
 import { guarded, shimLog } from './shimLog';
 import type { ShimState } from './state';
 
@@ -815,12 +814,10 @@ export function buildWindow(s: ShimState) {
 				return { focused, active: focused };
 			},
 			onDidChangeWindowState: windowStateChanged.event,
-			/** The notebook events: no notebook UI exists here, so the registrations attach and
-			 *  never fire — the honest degradation that lets an activation finish. */
-			onDidChangeActiveNotebookEditor: silentEvent() as never,
-			onDidChangeNotebookEditorSelection: silentEvent() as never,
-			onDidChangeNotebookEditorVisibleRanges: silentEvent() as never,
-			onDidChangeVisibleNotebookEditors: silentEvent() as never,
+			onDidChangeActiveNotebookEditor: s.activeNotebookEditorChanged.event,
+			onDidChangeNotebookEditorSelection: s.notebookEditorSelectionChanged.event,
+			onDidChangeNotebookEditorVisibleRanges: s.notebookEditorVisibleRangesChanged.event,
+			onDidChangeVisibleNotebookEditors: s.visibleNotebookEditorsChanged.event,
 			/** The terminal events: open, close and active-terminal changes for terminals created
 			 *  through `window.createTerminal`. */
 			onDidOpenTerminal: terminalOpened.event,
@@ -830,18 +827,42 @@ export function buildWindow(s: ShimState) {
 			onDidStartTerminalShellExecution: silentEvent() as never,
 			onDidEndTerminalShellExecution: silentEvent() as never,
 			onDidChangeTerminalShellIntegration: silentEvent() as never,
-			get activeNotebookEditor(): undefined {
-				return undefined;
+			get activeNotebookEditor(): Record<string, unknown> | undefined {
+				return s.activeNotebookEditor;
 			},
-			get visibleNotebookEditors(): unknown[] {
-				return [];
+			get visibleNotebookEditors(): readonly Record<string, unknown>[] {
+				return [...s.notebookEditors];
 			},
-			get notebookEditors(): unknown[] {
-				return [];
+			get notebookEditors(): readonly Record<string, unknown>[] {
+				return [...s.notebookEditors];
 			},
-			showNotebookDocument: async () => {
-				unsupported('window.showNotebookDocument', 'there is no notebook editor');
-				throw new Error('notebooks are not supported by the Git Graph Studio extension host');
+			showNotebookDocument: async (document: Record<string, unknown>, options?: { viewColumn?: number; selections?: unknown[]; preserveFocus?: boolean }) => {
+				let selections = Array.isArray(options?.selections) ? [...options.selections] : [];
+				const visibleRanges: unknown[] = [];
+				const editor: Record<string, unknown> = {
+					notebook: document,
+					get selection() { return selections[0]; },
+					set selection(value: unknown) {
+						selections = value !== undefined ? [value] : [];
+						s.notebookEditorSelectionChanged.fire({ notebookEditor: editor, selections });
+					},
+					get selections() { return selections; },
+					set selections(value: unknown[]) {
+						selections = Array.isArray(value) ? [...value] : [];
+						s.notebookEditorSelectionChanged.fire({ notebookEditor: editor, selections });
+					},
+					visibleRanges,
+					viewColumn: options?.viewColumn ?? ViewColumn.One,
+					revealRange: (range: unknown) => {
+						visibleRanges.splice(0, visibleRanges.length, range);
+						s.notebookEditorVisibleRangesChanged.fire({ notebookEditor: editor, visibleRanges: [...visibleRanges] });
+					}
+				};
+				s.notebookEditors.push(editor);
+				s.activeNotebookEditor = editor;
+				s.visibleNotebookEditorsChanged.fire([...s.notebookEditors]);
+				s.activeNotebookEditorChanged.fire(editor);
+				return editor;
 			}
 	};
 }

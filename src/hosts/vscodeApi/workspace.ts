@@ -11,7 +11,7 @@ import type { HostBridge, HostContext, SerializableTextEdit } from './bridge';
 import { configurationChangeEvent } from './configuration';
 import { documentKey, documentView, isInsideFolder } from './documents';
 import { decodeBase64, encodeBase64, watcherGlobMatches } from './util';
-import { inert } from './inert';
+import { makeNotebookDocument } from './inert';
 import { shimLog } from './shimLog';
 import type { ShimState } from './state';
 
@@ -390,8 +390,43 @@ export function buildWorkspace(s: ShimState) {
 					s.send('fsProvider.unregister', [scheme]);
 				});
 			},
-			registerNotebookSerializer: (notebookType: string, _serializer: unknown) => inert(`workspace.registerNotebookSerializer(${notebookType})`),
-			registerTaskProvider: (type: string, _provider: unknown) => inert(`workspace.registerTaskProvider(${type})`),
+			registerNotebookSerializer: (notebookType: string, serializer: { deserializeNotebook?: (content: Uint8Array, token: unknown) => unknown; serializeNotebook?: (data: unknown, token: unknown) => unknown }, options?: unknown) => {
+				const entry = { serializer, options };
+				s.notebookSerializers.set(notebookType, entry);
+				return new Disposable(() => {
+					if (s.notebookSerializers.get(notebookType) === entry) s.notebookSerializers.delete(notebookType);
+				});
+			},
+			openNotebookDocument: async (uriOrType: Uri | string, content?: { cells?: unknown[]; metadata?: Record<string, unknown> }) => {
+				if (typeof uriOrType === 'string') {
+					const uri = Uri.from({ scheme: 'untitled', path: `Untitled-${++s.untitledSeq}.${uriOrType}` });
+					const doc = makeNotebookDocument(uri, uriOrType, content ?? { cells: [] });
+					s.notebookDocuments.set(uri.toString(), doc);
+					s.notebookDocumentOpened.fire(doc);
+					return doc;
+				}
+				const uri = uriOrType instanceof Uri ? uriOrType : (rehydrateUris(uriOrType) as Uri);
+				const key = uri.toString();
+				const existing = s.notebookDocuments.get(key);
+				if (existing) return existing;
+				let notebookType = 'jupyter-notebook';
+				let data: { cells?: unknown[]; metadata?: Record<string, unknown> } = { cells: [] };
+				const bytes = await fileSystem.readFile(uri).catch(() => new Uint8Array());
+				const firstSerializer = s.notebookSerializers.entries().next().value as [string, { serializer: { deserializeNotebook?: (c: Uint8Array, t: unknown) => unknown } }] | undefined;
+				if (firstSerializer && typeof firstSerializer[1].serializer.deserializeNotebook === 'function') {
+					notebookType = firstSerializer[0];
+					const parsed = await Promise.resolve(firstSerializer[1].serializer.deserializeNotebook(bytes, CancellationTokenNone));
+					if (parsed && typeof parsed === 'object') data = parsed as typeof data;
+				}
+				const doc = makeNotebookDocument(uri, notebookType, data);
+				s.notebookDocuments.set(key, doc);
+				s.notebookDocumentOpened.fire(doc);
+				return doc;
+			},
+			registerTaskProvider: (type: string, provider: unknown) => {
+				const reg = s.tasksApi?.registerTaskProvider as ((t: string, p: unknown) => Disposable) | undefined;
+				return reg ? reg(type, provider) : new Disposable(() => undefined);
+			},
 			onDidSaveTextDocument: s.documentSaved.event,
 			onDidChangeTextDocument: s.documentChanged.event,
 			onWillSaveTextDocument: (listener: (event: { document: Record<string, unknown>; reason: number; waitUntil: (thenable: PromiseLike<unknown>) => void }) => unknown, thisArgs?: unknown, disposables?: { dispose(): unknown }[]) => {
@@ -414,10 +449,10 @@ export function buildWorkspace(s: ShimState) {
 			onWillCreateFiles: s.filesWillCreate.event,
 			onWillDeleteFiles: s.filesWillDelete.event,
 			onWillRenameFiles: s.filesWillRename.event,
-			onDidOpenNotebookDocument: silentEvent() as never,
-			onDidCloseNotebookDocument: silentEvent() as never,
-			onDidSaveNotebookDocument: silentEvent() as never,
-			onDidChangeNotebookDocument: silentEvent() as never,
+			onDidOpenNotebookDocument: s.notebookDocumentOpened.event,
+			onDidCloseNotebookDocument: s.notebookDocumentClosed.event,
+			onDidSaveNotebookDocument: s.notebookDocumentSaved.event,
+			onDidChangeNotebookDocument: s.notebookDocumentChanged.event,
 			/** The document for a Uri / path — read without opening an editor (VS Code's
 			 *  contract: `showTextDocument` opens one). The in-memory `{ content }` form
 			 *  answers an untitled document. */
@@ -578,7 +613,9 @@ export function buildWorkspace(s: ShimState) {
 			get textDocuments(): Record<string, unknown>[] {
 				return [...s.documents.values()].map((state) => documentView(state, () => s.saveDocument(state.path)));
 			},
-			notebookDocuments: [] as never[],
+			get notebookDocuments(): readonly Record<string, unknown>[] {
+				return [...s.notebookDocuments.values()];
+			},
 			decode: async (content: Uint8Array) => new TextDecoder().decode(content),
 			encode: async (content: string) => new TextEncoder().encode(content),
 			/** The file services over the host's `ext_fs` command (bytes cross as base64;

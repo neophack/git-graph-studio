@@ -80,6 +80,8 @@ export function createVscodeApi(ctx: HostContext, bridge: HostBridge) {
 	const s = createShimState(ctx, bridge);
 	s.selfExtension = extensionEntry(ctx);
 	installFlushHook(s);
+	const tasksApi = buildTasks(s);
+	s.tasksApi = tasksApi;
 	const windowApi = buildWindow(s);
 	const workspaceApi = buildWorkspace(s);
 	const api = {
@@ -95,15 +97,15 @@ export function createVscodeApi(ctx: HostContext, bridge: HostBridge) {
 		window: windowApi,
 		workspace: workspaceApi,
 		languages: buildLanguages(s),
-		lm: buildLm(),
+		lm: buildLm(s),
 		chat: buildChat(),
-		tasks: buildTasks(),
-		tests: buildTests(),
-		debug: buildDebug(),
+		tasks: tasksApi,
+		tests: buildTests(s),
+		debug: buildDebug(s),
 		scm: buildScm(),
-		notebooks: buildNotebooks(),
+		notebooks: buildNotebooks(s),
 		authentication: buildAuthentication(),
-		l10n: buildL10n(),
+		l10n: buildL10n(s),
 		comments: buildComments(),
 		env: buildEnv(s),
 		extensions: buildExtensions(s),
