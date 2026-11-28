@@ -918,7 +918,9 @@ describe('the extension host UI surfaces (status bar, output, webview tabs)', ()
 		const pane = document.body.appendChild(document.createElement('div'));
 		const dispose = host.mountWebview('acme.demo', 1, pane);
 		const frame = pane.querySelector('iframe')!;
-		expect(frame.getAttribute('sandbox')).toBe('allow-scripts allow-same-origin allow-forms'); // its own storage (localStorage) works; a submit button (Claude Code's Send) needs forms
+		// Its own storage (localStorage) works; forms submit (Claude Code's Send), and
+		// OAuth extensions may open their sign-in popup (Antigravity).
+		expect(frame.getAttribute('sandbox')).toBe('allow-scripts allow-same-origin allow-forms allow-popups allow-popups-to-escape-sandbox');
 		expect(frame.getAttribute('srcdoc')).toContain('acquireVsCodeApi');
 		expect(frame.getAttribute('srcdoc')).toContain('<body>hi</body>');
 		// A later setHtml reloads the document, as VS Code's webviews do (the first paint's
