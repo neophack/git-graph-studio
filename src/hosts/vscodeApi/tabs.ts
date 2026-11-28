@@ -112,7 +112,10 @@ export class TabGroupsModel {
 	}
 
 	apply(snapshot: TabGroupsSnapshot, fire = true): void {
-		const json = JSON.stringify(snapshot);
+		// VS Code always guarantees at least one editor group so `window.tabGroups.activeTabGroup`
+		// is never undefined even when zero tabs are open.
+		const effective: TabGroupsSnapshot = snapshot.length > 0 ? snapshot : [{ viewColumn: 1, active: true, activeId: null, tabs: [] }];
+		const json = JSON.stringify(effective);
 		if (json === this.lastJson) return;
 		this.lastJson = json;
 		const groupsBefore = new Set(this.groups);
@@ -123,7 +126,7 @@ export class TabGroupsModel {
 		const opened: Tab[] = [];
 		const nextGroups: TabGroup[] = [];
 		this.tabsById.clear();
-		for (const groupData of snapshot) {
+		for (const groupData of effective) {
 			const group = this.groupFor(groupData);
 			group.isActive = groupData.active;
 			group.tabs = groupData.tabs.map((tabData) => {
@@ -140,7 +143,7 @@ export class TabGroupsModel {
 			nextGroups.push(group);
 		}
 		for (const column of [...this.groupsByColumn.keys()]) {
-			if (!snapshot.some((group) => group.viewColumn === column)) this.groupsByColumn.delete(column);
+			if (!effective.some((group) => group.viewColumn === column)) this.groupsByColumn.delete(column);
 		}
 		this.groups = nextGroups;
 		if (!fire) return;

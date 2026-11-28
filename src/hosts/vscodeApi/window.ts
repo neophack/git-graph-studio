@@ -224,6 +224,8 @@ export function buildWindow(s: ShimState) {
 		const selection = new EventEmitter<unknown[]>();
 		const active = new EventEmitter<unknown[]>();
 		const valueChanged = new EventEmitter<string>();
+		const buttonTriggered = new EventEmitter<unknown>();
+		const itemButtonTriggered = new EventEmitter<unknown>();
 		let items: unknown[] = [];
 		let itemsArrived: (() => void) | null = null;
 		const state = { open: false };
@@ -244,8 +246,8 @@ export function buildWindow(s: ShimState) {
 			onDidChangeSelection: selection.event,
 			onDidChangeActive: active.event,
 			onDidChangeValue: valueChanged.event,
-			onDidTriggerButton: silentEvent(),
-			onDidTriggerItemButton: silentEvent(),
+			onDidTriggerButton: buttonTriggered.event,
+			onDidTriggerItemButton: itemButtonTriggered.event,
 			show: () => {
 				if (state.open) return;
 				state.open = true;
@@ -272,7 +274,7 @@ export function buildWindow(s: ShimState) {
 					accept.fire(undefined);
 				}, 0);
 			},
-			...promptTeardown(state, hide, [accept, hide, selection, active, valueChanged])
+			...promptTeardown(state, hide, [accept, hide, selection, active, valueChanged, buttonTriggered, itemButtonTriggered])
 		};
 		return pick;
 	}
@@ -282,6 +284,7 @@ export function buildWindow(s: ShimState) {
 		const accept = new EventEmitter<void>();
 		const hide = new EventEmitter<void>();
 		const valueChanged = new EventEmitter<string>();
+		const buttonTriggered = new EventEmitter<unknown>();
 		const state = { open: false };
 		const box: Record<string, unknown> = {
 			title: undefined, step: undefined, totalSteps: undefined, enabled: true, busy: false, ignoreFocusOut: false,
@@ -290,7 +293,7 @@ export function buildWindow(s: ShimState) {
 			onDidAccept: accept.event,
 			onDidHide: hide.event,
 			onDidChangeValue: valueChanged.event,
-			onDidTriggerButton: silentEvent(),
+			onDidTriggerButton: buttonTriggered.event,
 			show: () => {
 				if (state.open) return;
 				state.open = true;
@@ -307,7 +310,7 @@ export function buildWindow(s: ShimState) {
 					accept.fire(undefined);
 				}, 0);
 			},
-			...promptTeardown(state, hide, [accept, hide, valueChanged])
+			...promptTeardown(state, hide, [accept, hide, valueChanged, buttonTriggered])
 		};
 		return box;
 	}
@@ -318,6 +321,11 @@ export function buildWindow(s: ShimState) {
 	const terminalClosed = new EventEmitter<Record<string, unknown>>();
 	const activeTerminalChanged = new EventEmitter<Record<string, unknown> | undefined>();
 	const terminalStateChanged = new EventEmitter<Record<string, unknown>>();
+	const windowStateChanged = new EventEmitter<{ focused: boolean; active: boolean }>();
+	if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
+		window.addEventListener('focus', () => windowStateChanged.fire({ focused: true, active: true }));
+		window.addEventListener('blur', () => windowStateChanged.fire({ focused: false, active: false }));
+	}
 
 	return {
 			showInformationMessage: (message: string, ...rest: unknown[]) => showMessage('info', message, ...rest),
@@ -802,7 +810,7 @@ export function buildWindow(s: ShimState) {
 				const focused = typeof document === 'undefined' ? true : document.hasFocus();
 				return { focused, active: focused };
 			},
-			onDidChangeWindowState: silentEvent() as never,
+			onDidChangeWindowState: windowStateChanged.event,
 			/** The notebook events: no notebook UI exists here, so the registrations attach and
 			 *  never fire — the honest degradation that lets an activation finish. */
 			onDidChangeActiveNotebookEditor: silentEvent() as never,

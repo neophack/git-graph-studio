@@ -18,7 +18,6 @@ import { WebviewPanel, WebviewView } from './webviews';
 import { TabGroupsModel } from './tabs';
 import { TreeDataProvider, TreeViewRegistration } from './treeViews';
 import { guarded, shimLog } from './shimLog';
-import { unsupported } from './inert';
 
 export interface ShimState {
 	ctx: HostContext;
@@ -97,7 +96,7 @@ export interface ShimState {
 	registerTree: (viewId: string, provider: TreeDataProvider<unknown>) => TreeViewRegistration;
 	hostSelection: () => Selection;
 	serializeEdits: (edits: readonly unknown[]) => SerializableTextEdit[];
-	editBuilder: (edits: SerializableTextEdit[]) => {
+	editBuilder: (edits: SerializableTextEdit[], onEol?: (eol: EndOfLine) => void) => {
 		replace: (location: Range | Position, newText: string) => void;
 		insert: (position: Position, newText: string) => void;
 		delete: (range: Range) => void;
@@ -375,13 +374,13 @@ export function createShimState(ctx: HostContext, bridge: HostBridge): ShimState
 	};
 
 	/** An edit builder (`TextEditor.edit` / `registerTextEditorCommand`) collecting edits. */
-	s.editBuilder = (edits: SerializableTextEdit[]) => {
+	s.editBuilder = (edits: SerializableTextEdit[], onEol?: (eol: EndOfLine) => void) => {
 		const push = (start: { line: number; character: number }, end: { line: number; character: number }, newText: string) => edits.push({ startLine: start.line + 1, startCharacter: start.character, endLine: end.line + 1, endCharacter: end.character, newText });
 		return {
 			replace: (location: Range | Position, newText: string) => (location instanceof Range || Range.isRange(location) ? push((location as Range).start, (location as Range).end, newText) : push(location as Position, location as Position, newText)),
 			insert: (position: Position, newText: string) => push(position, position, newText),
 			delete: (range: Range) => push(range.start, range.end, ''),
-			setEndOfLine: (_eol: EndOfLine) => unsupported('TextEditorEdit.setEndOfLine', 'the line endings are kept')
+			setEndOfLine: (eol: EndOfLine) => onEol?.(eol)
 		};
 	};
 
@@ -427,7 +426,7 @@ export function createShimState(ctx: HostContext, bridge: HostBridge): ShimState
 				// semantics; an empty array clears). A null path addresses the active file,
 				// the same convention `editor.applyEdits` uses.
 				const key = (decorationType as { key?: string } | null | undefined)?.key;
-				if (!key) return unsupported('TextEditor.setDecorations', 'the decoration type is not from this host');
+				if (!key) return;
 				const ranges = plainDecorationRanges(rangesOrOptions);
 				void s.bridge.request('editor.setDecorations', [isActive() ? null : path, key, ranges]).catch(() => undefined);
 			},
@@ -435,10 +434,28 @@ export function createShimState(ctx: HostContext, bridge: HostBridge): ShimState
 				if (range?.start) openAt(range.start.line + 1, range.start.character + 1);
 			},
 			show: () => openAt(),
-			hide: () => unsupported('TextEditor.hide'),
+			hide: () => {
+				const tabId = path ? `file:${path}` : '';
+				if (tabId) void s.bridge.request('tabs.close', [[tabId], false]).catch(() => undefined);
+			},
 			edit: async (callback: (builder: ReturnType<typeof s.editBuilder>) => void, _options?: unknown) => {
 				const edits: SerializableTextEdit[] = [];
-				guarded('TextEditor.edit callback', () => callback(s.editBuilder(edits)));
+				let requestedEol: EndOfLine | undefined;
+				guarded('TextEditor.edit callback', () => callback(s.editBuilder(edits, (eol) => { requestedEol = eol; })));
+				if (requestedEol !== undefined && edits.length === 0) {
+					const docState = s.documents.get(documentKey(path));
+					if (docState) {
+						const converted = requestedEol === EndOfLine.CRLF
+							? docState.text.replace(/\r?\n/g, '\r\n')
+							: docState.text.replace(/\r\n/g, '\n');
+						if (converted !== docState.text) {
+							const lines = docState.text.split('\n');
+							const lastLine = lines.length;
+							const lastChar = lines[lines.length - 1]!.replace(/\r$/, '').length;
+							edits.push({ startLine: 1, startCharacter: 0, endLine: lastLine, endCharacter: lastChar, newText: converted });
+						}
+					}
+				}
 				return applyEdits(edits);
 			},
 			/** A snippet inserts as its plain text (no snippet session with tab stops). */
