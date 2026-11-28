@@ -63,12 +63,20 @@ export interface ShimState {
 	completionProviders: Map<string, { selectors: unknown[]; triggerCharacters: string[]; run: (document: unknown, position: unknown, token: unknown, context: unknown) => unknown }>;
 	hoverProviders: Map<string, { selectors: unknown[]; run: (document: unknown, position: unknown, token: unknown) => unknown }>;
 	definitionProviders: Map<string, { selectors: unknown[]; run: (document: unknown, position: unknown, token: unknown) => unknown }>;
+	referenceProviders: Map<string, { selectors: unknown[]; run: (document: unknown, position: unknown, context: unknown, token: unknown) => unknown }>;
+	documentSymbolProviders: Map<string, { selectors: unknown[]; run: (document: unknown, token: unknown) => unknown }>;
+	documentLinkProviders: Map<string, { selectors: unknown[]; provide: (document: unknown, token: unknown) => unknown; resolve?: (link: unknown, token: unknown) => unknown }>;
+	languageConfigurations: Map<string, Record<string, unknown>>;
+	codeLensProviders: Map<string, { selectors: unknown[]; provide: (document: unknown, token: unknown) => unknown; resolve?: (lens: unknown, token: unknown) => unknown }>;
+	codeActionProviders: Map<string, { selectors: unknown[]; provide: (document: unknown, range: unknown, context: unknown, token: unknown) => unknown; resolve?: (action: unknown, token: unknown) => unknown; metadata?: unknown }>;
 	fileDecorationProviders: Map<string, { label: string; run: (uri: unknown, token: unknown) => unknown }>;
 	uriHandlers: Set<{ handleUri: (uri: Uri) => unknown }>;
 	webviewPanelSerializers: Map<string, { deserializeWebviewPanel: (panel: unknown, state: unknown) => unknown }>;
 	customEditorProviders: Map<string, { provider: { resolveCustomTextEditor?: (document: unknown, panel: unknown, token: unknown) => unknown; openCustomDocument?: (uri: unknown, openContext: unknown, token: unknown) => unknown; resolveCustomEditor?: (document: unknown, panel: unknown, token: unknown) => unknown }; options?: Record<string, unknown> }>;
 	customEditorPanels: Map<string, WebviewPanel>;
 	willSaveListeners: Set<{ listener: (event: { document: Record<string, unknown>; reason: number; waitUntil: (thenable: PromiseLike<unknown>) => void }) => unknown; thisArgs?: unknown }>;
+	languageFeatureProviders: Map<string, { kind: string; selectors: unknown[]; provider: unknown; metadata?: unknown }>;
+	languageStatusItems: Map<string, Record<string, unknown>>;
 	terminalLinkProviders: Set<unknown>;
 	terminalProfileProviders: Map<string, unknown>;
 	terminalQuickFixProviders: Map<string, unknown>;
@@ -186,6 +194,31 @@ export function createShimState(ctx: HostContext, bridge: HostBridge): ShimState
 		selectors: unknown[];
 		run: (document: unknown, position: unknown, token: unknown) => unknown;
 	}>();
+	s.referenceProviders = new Map<string, {
+		selectors: unknown[];
+		run: (document: unknown, position: unknown, context: unknown, token: unknown) => unknown;
+	}>();
+	s.documentSymbolProviders = new Map<string, {
+		selectors: unknown[];
+		run: (document: unknown, token: unknown) => unknown;
+	}>();
+	s.documentLinkProviders = new Map<string, {
+		selectors: unknown[];
+		provide: (document: unknown, token: unknown) => unknown;
+		resolve?: (link: unknown, token: unknown) => unknown;
+	}>();
+	s.languageConfigurations = new Map<string, Record<string, unknown>>();
+	s.codeLensProviders = new Map<string, {
+		selectors: unknown[];
+		provide: (document: unknown, token: unknown) => unknown;
+		resolve?: (lens: unknown, token: unknown) => unknown;
+	}>();
+	s.codeActionProviders = new Map<string, {
+		selectors: unknown[];
+		provide: (document: unknown, range: unknown, context: unknown, token: unknown) => unknown;
+		resolve?: (action: unknown, token: unknown) => unknown;
+		metadata?: unknown;
+	}>();
 	/** GGS-patch: the registered file decoration providers (see explorerDecorations.ts). */
 	s.fileDecorationProviders = new Map<string, {
 		label: string;
@@ -196,6 +229,8 @@ export function createShimState(ctx: HostContext, bridge: HostBridge): ShimState
 	s.customEditorProviders = new Map();
 	s.customEditorPanels = new Map();
 	s.willSaveListeners = new Set();
+	s.languageFeatureProviders = new Map();
+	s.languageStatusItems = new Map();
 	s.terminalLinkProviders = new Set();
 	s.terminalProfileProviders = new Map();
 	s.terminalQuickFixProviders = new Map();

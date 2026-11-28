@@ -403,7 +403,25 @@ export const activationMethods: ThisType<ExtensionHost> = {
 		for (const [key, registration] of [...this.definitionProviders]) {
 			if (registration.extId === extId) this.definitionProviders.delete(key);
 		}
+		for (const [key, registration] of [...this.codeLensProviders]) {
+			if (registration.extId === extId) this.codeLensProviders.delete(key);
+		}
+		for (const [key, registration] of [...this.codeActionProviders]) {
+			if (registration.extId === extId) this.codeActionProviders.delete(key);
+		}
 		this.terminalEnvCollections.delete(extId);
+		for (const [key, registration] of [...this.referenceProviders]) {
+			if (registration.extId === extId) this.referenceProviders.delete(key);
+		}
+		for (const [key, registration] of [...this.documentSymbolProviders]) {
+			if (registration.extId === extId) this.documentSymbolProviders.delete(key);
+		}
+		for (const [key, registration] of [...this.documentLinkProviders]) {
+			if (registration.extId === extId) this.documentLinkProviders.delete(key);
+		}
+		for (const [key, registration] of [...this.languageConfigurations]) {
+			if (registration.extId === extId) this.languageConfigurations.delete(key);
+		}
 		for (const [viewType, registration] of [...this.webviewPanelSerializers]) {
 			if (registration.extId === extId) this.webviewPanelSerializers.delete(viewType);
 		}

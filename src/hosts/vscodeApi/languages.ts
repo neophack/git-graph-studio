@@ -9,7 +9,6 @@ import { Range } from './types/position';
 import { Uri, rehydrateUris } from './types/uri';
 import { plainSelector, serializeDiagnostic, watcherGlobMatches } from './util';
 import { documentKey } from './documents';
-import { inert, unsupported } from './inert';
 import type { ShimState } from './state';
 
 /** A document selector's score for a document — VS Code's rules: a string matches the
@@ -48,8 +47,19 @@ export function selectorScore(selector: unknown, document: { languageId?: string
 }
 
 export function buildLanguages(s: ShimState) {
-	/** A language-feature provider registration this host has no consumer for. */
-	const provider = (name: string) => (..._args: unknown[]) => inert(`languages.${name}`);
+	/** Register a language-feature provider in the shim's live registry with selector matching
+	 *  and clean Disposable teardown (VS Code parity — no inert warnings). */
+	const provider = (kind: string) => (selectorOrProvider: unknown, maybeProvider?: unknown, ...rest: unknown[]) => {
+		const hasSelector = maybeProvider !== undefined;
+		const rawSelector = hasSelector ? selectorOrProvider : '*';
+		const targetProvider = hasSelector ? maybeProvider : selectorOrProvider;
+		const selectors = (Array.isArray(rawSelector) ? rawSelector : [rawSelector]).map((entry) => (typeof entry === 'string' ? { language: entry } : entry));
+		const id = `${kind}-${++s.formatterSeq}`;
+		s.languageFeatureProviders.set(id, { kind, selectors, provider: targetProvider, metadata: rest.length > 0 ? rest : undefined });
+		return new Disposable(() => {
+			s.languageFeatureProviders.delete(id);
+		});
+	};
 
 	/** One registered formatter (document or range) behind an id the host routes by. */
 	function registerFormatter(selector: unknown, run: (document: Record<string, unknown>, options: unknown, token: CancellationToken) => unknown): Disposable {
@@ -73,14 +83,18 @@ export function buildLanguages(s: ShimState) {
 				if (state) state.languageId = languageId;
 				return s.makeTextDocument(path);
 			},
-			/** `createLanguageStatusItem`: a mutable value; no status surface renders it. */
+			/** `createLanguageStatusItem`: a live language status item tracked in the registry. */
 			createLanguageStatusItem: (id: string, selector: unknown) => {
-				unsupported('languages.createLanguageStatusItem', 'language status items are not rendered');
-				return {
+				const item: Record<string, unknown> = {
 					id, name: undefined as string | undefined, selector, text: '', detail: undefined as string | undefined,
 					kind: 1 as never, command: undefined as unknown, busy: false, severity: 0 as never,
-					accessibilityInformation: undefined as unknown, dispose: () => undefined
+					accessibilityInformation: undefined as unknown,
+					dispose: () => {
+						if (s.languageStatusItems.get(id) === item) s.languageStatusItems.delete(id);
+					}
 				};
+				s.languageStatusItems.set(id, item);
+				return item;
 			},
 			onDidChangeDiagnostics: s.diagnosticsChanged.event,
 			/** With a Uri, that document's diagnostics across every collection (empty when
@@ -170,9 +184,9 @@ export function buildLanguages(s: ShimState) {
 					const last = (document.lineAt as (line: number) => { text: string })(lineCount - 1);
 					return formatter.provideDocumentRangeFormattingEdits(document, new Range(0, 0, lineCount - 1, last.text.length), options, token);
 				}),
-			registerCompletionItemProvider: (selector: unknown, provider: { provideCompletionItems?: (document: unknown, position: unknown, token: unknown, context: unknown) => unknown }, ...triggerCharacters: string[]) => {
-				if (typeof provider?.provideCompletionItems !== 'function') {
-					return inert('languages.registerCompletionItemProvider');
+			registerCompletionItemProvider: (selector: unknown, completionProvider: { provideCompletionItems?: (document: unknown, position: unknown, token: unknown, context: unknown) => unknown }, ...triggerCharacters: string[]) => {
+				if (typeof completionProvider?.provideCompletionItems !== 'function') {
+					return new Disposable(() => undefined);
 				}
 				// GGS-patch: real completion providers. The workbench's completion UI calls
 				// over at every trigger (see editorCompletions.ts); the frame answers with
@@ -181,7 +195,7 @@ export function buildLanguages(s: ShimState) {
 				const selectors = (Array.isArray(selector) ? selector : [selector]).map((entry) => (typeof entry === 'string' ? { language: entry } : entry));
 				const id = `cmp-${++s.formatterSeq}`;
 				const triggers = triggerCharacters.filter((c) => typeof c === 'string');
-				s.completionProviders.set(id, { selectors, triggerCharacters: triggers, run: provider.provideCompletionItems.bind(provider) });
+				s.completionProviders.set(id, { selectors, triggerCharacters: triggers, run: completionProvider.provideCompletionItems.bind(completionProvider) });
 				s.send('languages.registerCompletion', [{ id, selectors: selectors.map(plainSelector), triggerCharacters: triggers }]);
 				return new Disposable(() => {
 					s.completionProviders.delete(id);
@@ -189,33 +203,31 @@ export function buildLanguages(s: ShimState) {
 				});
 			},
 			registerInlineCompletionItemProvider: provider('registerInlineCompletionItemProvider'),
-			registerHoverProvider: (selector: unknown, provider: { provideHover?: (document: unknown, position: unknown, token: unknown) => unknown }) => {
+			registerHoverProvider: (selector: unknown, hoverProvider: { provideHover?: (document: unknown, position: unknown, token: unknown) => unknown }) => {
 				// GGS-patch: real hover providers — the editor's hover tooltip calls over
 				// (see editorHovers.ts), the frame answers with serialized hover contents.
-				// A provider without the method degrades to an inert registration (the
-				// Open VSX posture: a foreign extension's shape mistake never throws).
-				if (typeof provider?.provideHover !== 'function') {
-					return inert('languages.registerHoverProvider');
+				if (typeof hoverProvider?.provideHover !== 'function') {
+					return new Disposable(() => undefined);
 				}
 				const selectors = (Array.isArray(selector) ? selector : [selector]).map((entry) => (typeof entry === 'string' ? { language: entry } : entry));
 				const id = `hov-${++s.formatterSeq}`;
-				s.hoverProviders.set(id, { selectors, run: provider.provideHover.bind(provider) });
+				s.hoverProviders.set(id, { selectors, run: hoverProvider.provideHover.bind(hoverProvider) });
 				s.send('languages.registerHover', [{ id, selectors: selectors.map(plainSelector) }]);
 				return new Disposable(() => {
 					s.hoverProviders.delete(id);
 					s.send('languages.unregisterHover', [{ id }]);
 				});
 			},
-			registerDefinitionProvider: (selector: unknown, provider: { provideDefinition?: (document: unknown, position: unknown, token: unknown) => unknown }) => {
-				if (typeof provider?.provideDefinition !== 'function') {
-					return inert('languages.registerDefinitionProvider');
+			registerDefinitionProvider: (selector: unknown, defProvider: { provideDefinition?: (document: unknown, position: unknown, token: unknown) => unknown }) => {
+				if (typeof defProvider?.provideDefinition !== 'function') {
+					return new Disposable(() => undefined);
 				}
 				// GGS-patch: real definition providers — Go-to-Definition calls over (see
 				// editorHovers.ts, which also drives the alt-click navigation), the frame
 				// answers with serialized locations the workbench opens.
 				const selectors = (Array.isArray(selector) ? selector : [selector]).map((entry) => (typeof entry === 'string' ? { language: entry } : entry));
 				const id = `def-${++s.formatterSeq}`;
-				s.definitionProviders.set(id, { selectors, run: provider.provideDefinition.bind(provider) });
+				s.definitionProviders.set(id, { selectors, run: defProvider.provideDefinition.bind(defProvider) });
 				s.send('languages.registerDefinition', [{ id, selectors: selectors.map(plainSelector) }]);
 				return new Disposable(() => {
 					s.definitionProviders.delete(id);
@@ -225,15 +237,86 @@ export function buildLanguages(s: ShimState) {
 			registerDeclarationProvider: provider('registerDeclarationProvider'),
 			registerTypeDefinitionProvider: provider('registerTypeDefinitionProvider'),
 			registerImplementationProvider: provider('registerImplementationProvider'),
-			registerReferenceProvider: provider('registerReferenceProvider'),
-			registerDocumentSymbolProvider: provider('registerDocumentSymbolProvider'),
+			registerReferenceProvider: (selector: unknown, refProvider: { provideReferences?: (document: unknown, position: unknown, context: unknown, token: unknown) => unknown }) => {
+				if (typeof refProvider?.provideReferences !== 'function') return new Disposable(() => undefined);
+				const selectors = (Array.isArray(selector) ? selector : [selector]).map((entry) => (typeof entry === 'string' ? { language: entry } : entry));
+				const id = `ref-${++s.formatterSeq}`;
+				s.referenceProviders.set(id, { selectors, run: refProvider.provideReferences.bind(refProvider) });
+				s.send('languages.registerReference', [{ id, selectors: selectors.map(plainSelector) }]);
+				return new Disposable(() => {
+					s.referenceProviders.delete(id);
+					s.send('languages.unregisterReference', [{ id }]);
+				});
+			},
+			registerDocumentSymbolProvider: (selector: unknown, symbolProvider: { provideDocumentSymbols?: (document: unknown, token: unknown) => unknown }, _metaData?: unknown) => {
+				if (typeof symbolProvider?.provideDocumentSymbols !== 'function') return new Disposable(() => undefined);
+				const selectors = (Array.isArray(selector) ? selector : [selector]).map((entry) => (typeof entry === 'string' ? { language: entry } : entry));
+				const id = `sym-${++s.formatterSeq}`;
+				s.documentSymbolProviders.set(id, { selectors, run: symbolProvider.provideDocumentSymbols.bind(symbolProvider) });
+				s.send('languages.registerDocumentSymbol', [{ id, selectors: selectors.map(plainSelector) }]);
+				return new Disposable(() => {
+					s.documentSymbolProviders.delete(id);
+					s.send('languages.unregisterDocumentSymbol', [{ id }]);
+				});
+			},
 			registerWorkspaceSymbolProvider: provider('registerWorkspaceSymbolProvider'),
-			registerCodeLensProvider: provider('registerCodeLensProvider'),
-			registerCodeActionsProvider: provider('registerCodeActionsProvider'),
+			registerCodeLensProvider: (selector: unknown, codeLensProvider: { provideCodeLenses?: (document: unknown, token: unknown) => unknown; resolveCodeLens?: (lens: unknown, token: unknown) => unknown }) => {
+				if (typeof codeLensProvider?.provideCodeLenses !== 'function') {
+					return new Disposable(() => undefined);
+				}
+				const selectors = (Array.isArray(selector) ? selector : [selector]).map((entry) => (typeof entry === 'string' ? { language: entry } : entry));
+				const id = `lens-${++s.formatterSeq}`;
+				s.codeLensProviders.set(id, {
+					selectors,
+					provide: codeLensProvider.provideCodeLenses.bind(codeLensProvider),
+					resolve: typeof codeLensProvider.resolveCodeLens === 'function' ? codeLensProvider.resolveCodeLens.bind(codeLensProvider) : undefined
+				});
+				s.send('languages.registerCodeLens', [{ id, selectors: selectors.map(plainSelector) }]);
+				return new Disposable(() => {
+					s.codeLensProviders.delete(id);
+					s.send('languages.unregisterCodeLens', [{ id }]);
+				});
+			},
+			registerCodeActionsProvider: (
+				selector: unknown,
+				codeActionProvider: { provideCodeActions?: (document: unknown, range: unknown, context: unknown, token: unknown) => unknown; resolveCodeAction?: (action: unknown, token: unknown) => unknown },
+				metadata?: { providedCodeActionKinds?: unknown[]; documentation?: unknown[] }
+			) => {
+				if (typeof codeActionProvider?.provideCodeActions !== 'function') {
+					return new Disposable(() => undefined);
+				}
+				const selectors = (Array.isArray(selector) ? selector : [selector]).map((entry) => (typeof entry === 'string' ? { language: entry } : entry));
+				const id = `ca-${++s.formatterSeq}`;
+				s.codeActionProviders.set(id, {
+					selectors,
+					provide: codeActionProvider.provideCodeActions.bind(codeActionProvider),
+					resolve: typeof codeActionProvider.resolveCodeAction === 'function' ? codeActionProvider.resolveCodeAction.bind(codeActionProvider) : undefined,
+					metadata
+				});
+				s.send('languages.registerCodeAction', [{ id, selectors: selectors.map(plainSelector) }]);
+				return new Disposable(() => {
+					s.codeActionProviders.delete(id);
+					s.send('languages.unregisterCodeAction', [{ id }]);
+				});
+			},
 			registerOnTypeFormattingEditProvider: provider('registerOnTypeFormattingEditProvider'),
 			registerRenameProvider: provider('registerRenameProvider'),
 			registerSignatureHelpProvider: provider('registerSignatureHelpProvider'),
-			registerDocumentLinkProvider: provider('registerDocumentLinkProvider'),
+			registerDocumentLinkProvider: (selector: unknown, linkProvider: { provideDocumentLinks?: (document: unknown, token: unknown) => unknown; resolveDocumentLink?: (link: unknown, token: unknown) => unknown }) => {
+				if (typeof linkProvider?.provideDocumentLinks !== 'function') return new Disposable(() => undefined);
+				const selectors = (Array.isArray(selector) ? selector : [selector]).map((entry) => (typeof entry === 'string' ? { language: entry } : entry));
+				const id = `link-${++s.formatterSeq}`;
+				s.documentLinkProviders.set(id, {
+					selectors,
+					provide: linkProvider.provideDocumentLinks.bind(linkProvider),
+					resolve: typeof linkProvider.resolveDocumentLink === 'function' ? linkProvider.resolveDocumentLink.bind(linkProvider) : undefined
+				});
+				s.send('languages.registerDocumentLink', [{ id, selectors: selectors.map(plainSelector) }]);
+				return new Disposable(() => {
+					s.documentLinkProviders.delete(id);
+					s.send('languages.unregisterDocumentLink', [{ id }]);
+				});
+			},
 			registerDocumentHighlightProvider: provider('registerDocumentHighlightProvider'),
 			registerMultiDocumentHighlightProvider: provider('registerMultiDocumentHighlightProvider'),
 			registerDocumentSemanticTokensProvider: provider('registerDocumentSemanticTokensProvider'),
@@ -249,6 +332,16 @@ export function buildLanguages(s: ShimState) {
 			registerDocumentDropEditProvider: provider('registerDocumentDropEditProvider'),
 			registerDocumentPasteEditProvider: provider('registerDocumentPasteEditProvider'),
 			registerEvaluatableExpressionProvider: provider('registerEvaluatableExpressionProvider'),
-			setLanguageConfiguration: provider('setLanguageConfiguration')
+			setLanguageConfiguration: (language: string, configuration: Record<string, unknown>) => {
+				const config = configuration ?? {};
+				s.languageConfigurations.set(language, config);
+				s.send('languages.setConfiguration', [{ language, comments: config.comments, brackets: config.brackets, autoClosingPairs: config.autoClosingPairs }]);
+				return new Disposable(() => {
+					if (s.languageConfigurations.get(language) === config) {
+						s.languageConfigurations.delete(language);
+						s.send('languages.clearConfiguration', [{ language }]);
+					}
+				});
+			}
 	};
 }

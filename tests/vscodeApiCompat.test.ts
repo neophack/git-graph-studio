@@ -96,6 +96,26 @@ describe('Kimi & Antigravity VS Code API compatibility', () => {
 		expect(logs.filter((l) => l.message.includes('unsupported API'))).toEqual([]);
 	});
 
+	it('handles languages.registerCodeLensProvider including resolveCodeLens without warnings', async () => {
+		const { api, requests, logs } = makeApi();
+		const sub = api.languages.registerCodeLensProvider({ language: 'typescript' }, {
+			provideCodeLenses: () => [new CodeLens(new Range(0, 0, 0, 10))],
+			resolveCodeLens: (lens) => {
+				(lens as CodeLens).command = { title: 'Run', command: 'antigravity.run', arguments: [1] };
+				return lens;
+			}
+		});
+		const reg = requests.find((r) => r.method === 'languages.registerCodeLens');
+		expect(reg).toBeDefined();
+		const id = (reg!.args[0] as { id: string }).id;
+		const lenses = await serveHostCall(api, 'codeLens.run', [id, { path: '/tmp/ws/a.ts', languageId: 'typescript', text: 'const x = 1;' }]) as { command?: { title: string; command: string } }[];
+		expect(lenses).toHaveLength(1);
+		expect(lenses[0]!.command?.title).toBe('Run');
+		expect(lenses[0]!.command?.command).toBe('antigravity.run');
+		sub.dispose();
+		expect(logs.filter((l) => l.message.includes('unsupported API'))).toEqual([]);
+	});
+
 	it('handles workspace.onWillSaveTextDocument with waitUntil edits without warnings', async () => {
 		const { api, requests, logs } = makeApi();
 		const sub = api.workspace.onWillSaveTextDocument((event) => {
@@ -156,6 +176,36 @@ describe('Kimi & Antigravity VS Code API compatibility', () => {
 		const latest = requests.filter((r) => r.method === 'envCollection.set').at(-1);
 		expect(latest!.args[0]).toEqual([]);
 		expect(logs.filter((l) => l.level === 'warn')).toEqual([]);
+	});
+
+	it('handles languages.registerCodeActionsProvider including resolveCodeAction without warnings', async () => {
+		const { api, requests, logs } = makeApi();
+		const sub = api.languages.registerCodeActionsProvider({ language: 'typescript' }, {
+			provideCodeActions: () => [
+				new CodeAction('Fix with Claude', CodeActionKind.QuickFix),
+				{ title: 'Ask Claude', command: 'claude-vscode.ask', arguments: ['selection'] }
+			],
+			resolveCodeAction: (action) => {
+				(action as CodeAction).command = { title: 'Fix', command: 'claude-vscode.fix' };
+				return action;
+			}
+		});
+		const reg = requests.find((r) => r.method === 'languages.registerCodeAction');
+		expect(reg).toBeDefined();
+		const id = (reg!.args[0] as { id: string }).id;
+		const actions = await serveHostCall(api, 'codeActions.run', [
+			id,
+			{ path: '/tmp/ws/a.ts', languageId: 'typescript', text: 'const x = 1;' },
+			{ start: { line: 0, character: 0 }, end: { line: 0, character: 5 } }
+		]) as { title: string; kind?: string; command?: { command: string } }[];
+		expect(actions).toHaveLength(2);
+		expect(actions[0]!.title).toBe('Fix with Claude');
+		expect(actions[0]!.kind).toBe('quickfix');
+		expect(actions[0]!.command?.command).toBe('claude-vscode.fix');
+		expect(actions[1]!.command?.command).toBe('claude-vscode.ask');
+		sub.dispose();
+		expect(requests.some((r) => r.method === 'languages.unregisterCodeAction')).toBe(true);
+		expect(logs.filter((l) => l.message.includes('unsupported API'))).toEqual([]);
 	});
 
 });

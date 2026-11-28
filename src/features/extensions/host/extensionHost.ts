@@ -78,7 +78,16 @@ export class ExtensionHost {
 
 	readonly definitionProviders = new Map<string, { extId: string; id: string; selectors: FormatterSelector[]; handle: FrameHandle }>();
 
+	readonly codeLensProviders = new Map<string, { extId: string; id: string; selectors: FormatterSelector[]; handle: FrameHandle }>();
+	readonly codeActionProviders = new Map<string, { extId: string; id: string; selectors: FormatterSelector[]; handle: FrameHandle }>();
 	readonly terminalEnvCollections = new Map<string, { variable: string; value: string; type: number }[]>();
+	readonly referenceProviders = new Map<string, { extId: string; id: string; selectors: FormatterSelector[]; handle: FrameHandle }>();
+
+	readonly documentSymbolProviders = new Map<string, { extId: string; id: string; selectors: FormatterSelector[]; handle: FrameHandle }>();
+
+	readonly documentLinkProviders = new Map<string, { extId: string; id: string; selectors: FormatterSelector[]; handle: FrameHandle }>();
+
+	readonly languageConfigurations = new Map<string, { extId: string; language: string; config: Record<string, unknown> }>();
 	readonly webviewPanelSerializers = new Map<string, { extId: string; handle: FrameHandle }>();
 	readonly uriHandlers = new Map<string, { extId: string; handle: FrameHandle }>();
 

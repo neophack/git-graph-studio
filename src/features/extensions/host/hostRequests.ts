@@ -441,6 +441,26 @@ export const hostRequestsMethods: ThisType<ExtensionHost> = {
 				this.definitionProviders.delete(`${extId}/${declaration.id}`);
 				return Promise.resolve(undefined);
 			}
+			case 'languages.registerCodeLens': {
+				const [declaration] = args as [{ id: string; selectors: FormatterSelector[] }];
+				this.codeLensProviders.set(`${extId}/${declaration.id}`, { extId, id: declaration.id, selectors: declaration.selectors ?? [], handle });
+				return Promise.resolve(undefined);
+			}
+			case 'languages.unregisterCodeLens': {
+				const [declaration] = args as [{ id: string }];
+				this.codeLensProviders.delete(`${extId}/${declaration.id}`);
+				return Promise.resolve(undefined);
+			}
+			case 'languages.registerCodeAction': {
+				const [declaration] = args as [{ id: string; selectors: FormatterSelector[] }];
+				this.codeActionProviders.set(`${extId}/${declaration.id}`, { extId, id: declaration.id, selectors: declaration.selectors ?? [], handle });
+				return Promise.resolve(undefined);
+			}
+			case 'languages.unregisterCodeAction': {
+				const [declaration] = args as [{ id: string }];
+				this.codeActionProviders.delete(`${extId}/${declaration.id}`);
+				return Promise.resolve(undefined);
+			}
 			case 'envCollection.set': {
 				const raw = Array.isArray(args[0]) ? args[0] : [];
 				const entries = raw
@@ -453,6 +473,48 @@ export const hostRequestsMethods: ThisType<ExtensionHost> = {
 					.map((item) => ({ variable: item.variable, value: item.value, type: item.type }));
 				if (entries.length === 0) this.terminalEnvCollections.delete(extId);
 				else this.terminalEnvCollections.set(extId, entries);
+				return Promise.resolve(undefined);
+			}
+			case 'languages.registerReference': {
+				const [declaration] = args as [{ id: string; selectors: FormatterSelector[] }];
+				this.referenceProviders.set(`${extId}/${declaration.id}`, { extId, id: declaration.id, selectors: declaration.selectors ?? [], handle });
+				return Promise.resolve(undefined);
+			}
+			case 'languages.unregisterReference': {
+				const [declaration] = args as [{ id: string }];
+				this.referenceProviders.delete(`${extId}/${declaration.id}`);
+				return Promise.resolve(undefined);
+			}
+			case 'languages.registerDocumentSymbol': {
+				const [declaration] = args as [{ id: string; selectors: FormatterSelector[] }];
+				this.documentSymbolProviders.set(`${extId}/${declaration.id}`, { extId, id: declaration.id, selectors: declaration.selectors ?? [], handle });
+				return Promise.resolve(undefined);
+			}
+			case 'languages.unregisterDocumentSymbol': {
+				const [declaration] = args as [{ id: string }];
+				this.documentSymbolProviders.delete(`${extId}/${declaration.id}`);
+				return Promise.resolve(undefined);
+			}
+			case 'languages.registerDocumentLink': {
+				const [declaration] = args as [{ id: string; selectors: FormatterSelector[] }];
+				this.documentLinkProviders.set(`${extId}/${declaration.id}`, { extId, id: declaration.id, selectors: declaration.selectors ?? [], handle });
+				return Promise.resolve(undefined);
+			}
+			case 'languages.unregisterDocumentLink': {
+				const [declaration] = args as [{ id: string }];
+				this.documentLinkProviders.delete(`${extId}/${declaration.id}`);
+				return Promise.resolve(undefined);
+			}
+			case 'languages.setConfiguration': {
+				const [declaration] = args as [{ language: string; [key: string]: unknown }];
+				if (declaration?.language) {
+					this.languageConfigurations.set(`${extId}/${declaration.language}`, { extId, language: declaration.language, config: declaration });
+				}
+				return Promise.resolve(undefined);
+			}
+			case 'languages.clearConfiguration': {
+				const [declaration] = args as [{ language: string }];
+				if (declaration?.language) this.languageConfigurations.delete(`${extId}/${declaration.language}`);
 				return Promise.resolve(undefined);
 			}
 			case 'webviewSerializer.register': {

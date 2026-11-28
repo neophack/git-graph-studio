@@ -315,6 +315,203 @@ export function createVscodeApi(ctx: HostContext, bridge: HostBridge) {
 				return [];
 			}
 		},
+		/** Serve CodeLens providers for a document. */
+		__serveCodeLenses: async (id: string, document: { path: string; languageId: string; text: string }): Promise<{ range: { start: { line: number; character: number }; end: { line: number; character: number } }; command?: { title: string; command: string; tooltip?: string; arguments?: unknown[] } }[]> => {
+			const entry = s.codeLensProviders.get(id);
+			if (!entry) return [];
+			const { state } = s.rememberDocument(document.path, document.text, document.languageId);
+			const view = documentView(state, () => s.saveDocument(document.path));
+			try {
+				const raw = await Promise.resolve(entry.provide(view, CancellationTokenNone));
+				const list = Array.isArray(raw) ? raw : [];
+				const out: { range: { start: { line: number; character: number }; end: { line: number; character: number } }; command?: { title: string; command: string; tooltip?: string; arguments?: unknown[] } }[] = [];
+				for (const item of list) {
+					if (!item || typeof item !== 'object') continue;
+					let lens = item as { range?: Range; command?: { title?: string; command?: string; tooltip?: string; arguments?: unknown[] } };
+					if (!lens.command && entry.resolve) {
+						try {
+							const resolved = await Promise.resolve(entry.resolve(lens, CancellationTokenNone));
+							if (resolved && typeof resolved === 'object') lens = resolved as typeof lens;
+						} catch (error) {
+							shimLog('warn', `resolveCodeLens(${id}) failed: ${String(error)}`, error);
+						}
+					}
+					if (!lens.range) continue;
+					out.push({
+						range: {
+							start: { line: lens.range.start.line, character: lens.range.start.character },
+							end: { line: lens.range.end.line, character: lens.range.end.character }
+						},
+						command: lens.command ? {
+							title: String(lens.command.title ?? ''),
+							command: String(lens.command.command ?? ''),
+							tooltip: typeof lens.command.tooltip === 'string' ? lens.command.tooltip : undefined,
+							arguments: Array.isArray(lens.command.arguments) ? lens.command.arguments : undefined
+						} : undefined
+					});
+				}
+				return out;
+			} catch (error) {
+				shimLog('error', `codeLens provider ${id} failed on ${document.path}: ${String(error)}`, error);
+				return [];
+			}
+		},
+
+		/** Serve CodeAction providers for a document range. */
+		__serveCodeActions: async (id: string, document: { path: string; languageId: string; text: string }, range: { start: { line: number; character: number }; end: { line: number; character: number } }, context?: { diagnostics?: unknown[]; only?: string; triggerKind?: number }): Promise<{ title: string; kind?: string; isPreferred?: boolean; disabled?: { reason: string }; command?: { title: string; command: string; tooltip?: string; arguments?: unknown[] } }[]> => {
+			const entry = s.codeActionProviders.get(id);
+			if (!entry) return [];
+			const { state } = s.rememberDocument(document.path, document.text, document.languageId);
+			const view = documentView(state, () => s.saveDocument(document.path));
+			const docRange = new Range(range.start.line, range.start.character, range.end.line, range.end.character);
+			const actionContext = {
+				diagnostics: Array.isArray(context?.diagnostics) ? context.diagnostics : [],
+				only: context?.only ? new CodeActionKind(context.only) : undefined,
+				triggerKind: context?.triggerKind ?? CodeActionTriggerKind.Invoke
+			};
+			try {
+				const raw = await Promise.resolve(entry.provide(view, docRange, actionContext, CancellationTokenNone));
+				const list = Array.isArray(raw) ? raw : [];
+				const out: { title: string; kind?: string; isPreferred?: boolean; disabled?: { reason: string }; command?: { title: string; command: string; tooltip?: string; arguments?: unknown[] } }[] = [];
+				for (const item of list) {
+					if (!item || typeof item !== 'object') continue;
+					let action = item as {
+						title?: string;
+						kind?: { value?: string } | string;
+						isPreferred?: boolean;
+						disabled?: { reason?: string };
+						command?: { title?: string; command?: string; tooltip?: string; arguments?: unknown[] } | string;
+						tooltip?: string;
+						arguments?: unknown[];
+					};
+					if (typeof action.command !== 'string' && !action.command && entry.resolve) {
+						try {
+							const resolved = await Promise.resolve(entry.resolve(action, CancellationTokenNone));
+							if (resolved && typeof resolved === 'object') action = resolved as typeof action;
+						} catch (error) {
+							shimLog('warn', `resolveCodeAction(${id}) failed: ${String(error)}`, error);
+						}
+					}
+					if (typeof action.command === 'string') {
+						out.push({
+							title: String(action.title ?? ''),
+							command: {
+								title: String(action.title ?? ''),
+								command: action.command,
+								tooltip: typeof action.tooltip === 'string' ? action.tooltip : undefined,
+								arguments: Array.isArray(action.arguments) ? action.arguments : undefined
+							}
+						});
+						continue;
+					}
+					const kind = typeof action.kind === 'string' ? action.kind : typeof action.kind?.value === 'string' ? action.kind.value : undefined;
+					out.push({
+						title: String(action.title ?? ''),
+						kind,
+						isPreferred: action.isPreferred === true ? true : undefined,
+						disabled: action.disabled && typeof action.disabled.reason === 'string' ? { reason: action.disabled.reason } : undefined,
+						command: action.command ? {
+							title: String(action.command.title ?? ''),
+							command: String(action.command.command ?? ''),
+							tooltip: typeof action.command.tooltip === 'string' ? action.command.tooltip : undefined,
+							arguments: Array.isArray(action.command.arguments) ? action.command.arguments : undefined
+						} : undefined
+					});
+				}
+				return out;
+			} catch (error) {
+				shimLog('error', `codeAction provider ${id} failed on ${document.path}: ${String(error)}`, error);
+				return [];
+			}
+		},
+
+		/** Serve Reference providers for a document position. */
+		__serveReferences: async (id: string, document: { path: string; languageId: string; text: string }, position: { line: number; character: number }, context?: { includeDeclaration?: boolean }): Promise<{ path: string; startLine: number; startCharacter: number; endLine: number; endCharacter: number }[]> => {
+			const entry = s.referenceProviders.get(id);
+			if (!entry) return [];
+			const { state } = s.rememberDocument(document.path, document.text, document.languageId);
+			const view = documentView(state, () => s.saveDocument(document.path));
+			try {
+				const raw = await Promise.resolve(entry.run(view, new Position(position.line, position.character), { includeDeclaration: context?.includeDeclaration !== false }, CancellationTokenNone));
+				const list = Array.isArray(raw) ? raw : [];
+				return (list as { uri?: { fsPath?: string; path?: string }; range?: Range }[]).map((loc) => ({
+					path: String(loc.uri?.fsPath ?? loc.uri?.path ?? ''),
+					startLine: loc.range?.start.line ?? 0,
+					startCharacter: loc.range?.start.character ?? 0,
+					endLine: loc.range?.end.line ?? 0,
+					endCharacter: loc.range?.end.character ?? 0
+				})).filter((loc) => loc.path.length > 0);
+			} catch (error) {
+				shimLog('error', `reference provider ${id} failed on ${document.path}: ${String(error)}`, error);
+				return [];
+			}
+		},
+
+		/** Serve DocumentSymbol providers for a document. */
+		__serveDocumentSymbols: async (id: string, document: { path: string; languageId: string; text: string }): Promise<unknown[]> => {
+			const entry = s.documentSymbolProviders.get(id);
+			if (!entry) return [];
+			const { state } = s.rememberDocument(document.path, document.text, document.languageId);
+			const view = documentView(state, () => s.saveDocument(document.path));
+			try {
+				const raw = await Promise.resolve(entry.run(view, CancellationTokenNone));
+				const serializeSymbol = (sym: Record<string, unknown>): Record<string, unknown> => {
+					const range = (sym.range ?? (sym.location as { range?: Range } | undefined)?.range) as Range | undefined;
+					const selectionRange = (sym.selectionRange ?? range) as Range | undefined;
+					return {
+						name: String(sym.name ?? ''),
+						detail: typeof sym.detail === 'string' ? sym.detail : '',
+						kind: typeof sym.kind === 'number' ? sym.kind : 0,
+						range: range ? { start: { line: range.start.line, character: range.start.character }, end: { line: range.end.line, character: range.end.character } } : undefined,
+						selectionRange: selectionRange ? { start: { line: selectionRange.start.line, character: selectionRange.start.character }, end: { line: selectionRange.end.line, character: selectionRange.end.character } } : undefined,
+						children: Array.isArray(sym.children) ? sym.children.map((c) => serializeSymbol(c as Record<string, unknown>)) : []
+					};
+				};
+				return Array.isArray(raw) ? raw.map((sym) => serializeSymbol(sym as Record<string, unknown>)) : [];
+			} catch (error) {
+				shimLog('error', `documentSymbol provider ${id} failed on ${document.path}: ${String(error)}`, error);
+				return [];
+			}
+		},
+
+		/** Serve DocumentLink providers for a document. */
+		__serveDocumentLinks: async (id: string, document: { path: string; languageId: string; text: string }): Promise<{ range: { start: { line: number; character: number }; end: { line: number; character: number } }; target?: string; tooltip?: string }[]> => {
+			const entry = s.documentLinkProviders.get(id);
+			if (!entry) return [];
+			const { state } = s.rememberDocument(document.path, document.text, document.languageId);
+			const view = documentView(state, () => s.saveDocument(document.path));
+			try {
+				const raw = await Promise.resolve(entry.provide(view, CancellationTokenNone));
+				const list = Array.isArray(raw) ? raw : [];
+				const out: { range: { start: { line: number; character: number }; end: { line: number; character: number } }; target?: string; tooltip?: string }[] = [];
+				for (const item of list) {
+					if (!item || typeof item !== 'object') continue;
+					let link = item as { range?: Range; target?: Uri | string; tooltip?: string };
+					if (!link.target && entry.resolve) {
+						try {
+							const resolved = await Promise.resolve(entry.resolve(link, CancellationTokenNone));
+							if (resolved && typeof resolved === 'object') link = resolved as typeof link;
+						} catch (error) {
+							shimLog('warn', `resolveDocumentLink(${id}) failed: ${String(error)}`, error);
+						}
+					}
+					if (!link.range) continue;
+					out.push({
+						range: {
+							start: { line: link.range.start.line, character: link.range.start.character },
+							end: { line: link.range.end.line, character: link.range.end.character }
+						},
+						target: link.target !== undefined ? String(link.target) : undefined,
+						tooltip: typeof link.tooltip === 'string' ? link.tooltip : undefined
+					});
+				}
+				return out;
+			} catch (error) {
+				shimLog('error', `documentLink provider ${id} failed on ${document.path}: ${String(error)}`, error);
+				return [];
+			}
+		},
+
 		/** Restore a persisted WebviewPanel via its registered WebviewPanelSerializer. */
 		__deserializeWebviewPanel: async (viewType: string, title: string, state: unknown, column?: unknown, options?: Record<string, unknown>): Promise<boolean> => {
 			const serializer = s.webviewPanelSerializers.get(viewType);
@@ -514,6 +711,26 @@ export function serveHostCall(api: VscodeApi | null, method: string, args: unkno
 		case 'definition.run': {
 			const [id, doc, position] = args as [string, { path: string; languageId: string; text: string }, { line: number; character: number }];
 			return api.__serveDefinition(id, doc, position);
+		}
+		case 'codeLens.run': {
+			const [id, doc] = args as [string, { path: string; languageId: string; text: string }];
+			return api.__serveCodeLenses(id, doc);
+		}
+		case 'codeActions.run': {
+			const [id, doc, range, context] = args as [string, { path: string; languageId: string; text: string }, { start: { line: number; character: number }; end: { line: number; character: number } }, { diagnostics?: unknown[]; only?: string; triggerKind?: number } | undefined];
+			return api.__serveCodeActions(id, doc, range, context);
+		}
+		case 'reference.run': {
+			const [id, doc, position, context] = args as [string, { path: string; languageId: string; text: string }, { line: number; character: number }, { includeDeclaration?: boolean } | undefined];
+			return api.__serveReferences(id, doc, position, context);
+		}
+		case 'documentSymbol.run': {
+			const [id, doc] = args as [string, { path: string; languageId: string; text: string }];
+			return api.__serveDocumentSymbols(id, doc);
+		}
+		case 'documentLink.run': {
+			const [id, doc] = args as [string, { path: string; languageId: string; text: string }];
+			return api.__serveDocumentLinks(id, doc);
 		}
 		case 'webviewPanel.deserialize': {
 			const [viewType, title, state, column, options] = args as [string, string, unknown, unknown, Record<string, unknown> | undefined];

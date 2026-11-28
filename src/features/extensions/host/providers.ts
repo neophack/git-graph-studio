@@ -113,6 +113,47 @@ export const providersMethods: ThisType<ExtensionHost> = {
 		return [];
 	},
 
+	async extensionCodeLenses(path: string, languageId: string, text: string): Promise<{ range: { start: { line: number; character: number }; end: { line: number; character: number } }; command?: { title: string; command: string; tooltip?: string; arguments?: unknown[] } }[]> {
+		const ranked = [...this.codeLensProviders.values()]
+			.map((registration) => ({ registration, score: formatterScore(registration.selectors, path, languageId) }))
+			.filter((entry) => entry.score > 0)
+			.sort((a, b) => b.score - a.score);
+		const out: { range: { start: { line: number; character: number }; end: { line: number; character: number } }; command?: { title: string; command: string; tooltip?: string; arguments?: unknown[] } }[] = [];
+		for (const { registration } of ranked) {
+			await this.ensureActive(registration.extId).catch(() => undefined);
+			try {
+				const lenses = await this.callFrame(registration.handle, 'codeLens.run', [registration.id, { path, languageId, text }]) as typeof out | undefined;
+				if (Array.isArray(lenses) && lenses.length > 0) out.push(...lenses);
+			} catch {
+				// the next provider tries
+			}
+		}
+		return out;
+	},
+
+	async extensionCodeActions(
+		path: string,
+		languageId: string,
+		text: string,
+		range: { start: { line: number; character: number }; end: { line: number; character: number } },
+		context?: { diagnostics?: unknown[]; only?: string; triggerKind?: number }
+	): Promise<{ title: string; kind?: string; isPreferred?: boolean; disabled?: { reason: string }; command?: { title: string; command: string; tooltip?: string; arguments?: unknown[] } }[]> {
+		const ranked = [...this.codeActionProviders.values()]
+			.map((registration) => ({ registration, score: formatterScore(registration.selectors, path, languageId) }))
+			.filter((entry) => entry.score > 0)
+			.sort((a, b) => b.score - a.score);
+		const out: { title: string; kind?: string; isPreferred?: boolean; disabled?: { reason: string }; command?: { title: string; command: string; tooltip?: string; arguments?: unknown[] } }[] = [];
+		for (const { registration } of ranked) {
+			await this.ensureActive(registration.extId).catch(() => undefined);
+			try {
+				const actions = await this.callFrame(registration.handle, 'codeActions.run', [registration.id, { path, languageId, text }, range, context]) as typeof out | undefined;
+				if (Array.isArray(actions) && actions.length > 0) out.push(...actions);
+			} catch {
+				// the next provider tries
+			}
+		}
+		return out;
+	},
 	terminalEnvMutators(): { variable: string; value: string; type: number }[] {
 		const out: { variable: string; value: string; type: number }[] = [];
 		for (const entries of this.terminalEnvCollections.values()) out.push(...entries);
