@@ -539,35 +539,60 @@ for (const name of ['dispose', 'asyncDispose']) {
 	globalThis.crypto = {
 		createHash(algorithm) {
 			const parts = [];
-			return {
-				update(data) {
+			const hash = new globalThis.EventEmitter();
+			hash.writable = true;
+			hash.writableEnded = false;
+			hash.writableFinished = false;
+			hash.destroyed = false;
+			hash.update = function (data, inputEncoding) {
+				if (typeof data === 'string' && inputEncoding && inputEncoding !== 'utf8' && inputEncoding !== 'utf-8') {
+					parts.push(new Uint8Array(globalThis.__ggsBufferClass.from(data, inputEncoding)));
+				} else {
 					parts.push(asBytes(data));
-					return this;
-				},
-				digest(encoding) {
-					const hex = __ggsDigestHex(String(algorithm), partsToBytes(parts));
-					if (encoding === 'hex') return hex;
-					if (encoding === 'base64') {
-						const bytes = new Uint8Array(hex.match(/../g).map((pair) => parseInt(pair, 16)));
-						let out = '';
-						for (let at = 0; at < bytes.length; at += 3) {
-							const b0 = bytes[at], b1 = bytes[at + 1], b2 = bytes[at + 2];
-							out += B64[b0 >> 2] + B64[((b0 & 3) << 4) | ((b1 ?? 0) >> 4)];
-							out += b1 === undefined ? '' : B64[((b1 & 15) << 2) | ((b2 ?? 0) >> 6)];
-							out += b2 === undefined ? '' : B64[b2 & 63];
-						}
-						return out + '='.repeat((3 - (bytes.length % 3)) % 3);
-					}
-					if (encoding === 'binary' || encoding === 'latin1') {
-						return hex.match(/../g).map((pair) => String.fromCharCode(parseInt(pair, 16))).join('');
-					}
-					// 'buffer' and undefined: the digest bytes as a Buffer, Node's default; any
-					// other encoding (base64url — PKCE challenges) is the Buffer's own rendering.
-					const bytes = new Uint8Array(hex.match(/../g).map((pair) => parseInt(pair, 16)));
-					const digest = new globalThis.__ggsBufferClass(bytes);
-					return encoding === undefined || encoding === 'buffer' ? digest : digest.toString(encoding);
 				}
+				return this;
 			};
+			hash.write = function (chunk, encoding, callback) {
+				const cb = typeof encoding === 'function' ? encoding : callback;
+				const enc = typeof encoding === 'string' ? encoding : undefined;
+				this.update(chunk, enc);
+				if (typeof cb === 'function') Promise.resolve().then(() => cb(null));
+				return true;
+			};
+			hash.end = function (chunk, encoding, callback) {
+				const cb = typeof chunk === 'function' ? chunk : typeof encoding === 'function' ? encoding : callback;
+				if (chunk !== undefined && chunk !== null && typeof chunk !== 'function') {
+					this.update(chunk, typeof encoding === 'string' ? encoding : undefined);
+				}
+				this.writableEnded = true;
+				this.writableFinished = true;
+				Promise.resolve().then(() => {
+					this.emit('finish');
+					this.emit('close');
+					if (typeof cb === 'function') cb(null);
+				});
+				return this;
+			};
+			hash.destroy = function (error) {
+				if (this.destroyed) return this;
+				this.destroyed = true;
+				Promise.resolve().then(() => {
+					if (error) this.emit('error', error);
+					this.emit('close');
+				});
+				return this;
+			};
+			hash.digest = function (encoding) {
+				const hex = __ggsDigestHex(String(algorithm), partsToBytes(parts));
+				if (encoding === 'hex') return hex;
+				const bytes = new Uint8Array(__ggsHexDecode(hex));
+				if (encoding === 'base64') return __ggsBase64Encode(bytes, false);
+				if (encoding === 'base64url') return __ggsBase64Encode(bytes, true);
+				if (encoding === 'binary' || encoding === 'latin1') return __ggsLatin1Decode(bytes);
+				const digest = new globalThis.__ggsBufferClass(bytes);
+				return encoding === undefined || encoding === 'buffer' ? digest : digest.toString(encoding);
+			};
+			return hash;
 		},
 		// The random surfaces, over the OS generator (`__ggsRandomBytes`): Node's
 		// randomBytes (sync, or with a callback), randomUUID (RFC 4122 v4) and the Web
@@ -611,7 +636,7 @@ for (const name of ['dispose', 'asyncDispose']) {
 	// getHashes — the digests createHash actually answers (the SRI layer of every fetch-era
 	// SDK filters its algorithm set through this, so the honest short list beats a wide
 	// one whose tail would throw).
-	globalThis.crypto.getHashes = () => ['md5', 'sha1', 'sha256'];
+	globalThis.crypto.getHashes = () => ['md5', 'sha1', 'sha224', 'sha256', 'sha384', 'sha512'];
 
 	// GGS-patch: createHmac and hkdfSync over the Rust natives (ggs-codec's HMAC-SHA256),
 	// in Node's shapes — the only digest both serves is sha256, which is what the pairing
@@ -1039,14 +1064,10 @@ for (const name of ['dispose', 'asyncDispose']) {
 					return new Buffer(new Uint8Array(__ggsUtf8Encode(text)));
 				}
 				case 'ascii': case 'latin1': case 'binary': {
-					const out = new Buffer(text.length);
-					for (let i = 0; i < text.length; i += 1) out[i] = text.charCodeAt(i) & 0xff;
-					return out;
+					return new Buffer(new Uint8Array(__ggsLatin1Encode(text)));
 				}
 				case 'hex': {
-					const out = new Buffer(text.length / 2);
-					for (let i = 0; i < out.length; i += 1) out[i] = parseInt(text.slice(i * 2, i * 2 + 2), 16);
-					return out;
+					return new Buffer(new Uint8Array(__ggsHexDecode(text)));
 				}
 				case 'ucs2': case 'ucs-2': case 'utf16le': case 'utf-16le': {
 					const out = new Buffer(text.length * 2);
@@ -1079,14 +1100,10 @@ for (const name of ['dispose', 'asyncDispose']) {
 					// Lossy decode on the Rust side — exact Node `from_utf8_lossy` parity.
 					return __ggsUtf8Decode(bytes);
 				case 'ascii': case 'latin1': case 'binary': {
-					let out = '';
-					for (const b of bytes) out += String.fromCharCode(b);
-					return out;
+					return __ggsLatin1Decode(bytes);
 				}
 				case 'hex': {
-					let out = '';
-					for (const b of bytes) out += HEX[b >> 4] + HEX[b & 15];
-					return out;
+					return __ggsHexEncode(bytes);
 				}
 				case 'base64': case 'base64url': {
 					// Native: the per-character `out +=` loop was quadratic on the interpreter's flat
@@ -2586,38 +2603,8 @@ for (const name of ['dispose', 'asyncDispose']) {
 		}
 	});
 
-	const B64 = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/';
-	define('btoa', (input) => {
-		const text = String(input);
-		let out = '';
-		for (let i = 0; i < text.length; i += 3) {
-			const a = text.charCodeAt(i);
-			const b = text.charCodeAt(i + 1);
-			const c = text.charCodeAt(i + 2);
-			if (a > 255 || b > 255 || c > 255) throw new Error('btoa: the string contains characters outside of the Latin1 range');
-			out += B64[a >> 2] + B64[((a & 3) << 4) | ((b || 0) >> 4)];
-			out += i + 1 < text.length ? B64[((b & 15) << 2) | ((c || 0) >> 6)] : '=';
-			out += i + 2 < text.length ? B64[c & 63] : '=';
-		}
-		return out;
-	});
-	define('atob', (input) => {
-		const text = String(input).replace(/[\s=]/g, '');
-		let out = '';
-		let bits = 0;
-		let value = 0;
-		for (const ch of text) {
-			const index = B64.indexOf(ch);
-			if (index < 0) throw new Error('atob: the string is not correctly encoded');
-			value = (value << 6) | index;
-			bits += 6;
-			if (bits >= 8) {
-				bits -= 8;
-				out += String.fromCharCode((value >> bits) & 255);
-			}
-		}
-		return out;
-	});
+	define('btoa', (input) => __ggsBtoa(String(input)));
+	define('atob', (input) => __ggsAtob(String(input)));
 })();
 
 /* ---------- the smaller core modules ----------

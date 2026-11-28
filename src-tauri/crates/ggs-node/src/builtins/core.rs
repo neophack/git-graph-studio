@@ -278,6 +278,134 @@ pub(super) fn base64_decode(
     array_buffer(bytes, context)
 }
 
+/// Native `btoa(text)` — validates Latin-1 (<= 0xFF) and base64-encodes directly in Rust.
+pub(super) fn btoa_native(
+    _this: &JsValue,
+    args: &[JsValue],
+    context: &mut Context,
+) -> JsResult<JsValue> {
+    use base64::engine::general_purpose::STANDARD;
+    use base64::Engine as _;
+    let js_str = args.get_or_undefined(0).to_string(context)?;
+    let mut bytes = Vec::with_capacity(js_str.len());
+    for unit in js_str.iter() {
+        if unit > 0xFF {
+            return Err(error(
+                "btoa: the string contains characters outside of the Latin1 range",
+            ));
+        }
+        bytes.push(unit as u8);
+    }
+    Ok(text(STANDARD.encode(bytes)))
+}
+
+/// Native `atob(text)` — strips ASCII whitespace, validates standard base64, decodes in
+/// Rust, and returns a Latin-1 `JsString` directly without regex or JS char loops.
+pub(super) fn atob_native(
+    _this: &JsValue,
+    args: &[JsValue],
+    context: &mut Context,
+) -> JsResult<JsValue> {
+    use base64::engine::{DecodePaddingMode, GeneralPurpose, GeneralPurposeConfig};
+    use base64::Engine as _;
+    const STRICT_NO_PAD: GeneralPurpose = GeneralPurpose::new(
+        &base64::alphabet::STANDARD,
+        GeneralPurposeConfig::new()
+            .with_decode_allow_trailing_bits(true)
+            .with_decode_padding_mode(DecodePaddingMode::Indifferent),
+    );
+    let input = string_arg(args, 0, context);
+    let mut cleaned = Vec::with_capacity(input.len());
+    let mut pad_count = 0usize;
+    for byte in input.bytes() {
+        match byte {
+            b'\t' | b'\n' | 0x0C | b'\r' | b' ' => {}
+            b'=' => {
+                pad_count += 1;
+                if pad_count > 2 {
+                    return Err(error("atob: the string is not correctly encoded"));
+                }
+                cleaned.push(byte);
+            }
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'+' | b'/' if pad_count == 0 => {
+                cleaned.push(byte);
+            }
+            _ => return Err(error("atob: the string is not correctly encoded")),
+        }
+    }
+    let unpadded_len = cleaned.len() - pad_count;
+    if unpadded_len % 4 == 1 || (pad_count > 0 && cleaned.len() % 4 != 0) {
+        return Err(error("atob: the string is not correctly encoded"));
+    }
+    let bytes = STRICT_NO_PAD
+        .decode(&cleaned)
+        .map_err(|_| error("atob: the string is not correctly encoded"))?;
+    let units: Vec<u16> = bytes.into_iter().map(u16::from).collect();
+    Ok(JsValue::from(boa_engine::JsString::from(&units[..])))
+}
+
+/// Native Latin-1 / binary decode: bytes → Latin-1 `JsString` (avoids O(N²) JS concat).
+pub(super) fn latin1_decode(
+    _this: &JsValue,
+    args: &[JsValue],
+    context: &mut Context,
+) -> JsResult<JsValue> {
+    let bytes = bytes_arg(args.get_or_undefined(0), context)
+        .ok_or_else(|| error("latin1 decode needs bytes"))?;
+    let units: Vec<u16> = bytes.into_iter().map(u16::from).collect();
+    Ok(JsValue::from(boa_engine::JsString::from(&units[..])))
+}
+
+/// Native Latin-1 / ascii / binary encode: `JsString` → `ArrayBuffer` (low byte per unit).
+pub(super) fn latin1_encode(
+    _this: &JsValue,
+    args: &[JsValue],
+    context: &mut Context,
+) -> JsResult<JsValue> {
+    let js_str = args.get_or_undefined(0).to_string(context)?;
+    let bytes: Vec<u8> = js_str.iter().map(|u| (u & 0xFF) as u8).collect();
+    array_buffer(bytes, context)
+}
+
+/// Native hex encode: bytes → lowercase hex string.
+pub(super) fn hex_encode(
+    _this: &JsValue,
+    args: &[JsValue],
+    context: &mut Context,
+) -> JsResult<JsValue> {
+    let bytes = bytes_arg(args.get_or_undefined(0), context)
+        .ok_or_else(|| error("hex encode needs bytes"))?;
+    Ok(text(ggs_codec::hash::to_hex(&bytes)))
+}
+
+/// Native hex decode: hex string → `ArrayBuffer` (Node semantics: stops at first invalid pair).
+pub(super) fn hex_decode(
+    _this: &JsValue,
+    args: &[JsValue],
+    context: &mut Context,
+) -> JsResult<JsValue> {
+    let input = string_arg(args, 0, context);
+    let raw = input.as_bytes();
+    let mut out = Vec::with_capacity(raw.len() / 2);
+    let hex_val = |b: u8| -> Option<u8> {
+        match b {
+            b'0'..=b'9' => Some(b - b'0'),
+            b'a'..=b'f' => Some(b - b'a' + 10),
+            b'A'..=b'F' => Some(b - b'A' + 10),
+            _ => None,
+        }
+    };
+    let mut i = 0;
+    while i + 1 < raw.len() {
+        let (Some(hi), Some(lo)) = (hex_val(raw[i]), hex_val(raw[i + 1])) else {
+            break;
+        };
+        out.push((hi << 4) | lo);
+        i += 2;
+    }
+    array_buffer(out, context)
+}
+
 /// GGS-patch: HMAC-SHA256 — `(key, data) → hex digest`, what the prelude's
 /// `createHmac('sha256', …)` accumulates to (the pairing proofs Claude Remote's relay
 /// checks). Keys of any length follow RFC 2104 (longer than the block size hash first).
@@ -334,19 +462,24 @@ pub(super) fn hkdf_sha256(
 
 /// The `crypto` builtin's hash native: `(algorithm, bytes) → hex digest`. The JS side's
 /// `createHash` accumulates the bytes (the `update` calls) and hands them over here —
-/// md5 / sha1 / sha256, the gravatar-class digests the frame host serves too.
+/// md5 / sha1 / sha224 / sha256 / sha384 / sha512.
 pub(super) fn digest_hex(
     _this: &JsValue,
     args: &[JsValue],
     context: &mut Context,
 ) -> JsResult<JsValue> {
-    let algorithm = string_arg(args, 0, context);
+    let algorithm = string_arg(args, 0, context)
+        .to_ascii_lowercase()
+        .replace('-', "");
     let data =
         bytes_arg(args.get_or_undefined(1), context).ok_or_else(|| error("digest needs bytes"))?;
     let hex = match algorithm.as_str() {
         "md5" => ggs_codec::hash::md5(&data),
         "sha1" => ggs_codec::hash::sha1(&data),
+        "sha224" => ggs_codec::hash::sha224(&data),
         "sha256" => ggs_codec::hash::sha256(&data),
+        "sha384" => ggs_codec::hash::sha384(&data),
+        "sha512" => ggs_codec::hash::sha512(&data),
         other => {
             return Err(JsError::from_native(
                 JsNativeError::error().with_message(format!("unsupported digest: {other}")),

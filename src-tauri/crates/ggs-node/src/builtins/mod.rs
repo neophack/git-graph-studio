@@ -259,6 +259,36 @@ pub fn register_natives(context: &mut Context) -> JsResult<()> {
             1,
             NativeFunction::from_fn_ptr(core::base64_decode),
         ),
+        (
+            "__ggsBtoa",
+            1,
+            NativeFunction::from_fn_ptr(core::btoa_native),
+        ),
+        (
+            "__ggsAtob",
+            1,
+            NativeFunction::from_fn_ptr(core::atob_native),
+        ),
+        (
+            "__ggsLatin1Decode",
+            1,
+            NativeFunction::from_fn_ptr(core::latin1_decode),
+        ),
+        (
+            "__ggsLatin1Encode",
+            1,
+            NativeFunction::from_fn_ptr(core::latin1_encode),
+        ),
+        (
+            "__ggsHexEncode",
+            1,
+            NativeFunction::from_fn_ptr(core::hex_encode),
+        ),
+        (
+            "__ggsHexDecode",
+            1,
+            NativeFunction::from_fn_ptr(core::hex_decode),
+        ),
         ("__ggsNetEnd", 1, NativeFunction::from_fn_ptr(net::end)),
         (
             "__ggsNetDestroy",
