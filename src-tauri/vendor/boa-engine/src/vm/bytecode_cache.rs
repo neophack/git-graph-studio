@@ -570,3 +570,246 @@ fn unmirror_block(
         source_info,
     }))
 }
+
+/* ---------- ESM module bytecode cache ---------- */
+
+#[derive(Serialize, Deserialize)]
+pub struct SerImportEntry {
+    pub module_request: u32,
+    /// `None` means namespace import (`import * as ns from '...'`), `Some(id)` is a named import.
+    pub import_name: Option<u32>,
+    pub local_name: u32,
+}
+
+#[derive(Serialize, Deserialize)]
+pub struct SerIndirectExportEntry {
+    pub module_request: u32,
+    /// `None` means `export * as ns from '...'`, `Some(id)` is a named re-export.
+    pub import_name: Option<u32>,
+    pub export_name: u32,
+}
+
+#[derive(Serialize, Deserialize)]
+pub struct EsmCacheBlob {
+    pub version: u32,
+    pub strings: Vec<Vec<u16>>,
+    pub scopes: Vec<SerScopeRec>,
+    pub module_scope: u32,
+    pub has_tla: bool,
+    pub requested_modules: Vec<u32>,
+    pub import_entries: Vec<SerImportEntry>,
+    pub local_export_entries: Vec<(u32, u32)>,
+    pub indirect_export_entries: Vec<SerIndirectExportEntry>,
+    pub star_export_entries: Vec<u32>,
+    pub functions: Vec<(u32, SerBinding)>,
+    pub block: SerBlock,
+}
+
+/// Decoded ESM module parts ready to build a `SourceTextModule` without parsing or compiling.
+pub struct DecodedEsmModule {
+    pub has_tla: bool,
+    pub module_scope: Scope,
+    pub requested_modules: Vec<boa_engine::JsString>,
+    pub import_entries: Vec<(
+        boa_engine::JsString,
+        Option<boa_engine::JsString>,
+        boa_engine::JsString,
+    )>,
+    pub local_export_entries: Vec<(boa_engine::JsString, boa_engine::JsString)>,
+    pub indirect_export_entries: Vec<(
+        boa_engine::JsString,
+        Option<boa_engine::JsString>,
+        boa_engine::JsString,
+    )>,
+    pub star_export_entries: Vec<boa_engine::JsString>,
+    pub functions: Vec<(u32, BindingLocator)>,
+    pub codeblock: Box<CodeBlock>,
+    pub source_text: crate::spanned_source_text::SourceText,
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn to_esm_mirror(
+    has_tla: bool,
+    module_scope: &Scope,
+    requested_modules: &[boa_engine::JsString],
+    import_entries: &[(
+        boa_engine::JsString,
+        Option<boa_engine::JsString>,
+        boa_engine::JsString,
+    )],
+    local_export_entries: &[(boa_engine::JsString, boa_engine::JsString)],
+    indirect_export_entries: &[(
+        boa_engine::JsString,
+        Option<boa_engine::JsString>,
+        boa_engine::JsString,
+    )],
+    star_export_entries: &[boa_engine::JsString],
+    functions: &[(u32, BindingLocator)],
+    root: &CodeBlock,
+) -> EsmCacheBlob {
+    let mut ctx = MirrorCtx::default();
+    let module_scope_id = ctx.scopes.id_of(module_scope, &mut ctx.strings);
+    let requested_modules = requested_modules
+        .iter()
+        .map(|s| ctx.strings.id_of(s))
+        .collect();
+    let import_entries = import_entries
+        .iter()
+        .map(|(req, imp, local)| SerImportEntry {
+            module_request: ctx.strings.id_of(req),
+            import_name: imp.as_ref().map(|s| ctx.strings.id_of(s)),
+            local_name: ctx.strings.id_of(local),
+        })
+        .collect();
+    let local_export_entries = local_export_entries
+        .iter()
+        .map(|(exp, local)| (ctx.strings.id_of(exp), ctx.strings.id_of(local)))
+        .collect();
+    let indirect_export_entries = indirect_export_entries
+        .iter()
+        .map(|(req, imp, exp)| SerIndirectExportEntry {
+            module_request: ctx.strings.id_of(req),
+            import_name: imp.as_ref().map(|s| ctx.strings.id_of(s)),
+            export_name: ctx.strings.id_of(exp),
+        })
+        .collect();
+    let star_export_entries = star_export_entries
+        .iter()
+        .map(|s| ctx.strings.id_of(s))
+        .collect();
+    let functions = functions
+        .iter()
+        .map(|(idx, loc)| {
+            (
+                *idx,
+                SerBinding {
+                    name: ctx.strings.id_of(loc.name()),
+                    scope: loc.scope_index(),
+                    binding_index: loc.binding_index(),
+                    unique_scope_id: loc.unique_scope_id(),
+                },
+            )
+        })
+        .collect();
+    let block = mirror_block(root, &mut ctx);
+    EsmCacheBlob {
+        version: FORMAT_VERSION,
+        strings: ctx.strings.table,
+        scopes: ctx.scopes.recs,
+        module_scope: module_scope_id,
+        has_tla,
+        requested_modules,
+        import_entries,
+        local_export_entries,
+        indirect_export_entries,
+        star_export_entries,
+        functions,
+        block,
+    }
+}
+
+pub fn from_esm_mirror(
+    blob: EsmCacheBlob,
+    source: &str,
+    global_scope: &Scope,
+) -> Option<DecodedEsmModule> {
+    if blob.version != FORMAT_VERSION {
+        return None;
+    }
+    let mut source_text = AstSourceText::with_capacity(source.len());
+    for unit in source.encode_utf16() {
+        source_text.collect_code_point(u32::from(unit));
+    }
+    let source_text = crate::spanned_source_text::SourceText::new(source_text);
+    let strings: Vec<boa_engine::JsString> = blob
+        .strings
+        .iter()
+        .map(|units| boa_engine::JsString::from(&units[..]))
+        .collect();
+    let mut scopes: Vec<Scope> = Vec::with_capacity(blob.scopes.len());
+    for rec in blob.scopes {
+        let outer = match rec.outer {
+            SerOuter::Global => global_scope.clone(),
+            SerOuter::Id(id) => scopes.get(id as usize)?.clone(),
+        };
+        let scope = Scope::restore(Some(&outer), rec.unique_id, rec.index, rec.function);
+        for binding in rec.bindings {
+            scope.restore_binding(
+                table_string(binding.name, &strings)?,
+                binding.index,
+                binding.flags,
+            );
+        }
+        scope.restore_this_escaped(rec.this_escaped);
+        scopes.push(scope);
+    }
+    let module_scope = if blob.module_scope == GLOBAL_SCOPE_ID {
+        global_scope.clone()
+    } else {
+        scopes.get(blob.module_scope as usize)?.clone()
+    };
+    let mut requested_modules = Vec::with_capacity(blob.requested_modules.len());
+    for id in blob.requested_modules {
+        requested_modules.push(table_string(id, &strings)?);
+    }
+    let mut import_entries = Vec::with_capacity(blob.import_entries.len());
+    for entry in blob.import_entries {
+        let imp = match entry.import_name {
+            Some(id) => Some(table_string(id, &strings)?),
+            None => None,
+        };
+        import_entries.push((
+            table_string(entry.module_request, &strings)?,
+            imp,
+            table_string(entry.local_name, &strings)?,
+        ));
+    }
+    let mut local_export_entries = Vec::with_capacity(blob.local_export_entries.len());
+    for (exp, local) in blob.local_export_entries {
+        local_export_entries.push((
+            table_string(exp, &strings)?,
+            table_string(local, &strings)?,
+        ));
+    }
+    let mut indirect_export_entries = Vec::with_capacity(blob.indirect_export_entries.len());
+    for entry in blob.indirect_export_entries {
+        let imp = match entry.import_name {
+            Some(id) => Some(table_string(id, &strings)?),
+            None => None,
+        };
+        indirect_export_entries.push((
+            table_string(entry.module_request, &strings)?,
+            imp,
+            table_string(entry.export_name, &strings)?,
+        ));
+    }
+    let mut star_export_entries = Vec::with_capacity(blob.star_export_entries.len());
+    for id in blob.star_export_entries {
+        star_export_entries.push(table_string(id, &strings)?);
+    }
+    let mut functions = Vec::with_capacity(blob.functions.len());
+    for (idx, binding) in blob.functions {
+        functions.push((
+            idx,
+            BindingLocator::from_parts(
+                table_string(binding.name, &strings)?,
+                binding.scope,
+                binding.binding_index,
+                binding.unique_scope_id,
+            ),
+        ));
+    }
+    let codeblock = unmirror_block(blob.block, &scopes, global_scope, &source_text, &strings)?;
+    Some(DecodedEsmModule {
+        has_tla: blob.has_tla,
+        module_scope,
+        requested_modules,
+        import_entries,
+        local_export_entries,
+        indirect_export_entries,
+        star_export_entries,
+        functions,
+        codeblock,
+        source_text,
+    })
+}

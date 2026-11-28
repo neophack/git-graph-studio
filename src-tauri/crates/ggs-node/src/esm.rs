@@ -153,7 +153,8 @@ fn with_forced_escaping<T>(body: impl FnOnce() -> T) -> T {
 }
 
 /// The resolved file as a module record, cached by path: an ES module parsed from its
-/// source, anything else loaded through `require` and wrapped.
+/// source (or loaded directly from its bytecode cache blob), anything else loaded through
+/// `require` and wrapped.
 fn load_path(path: &Path, context: &mut Context) -> JsResult<Module> {
     if let Some(cached) = with_state(|state| state.esm_cache.get(path).cloned()) {
         return Ok(cached);
@@ -164,39 +165,63 @@ fn load_path(path: &Path, context: &mut Context) -> JsResult<Module> {
                 JsNativeError::error().with_message(format!("{}: {error}", path.display())),
             )
         })?;
-        // GGS-patch: only the PARSE happens here — Boa compiles a module's bytecode when
-        // the graph links (`SourceTextModule::initialize_environment`), so the compile's
-        // walls (a panic, a baked static TDZ throw) are checked by `require_esm` around
-        // `link`, which reloads the graph through FORCE_ESCAPING. What this parse guards
-        // is its own scope analysis: an error or a panic there degrades to the
-        // all-escaping parse rather than failing the import.
-        let parsed = if FORCE_ESCAPING.with(Cell::get) {
-            parse_esm(&bytes, path, true, context)
+        // GGS-patch: try the ESM bytecode cache first (unless reloading after a degradation
+        // via FORCE_ESCAPING). On hit, skips 100% of parsing, scope analysis, and bytecode
+        // compilation of multi-megabyte ESM bundles (e.g. Kimi Code's 9.34 MB entry).
+        let cached_module = if !FORCE_ESCAPING.with(Cell::get) {
+            read_esm_bytecode_cache(&bytes).and_then(|blob_bytes| {
+                let blob: boa_engine::vm::bytecode_cache::EsmCacheBlob =
+                    bincode::deserialize(&blob_bytes).ok()?;
+                let source_str = std::str::from_utf8(&bytes).ok()?;
+                Module::from_cached(blob, source_str, Some(path.to_path_buf()), None, context)
+            })
         } else {
-            match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                parse_esm(&bytes, path, false, context)
-            })) {
-                Ok(Ok(parsed)) => Ok(parsed),
-                Ok(Err(error)) => parse_esm(&bytes, path, true, context).map_err(|_| error),
-                Err(_panic) => {
-                    with_state(|state| {
-                        state.log(
-                            "warn",
-                            &format!(
-                                "{}: the register-local module parse panicked; reparsing all-escaping",
-                                path.display()
-                            ),
-                        );
-                    });
-                    parse_esm(&bytes, path, true, context)
-                }
-            }
+            None
         };
-        parsed.map_err(|error| {
-            JsError::from_native(
-                JsNativeError::syntax().with_message(format!("{}: {error}", path.display())),
-            )
-        })?
+        if let Some(module) = cached_module {
+            if std::env::var("GGS_TRACE_BOOT").is_ok() {
+                eprintln!(
+                    "[perf] {} ESM bytecode cache hit ({} bytes source)",
+                    path.display(),
+                    bytes.len()
+                );
+            }
+            module
+        } else {
+            // GGS-patch: only the PARSE happens here — Boa compiles a module's bytecode when
+            // the graph links (`SourceTextModule::initialize_environment`), so the compile's
+            // walls (a panic, a baked static TDZ throw) are checked by `require_esm` around
+            // `link`, which reloads the graph through FORCE_ESCAPING. What this parse guards
+            // is its own scope analysis: an error or a panic there degrades to the
+            // all-escaping parse rather than failing the import.
+            let parsed = if FORCE_ESCAPING.with(Cell::get) {
+                parse_esm(&bytes, path, true, context)
+            } else {
+                match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    parse_esm(&bytes, path, false, context)
+                })) {
+                    Ok(Ok(parsed)) => Ok(parsed),
+                    Ok(Err(error)) => parse_esm(&bytes, path, true, context).map_err(|_| error),
+                    Err(_panic) => {
+                        with_state(|state| {
+                            state.log(
+                                "warn",
+                                &format!(
+                                    "{}: the register-local module parse panicked; reparsing all-escaping",
+                                    path.display()
+                                ),
+                            );
+                        });
+                        parse_esm(&bytes, path, true, context)
+                    }
+                }
+            };
+            parsed.map_err(|error| {
+                JsError::from_native(
+                    JsNativeError::syntax().with_message(format!("{}: {error}", path.display())),
+                )
+            })?
+        }
     } else {
         let parent = path.parent().map(Path::to_path_buf).unwrap_or_default();
         let exports = require::require(&parent, &path.display().to_string(), context)?;
@@ -320,6 +345,67 @@ fn synthetic(value: JsValue, path: Option<PathBuf>, context: &mut Context) -> Js
 /// evaluation that still throws "access of uninitialized binding" reloads the same way
 /// and evaluates once more — the second attempt is a different image, never the one that
 /// just threw; a module of the failed graph that had already evaluated runs again.
+/// Persistent marker noting that an ESM module's source hash previously degraded from
+/// register-local compilation to all-escaping (e.g. Kimi Code's 9.3 MB entry), so
+/// subsequent `ggs-node` starts skip the doomed first parse+compile+panic pass.
+const ESM_BYTECODE_CACHE_FORMAT: &str = "esm-v1-";
+
+fn esm_cache_root() -> Option<PathBuf> {
+    if std::env::var("GGS_BYTECODE_CACHE").as_deref() == Ok("off") {
+        return None;
+    }
+    let root = std::env::var_os("GGS_BYTECODE_CACHE")
+        .map(PathBuf::from)
+        .or_else(|| {
+            std::env::var_os("USERPROFILE")
+                .or_else(|| std::env::var_os("HOME"))
+                .map(|home| PathBuf::from(home).join(".ggs").join("cache").join("bytecode"))
+        })?;
+    let _ = std::fs::create_dir_all(&root);
+    Some(root)
+}
+
+fn esm_bytecode_cache_path_for_hash(hash: &str) -> Option<PathBuf> {
+    let root = esm_cache_root()?;
+    Some(root.join(format!("{ESM_BYTECODE_CACHE_FORMAT}{hash}.gcbc")))
+}
+
+fn read_esm_bytecode_cache(bytes: &[u8]) -> Option<Vec<u8>> {
+    let hash = ggs_codec::hash::sha256(bytes);
+    let path = esm_bytecode_cache_path_for_hash(&hash)?;
+    std::fs::read(path).ok()
+}
+
+fn write_esm_bytecode_cache_for_hash(hash: &str, module: &Module, context: &Context) {
+    let Some(cache_path) = esm_bytecode_cache_path_for_hash(hash) else {
+        return;
+    };
+    let Some(blob) = module.to_cached(context) else {
+        return;
+    };
+    if let Ok(encoded) = bincode::serialize(&blob) {
+        let tmp = cache_path.with_extension("tmp");
+        if std::fs::write(&tmp, &encoded).is_ok() {
+            let _ = std::fs::rename(&tmp, &cache_path);
+        }
+    }
+}
+
+fn esm_escaping_marker_path_for_hash(hash: &str) -> Option<PathBuf> {
+    let root = esm_cache_root()?;
+    Some(root.join(format!("esm-escaping-{hash}.flag")))
+}
+
+fn known_escaping_esm_hash(hash: &str) -> bool {
+    esm_escaping_marker_path_for_hash(hash).is_some_and(|marker| marker.is_file())
+}
+
+fn mark_escaping_esm_hash(hash: &str) {
+    if let Some(marker) = esm_escaping_marker_path_for_hash(hash) {
+        let _ = std::fs::write(marker, b"1");
+    }
+}
+
 pub(crate) fn require_esm(path: &Path, context: &mut Context) -> JsResult<JsValue> {
     let fail = |message: String| {
         JsError::from_native(
@@ -327,21 +413,56 @@ pub(crate) fn require_esm(path: &Path, context: &mut Context) -> JsResult<JsValu
         )
     };
     let known: HashSet<PathBuf> = with_state(|state| state.esm_cache.keys().cloned().collect());
+    // Compute the source hash once instead of re-reading and re-hashing multi-megabyte
+    // ESM bundles (e.g. Kimi Code's 9.3 MB entry) up to three times per startup.
+    let source_hash = std::fs::read(path)
+        .ok()
+        .map(|bytes| ggs_codec::hash::sha256(&bytes));
+    let has_bytecode_cache = source_hash
+        .as_deref()
+        .and_then(esm_bytecode_cache_path_for_hash)
+        .is_some_and(|p| p.is_file());
 
-    let module = load_path(path, context)?;
-    let (module, escaping) = match load_and_link(&module, context).map_err(fail)? {
-        Linked::Clean => (module, false),
-        Linked::Degraded(why) => {
-            with_state(|state| {
-                state.log(
-                    "warn",
-                    &format!(
-                        "{}: the register-local module compile {why}; recompiling all-escaping",
-                        path.display()
-                    ),
-                );
-            });
-            (reload_escaping(path, &known, context).map_err(fail)?, true)
+    let (module, escaping) = if !has_bytecode_cache
+        && source_hash
+            .as_deref()
+            .is_some_and(known_escaping_esm_hash)
+    {
+        let module = reload_escaping(path, &known, context).map_err(fail)?;
+        if let Some(hash) = source_hash.as_deref() {
+            write_esm_bytecode_cache_for_hash(hash, &module, context);
+        }
+        (module, true)
+    } else {
+        let module = load_path(path, context)?;
+        match load_and_link(&module, context).map_err(fail)? {
+            Linked::Clean => {
+                if !has_bytecode_cache {
+                    if let Some(hash) = source_hash.as_deref() {
+                        write_esm_bytecode_cache_for_hash(hash, &module, context);
+                    }
+                }
+                (module, false)
+            }
+            Linked::Degraded(why) => {
+                if let Some(hash) = source_hash.as_deref() {
+                    mark_escaping_esm_hash(hash);
+                }
+                with_state(|state| {
+                    state.log(
+                        "warn",
+                        &format!(
+                            "{}: the register-local module compile {why}; recompiling all-escaping",
+                            path.display()
+                        ),
+                    );
+                });
+                let module = reload_escaping(path, &known, context).map_err(fail)?;
+                if let Some(hash) = source_hash.as_deref() {
+                    write_esm_bytecode_cache_for_hash(hash, &module, context);
+                }
+                (module, true)
+            }
         }
     };
 
@@ -349,7 +470,13 @@ pub(crate) fn require_esm(path: &Path, context: &mut Context) -> JsResult<JsValu
     let evaluated = settle(context, promise.into());
     let module = match evaluated {
         Err(message) if !escaping && message.contains("access of uninitialized binding") => {
+            if let Some(hash) = source_hash.as_deref() {
+                mark_escaping_esm_hash(hash);
+            }
             let module = reload_escaping(path, &known, context).map_err(fail)?;
+            if let Some(hash) = source_hash.as_deref() {
+                write_esm_bytecode_cache_for_hash(hash, &module, context);
+            }
             let promise = module.evaluate(context);
             settle(context, promise.into()).map_err(fail)?;
             module

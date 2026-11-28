@@ -223,6 +223,10 @@ pub(crate) struct SourceTextModule {
     loaded_modules: GcRefCell<FxHashMap<JsString, Module>>,
     async_parent_modules: GcRefCell<Vec<Module>>,
     import_meta: GcRefCell<Option<JsObject>>,
+    /// GGS-patch: compiled (codeblock, hoisted function locators) retained for ESM bytecode
+    /// cache serialization right after `link()` succeeds.
+    #[unsafe_ignore_trace]
+    compiled_cache: RefCell<Option<(Gc<CodeBlock>, Vec<(u32, BindingLocator)>)>>,
     #[unsafe_ignore_trace]
     code: ModuleCode,
 }
@@ -239,6 +243,16 @@ impl std::fmt::Debug for SourceTextModule {
 }
 
 #[derive(Debug)]
+struct PrecompiledModule {
+    scope: boa_ast::scope::Scope,
+    codeblock: Gc<CodeBlock>,
+    functions: Vec<(u32, BindingLocator)>,
+    import_entries: Vec<(JsString, Option<JsString>, JsString)>,
+    local_export_entries: Vec<(JsString, JsString)>,
+    indirect_export_entries: Vec<(JsString, Option<JsString>, JsString)>,
+}
+
+#[derive(Debug)]
 struct ModuleCode {
     has_tla: bool,
     requested_modules: IndexSet<JsString, BuildHasherDefault<FxHasher>>,
@@ -249,6 +263,7 @@ struct ModuleCode {
     local_export_entries: Vec<LocalExportEntry>,
     indirect_export_entries: Vec<IndirectExportEntry>,
     star_export_entries: Vec<JsString>,
+    precompiled: Option<PrecompiledModule>,
 }
 
 impl SourceTextModule {
@@ -351,6 +366,7 @@ impl SourceTextModule {
             loaded_modules: GcRefCell::default(),
             async_parent_modules: GcRefCell::default(),
             import_meta: GcRefCell::default(),
+            compiled_cache: RefCell::default(),
             code: ModuleCode {
                 source: code,
                 source_text,
@@ -361,8 +377,109 @@ impl SourceTextModule {
                 local_export_entries,
                 indirect_export_entries,
                 star_export_entries,
+                precompiled: None,
             },
         }
+    }
+
+    /// GGS-patch: builds a `SourceTextModule` directly from a cached `DecodedEsmModule`,
+    /// skipping parsing, scope analysis, and bytecode compilation.
+    pub(super) fn from_cached(
+        decoded: crate::vm::bytecode_cache::DecodedEsmModule,
+        path: Option<PathBuf>,
+    ) -> Self {
+        let requested_modules = decoded.requested_modules.into_iter().collect();
+        let codeblock = Gc::new(*decoded.codeblock);
+        Self {
+            status: GcRefCell::default(),
+            loaded_modules: GcRefCell::default(),
+            async_parent_modules: GcRefCell::default(),
+            import_meta: GcRefCell::default(),
+            compiled_cache: RefCell::default(),
+            code: ModuleCode {
+                has_tla: decoded.has_tla,
+                requested_modules,
+                source: boa_ast::Module::default(),
+                source_text: decoded.source_text,
+                path,
+                import_entries: Vec::new(),
+                local_export_entries: Vec::new(),
+                indirect_export_entries: Vec::new(),
+                star_export_entries: decoded.star_export_entries,
+                precompiled: Some(PrecompiledModule {
+                    scope: decoded.module_scope,
+                    codeblock,
+                    functions: decoded.functions,
+                    import_entries: decoded.import_entries,
+                    local_export_entries: decoded.local_export_entries,
+                    indirect_export_entries: decoded.indirect_export_entries,
+                }),
+            },
+        }
+    }
+
+    /// GGS-patch: serializes a linked `SourceTextModule` into an `EsmCacheBlob`.
+    pub(super) fn to_cached(
+        &self,
+        interner: &Interner,
+    ) -> Option<crate::vm::bytecode_cache::EsmCacheBlob> {
+        if self.code.precompiled.is_some() {
+            return None;
+        }
+        let compiled = self.compiled_cache.borrow();
+        let (codeblock, functions) = compiled.as_ref()?;
+        let requested_modules: Vec<JsString> =
+            self.code.requested_modules.iter().cloned().collect();
+        let import_entries: Vec<(JsString, Option<JsString>, JsString)> = self
+            .code
+            .import_entries
+            .iter()
+            .map(|ie| {
+                let req = ie.module_request().to_js_string(interner);
+                let imp = match ie.import_name() {
+                    ImportName::Name(n) => Some(n.to_js_string(interner)),
+                    ImportName::Namespace => None,
+                };
+                let local = ie.local_name().to_js_string(interner);
+                (req, imp, local)
+            })
+            .collect();
+        let local_export_entries: Vec<(JsString, JsString)> = self
+            .code
+            .local_export_entries
+            .iter()
+            .map(|e| {
+                (
+                    e.export_name().to_js_string(interner),
+                    e.local_name().to_js_string(interner),
+                )
+            })
+            .collect();
+        let indirect_export_entries: Vec<(JsString, Option<JsString>, JsString)> = self
+            .code
+            .indirect_export_entries
+            .iter()
+            .map(|e| {
+                let req = e.module_request().to_js_string(interner);
+                let imp = match e.import_name() {
+                    ReExportImportName::Name(n) => Some(n.to_js_string(interner)),
+                    ReExportImportName::Star => None,
+                };
+                let exp = e.export_name().to_js_string(interner);
+                (req, imp, exp)
+            })
+            .collect();
+        Some(crate::vm::bytecode_cache::to_esm_mirror(
+            self.code.has_tla,
+            self.code.source.scope(),
+            &requested_modules,
+            &import_entries,
+            &local_export_entries,
+            &indirect_export_entries,
+            &self.code.star_export_entries,
+            functions,
+            codeblock,
+        ))
     }
 
     /// Abstract operation [`InnerModuleLoading`][spec].
@@ -529,19 +646,23 @@ impl SourceTextModule {
         let mut exported_names = FxHashSet::default();
 
         // 6. For each ExportEntry Record e of module.[[LocalExportEntries]], do
-        for e in &self.code.local_export_entries {
-            // a. Assert: module provides the direct binding for this export.
-            // b. Append e.[[ExportName]] to exportedNames.
-            let name = e.export_name().to_js_string(interner);
-            exported_names.insert(name);
-        }
-
-        // 7. For each ExportEntry Record e of module.[[IndirectExportEntries]], do
-        for e in &self.code.indirect_export_entries {
-            // a. Assert: module imports a specific binding for this export.
-            // b. Append e.[[ExportName]] to exportedNames.
-            let name = e.export_name().to_js_string(interner);
-            exported_names.insert(name);
+        if let Some(pre) = &self.code.precompiled {
+            for (export_name, _) in &pre.local_export_entries {
+                exported_names.insert(export_name.clone());
+            }
+            for (_, _, export_name) in &pre.indirect_export_entries {
+                exported_names.insert(export_name.clone());
+            }
+        } else {
+            for e in &self.code.local_export_entries {
+                let name = e.export_name().to_js_string(interner);
+                exported_names.insert(name);
+            }
+            // 7. For each ExportEntry Record e of module.[[IndirectExportEntries]], do
+            for e in &self.code.indirect_export_entries {
+                let name = e.export_name().to_js_string(interner);
+                exported_names.insert(name);
+            }
         }
 
         // 8. For each ExportEntry Record e of module.[[StarExportEntries]], do
@@ -591,41 +712,53 @@ impl SourceTextModule {
         resolve_set.insert(value);
 
         // 5. For each ExportEntry Record e of module.[[LocalExportEntries]], do
-        for e in &self.code.local_export_entries {
-            // a. If SameValue(exportName, e.[[ExportName]]) is true, then
-            if export_name == &e.export_name().to_js_string(interner) {
-                // i. Assert: module provides the direct binding for this export.
-                // ii. Return ResolvedBinding Record { [[Module]]: module, [[BindingName]]: e.[[LocalName]] }.
-                return Ok(ResolvedBinding {
-                    module: module_self.clone(),
-                    binding_name: BindingName::Name(e.local_name().to_js_string(interner)),
-                });
+        if let Some(pre) = &self.code.precompiled {
+            for (exp_name, local_name) in &pre.local_export_entries {
+                if export_name == exp_name {
+                    return Ok(ResolvedBinding {
+                        module: module_self.clone(),
+                        binding_name: BindingName::Name(local_name.clone()),
+                    });
+                }
             }
-        }
-
-        // 6. For each ExportEntry Record e of module.[[IndirectExportEntries]], do
-        for e in &self.code.indirect_export_entries {
-            // a. If SameValue(exportName, e.[[ExportName]]) is true, then
-            if export_name == &e.export_name().to_js_string(interner) {
-                // i. Let importedModule be GetImportedModule(module, e.[[ModuleRequest]]).
-                let module_request = e.module_request().to_js_string(interner);
-                let imported_module = self.loaded_modules.borrow()[&module_request].clone();
-                return match e.import_name() {
-                    // ii. If e.[[ImportName]] is all, then
-                    //    1. Assert: module does not provide the direct binding for this export.
-                    //    2. Return ResolvedBinding Record { [[Module]]: importedModule, [[BindingName]]: namespace }.
-                    ReExportImportName::Star => Ok(ResolvedBinding {
-                        module: imported_module,
-                        binding_name: BindingName::Namespace,
-                    }),
-                    // iii. Else,
-                    //    1. Assert: module imports a specific binding for this export.
-                    //    2. Return importedModule.ResolveExport(e.[[ImportName]], resolveSet).
-                    ReExportImportName::Name(name) => {
-                        let name = name.to_js_string(interner);
-                        imported_module.resolve_export(name, resolve_set, interner)
-                    }
-                };
+            for (module_request, import_name, exp_name) in &pre.indirect_export_entries {
+                if export_name == exp_name {
+                    let imported_module = self.loaded_modules.borrow()[module_request].clone();
+                    return match import_name {
+                        None => Ok(ResolvedBinding {
+                            module: imported_module,
+                            binding_name: BindingName::Namespace,
+                        }),
+                        Some(name) => {
+                            imported_module.resolve_export(name.clone(), resolve_set, interner)
+                        }
+                    };
+                }
+            }
+        } else {
+            for e in &self.code.local_export_entries {
+                if export_name == &e.export_name().to_js_string(interner) {
+                    return Ok(ResolvedBinding {
+                        module: module_self.clone(),
+                        binding_name: BindingName::Name(e.local_name().to_js_string(interner)),
+                    });
+                }
+            }
+            for e in &self.code.indirect_export_entries {
+                if export_name == &e.export_name().to_js_string(interner) {
+                    let module_request = e.module_request().to_js_string(interner);
+                    let imported_module = self.loaded_modules.borrow()[&module_request].clone();
+                    return match e.import_name() {
+                        ReExportImportName::Star => Ok(ResolvedBinding {
+                            module: imported_module,
+                            binding_name: BindingName::Namespace,
+                        }),
+                        ReExportImportName::Name(name) => {
+                            let name = name.to_js_string(interner);
+                            imported_module.resolve_export(name, resolve_set, interner)
+                        }
+                    };
+                }
             }
         }
 
@@ -1452,76 +1585,66 @@ impl SourceTextModule {
 
         {
             // 1. For each ExportEntry Record e of module.[[IndirectExportEntries]], do
-            for e in &self.code.indirect_export_entries {
-                // a. Let resolution be module.ResolveExport(e.[[ExportName]]).
-                module_self
-                    .resolve_export(
-                        e.export_name().to_js_string(context.interner()),
-                        &mut HashSet::default(),
-                        context.interner(),
-                    )
-                    // b. If resolution is either null or ambiguous, throw a SyntaxError exception.
-                    .map_err(|err| match err {
-                        ResolveExportError::NotFound => {
-                            JsNativeError::syntax().with_message(format!(
-                                "could not find export `{}`",
-                                context.interner().resolve_expect(e.export_name())
-                            ))
-                        }
-                        ResolveExportError::Ambiguous => {
-                            JsNativeError::syntax().with_message(format!(
-                                "could not resolve ambiguous export `{}`",
-                                context.interner().resolve_expect(e.export_name())
-                            ))
-                        }
-                    })?;
-                // c. Assert: resolution is a ResolvedBinding Record.
+            if let Some(pre) = &self.code.precompiled {
+                for (_, _, exp_name) in &pre.indirect_export_entries {
+                    module_self
+                        .resolve_export(
+                            exp_name.clone(),
+                            &mut HashSet::default(),
+                            context.interner(),
+                        )
+                        .map_err(|err| match err {
+                            ResolveExportError::NotFound => {
+                                JsNativeError::syntax().with_message(format!(
+                                    "could not find export `{}`",
+                                    exp_name.to_std_string_escaped()
+                                ))
+                            }
+                            ResolveExportError::Ambiguous => {
+                                JsNativeError::syntax().with_message(format!(
+                                    "could not resolve ambiguous export `{}`",
+                                    exp_name.to_std_string_escaped()
+                                ))
+                            }
+                        })?;
+                }
+            } else {
+                for e in &self.code.indirect_export_entries {
+                    module_self
+                        .resolve_export(
+                            e.export_name().to_js_string(context.interner()),
+                            &mut HashSet::default(),
+                            context.interner(),
+                        )
+                        .map_err(|err| match err {
+                            ResolveExportError::NotFound => {
+                                JsNativeError::syntax().with_message(format!(
+                                    "could not find export `{}`",
+                                    context.interner().resolve_expect(e.export_name())
+                                ))
+                            }
+                            ResolveExportError::Ambiguous => {
+                                JsNativeError::syntax().with_message(format!(
+                                    "could not resolve ambiguous export `{}`",
+                                    context.interner().resolve_expect(e.export_name())
+                                ))
+                            }
+                        })?;
+                }
             }
         }
 
-        // 2. Assert: All named exports from module are resolvable.
-        // 3. Let realm be module.[[Realm]].
-        // 4. Assert: realm is not undefined.
         let realm = module_self.realm().clone();
-
-        // 5. Let env be NewModuleEnvironment(realm.[[GlobalEnv]]).
-        // 6. Set module.[[Environment]] to env.
         let global_env = realm.environment().clone();
-        let env = self.code.source.scope().clone();
-
-        let spanned_source_text = SpannedSourceText::new_source_only(self.code.source_text.clone());
-        let mut compiler = ByteCompiler::new(
-            js_string!("<main>"),
-            true,
-            false,
-            self.code.source.scope().clone(),
-            self.code.source.scope().clone(),
-            true,
-            false,
-            context.interner_mut(),
-            false,
-            spanned_source_text,
-            self.code.path.clone().into(),
-        );
-
-        compiler.async_handler = Some(compiler.push_handler());
-
         let mut imports = Vec::new();
 
-        let (codeblock, functions) = {
-            // 7. For each ImportEntry Record in of module.[[ImportEntries]], do
-            for entry in &self.code.import_entries {
-                // a. Let importedModule be GetImportedModule(module, in.[[ModuleRequest]]).
-                let module_request = entry.module_request().to_js_string(compiler.interner());
-                let imported_module = self.loaded_modules.borrow()[&module_request].clone();
-
-                if let ImportName::Name(name) = entry.import_name() {
-                    let name = name.to_js_string(compiler.interner());
-                    // c. Else,
-                    //    i. Let resolution be importedModule.ResolveExport(in.[[ImportName]]).
+        let (module_scope, codeblock, functions) = if let Some(pre) = &self.code.precompiled {
+            let env = pre.scope.clone();
+            for (module_request, import_name, local_name) in &pre.import_entries {
+                let imported_module = self.loaded_modules.borrow()[module_request].clone();
+                if let Some(name) = import_name {
                     let resolution = imported_module
-                        .resolve_export(name.clone(), &mut HashSet::default(), compiler.interner())
-                        // ii. If resolution is either null or ambiguous, throw a SyntaxError exception.
+                        .resolve_export(name.clone(), &mut HashSet::default(), context.interner())
                         .map_err(|err| match err {
                             ResolveExportError::NotFound => JsNativeError::syntax().with_message(
                                 format!("could not find export `{}`", name.to_std_string_escaped()),
@@ -1533,37 +1656,81 @@ impl SourceTextModule {
                                 ))
                             }
                         })?;
-
-                    // 2. Perform ! env.CreateImmutableBinding(in.[[LocalName]], true).
-                    // 3. Perform ! env.InitializeBinding(in.[[LocalName]], namespace).
-                    let local_name = entry.local_name().to_js_string(compiler.interner());
-                    let locator = env.get_binding(&local_name).expect("binding must exist");
-
+                    let locator = env.get_binding(local_name).expect("binding must exist");
                     if let BindingName::Name(_) = resolution.binding_name {
-                        // 1. Perform env.CreateImportBinding(in.[[LocalName]], resolution.[[Module]],
-                        //    resolution.[[BindingName]]).
-                        //    deferred to initialization below
                         imports.push(ImportBinding::Single {
                             locator,
                             export_locator: resolution,
                         });
                     } else {
-                        // 1. Let namespace be GetModuleNamespace(resolution.[[Module]]).
-                        // deferred to initialization below
                         imports.push(ImportBinding::Namespace {
                             locator,
                             module: resolution.module,
                         });
                     }
                 } else {
-                    // b. If in.[[ImportName]] is namespace-object, then
-                    //    ii. Perform ! env.CreateImmutableBinding(in.[[LocalName]], true).
-                    //    iii. Perform ! env.InitializeBinding(in.[[LocalName]], namespace).
+                    let locator = env.get_binding(local_name).expect("binding must exist");
+                    imports.push(ImportBinding::Namespace {
+                        locator,
+                        module: imported_module.clone(),
+                    });
+                }
+            }
+            (env, pre.codeblock.clone(), pre.functions.clone())
+        } else {
+            let env = self.code.source.scope().clone();
+            let spanned_source_text =
+                SpannedSourceText::new_source_only(self.code.source_text.clone());
+            let mut compiler = ByteCompiler::new(
+                js_string!("<main>"),
+                true,
+                false,
+                self.code.source.scope().clone(),
+                self.code.source.scope().clone(),
+                true,
+                false,
+                context.interner_mut(),
+                false,
+                spanned_source_text,
+                self.code.path.clone().into(),
+            );
+            compiler.async_handler = Some(compiler.push_handler());
+
+            for entry in &self.code.import_entries {
+                let module_request = entry.module_request().to_js_string(compiler.interner());
+                let imported_module = self.loaded_modules.borrow()[&module_request].clone();
+
+                if let ImportName::Name(name) = entry.import_name() {
+                    let name = name.to_js_string(compiler.interner());
+                    let resolution = imported_module
+                        .resolve_export(name.clone(), &mut HashSet::default(), compiler.interner())
+                        .map_err(|err| match err {
+                            ResolveExportError::NotFound => JsNativeError::syntax().with_message(
+                                format!("could not find export `{}`", name.to_std_string_escaped()),
+                            ),
+                            ResolveExportError::Ambiguous => {
+                                JsNativeError::syntax().with_message(format!(
+                                    "could not resolve ambiguous export `{}`",
+                                    name.to_std_string_escaped()
+                                ))
+                            }
+                        })?;
+                    let local_name = entry.local_name().to_js_string(compiler.interner());
+                    let locator = env.get_binding(&local_name).expect("binding must exist");
+                    if let BindingName::Name(_) = resolution.binding_name {
+                        imports.push(ImportBinding::Single {
+                            locator,
+                            export_locator: resolution,
+                        });
+                    } else {
+                        imports.push(ImportBinding::Namespace {
+                            locator,
+                            module: resolution.module,
+                        });
+                    }
+                } else {
                     let name = entry.local_name().to_js_string(compiler.interner());
                     let locator = env.get_binding(&name).expect("binding must exist");
-
-                    //    i. Let namespace be GetModuleNamespace(importedModule).
-                    //       deferred to initialization below
                     imports.push(ImportBinding::Namespace {
                         locator,
                         module: imported_module.clone(),
@@ -1571,21 +1738,12 @@ impl SourceTextModule {
                 }
             }
 
-            // 18. Let code be module.[[ECMAScriptCode]].
-            // 19. Let varDeclarations be the VarScopedDeclarations of code.
             let var_declarations = var_scoped_declarations(&self.code.source);
-            // 20. Let declaredVarNames be a new empty List.
             let mut declared_var_names = Vec::new();
-            // 21. For each element d of varDeclarations, do
             for var in var_declarations {
-                // a. For each element dn of the BoundNames of d, do
                 for name in var.bound_names() {
                     let name = name.to_js_string(compiler.interner());
-
-                    // i. If declaredVarNames does not contain dn, then
                     if !declared_var_names.contains(&name) {
-                        // 1. Perform ! env.CreateMutableBinding(dn, false).
-                        // 2. Perform ! env.InitializeBinding(dn, undefined).
                         let binding = env
                             .get_binding_reference(&name)
                             .expect("binding must exist");
@@ -1598,79 +1756,55 @@ impl SourceTextModule {
                             &value,
                         );
                         compiler.register_allocator.dealloc(value);
-
-                        // 3. Append dn to declaredVarNames.
                         declared_var_names.push(name);
                     }
                 }
             }
 
-            // 22. Let lexDeclarations be the LexicallyScopedDeclarations of code.
-            // 23. Let privateEnv be null.
             let lex_declarations = lexically_scoped_declarations(&self.code.source);
             let mut functions = Vec::new();
-            // 24. For each element d of lexDeclarations, do
             for declaration in lex_declarations {
-                // ii. Else,
-                // a. For each element dn of the BoundNames of d, do
-                // 1. Perform ! env.CreateMutableBinding(dn, false).
-                //
-                // iii. If d is either a FunctionDeclaration, a GeneratorDeclaration, an
-                //      AsyncFunctionDeclaration, or an AsyncGeneratorDeclaration, then
-                // 1. Let fo be InstantiateFunctionObject of d with arguments env and privateEnv.
-                // 2. Perform ! env.InitializeBinding(dn, fo).
-                //
-                // deferred to below.
                 let (spec, locator): (FunctionSpec<'_>, _) = match declaration {
                     LexicallyScopedDeclaration::FunctionDeclaration(f) => {
                         let name = bound_names(f)[0].to_js_string(compiler.interner());
                         let locator = env.get_binding(&name).expect("binding must exist");
-
                         (f.into(), locator)
                     }
                     LexicallyScopedDeclaration::GeneratorDeclaration(g) => {
                         let name = bound_names(g)[0].to_js_string(compiler.interner());
                         let locator = env.get_binding(&name).expect("binding must exist");
-
                         (g.into(), locator)
                     }
                     LexicallyScopedDeclaration::AsyncFunctionDeclaration(af) => {
                         let name = bound_names(af)[0].to_js_string(compiler.interner());
                         let locator = env.get_binding(&name).expect("binding must exist");
-
                         (af.into(), locator)
                     }
                     LexicallyScopedDeclaration::AsyncGeneratorDeclaration(ag) => {
                         let name = bound_names(ag)[0].to_js_string(compiler.interner());
                         let locator = env.get_binding(&name).expect("binding must exist");
-
                         (ag.into(), locator)
                     }
                     LexicallyScopedDeclaration::ClassDeclaration(_)
                     | LexicallyScopedDeclaration::LexicalDeclaration(_)
-                    | LexicallyScopedDeclaration::AssignmentExpression(_) => {
-                        continue;
-                    }
+                    | LexicallyScopedDeclaration::AssignmentExpression(_) => continue,
                 };
-
                 functions.push((spec, locator));
             }
 
-            // Should compile after initializing bindings first to ensure inner calls
-            // are correctly resolved to the outer functions instead of as global bindings.
             let functions = functions
                 .into_iter()
                 .map(|(spec, locator)| (compiler.function(spec), locator))
                 .collect::<Vec<_>>();
-
             compiler.compile_module_item_list(self.code.source.items());
-
-            (Gc::new(compiler.finish()), functions)
+            let cb = Gc::new(compiler.finish());
+            *self.compiled_cache.borrow_mut() = Some((cb.clone(), functions.clone()));
+            (env, cb, functions)
         };
 
         // 8. Let moduleContext be a new ECMAScript code execution context.
         let mut envs = EnvironmentStack::new(global_env);
-        envs.push_module(self.code.source.scope().clone());
+        envs.push_module(module_scope);
 
         // 9. Set the Function of moduleContext to null.
         // 10. Assert: module.[[Realm]] is not undefined.

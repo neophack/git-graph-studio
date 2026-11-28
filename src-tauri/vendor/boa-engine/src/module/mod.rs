@@ -225,6 +225,41 @@ impl Module {
         })
     }
 
+    /// GGS-patch: rebuilds a `Module` from a cached `EsmCacheBlob`, skipping parsing,
+    /// scope analysis, and bytecode compilation.
+    #[must_use]
+    pub fn from_cached(
+        blob: crate::vm::bytecode_cache::EsmCacheBlob,
+        source: &str,
+        path: Option<PathBuf>,
+        realm: Option<Realm>,
+        context: &Context,
+    ) -> Option<Self> {
+        let realm = realm.unwrap_or_else(|| context.realm().clone());
+        let decoded = crate::vm::bytecode_cache::from_esm_mirror(blob, source, realm.scope())?;
+        let src = SourceTextModule::from_cached(decoded, path.clone());
+        Some(Self {
+            inner: Gc::new(ModuleRepr {
+                realm,
+                namespace: GcRefCell::default(),
+                kind: ModuleKind::SourceText(Box::new(src)),
+                host_defined: HostDefined::default(),
+                path,
+            }),
+        })
+    }
+
+    /// GGS-patch: serializes a linked `SourceTextModule` into an `EsmCacheBlob` for disk caching.
+    #[must_use]
+    pub fn to_cached(
+        &self,
+        context: &Context,
+    ) -> Option<crate::vm::bytecode_cache::EsmCacheBlob> {
+        self.kind()
+            .as_source_text()
+            .and_then(|src| src.to_cached(context.interner()))
+    }
+
     /// Abstract operation [`CreateSyntheticModule ( exportNames, evaluationSteps, realm )`][spec].
     ///
     /// Creates a new Synthetic Module from its list of exported names, its evaluation steps and
