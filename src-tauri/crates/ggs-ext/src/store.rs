@@ -704,10 +704,24 @@ pub fn list_installed(dir: &Path) -> Result<Vec<ExtInfo>, String> {
             format: default_format(),
             bundled_stamp: None,
         });
-        let capabilities: Option<StudioManifest> =
+        let mut capabilities: Option<StudioManifest> =
             std::fs::read_to_string(path.join("manifest.json"))
                 .ok()
                 .and_then(|s| serde_json::from_str(&s).ok());
+        // An existing install whose `manifest.json` recorded `backend: None` before a
+        // derivation rule existed (e.g. `google.google-antigravity` using
+        // `Object.create(globalThis)`) upgrades in place on listing so it boots on
+        // `ggs-node` without requiring uninstall/reinstall.
+        if let Some(ref mut cap) = capabilities {
+            if cap.backend.is_none() {
+                if let Some(derived) = crate::vsix::derive_backend_for_unpacked(&path, &manifest) {
+                    cap.backend = Some(derived);
+                    if let Ok(bytes) = serde_json::to_vec(&*cap) {
+                        let _ = std::fs::write(path.join("manifest.json"), bytes);
+                    }
+                }
+            }
+        }
         let icon = manifest
             .icon
             .as_ref()

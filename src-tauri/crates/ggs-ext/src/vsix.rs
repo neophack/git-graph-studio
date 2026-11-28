@@ -46,6 +46,14 @@ pub struct VsixManifest {
     /// cannot serve; the install honours it by deriving the ggs-node backend.
     #[serde(default, rename = "extensionKind")]
     pub(crate) extension_kind: Vec<String>,
+    #[serde(default)]
+    pub(crate) contributes: Option<VsixContributes>,
+}
+
+#[derive(Deserialize, Debug, Default)]
+pub(crate) struct VsixContributes {
+    #[serde(default, rename = "customEditors")]
+    pub(crate) custom_editors: Vec<serde_json::Value>,
 }
 
 /// `repository` is either a URL string or `{ "type": "git", "url": "..." }`.
@@ -80,6 +88,15 @@ impl VsixManifest {
     /// needs it before the install itself).
     pub fn extension_id(&self) -> String {
         format!("{}.{}", self.publisher, self.name)
+    }
+
+    /// Whether the manifest declares any `contributes.customEditors` (e.g. Office Viewer).
+    /// Custom-editor extensions routinely read/write arbitrary binary workspace files via
+    /// Node `fs` and spawn external tools, which the sandboxed iframe host cannot serve.
+    pub(crate) fn has_custom_editors(&self) -> bool {
+        self.contributes
+            .as_ref()
+            .is_some_and(|c| !c.custom_editors.is_empty())
     }
 }
 
@@ -279,6 +296,89 @@ fn entry_dir_of(main: &str) -> Option<String> {
     }
 }
 
+/// Code patterns that cannot execute inside the sandboxed browser iframe host and
+/// therefore require the `ggs-node` process runtime:
+/// - qualified listening-socket server calls (`http.createServer`, etc.)
+/// - refused crypto constructors (`crypto.createHmac`, `createCipheriv`, etc.)
+/// - `Object.create(globalThis)` / `Object.create(global)` (Closure-compiled Node
+///   bundles such as `google.google-antigravity` wrap their body in
+///   `(function(){...}).call(Object.assign(Object.create(globalThis), ...))`, which
+///   throws `TypeError: The Window.document getter can only be used on instances of
+///   Window` in WebKit/WKWebView when `globalThis` is a DOM `Window`).
+fn code_needs_process_runtime(code_text: &str) -> bool {
+    const QUALIFIED_SERVER_CALLS: [&str; 5] = [
+        "http.createServer",
+        "https.createServer",
+        "net.createServer",
+        "tls.createServer",
+        "dgram.createServer",
+    ];
+    // The crypto constructors the frame's shim answers with an honest throw —
+    // the digests (`createHash`) and the randoms ARE served in a frame and stay
+    // off this list, so packages that only hash keep their frame.
+    const QUALIFIED_CRYPTO_CALLS: [&str; 5] = [
+        "crypto.createHmac",
+        "crypto.createCipheriv",
+        "crypto.createDecipheriv",
+        "crypto.createSign",
+        "crypto.createVerify",
+    ];
+    const FRAME_INCOMPATIBLE_GLOBAL_WRAPPERS: [&str; 2] = [
+        "Object.create(globalThis)",
+        "Object.create(global)",
+    ];
+    QUALIFIED_SERVER_CALLS
+        .iter()
+        .chain(QUALIFIED_CRYPTO_CALLS.iter())
+        .chain(FRAME_INCOMPATIBLE_GLOBAL_WRAPPERS.iter())
+        .any(|pattern| code_text.contains(pattern))
+}
+
+/// Re-evaluate an already-unpacked extension directory whose `manifest.json` was written
+/// with `backend: None` before a derivation rule existed (e.g. an existing install of
+/// `google.google-antigravity`). Checks `extensionKind`, entry size, and the entry file's
+/// process-runtime markers so existing installs recover on next launch without reinstall.
+pub(crate) fn derive_backend_for_unpacked(
+    ext_dir: &Path,
+    manifest: &VsixManifest,
+) -> Option<BackendDecl> {
+    let main = manifest
+        .main
+        .as_deref()
+        .filter(|main| !main.trim().is_empty())?;
+    let node_backend = || BackendDecl {
+        kind: "node".to_owned(),
+        command: main.to_owned(),
+        args: Vec::new(),
+        protocol: None,
+        binaries: None,
+    };
+    if manifest
+        .extension_kind
+        .iter()
+        .any(|kind| kind.eq_ignore_ascii_case("workspace"))
+        || manifest.has_custom_editors()
+    {
+        return Some(node_backend());
+    }
+    let rel = main.trim_start_matches("./");
+    let candidates = [
+        ext_dir.join(rel),
+        ext_dir.join(format!("{rel}.js")),
+        ext_dir.join(format!("{rel}.cjs")),
+    ];
+    let entry_path = candidates.into_iter().find(|p| p.is_file())?;
+    let meta = std::fs::metadata(&entry_path).ok()?;
+    if meta.len() > FRAME_MAIN_MAX_BYTES {
+        return Some(node_backend());
+    }
+    let text = std::fs::read_to_string(&entry_path).ok()?;
+    if code_needs_process_runtime(&text) {
+        return Some(node_backend());
+    }
+    None
+}
+
 pub fn resolve_node_binaries(
     manifest: &VsixManifest,
     vsix: &Path,
@@ -327,6 +427,7 @@ pub fn resolve_node_binaries(
             .extension_kind
             .iter()
             .any(|kind| kind.eq_ignore_ascii_case("workspace"))
+            || manifest.has_custom_editors()
         {
             if let Some(main) = manifest
                 .main
@@ -348,12 +449,14 @@ pub fn resolve_node_binaries(
             .filter(|main| !main.trim().is_empty())
         {
             let main_rel = format!("extension/{}", main.trim_start_matches("./"));
+            let main_rel_js = format!("{main_rel}.js");
+            let main_rel_cjs = format!("{main_rel}.cjs");
             let entry_dir = entry_dir_of(main.trim_start_matches("./"));
             let (mut entry_bytes, mut tree_bytes) = (0u64, 0u64);
-            // Every loadable code file's text, for the socket scan below — the entry, its
-            // siblings and the `node_modules` tree alike, each within the frame map's own
-            // per-file bound (a file past it never crosses to the frame, so a socket call
-            // there cannot run in one either).
+            // Every loadable code file's text, for the process-runtime scan below — the
+            // entry, its siblings and the `node_modules` tree alike, each within the frame
+            // map's own per-file bound (a file past it never crosses to the frame, so a
+            // call there cannot run in one either).
             let mut code_text = String::new();
             let file =
                 std::fs::File::open(vsix).map_err(|e| format!("open {}: {e}", vsix.display()))?;
@@ -364,7 +467,7 @@ pub fn resolve_node_binaries(
                 let Some(rel) = name.strip_prefix("extension/").map(|r| r.to_owned()) else {
                     continue; // [Content_Types].xml, extension.vsixmanifest, …
                 };
-                if name == main_rel {
+                if name == main_rel || name == main_rel_js || name == main_rel_cjs {
                     entry_bytes = entry.size();
                 } else if !rel.is_empty()
                     && entry_dir.as_deref().is_some_and(|dir| rel.starts_with(dir))
@@ -387,28 +490,7 @@ pub fn resolve_node_binaries(
                 }
             }
             let too_big = entry_bytes > FRAME_MAIN_MAX_BYTES || tree_bytes > FRAME_TREE_MAX_BYTES;
-            const QUALIFIED_SERVER_CALLS: [&str; 5] = [
-                "http.createServer",
-                "https.createServer",
-                "net.createServer",
-                "tls.createServer",
-                "dgram.createServer",
-            ];
-            // The crypto constructors the frame's shim answers with an honest throw —
-            // the digests (`createHash`) and the randoms ARE served in a frame and stay
-            // off this list, so packages that only hash keep their frame.
-            const QUALIFIED_CRYPTO_CALLS: [&str; 5] = [
-                "crypto.createHmac",
-                "crypto.createCipheriv",
-                "crypto.createDecipheriv",
-                "crypto.createSign",
-                "crypto.createVerify",
-            ];
-            let needs_process_runtime = QUALIFIED_SERVER_CALLS
-                .iter()
-                .chain(QUALIFIED_CRYPTO_CALLS.iter())
-                .any(|call| code_text.contains(call));
-            if too_big || needs_process_runtime {
+            if too_big || code_needs_process_runtime(&code_text) {
                 return Ok(Some(BackendDecl {
                     kind: "node".to_owned(),
                     command: main.to_owned(),
@@ -813,5 +895,60 @@ module.exports = { mac };",
             info.capabilities.as_ref().unwrap().backend.is_none(),
             "hashing alone never derives a backend"
         );
+    }
+
+    #[test]
+    fn a_closure_bundle_using_object_create_globalthis_derives_the_node_backend() {
+        // Google Antigravity's Closure-compiled extension.js wraps its body in
+        // `Object.create(globalThis)`, which throws `The Window.document getter can
+        // only be used on instances of Window` inside WKWebView's sandboxed iframe.
+        let tmp = tempfile::tempdir().unwrap();
+        let exts = tmp.path().join("extensions");
+        std::fs::create_dir_all(&exts).unwrap();
+        let vsix = tmp.path().join("agy.vsix");
+        let file = std::fs::File::create(&vsix).unwrap();
+        let mut zip = zip::ZipWriter::new(file);
+        let options = zip::write::SimpleFileOptions::default();
+        zip.start_file("extension/package.json", options).unwrap();
+        zip.write_all(
+            br#"{"name":"google-antigravity","publisher":"google","version":"1.13.0","main":"./extension.js"}"#, 
+        )
+        .unwrap();
+        zip.start_file("extension/extension.js", options).unwrap();
+        zip.write_all(
+            b"(function(){}).call(Object.assign(Object.create(globalThis), {CLOSURE_NO_DEPS:true}));",
+        )
+        .unwrap();
+        zip.finish().unwrap();
+
+        let info = install_from_vsix_into(&exts, &vsix, false).unwrap();
+        let backend = info
+            .capabilities
+            .as_ref()
+            .unwrap()
+            .backend
+            .as_ref()
+            .expect("Closure globalThis wrapper derives the node backend");
+        assert_eq!(backend.kind, "node");
+        assert_eq!(backend.command, "./extension.js");
+
+        // Existing installs whose manifest.json previously wrote `backend: null`
+        // auto-upgrade on `list_installed` without requiring reinstall.
+        let manifest_path = exts.join("google.google-antigravity-1.13.0/manifest.json");
+        std::fs::write(
+            &manifest_path,
+            br#"{"id":"google.google-antigravity","version":"1.13.0","backend":null}"#,
+        )
+        .unwrap();
+        let listed = crate::list_installed(&exts).unwrap();
+        let upgraded = listed[0]
+            .capabilities
+            .as_ref()
+            .unwrap()
+            .backend
+            .as_ref()
+            .expect("list_installed upgrades stale backend: null");
+        assert_eq!(upgraded.kind, "node");
+        assert_eq!(upgraded.command, "./extension.js");
     }
 }

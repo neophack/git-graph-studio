@@ -39,6 +39,7 @@ pub const FEATURED: &[&str] = &[
     "moonshot-ai.kimi-code",
     "Google.google-antigravity",
     "neophack.git-graph-rs",
+    "cweijan.vscode-office",
 ];
 /// The GitHub REST API the app's own update check rides (`repos/{repo}/releases/latest`).
 /// The extension packages themselves download from nowhere but the registry and the
@@ -825,7 +826,8 @@ mod tests {
                 "Anthropic.claude-code",
                 "moonshot-ai.kimi-code",
                 "Google.google-antigravity",
-                "neophack.git-graph-rs"
+                "neophack.git-graph-rs",
+                "cweijan.vscode-office"
             ]
         );
         for id in FEATURED {
