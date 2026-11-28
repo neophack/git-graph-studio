@@ -286,6 +286,29 @@ pub async fn service_worker(State(daemon): State<Arc<Daemon>>, headers: HeaderMa
     }
 }
 
+/// Normalize an extension asset path: reject leading `/`, backslashes, NUL bytes, and
+/// `.` / `..` segments, while collapsing benign interior `//` (matching desktop `ggs://`
+/// serving when an extension concatenates `${baseUrl}/path` onto a trailing-slash base).
+fn normalize_ext_rel_path(path: &str) -> Option<String> {
+    if path.is_empty() || path.starts_with('/') || path.contains('\\') || path.contains('\0') {
+        return None;
+    }
+    let mut parts = Vec::new();
+    for seg in path.split('/') {
+        if seg.is_empty() {
+            continue;
+        }
+        if seg == ".." || seg == "." {
+            return None;
+        }
+        parts.push(seg);
+    }
+    if parts.is_empty() {
+        return None;
+    }
+    Some(parts.join("/"))
+}
+
 /// An installed package's file for a sandboxed page (§12.2): the resource token is the
 /// credential, and the answer allows any origin — an opaque-origin frame's module scripts
 /// load CORS-checked.
@@ -296,7 +319,7 @@ pub async fn ext_asset(
     if !daemon.check_resource_token(&tok, &inst) {
         return super::error(StatusCode::NOT_FOUND, "not found");
     }
-    let Some(path) = safe_rel_path(&path) else {
+    let Some(path) = normalize_ext_rel_path(&path) else {
         return super::error(StatusCode::NOT_FOUND, "not found");
     };
     let fetched = match fetch_from_instance(&daemon, &inst, AssetKind::Ext, &path).await {

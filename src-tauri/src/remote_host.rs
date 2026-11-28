@@ -518,12 +518,37 @@ fn guess_type(path: &str) -> &'static str {
     }
 }
 
+/// Normalize an extension asset path for remote serving: reject leading `/`, backslashes,
+/// NUL bytes, and `.` / `..` segments, while collapsing benign interior `//` (matching
+/// desktop `ggs://` serving when an extension concatenates `${baseUrl}/path` onto a
+/// trailing-slash base).
+fn normalize_ext_rel(path: &str) -> Option<String> {
+    if path.is_empty() || path.starts_with('/') || path.contains('\\') || path.contains('\0') {
+        return None;
+    }
+    let mut parts = Vec::new();
+    for seg in path.split('/') {
+        if seg.is_empty() {
+            continue;
+        }
+        if seg == ".." || seg == "." {
+            return None;
+        }
+        parts.push(seg);
+    }
+    if parts.is_empty() {
+        return None;
+    }
+    Some(parts.join("/"))
+}
+
 /// An installed package's file, through the `ggs` protocol's own serving function — the
 /// same confinement rules as the desktop's page iframes.
 pub fn ext_asset(app: &AppHandle, path: &str) -> (u16, String, Vec<u8>) {
-    if !safe_rel(path) {
+    let Some(path) = normalize_ext_rel(path) else {
         return (404, "text/plain".into(), Vec::new());
-    }
+    };
+    let path = path.as_str();
     let Ok(request) = tauri::http::Request::builder()
         .uri(format!("ggs://localhost/{path}"))
         .body(Vec::new())
