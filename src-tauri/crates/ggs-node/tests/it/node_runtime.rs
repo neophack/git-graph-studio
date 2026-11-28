@@ -3506,3 +3506,104 @@ ggs.onRequest(async () => {
     assert_eq!(res["ping"]["duration"], json!(true), "{res}");
     assert_eq!(res["ping"]["payload"], json!("12345678"), "{res}");
 }
+#[test]
+fn tls_sockets_and_https_server_work_end_to_end() {
+    let tmp = tempfile::tempdir().unwrap();
+    let cert = "-----BEGIN CERTIFICATE-----\n\
+MIICyzCCAbOgAwIBAgIJAII7s9qQL7prMA0GCSqGSIb3DQEBCwUAMBQxEjAQBgNV\n\
+BAMMCWxvY2FsaG9zdDAgFw0yNjExMjgwMDMxMDNaGA8yMTI2MTEwNDAwMzEwM1ow\n\
+FDESMBAGA1UEAwwJbG9jYWxob3N0MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIB\n\
+CgKCAQEA822TE8P+ajT5nv2OMceaUpkD7O8yGjH3ePaUF7kvth2GHYXmp6uM3lzy\n\
+vykhAeww3Q8Lk6cVtWEanOJ11eYaPUGXjF5skZ9uInRLhvMMUcur0+p5zOKxUps4\n\
+MUrGCpP2nM2Gxz1xa60D3LmF449DZifTWlPg42jrdhanviYROxjeod63LW8D/m+R\n\
+PclqEgYH/4PGaEX7QMFk28vrugCmVytmsmrvBYHQ7Xa6kY3cjKxtUVmGrM6xUZqJ\n\
+MdYksqURC1uXWxPbFS6IWiDKhD0IJ2ZzYhKXXV/qpAqc7EOWrBZRUoae59h8di1Q\n\
+tUMqZCoc6OQP3lt++bgkwWxb0U+9TQIDAQABox4wHDAaBgNVHREEEzARgglsb2Nh\n\
+bGhvc3SHBH8AAAEwDQYJKoZIhvcNAQELBQADggEBALFA9xDBJKIudg1gf/YsDbSL\n\
++r6+62rqg8bjwBMZNzQ5pg34D2mT3e/Evm56gaGbPSVyA+qyHCWC9z4AMfgpbMew\n\
+dFlc8uMmUBlIyoL53E9zDgu5njBexkmKDmWlO9VKeBCIAIBTkzRjpdNRJr1ZQ++a\n\
+e1JGXe2a+OB266sCCgTylLZa+VIS/LhIfKtv67Q2GVAz68/PnBQXYoafUA83PnTK\n\
+jA85OJgeJ1xbyhtpt9m/NKre6Q8bIaNr4sXNjCxAf7x4875wwVQ2Xf3zwzKtmBgN\n\
+WGc+AVPOIo06CX8xTIbl8k8H7eVWtPu4kmCZoV9FKKknrURVW5YK9swIUI6g3qE=\n\
+-----END CERTIFICATE-----\n";
+    let key = "-----BEGIN PRIVATE KEY-----\n\
+MIIEvgIBADANBgkqhkiG9w0BAQEFAASCBKgwggSkAgEAAoIBAQDzbZMTw/5qNPme\n\
+/Y4xx5pSmQPs7zIaMfd49pQXuS+2HYYdheanq4zeXPK/KSEB7DDdDwuTpxW1YRqc\n\
+4nXV5ho9QZeMXmyRn24idEuG8wxRy6vT6nnM4rFSmzgxSsYKk/aczYbHPXFrrQPc\n\
+uYXjj0NmJ9NaU+DjaOt2Fqe+JhE7GN6h3rctbwP+b5E9yWoSBgf/g8ZoRftAwWTb\n\
+y+u6AKZXK2ayau8FgdDtdrqRjdyMrG1RWYaszrFRmokx1iSypRELW5dbE9sVLoha\n\
+IMqEPQgnZnNiEpddX+qkCpzsQ5asFlFShp7n2Hx2LVC1QypkKhzo5A/eW375uCTB\n\
+bFvRT71NAgMBAAECggEALagrodVs7napKwzbkrKhW0Sf29yxRQCCLgnxlNGDBWFc\n\
+OkVXEbO3ZC2Cyh/otPeb4ppjzXnVNIPV/f7rowbZfQvEZOuA6X9BpOyzDcigUuck\n\
+f0bHOYp7P8clLvmbU3iVFKvnz47SqyN0Sf3yAtBoD80AczywPXb8UtXE+IEjUjXm\n\
+RjsNOMEfF8c78GVvju3GlIA8OXMmRYHLplO9Vm2nykXqO4xcFuNQ8CnMfBxQQKes\n\
+S85GGLvZivyFputeqBbDuQ+UvQw25K2bM6KO/AaZMES/BK0qtrrRFxxMCxJx2Vnu\n\
+26+0mbzQD7MMY0lXkmmHKdbqNQHRq5QmYeweTaHyAQKBgQD73cht3uwa/tTUklxR\n\
+comBZCN5dNgTK5ACthakpckDdco2n6Q53h0mjrxIEqpssy1Je10/lv+JSVsPjeKL\n\
+Y538oJEBD4G2yRaKga2oN9zL0j9kgioWAtJ8FeJ3PjRn/OrLyrJ0UNRA4byqC5gu\n\
+OxLcJhioJgzwxsjaRG1hMvIJbQKBgQD3bFaG37+kwH5AjRL1tcji3OEpAsVM8/PL\n\
+xusZtxoZgoqp63wn9yvass+CngdAQva/dnaIFa9z3XgG2ymMaFK5yJvQmLFMrqJy\n\
+8rzjg9MsRzM8VIh3RpxDnMoyBbqbfIY82pTuVFeVtN1dI1eeh4mEKzeedCltrjCl\n\
+P7a/b0r3YQKBgQDI99WGvbp9a9rc5xAcuRy5DvMzZaVH3pmhYDO/Gr3DMgiw/z7m\n\
+IbH24yufAq3T4ECBgpsMM2sg21R6m8cpW8pjGqe5RetFszx2NjUfpbtbMx78DtSQ\n\
+DZ5v/nJenVbppqifBdTQ9PH392c389pxARfya79+5CWtNaBscO8qAKGaHQKBgFAJ\n\
+a7QVjRjua+jVudxiAanhabSqgMhz4dl5b3PSF09JOzHcSz1iZ31Henj2RcIz5z3o\n\
+RE+hNDB24+zT2Izi8l/G1SCVREVZ+JLWkuPGMPmRzrElZz+uR75XadDkqYjCr2ng\n\
+C21NO0fiSflnBWDy1zk6AbPwP7aLMpFCGwuyJL4BAoGBAO1TvV2utgTEO+3M2N/s\n\
+fK5gkAa2hZqgX5oqkkFtD0WGPlLjSccah2XK4+VVm2/vqP6kAQIeTWF96tDXJV0i\n\
+LrK6tI+QT63pKfvzFNn9qXGmvcLUWCk0chS8OcxAgF8zMoKi49EKUA8W2O5aPMfM\n\
+M33CXiN2NARbwXuuHk82YHtt\n\
+-----END PRIVATE KEY-----\n";
+    let main = format!(
+        r#"
+const tls = require('node:tls');
+const https = require('node:https');
+const CERT = {cert};
+const KEY = {key};
+ggs.onRequest(async () => {{
+    // 1. Raw TLS echo server + client with ALPN negotiation.
+    const tlsServer = tls.createServer({{ cert: CERT, key: KEY, ALPNProtocols: ['echo/1'] }}, (socket) => {{
+        socket.on('data', (chunk) => socket.end('tls-echo:' + chunk.toString('utf8')));
+    }});
+    await new Promise((resolve, reject) => {{ tlsServer.once('error', reject); tlsServer.listen(0, '127.0.0.1', resolve); }});
+    const tlsPort = tlsServer.address().port;
+    const tlsRes = await new Promise((resolve, reject) => {{
+        const sock = tls.connect({{ host: '127.0.0.1', port: tlsPort, servername: 'localhost', rejectUnauthorized: false, ALPNProtocols: ['echo/1'] }});
+        let text = '';
+        sock.on('error', reject);
+        sock.on('secureConnect', () => sock.write('ping'));
+        sock.on('data', (c) => {{ text += c.toString('utf8'); }});
+        sock.on('end', () => resolve({{ text, alpn: sock.alpnProtocol, encrypted: sock.encrypted }}));
+    }});
+    await new Promise((resolve) => tlsServer.close(resolve));
+
+    // 2. https.createServer over TLS serving an HTTP/1.1 response.
+    const httpsServer = https.createServer({{ cert: CERT, key: KEY }}, (req, res) => {{
+        res.writeHead(200, {{ 'content-type': 'text/plain' }});
+        res.end('https-ok:' + req.url);
+    }});
+    await new Promise((resolve, reject) => {{ httpsServer.once('error', reject); httpsServer.listen(0, '127.0.0.1', resolve); }});
+    const httpsPort = httpsServer.address().port;
+    const httpsRes = await new Promise((resolve, reject) => {{
+        const sock = tls.connect({{ host: '127.0.0.1', port: httpsPort, servername: 'localhost', rejectUnauthorized: false }});
+        let raw = '';
+        sock.on('error', reject);
+        sock.on('secureConnect', () => sock.write('GET /check HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n'));
+        sock.on('data', (c) => {{ raw += c.toString('utf8'); }});
+        sock.on('end', () => resolve(raw));
+    }});
+    await new Promise((resolve) => httpsServer.close(resolve));
+    return {{ tlsRes, httpsOk: httpsRes.includes('200 OK') && httpsRes.includes('https-ok:/check') }};
+}});
+"#,
+        cert = serde_json::to_string(cert).unwrap(),
+        key = serde_json::to_string(key).unwrap(),
+    );
+    let entry = make_package(tmp.path(), &[("main.js", &main)]).join("main.js");
+    let answers = serve(entry, &[initialize(), run_command("tls", json!([]))]);
+    let res = answers[1].as_ref().expect("tls probe answered");
+    assert_eq!(res["tlsRes"]["text"], json!("tls-echo:ping"), "{res}");
+    assert_eq!(res["tlsRes"]["alpn"], json!("echo/1"), "{res}");
+    assert_eq!(res["tlsRes"]["encrypted"], json!(true), "{res}");
+    assert_eq!(res["httpsOk"], json!(true), "{res}");
+}

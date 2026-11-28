@@ -19,6 +19,7 @@ mod net;
 mod os;
 mod path;
 mod support;
+mod tls_net;
 
 use std::path::{Path, PathBuf};
 
@@ -346,6 +347,36 @@ pub fn register_natives(context: &mut Context) -> JsResult<()> {
             "__ggsH2CloseServer",
             1,
             NativeFunction::from_fn_ptr(h2_net::h2_close_server),
+        ),
+        (
+            "__ggsTlsConnect",
+            1,
+            NativeFunction::from_fn_ptr(tls_net::tls_connect),
+        ),
+        (
+            "__ggsTlsWrite",
+            2,
+            NativeFunction::from_fn_ptr(tls_net::tls_write),
+        ),
+        (
+            "__ggsTlsEnd",
+            1,
+            NativeFunction::from_fn_ptr(tls_net::tls_end),
+        ),
+        (
+            "__ggsTlsDestroy",
+            1,
+            NativeFunction::from_fn_ptr(tls_net::tls_destroy),
+        ),
+        (
+            "__ggsTlsListen",
+            1,
+            NativeFunction::from_fn_ptr(tls_net::tls_listen),
+        ),
+        (
+            "__ggsTlsCloseServer",
+            1,
+            NativeFunction::from_fn_ptr(tls_net::tls_close_server),
         ),
     ];
     for (name, length, function) in natives {

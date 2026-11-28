@@ -4421,12 +4421,16 @@ for (const name of ['dispose', 'asyncDispose']) {
 		};
 		const globalAgent = new Agent({ keepAlive: true });
 		const createServer = protocol === 'https:'
-			? () => {
-				const server = new HttpServer();
-				server.listen = () => {
-					tick(() => server.emit('error', Object.assign(new Error('TLS servers are not available in the ggs-node runtime'), { code: 'ERR_NOT_SUPPORTED' })));
-					return server;
-				};
+			? (options, listener) => {
+				if (typeof options === 'function') { listener = options; options = {}; }
+				const server = builtins.tls.createServer(options ?? {});
+				server.timeout = 0;
+				server.keepAliveTimeout = 5000;
+				server.headersTimeout = 60000;
+				server.requestTimeout = 300000;
+				server.maxHeadersCount = null;
+				if (typeof listener === 'function') server.on('request', listener);
+				server.on('secureConnection', (socket) => serveHttp(server, socket));
 				return server;
 			}
 			: (options, listener) => new HttpServer(options, listener);
@@ -5722,12 +5726,203 @@ for (const name of ['dispose', 'asyncDispose']) {
 			}
 		};
 	})();
+	/* tls — full native TLS client/server sockets backed by tokio-rustls. */
+	(() => {
+		class TLSSocket extends Duplex {
+			constructor(nativeId, meta = {}) {
+				super();
+				this.__id = nativeId;
+				this.encrypted = true;
+				this.authorized = meta.authorized ?? true;
+				this.authorizationError = null;
+				this.alpnProtocol = meta.alpnProtocol ?? false;
+				this.servername = meta.servername ?? '';
+				this.localAddress = meta.localAddress ?? '127.0.0.1';
+				this.localPort = meta.localPort ?? 0;
+				this.remoteAddress = meta.remoteAddress;
+				this.remotePort = meta.remotePort;
+				this.connecting = Boolean(meta.connecting);
+				this.__closed = false;
+				nativeRoutes.set(nativeId, (event, data, bytes) => this.__onNative(event, data, bytes));
+			}
+			__onNative(event, data, bytes) {
+				switch (event) {
+					case 'secureConnect':
+						this.connecting = false;
+						this.authorized = Boolean(data?.authorized ?? true);
+						this.alpnProtocol = data?.alpnProtocol ?? false;
+						if (data?.localAddress) this.localAddress = data.localAddress;
+						if (data?.localPort) this.localPort = data.localPort;
+						if (data?.remoteAddress) this.remoteAddress = data.remoteAddress;
+						if (data?.remotePort) this.remotePort = data.remotePort;
+						this.emit('connect');
+						this.emit('secureConnect');
+						break;
+					case 'data':
+						this.push(Buffer.from(bytes));
+						break;
+					case 'end':
+						this.push(null);
+						break;
+					case 'error':
+						this.destroy(netError(data));
+						break;
+					case 'close':
+						nativeRoutes.delete(this.__id);
+						if (!this.__closed) {
+							this.__closed = true;
+							this.destroyed = true;
+							this.emit('close', false);
+						}
+						break;
+				}
+			}
+			_write(chunk, encoding, callback) {
+				if (this.__closed || this.destroyed) return callback(netError({ code: 'EPIPE', message: 'TLS socket closed' }));
+				__ggsTlsWrite(this.__id, toBytes(chunk, encoding));
+				callback();
+			}
+			_final(callback) {
+				if (!this.__closed) __ggsTlsEnd(this.__id);
+				callback();
+			}
+			_destroy(error, callback) {
+				if (!this.__closed) {
+					this.__closed = true;
+					nativeRoutes.delete(this.__id);
+					__ggsTlsDestroy(this.__id);
+				}
+				callback(error);
+			}
+			address() { return { address: this.localAddress, family: 'IPv4', port: this.localPort }; }
+			getProtocol() { return 'TLSv1.3'; }
+			getPeerCertificate() { return {}; }
+			getCipher() { return { name: 'TLS_AES_256_GCM_SHA384', standardName: 'TLS_AES_256_GCM_SHA384', version: 'TLSv1.3' }; }
+			setNoDelay() { return this; }
+			setKeepAlive() { return this; }
+			setTimeout(ms, cb) {
+				if (typeof cb === 'function' && Number(ms) > 0) {
+					const t = setTimeout(() => { if (!this.__closed) this.emit('timeout'); }, Number(ms));
+					this.once('close', () => clearTimeout(t));
+				}
+				return this;
+			}
+			ref() { return this; }
+			unref() { return this; }
+		}
+
+		class TlsServer extends EventEmitter {
+			constructor(options = {}, listener) {
+				super();
+				if (typeof options === 'function') { listener = options; options = {}; }
+				this.__options = options ?? {};
+				this.__id = null;
+				this.__address = null;
+				this.__sockets = new Set();
+				if (typeof listener === 'function') this.on('secureConnection', listener);
+			}
+			get listening() { return this.__id !== null; }
+			listen(...args) {
+				let port = 0;
+				let host;
+				const callback = typeof args[args.length - 1] === 'function' ? args.pop() : undefined;
+				if (typeof args[0] === 'object' && args[0] !== null) { port = args[0].port ?? 0; host = args[0].host; }
+				else { port = args[0] ?? 0; if (typeof args[1] === 'string') host = args[1]; }
+				if (callback) this.once('listening', callback);
+				let info;
+				try {
+					info = __ggsTlsListen({
+						host: host ?? '0.0.0.0',
+						port: Number(port) || 0,
+						cert: this.__options.cert ? String(this.__options.cert) : undefined,
+						key: this.__options.key ? String(this.__options.key) : undefined,
+						ALPNProtocols: Array.isArray(this.__options.ALPNProtocols) ? this.__options.ALPNProtocols.map(String) : undefined
+					});
+				} catch (err) {
+					tick(() => this.emit('error', nativeThrow(err)));
+					return this;
+				}
+				this.__id = info.id;
+				this.__address = { address: info.address, family: info.family, port: info.port };
+				nativeRoutes.set(info.id, (event, data) => {
+					if (event !== 'secureConnection') return;
+					const sock = new TLSSocket(data.socketId, {
+						authorized: true,
+						alpnProtocol: data.alpnProtocol ?? false,
+						localAddress: data.localAddress,
+						localPort: data.localPort,
+						remoteAddress: data.remoteAddress,
+						remotePort: data.remotePort,
+						connecting: false
+					});
+					this.__sockets.add(sock);
+					sock.once('close', () => this.__sockets.delete(sock));
+					this.emit('secureConnection', sock);
+				});
+				tick(() => this.emit('listening'));
+				return this;
+			}
+			address() { return this.__address; }
+			setTimeout(ms, cb) { this.timeout = Number(ms) || 0; if (typeof cb === 'function') this.on('timeout', cb); return this; }
+			closeAllConnections() { for (const s of this.__sockets) s.destroy(); }
+			closeIdleConnections() { }
+			close(callback) {
+				if (this.__id === null) { if (typeof callback === 'function') tick(() => callback()); return this; }
+				nativeRoutes.delete(this.__id);
+				__ggsTlsCloseServer(this.__id);
+				this.__id = null;
+				if (typeof callback === 'function') this.once('close', callback);
+				tick(() => this.emit('close'));
+				return this;
+			}
+			ref() { return this; }
+			unref() { return this; }
+		}
+
+		builtins.tls = {
+			TLSSocket,
+			Server: TlsServer,
+			DEFAULT_MIN_VERSION: 'TLSv1.2',
+			DEFAULT_MAX_VERSION: 'TLSv1.3',
+			rootCertificates: [],
+			createSecureContext: (options = {}) => ({ context: { ...options } }),
+			connect(...args) {
+				let options = {};
+				let callback;
+				if (typeof args[0] === 'number' || typeof args[0] === 'string') {
+					options.port = Number(args[0]);
+					if (typeof args[1] === 'string') { options.host = args[1]; options = { ...options, ...(typeof args[2] === 'object' ? args[2] : {}) }; callback = typeof args[2] === 'function' ? args[2] : args[3]; }
+					else if (typeof args[1] === 'object' && args[1] !== null) { options = { ...args[1], port: options.port }; callback = args[2]; }
+					else if (typeof args[1] === 'function') { callback = args[1]; }
+				} else if (typeof args[0] === 'object' && args[0] !== null) {
+					options = { ...args[0] };
+					callback = typeof args[1] === 'function' ? args[1] : undefined;
+				}
+				const host = options.host ?? 'localhost';
+				const port = Number(options.port ?? 443);
+				const servername = options.servername ?? host;
+				const id = __ggsTlsConnect({
+					host,
+					port,
+					servername,
+					rejectUnauthorized: options.rejectUnauthorized !== false,
+					ALPNProtocols: Array.isArray(options.ALPNProtocols) ? options.ALPNProtocols.map(String) : undefined
+				});
+				const socket = new TLSSocket(id, { servername, connecting: true, authorized: options.rejectUnauthorized !== false });
+				if (typeof callback === 'function') socket.once('secureConnect', callback);
+				return socket;
+			},
+			createServer(options, listener) {
+				return new TlsServer(options, listener);
+			}
+		};
+	})();
 	/* path/posix and path/win32 — the one honest platform implementation. */
 	builtins['path/posix'] = path.posix;
 	builtins['path/win32'] = path;
 
 	/* process — the members the libraries read beyond the prelude's core. */
-	process.features = { inspector: false, ipv6: true, tls: false, typescript: false };
+	process.features = { inspector: false, ipv6: true, tls: true, typescript: false };
 	process.noDeprecation = false;
 	process.throwDeprecation = false;
 	process.release = { name: 'node' };
