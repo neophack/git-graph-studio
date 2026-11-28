@@ -476,11 +476,42 @@ for (const name of ['dispose', 'asyncDispose']) {
 
 /* ---------- timers ---------- */
 (() => {
-	globalThis.setTimeout = (fn, ms, ...args) => __ggsSetTimeout(fn, Number(ms) || 0, false, args);
-	globalThis.setInterval = (fn, ms, ...args) => __ggsSetTimeout(fn, Number(ms) || 1, true, args);
-	globalThis.clearTimeout = (id) => { if (id !== undefined && id !== null) __ggsClearTimeout(Number(id)); };
+	/* Node returns a Timeout/Immediate handle, not the browser's numeric id. The extension
+	 * host owns the process lifetime, so ref/unref changes only the handle's observable
+	 * state; clear still reaches the native id, and numeric coercion keeps legacy callers. */
+	class GgsTimer {
+		constructor(id) {
+			this.id = id;
+			this.referenced = true;
+		}
+		ref() {
+			this.referenced = true;
+			return this;
+		}
+		unref() {
+			this.referenced = false;
+			return this;
+		}
+		hasRef() {
+			return this.referenced;
+		}
+		close() {
+			__ggsClearTimeout(this.id);
+			return this;
+		}
+		valueOf() {
+			return this.id;
+		}
+		[Symbol.toPrimitive]() {
+			return this.id;
+		}
+	}
+	const timerId = (value) => value instanceof GgsTimer ? value.id : Number(value);
+	globalThis.setTimeout = (fn, ms, ...args) => new GgsTimer(__ggsSetTimeout(fn, Number(ms) || 0, false, args));
+	globalThis.setInterval = (fn, ms, ...args) => new GgsTimer(__ggsSetTimeout(fn, Number(ms) || 1, true, args));
+	globalThis.clearTimeout = (id) => { if (id !== undefined && id !== null) __ggsClearTimeout(timerId(id)); };
 	globalThis.clearInterval = globalThis.clearTimeout;
-	globalThis.setImmediate = (fn, ...args) => __ggsSetTimeout(fn, 0, false, args);
+	globalThis.setImmediate = (fn, ...args) => new GgsTimer(__ggsSetTimeout(fn, 0, false, args));
 	globalThis.clearImmediate = globalThis.clearTimeout;
 	globalThis.queueMicrotask = (fn) => Promise.resolve().then(fn);
 })();

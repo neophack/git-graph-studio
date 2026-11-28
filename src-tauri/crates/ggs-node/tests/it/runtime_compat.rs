@@ -132,6 +132,56 @@ fn make_package(tmp: &Path, main: &str) -> PathBuf {
 }
 
 #[test]
+fn timer_handles_support_kimis_unref_and_clear_calls() {
+    let tmp = tempfile::tempdir().unwrap();
+    let entry = make_package(
+        tmp.path(),
+        r#"
+module.exports = { dispatch: async () => {
+    let intervalTicks = 0;
+    let timeoutTicks = 0;
+    let immediateTicks = 0;
+    const interval = setInterval(() => { intervalTicks += 1; }, 2);
+    const timeout = setTimeout(() => { timeoutTicks += 1; }, 1000);
+    const immediate = setImmediate(() => { immediateTicks += 1; });
+    const facts = {
+        intervalUnref: interval.unref() === interval,
+        intervalRef: interval.ref() === interval,
+        intervalHasRef: interval.hasRef(),
+        timeoutUnref: timeout.unref() === timeout,
+        timeoutHasRef: timeout.hasRef() === false,
+        immediateUnref: immediate.unref() === immediate,
+        numericId: Number.isInteger(Number(timeout)),
+    };
+    clearInterval(interval);
+    clearTimeout(timeout);
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    facts.intervalTicks = intervalTicks;
+    facts.timeoutTicks = timeoutTicks;
+    facts.immediateTicks = immediateTicks;
+    return facts;
+} };
+"#,
+    );
+    let answers = serve(entry);
+    let result = answers[1].clone().expect("Node timer handles answer");
+    for fact in [
+        "intervalUnref",
+        "intervalRef",
+        "intervalHasRef",
+        "timeoutUnref",
+        "timeoutHasRef",
+        "immediateUnref",
+        "numericId",
+    ] {
+        assert_eq!(result[fact], json!(true), "{fact}: {result}");
+    }
+    assert_eq!(result["intervalTicks"], json!(0));
+    assert_eq!(result["timeoutTicks"], json!(0));
+    assert_eq!(result["immediateTicks"], json!(1));
+}
+
+#[test]
 fn read_streams_support_kimis_async_iteration() {
     let tmp = tempfile::tempdir().unwrap();
     let entry = make_package(
