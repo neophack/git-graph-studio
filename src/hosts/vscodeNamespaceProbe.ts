@@ -22,7 +22,9 @@
 
 import { shimLogOnce } from './vscodeApi';
 
-const INTEROP_KEYS = new Set(['then', 'default', '__esModule', 'nodeType', 'inspect', 'toString']);
+// `process` is checked by Electron/Antigravity bundles (`globalThis.vscode.process`)
+// to detect VS Code's Electron renderer preload before falling back to Node `process`.
+const INTEROP_KEYS = new Set(['then', 'default', '__esModule', 'nodeType', 'inspect', 'toString', 'process']);
 
 /** The child namespaces of the `vscode` API that get the same treatment one level down. */
 const NAMESPACE_KEYS = new Set([

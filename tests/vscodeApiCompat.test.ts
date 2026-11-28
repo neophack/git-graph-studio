@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { CodeAction, CodeActionKind, CodeLens, EnvironmentVariableMutatorType, Range, TextEdit, Uri, createVscodeApi, serveHostCall, type HostBridge, type HostContext } from '../src/hosts/vscodeApi';
+import { probeVscodeNamespace } from '../src/hosts/vscodeNamespaceProbe';
 import { applyContributions, defaultCustomEditorForFile, matchingCustomEditors, removeContributions } from '../src/features/extensions/contributions';
 
 function makeApi() {
@@ -247,6 +248,21 @@ describe('Kimi & Antigravity VS Code API compatibility', () => {
 		expect(logs.filter((l) => l.message.includes('unsupported API'))).toEqual([]);
 	});
 
+	it('treats vscode.process as an interop check without logging an unsupported API warning', () => {
+		const { api, logs } = makeApi();
+		const probed = probeVscodeNamespace(api) as Record<string, unknown>;
+		expect(probed['process']).toBeUndefined();
+		expect('process' in probed).toBe(false);
+		expect(logs.filter((l) => l.message.includes('vscode.process'))).toEqual([]);
+	});
+
+	it('exposes VS Code runtime identity on vscode.env and vscode.version', () => {
+		const { api } = makeApi();
+		expect(api.env.appName).toBe('Visual Studio Code');
+		expect(api.env.appVersion).toBe('1.106.0');
+		expect(api.env.uriScheme).toBe('vscode');
+		expect(api.version).toBe('1.106.0');
+	});
 });
 
 describe('VS Code parity implementations for formerly degraded APIs', () => {
