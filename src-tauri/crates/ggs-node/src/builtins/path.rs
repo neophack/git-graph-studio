@@ -219,7 +219,7 @@ fn path_relative(_this: &JsValue, args: &[JsValue], context: &mut Context) -> Js
         result.push((*part).to_owned());
     }
     Ok(text(if result.is_empty() {
-        ".".to_owned()
+        String::new()
     } else {
         result.join(sep)
     }))

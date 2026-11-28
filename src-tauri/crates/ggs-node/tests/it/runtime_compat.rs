@@ -220,6 +220,27 @@ module.exports = { dispatch: async () => {
 }
 
 #[test]
+fn relative_paths_match_node_for_session_workdir_checks() {
+    let tmp = tempfile::tempdir().unwrap();
+    let entry = make_package(
+        tmp.path(),
+        r#"
+const path = require('path');
+module.exports = { dispatch: () => ({
+    same: path.relative('/tmp/root', '/tmp/root'),
+    child: path.relative('/tmp/root', '/tmp/root/session'),
+    parent: path.relative('/tmp/root/session', '/tmp/root'),
+}) };
+"#,
+    );
+    let answers = serve(entry);
+    let result = answers[1].clone().expect("path.relative answers");
+    assert_eq!(result["same"], json!(""));
+    assert_eq!(result["child"], json!("session"));
+    assert_eq!(result["parent"], json!(".."));
+}
+
+#[test]
 fn file_handle_write_file_honors_append_mode() {
     let tmp = tempfile::tempdir().unwrap();
     let entry = make_package(
