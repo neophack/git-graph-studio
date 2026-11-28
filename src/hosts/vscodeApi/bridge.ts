@@ -128,7 +128,12 @@ export interface TabSnapshot {
 	id: string;
 	label: string;
 	dirty: boolean;
-	input: { kind: 'text'; path: string } | { kind: 'diff'; original: string; modified: string } | { kind: 'webview'; viewType: string; extId: string; panelId: number } | null;
+	input:
+		| { kind: 'text'; path: string }
+		| { kind: 'diff'; original: string; modified: string }
+		| { kind: 'webview'; viewType: string; extId: string; panelId: number }
+		| { kind: 'custom'; viewType: string; uri: string; extId: string; panelId: number }
+		| null;
 }
 
 /** One editor group: VS Code's `TabGroup` (its column is its 1-based position). */

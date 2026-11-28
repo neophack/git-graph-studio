@@ -145,6 +145,25 @@ export const dirtyMethods: ThisType<EditorGroup> = {
 			return;
 		}
 		if (editor.input.kind !== 'file' || !editor.view) return;
+		if (this.onWillSaveFile) {
+			const preEdits = await this.onWillSaveFile(editor.input.path, editor.view.state.doc.toString()).catch(() => []);
+			if (preEdits.length > 0 && editor.view && this.open.includes(editor)) {
+				const doc = editor.view.state.doc;
+				const position = (line: number, character: number): number => {
+					const target = doc.line(Math.max(1, Math.min(line, doc.lines)));
+					return Math.min(target.from + Math.max(0, character), target.to);
+				};
+				const changes = [...preEdits]
+					.sort((a, b) => (a.startLine - b.startLine) || (a.startCharacter - b.startCharacter))
+					.reverse()
+					.map((edit) => {
+						const from = Math.min(position(edit.startLine, edit.startCharacter), doc.length);
+						const to = Math.max(from, Math.min(position(edit.endLine, edit.endCharacter), doc.length));
+						return { from, to, insert: edit.newText };
+					});
+				editor.view.dispatch({ changes });
+			}
+		}
 		// The saved baseline is the buffer as it crosses this line: an edit landing while
 		// the write runs leaves the buffer past what disk now holds, and the tab must stay
 		// dirty for it.

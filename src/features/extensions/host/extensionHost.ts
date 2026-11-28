@@ -77,6 +77,12 @@ export class ExtensionHost {
 
 	readonly definitionProviders = new Map<string, { extId: string; id: string; selectors: FormatterSelector[]; handle: FrameHandle }>();
 
+	readonly webviewPanelSerializers = new Map<string, { extId: string; handle: FrameHandle }>();
+	readonly uriHandlers = new Map<string, { extId: string; handle: FrameHandle }>();
+
+	readonly customEditorProviders = new Map<string, { extId: string; handle: FrameHandle }>();
+
+	readonly willSaveListeners = new Set<string>();
 	readonly dependencyWarned = new Set<string>();
 
 	readonly documentChangeTimers = new Map<string, ReturnType<typeof setTimeout>>();
@@ -206,7 +212,7 @@ export class ExtensionHost {
 
 	decorTypesByExt = new Map<string, Set<string>>();
 
-	onOpenFile: ((path: string, line?: number, column?: number, placement?: EditorPlacement, extId?: string) => void) | null = null;
+	onOpenFile: ((path: string, line?: number, column?: number, placement?: EditorPlacement, extId?: string, forceDefault?: boolean) => void) | null = null;
 
 	documentText: ((path: string) => string | null) | null = null;
 
@@ -430,7 +436,7 @@ export class ExtensionHost {
 
 	declare openVscodeDiff: (left: unknown, right: unknown, title: unknown, column: unknown) => Promise<void> ;
 
-	declare openVscodeDocument: (uri: unknown, column: unknown, extId?: string) => Promise<void> ;
+	declare openVscodeDocument: (uri: unknown, column: unknown, extId?: string, forceDefault?: boolean) => Promise<void> ;
 
 	declare runProcessCommand: (extId: string, command: string, args?: unknown[]) => Promise<void>;
 
@@ -607,6 +613,11 @@ export class ExtensionHost {
 
 	declare noteDocumentSaved: (path: string) => void ;
 
+	declare notifyWillSaveDocument: (path: string, text: string, reason?: number) => Promise<{ startLine: number; startCharacter: number; endLine: number; endCharacter: number; newText: string }[]> ;
+
+	declare handleUri: (rawUri: string) => Promise<boolean> ;
+
+	declare openCustomEditor: (viewType: string, uri: unknown, column?: unknown) => Promise<boolean> ;
 	declare noteLanguageOpened: (fileName: string) => void ;
 
 	declare matchesWorkspaceContains: (patterns: string[]) => Promise<boolean> ;

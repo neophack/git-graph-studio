@@ -117,6 +117,16 @@ pub fn seed_launch_paths(
     true
 }
 
+/// Custom-scheme URIs (`ggs://<extId>/...`) handed to the app by the OS (OAuth callbacks,
+/// deep links for VS Code extensions that registered `window.registerUriHandler`).
+#[cfg(any(target_os = "macos", test))]
+pub fn opened_uris(urls: &[tauri::Url]) -> Vec<String> {
+    urls.iter()
+        .filter(|url| url.scheme().eq_ignore_ascii_case("ggs"))
+        .map(|url| url.as_str().to_owned())
+        .collect()
+}
+
 /// The `studio://open-paths` payload: a Finder handoff crossing to a frontend that
 /// has already booted.
 #[cfg(target_os = "macos")]
@@ -127,15 +137,24 @@ struct OpenedPaths {
     files: Vec<String>,
 }
 
+/// The `studio://open-uri` payload: `ggs://` URI callbacks forwarded to `ExtensionHost`.
+#[cfg(target_os = "macos")]
+#[derive(serde::Serialize, Clone)]
+#[serde(rename_all = "camelCase")]
+struct OpenedUris {
+    uris: Vec<String>,
+}
+
 /// A Finder "Open With" handoff: macOS asked the running app to open folders or files
-/// (the bundle's `public.folder` declaration, the file associations). A frontend that
-/// has not read its boot context yet — Finder launched the app on this very path —
-/// takes the argv-launch seeding; a booted one is told over the event, and the
-/// workbench routes it: a folder takes over an empty window and wins a new instance
-/// otherwise, a file opens like a drop would.
+/// (the bundle's `public.folder` declaration, the file associations), or handed off a
+/// `ggs://` URI callback for an extension's `window.registerUriHandler`.
 #[cfg(target_os = "macos")]
 pub fn handle_opened(app: &tauri::AppHandle, urls: &[tauri::Url]) {
     use tauri::{Emitter, Manager};
+    let uris = opened_uris(urls);
+    if !uris.is_empty() {
+        let _ = app.emit("studio://open-uri", OpenedUris { uris });
+    }
     let (folders, files) = opened_paths(urls);
     if folders.is_empty() && files.is_empty() {
         return;

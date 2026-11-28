@@ -158,6 +158,9 @@ export interface WebviewHandle extends WebviewDelivery {
 	/** The panel's `viewType` (`createWebviewPanel`'s first argument) — VS Code's
 	 *  `webviewId` context key, which `webview/context` menu entries match on. */
 	viewType?: string;
+	/** When this panel backs a CustomEditorProvider, the document's serialized URI —
+	 *  reported to `window.tabGroups` as `TabInputCustom(uri, viewType)`. */
+	customUri?: string;
 	/** The extension activation that created the panel (`ExtensionHost.webviewGenerations`):
 	 *  older than the extension's current one, the panel's process is gone. */
 	generation?: number;

@@ -6,10 +6,10 @@
 
 import { EventEmitter } from './types/events';
 import { Uri } from './types/uri';
-import { TabInputText, TabInputTextDiff, TabInputWebview } from './types/values';
+import { TabInputCustom, TabInputText, TabInputTextDiff, TabInputWebview } from './types/values';
 import type { HostBridge, TabGroupSnapshot, TabGroupsSnapshot, TabSnapshot } from './bridge';
 
-type TabInput = TabInputText | TabInputTextDiff | TabInputWebview | undefined;
+type TabInput = TabInputText | TabInputTextDiff | TabInputWebview | TabInputCustom | undefined;
 
 /** One tab: its fields read the latest snapshot, its identity stays the tab's. */
 export class Tab {
@@ -32,7 +32,8 @@ export class Tab {
 		this.inputValue = input === null ? undefined
 			: input.kind === 'text' ? new TabInputText(Uri.file(input.path))
 				: input.kind === 'diff' ? new TabInputTextDiff(Uri.file(input.original), Uri.file(input.modified))
-					: new TabInputWebview(input.viewType);
+					: input.kind === 'custom' ? new TabInputCustom(Uri.parse(input.uri), input.viewType)
+						: new TabInputWebview(input.viewType);
 	}
 
 	get id(): string {
@@ -65,7 +66,7 @@ export class Tab {
 	/** The panel behind a webview tab, when the tab is one of `extId`'s panels. */
 	panelOf(extId: string): number | null {
 		const input = this.data.input;
-		return input?.kind === 'webview' && input.extId === extId ? input.panelId : null;
+		return (input?.kind === 'webview' || input?.kind === 'custom') && input.extId === extId ? input.panelId : null;
 	}
 }
 

@@ -5,7 +5,7 @@ import type { ExtensionHost } from './extensionHost';
 
 import { extProcessRun } from '../../../platform/ipc/extProcess';
 import { commands } from '../../../platform/commands';
-import { declaredCommand, extensionViewContributions, registerContextProvider } from '../contributions';
+import { customEditorForViewType, declaredCommand, extensionViewContributions, registerContextProvider } from '../contributions';
 import { extLog, extLogOnce } from '../extLog';
 import { t, tf } from '../../../platform/i18n';
 import { notify } from '../../../platform/ui/index';
@@ -90,10 +90,15 @@ export const dispatchMethods: ThisType<ExtensionHost> = {
 			// needs. A frame caller has no such re-entry; its await keeps the old contract
 			// (errors reach the extension, the result lands before the promise settles).
 			const callerExtId = caller ? this.extIdForHandle(caller) : undefined;
+			const viewType = id === 'vscode.openWith' && typeof args[1] === 'string' ? args[1] : undefined;
 			const open = id === 'vscode.diff'
 				? this.openVscodeDiff(args[0], args[1], args[2], args[3])
 				: id === 'vscode.openWith'
-					? this.openVscodeDocument(args[0], args[2], callerExtId)
+					? (viewType === 'default'
+						? this.openVscodeDocument(args[0], args[2], callerExtId, true)
+						: viewType && (this.customEditorProviders.has(viewType) || customEditorForViewType(viewType) !== undefined)
+							? this.openCustomEditor(viewType, args[0], args[2])
+							: this.openVscodeDocument(args[0], args[2], callerExtId))
 					: this.openVscodeDocument(args[0], args[1], callerExtId);
 			const done = open.then(() => undefined);
 			if (caller?.remote === true) {

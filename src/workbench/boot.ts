@@ -587,6 +587,8 @@ export const bootMethods: ThisType<Workbench> = {
 		this.explorer.onOpenInDirection = (path, direction) => this.editors.openInDirection(path, direction);
 		this.explorer.onOpenHex = (path) => void this.editors.openHex(path);
 		this.explorer.onOpenMarkdownPreview = (path, toSide) => void (toSide ? this.editors.openMarkdownPreviewToSide(path) : this.editors.openMarkdownPreview(path));
+		this.explorer.onOpenWithCustomEditor = (viewType, path) => void this.extensionHost.openCustomEditor(viewType, { scheme: 'file', path, fsPath: path, query: '', fragment: '' });
+		this.explorer.onOpenWithDefault = (path) => void this.editors.openFile(path, { forceDefault: true });
 		this.explorer.onOpenFolder = () => void this.pickFolder();
 		this.explorer.onPathRenamed = (from, to) => this.editors.pathRenamed(from, to);
 		this.explorer.onPathDeleted = (path) => this.editors.pathDeleted(path);
@@ -714,6 +716,7 @@ export const bootMethods: ThisType<Workbench> = {
 			this.extensionHost.noteTabsChanged();
 		};
 		this.explorer.onExpandedChange = () => this.scheduleSnapshot();
+		this.editors.onWillSaveFile = (path, text) => this.extensionHost.notifyWillSaveDocument(path, text);
 		this.editors.onFileSaved = (path) => {
 			this.scheduleRefresh(0);
 			this.extensionHost.noteDocumentSaved(path);
@@ -945,6 +948,10 @@ export const bootMethods: ThisType<Workbench> = {
 		}).then((unlisten) => this.trackUnlisten(unlisten)).catch(() => undefined);
 		// macOS Finder's "Open With" handoff, once the backend knows this window has booted.
 		void listen<OpenedPaths>(OPEN_PATHS_EVENT, (event) => void this.onOpenPaths(event.payload)).then((unlisten) => this.trackUnlisten(unlisten)).catch(() => undefined);
+		// External `ggs://` URI callbacks (OAuth sign-in for Kimi Code, Antigravity, etc.).
+		void listen<{ uris?: string[] }>('studio://open-uri', (event) => {
+			for (const uri of event.payload?.uris ?? []) void this.extensionHost.handleUri(uri);
+		}).then((unlisten) => this.trackUnlisten(unlisten)).catch(() => undefined);
 		// Remote Access (module 19): what this window shows, for the window picker's cards.
 		const stopSummary = hook('summaryReporter')({ tabs: () => this.editors.contentSummary(), scmChanges: () => this.scmChangeCount });
 		this.trackUnlisten(stopSummary);

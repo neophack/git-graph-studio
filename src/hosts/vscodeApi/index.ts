@@ -80,6 +80,8 @@ export function createVscodeApi(ctx: HostContext, bridge: HostBridge) {
 	});
 	const s = createShimState(ctx, bridge);
 	installFlushHook(s);
+	const windowApi = buildWindow(s);
+	const workspaceApi = buildWorkspace(s);
 	const api = {
 		// The API surface this shim targets, spelled the way `vscode.version` spells it:
 		// packages version-gate on it (vscode-languageclient refuses a host below its
@@ -90,8 +92,8 @@ export function createVscodeApi(ctx: HostContext, bridge: HostBridge) {
 		version: '1.106.0',
 
 		commands: buildCommands(s),
-		window: buildWindow(s),
-		workspace: buildWorkspace(s),
+		window: windowApi,
+		workspace: workspaceApi,
 		languages: buildLanguages(s),
 		lm: buildLm(),
 		chat: buildChat(),
@@ -313,6 +315,114 @@ export function createVscodeApi(ctx: HostContext, bridge: HostBridge) {
 				return [];
 			}
 		},
+		/** Restore a persisted WebviewPanel via its registered WebviewPanelSerializer. */
+		__deserializeWebviewPanel: async (viewType: string, title: string, state: unknown, column?: unknown, options?: Record<string, unknown>): Promise<boolean> => {
+			const serializer = s.webviewPanelSerializers.get(viewType);
+			if (!serializer) return false;
+			const panel = windowApi.createWebviewPanel(viewType, title || viewType, column ?? ViewColumn.Active, { enableScripts: true, ...(options ?? {}) });
+			await Promise.resolve(serializer.deserializeWebviewPanel(panel, state));
+			return true;
+		},
+
+		/** Route an external URI callback (`ggs://<extId>/...`) to registered URI handlers. */
+		__handleUri: async (rawUri: string): Promise<boolean> => {
+			if (s.uriHandlers.size === 0) return false;
+			const uri = Uri.parse(rawUri);
+			for (const handler of [...s.uriHandlers]) {
+				try {
+					await Promise.resolve(handler.handleUri(uri));
+				} catch (error) {
+					shimLog('error', `URI handler failed for ${rawUri}: ${String(error)}`, error);
+				}
+			}
+			return true;
+		},
+
+		/** Open a document through a registered CustomEditorProvider (`vscode.openWith`). */
+		__openCustomEditor: async (viewType: string, rawUri: unknown, column?: unknown): Promise<boolean> => {
+			const registration = s.customEditorProviders.get(viewType);
+			if (!registration) return false;
+			const uri = typeof rawUri === 'string'
+				? (rawUri.includes('://') ? Uri.parse(rawUri) : Uri.file(rawUri))
+				: (rehydrateUris(rawUri) as Uri);
+			const panelKey = `${viewType}::${uri.toString()}`;
+			const existing = s.customEditorPanels.get(panelKey);
+			if (existing && !existing.gone) {
+				existing.reveal(typeof column === 'number' ? column : undefined);
+				return true;
+			}
+			const title = uri.path.split(/[\\/]/).filter(Boolean).pop() || viewType;
+			const webviewOptions = {
+				enableScripts: true,
+				...((registration.options?.webviewOptions as Record<string, unknown> | undefined) ?? {})
+			};
+			const panel = windowApi.createWebviewPanel(viewType, title, column ?? ViewColumn.Active, webviewOptions, uri.toString());
+			s.customEditorPanels.set(panelKey, panel);
+			panel.onDidDispose(() => {
+				if (s.customEditorPanels.get(panelKey) === panel) s.customEditorPanels.delete(panelKey);
+			});
+			const { provider } = registration;
+			try {
+				if (typeof provider.resolveCustomTextEditor === 'function') {
+					const doc = await workspaceApi.openTextDocument(uri);
+					await Promise.resolve(provider.resolveCustomTextEditor(doc, panel, CancellationTokenNone));
+					return true;
+				}
+				if (typeof provider.openCustomDocument === 'function' && typeof provider.resolveCustomEditor === 'function') {
+					const customDoc = await Promise.resolve(
+						provider.openCustomDocument(uri, { backupId: undefined, untitledDocumentData: undefined }, CancellationTokenNone)
+					) as { dispose?: () => void } | undefined;
+					if (customDoc && typeof customDoc.dispose === 'function') {
+						panel.onDidDispose(() => customDoc.dispose?.());
+					}
+					await Promise.resolve(provider.resolveCustomEditor(customDoc, panel, CancellationTokenNone));
+					return true;
+				}
+				return true;
+			} catch (error) {
+				if (s.customEditorPanels.get(panelKey) === panel) s.customEditorPanels.delete(panelKey);
+				shimLog('error', `custom editor ${viewType} failed for ${uri.toString()}: ${String(error)}`, error);
+				throw error;
+			}
+		},
+
+		/** Fire `workspace.onWillSaveTextDocument` and collect any `waitUntil` TextEdits. */
+		__willSaveTextDocument: async (path: string, languageId: string, text: string, reason = 1): Promise<unknown[]> => {
+			if (s.willSaveListeners.size === 0) return [];
+			const { state } = s.rememberDocument(path, text, languageId);
+			const doc = documentView(state, () => s.saveDocument(path));
+			const pending: Promise<unknown>[] = [];
+			const event = {
+				document: doc,
+				reason,
+				waitUntil: (thenable: PromiseLike<unknown>) => {
+					if (thenable && typeof thenable.then === 'function') {
+						pending.push(Promise.resolve(thenable).catch((error) => {
+							shimLog('warn', `onWillSaveTextDocument waitUntil failed: ${String(error)}`, error);
+							return [];
+						}));
+					}
+				}
+			};
+			for (const entry of [...s.willSaveListeners]) {
+				try {
+					entry.listener.call(entry.thisArgs, event);
+				} catch (error) {
+					shimLog('warn', `onWillSaveTextDocument listener failed: ${String(error)}`, error);
+				}
+			}
+			if (pending.length === 0) return [];
+			const settled = await Promise.race([
+				Promise.all(pending),
+				new Promise<unknown[]>((resolve) => setTimeout(() => resolve([]), 1500))
+			]);
+			const edits: unknown[] = [];
+			for (const batch of settled) {
+				if (Array.isArray(batch)) edits.push(...batch);
+			}
+			return s.serializeEdits(edits);
+		},
+
 
 		/** Not part of VS Code's `vscode` module either: the webview view plumbing — the
 		 *  frame's answer to the host calls `webviewView.resolve` (the view's first show)
@@ -404,6 +514,18 @@ export function serveHostCall(api: VscodeApi | null, method: string, args: unkno
 		case 'definition.run': {
 			const [id, doc, position] = args as [string, { path: string; languageId: string; text: string }, { line: number; character: number }];
 			return api.__serveDefinition(id, doc, position);
+		}
+		case 'webviewPanel.deserialize': {
+			const [viewType, title, state, column, options] = args as [string, string, unknown, unknown, Record<string, unknown> | undefined];
+			return api.__deserializeWebviewPanel(viewType, title, state, column, options);
+		}
+		case 'uriHandler.handle':
+			return api.__handleUri(String(args[0] ?? ''));
+		case 'customEditor.open':
+			return api.__openCustomEditor(String(args[0] ?? ''), args[1], args[2]);
+		case 'document.willSave': {
+			const [path, languageId, text, reason] = args as [string, string, string, number | undefined];
+			return api.__willSaveTextDocument(path, languageId, text, reason ?? 1);
 		}
 		case 'fileDecorations.ask': {
 			const [{ providerId, paths }] = args as [{ providerId: string; paths: string[] }];

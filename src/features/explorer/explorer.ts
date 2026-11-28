@@ -11,7 +11,7 @@ import { writeText } from '@tauri-apps/plugin-clipboard-manager';
 import { fileIcon, fileIconColor } from '../../platform/fileIcons';
 import { mediaMime } from '../../platform/markdown';
 import type { StatusMap } from '../../platform/ipc/scm';
-import { contextUri, menuSection, resourceContext } from '../extensions';
+import { contextUri, matchingCustomEditors, menuSection, resourceContext } from '../extensions';
 import { t, tf } from '../../platform/i18n';
 import { coalesced } from '../../platform/coalesce';
 import { transferMenuEntries } from './transfer';
@@ -110,6 +110,8 @@ export class Explorer {
 	/** "Open Preview" / "Open Preview to the Side": a Markdown file opens as its rendered
 	 *  preview tab (the same one the editor's own toolbar button and Ctrl+Shift+V open). */
 	onOpenMarkdownPreview: ((path: string, toSide: boolean) => void) | null = null;
+	onOpenWithCustomEditor: ((viewType: string, path: string) => void) | null = null;
+	onOpenWithDefault: ((path: string) => void) | null = null;
 	onOpenFolder: (() => void) | null = null;
 	onPathRenamed: ((from: string, to: string) => void) | null = null;
 	onPathDeleted: ((path: string) => void) | null = null;
@@ -1031,6 +1033,18 @@ onModuleAnalysis: ((folders: string[]) => void) | null = null;
 				{ label: t('explorer.openToTheLeft'), run: () => this.onOpenInDirection?.(path, 'left') },
 				{ label: t('explorer.openBelow'), run: () => this.onOpenInDirection?.(path, 'down') },
 				{ label: t('explorer.openAbove'), run: () => this.onOpenInDirection?.(path, 'up') },
+				...(() => {
+					const custom = matchingCustomEditors(path);
+					if (custom.length === 0) return [] as MenuEntry[];
+					const items: MenuEntry[] = custom.map((editor) => ({
+						label: `Open with ${editor.displayName}`,
+						run: () => this.onOpenWithCustomEditor?.(editor.viewType, path)
+					}));
+					if (custom.some((editor) => editor.priority === 'default')) {
+						items.push({ label: 'Open with Text Editor', run: () => this.onOpenWithDefault?.(path) });
+					}
+					return items;
+				})(),
 				{ label: t('explorer.openHex'), run: () => this.onOpenHex?.(path) },
 				'separator'
 			] as MenuEntry[]),

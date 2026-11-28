@@ -64,6 +64,11 @@ export interface ShimState {
 	hoverProviders: Map<string, { selectors: unknown[]; run: (document: unknown, position: unknown, token: unknown) => unknown }>;
 	definitionProviders: Map<string, { selectors: unknown[]; run: (document: unknown, position: unknown, token: unknown) => unknown }>;
 	fileDecorationProviders: Map<string, { label: string; run: (uri: unknown, token: unknown) => unknown }>;
+	uriHandlers: Set<{ handleUri: (uri: Uri) => unknown }>;
+	webviewPanelSerializers: Map<string, { deserializeWebviewPanel: (panel: unknown, state: unknown) => unknown }>;
+	customEditorProviders: Map<string, { provider: { resolveCustomTextEditor?: (document: unknown, panel: unknown, token: unknown) => unknown; openCustomDocument?: (uri: unknown, openContext: unknown, token: unknown) => unknown; resolveCustomEditor?: (document: unknown, panel: unknown, token: unknown) => unknown }; options?: Record<string, unknown> }>;
+	customEditorPanels: Map<string, WebviewPanel>;
+	willSaveListeners: Set<{ listener: (event: { document: Record<string, unknown>; reason: number; waitUntil: (thenable: PromiseLike<unknown>) => void }) => unknown; thisArgs?: unknown }>;
 	rememberDocument: (path: string, text: string, languageId: string, uri?: Uri) => { state: DocumentState; opened: boolean; changed: boolean; previous: string };
 	saveDocument: (path: string) => Promise<boolean>;
 	makeTextDocument: (path: string) => Record<string, unknown>;
@@ -183,6 +188,11 @@ export function createShimState(ctx: HostContext, bridge: HostBridge): ShimState
 		label: string;
 		run: (uri: unknown, token: unknown) => unknown;
 	}>();
+	s.uriHandlers = new Set<{ handleUri: (uri: Uri) => unknown }>();
+	s.webviewPanelSerializers = new Map();
+	s.customEditorProviders = new Map();
+	s.customEditorPanels = new Map();
+	s.willSaveListeners = new Set();
 
 	/** The document table entry for a path (created on first sight when `text` is given). */
 	s.rememberDocument = (path: string, text: string, languageId: string, uri?: Uri): { state: DocumentState; opened: boolean; changed: boolean; previous: string } => {
@@ -431,7 +441,7 @@ export function createShimState(ctx: HostContext, bridge: HostBridge): ShimState
 			// sides of the same layout.
 			for (const group of event.tabs) {
 				for (const tab of group.tabs) {
-					if (tab.input?.kind !== 'webview' || tab.input.extId !== s.ctx.extensionId) continue;
+					if ((tab.input?.kind !== 'webview' && tab.input?.kind !== 'custom') || tab.input.extId !== s.ctx.extensionId) continue;
 					const panel = s.webviewPanels.get(tab.input.panelId);
 					if (panel) panel.viewColumn = group.viewColumn;
 				}

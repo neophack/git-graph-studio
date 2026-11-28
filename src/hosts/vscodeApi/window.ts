@@ -474,7 +474,7 @@ export function buildWindow(s: ShimState) {
 				else if (hideAfter && typeof (hideAfter as PromiseLike<unknown>).then === 'function') (hideAfter as PromiseLike<unknown>).then(dispose, dispose);
 				return new Disposable(dispose);
 			},
-			createWebviewPanel: (viewType: string, title: string, showOptions?: unknown, options?: Record<string, unknown>) => {
+			createWebviewPanel: (viewType: string, title: string, showOptions?: unknown, options?: Record<string, unknown>, customUri?: string) => {
 				const panelId = ++s.webviewSeq;
 				const panel = new WebviewPanel(s.bridge, s.ctx, viewType, title, options ?? {}, panelId);
 				s.webviewPanels.set(panelId, panel);
@@ -485,7 +485,7 @@ export function buildWindow(s: ShimState) {
 				// preserveFocus holds.
 				const column = typeof showOptions === 'number' ? showOptions : (showOptions as { viewColumn?: unknown } | null | undefined)?.viewColumn;
 				const preserveFocus = typeof showOptions === 'object' && showOptions !== null && (showOptions as { preserveFocus?: unknown }).preserveFocus === true;
-				s.send('webview.create', [panelId, viewType, title, column, preserveFocus]);
+				s.send('webview.create', customUri ? [panelId, viewType, title, column, preserveFocus, customUri] : [panelId, viewType, title, column, preserveFocus]);
 				return panel;
 			},
 			registerWebviewViewProvider: (viewId: string, provider: { resolveWebviewView: (view: unknown, context: unknown, token: unknown) => unknown }, _options?: unknown) => {
@@ -496,9 +496,38 @@ export function buildWindow(s: ShimState) {
 					s.send('webviewView.dispose', [viewId]);
 				});
 			},
-			registerWebviewPanelSerializer: (viewType: string, _serializer: unknown) => inert(`window.registerWebviewPanelSerializer(${viewType})`),
-			registerCustomEditorProvider: (viewType: string, _provider: unknown) => inert(`window.registerCustomEditorProvider(${viewType})`),
-			registerUriHandler: (_handler: unknown) => inert('window.registerUriHandler'),
+			registerWebviewPanelSerializer: (viewType: string, serializer: { deserializeWebviewPanel?: (panel: unknown, state: unknown) => unknown }) => {
+				if (typeof serializer?.deserializeWebviewPanel !== 'function') return new Disposable(() => undefined);
+				const entry = { deserializeWebviewPanel: serializer.deserializeWebviewPanel.bind(serializer) };
+				s.webviewPanelSerializers.set(viewType, entry);
+				s.send('webviewSerializer.register', [viewType]);
+				return new Disposable(() => {
+					if (s.webviewPanelSerializers.get(viewType) === entry) {
+						s.webviewPanelSerializers.delete(viewType);
+						s.send('webviewSerializer.unregister', [viewType]);
+					}
+				});
+			},
+			registerCustomEditorProvider: (viewType: string, provider: { resolveCustomTextEditor?: (document: unknown, panel: unknown, token: unknown) => unknown; openCustomDocument?: (uri: unknown, openContext: unknown, token: unknown) => unknown; resolveCustomEditor?: (document: unknown, panel: unknown, token: unknown) => unknown }, options?: Record<string, unknown>) => {
+				s.customEditorProviders.set(viewType, { provider, options });
+				s.send('customEditor.register', [viewType]);
+				return new Disposable(() => {
+					if (s.customEditorProviders.get(viewType)?.provider === provider) {
+						s.customEditorProviders.delete(viewType);
+						s.send('customEditor.unregister', [viewType]);
+					}
+				});
+			},
+			registerUriHandler: (handler: { handleUri: (uri: Uri) => unknown }) => {
+				if (typeof handler?.handleUri !== 'function') return new Disposable(() => undefined);
+				const first = s.uriHandlers.size === 0;
+				s.uriHandlers.add(handler);
+				if (first) s.send('uriHandler.register', []);
+				return new Disposable(() => {
+					s.uriHandlers.delete(handler);
+					if (s.uriHandlers.size === 0) s.send('uriHandler.unregister', []);
+				});
+			},
 			registerFileDecorationProvider: (provider: { provideFileDecoration: (uri: unknown, token: unknown) => unknown }, options?: { label?: string }) => {
 				// GGS-patch: real file decorations — the explorer's badges/colours ask the
 				// providers (see explorerDecorations.ts, the store half; the extension's

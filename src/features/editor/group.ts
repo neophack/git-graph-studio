@@ -61,6 +61,8 @@ export class EditorGroup {
 
 	onFileSaved: ((path: string) => void) | null = null;
 
+	onWillSaveFile: ((path: string, text: string) => Promise<{ startLine: number; startCharacter: number; endLine: number; endCharacter: number; newText: string }[]>) | null = null;
+
 	onDocumentEdited: ((path: string, text: () => string) => void) | null = null;
 
 	onDocumentClosed: ((path: string) => void) | null = null;
@@ -99,6 +101,8 @@ export class EditorGroup {
 	onEditorClosed: ((editor: Editor) => void) | null = null;
 
 	onOpenPreviewToSide: ((path: string) => void) | null = null;
+
+	onOpenCustomEditor: ((viewType: string, path: string) => Promise<boolean>) | null = null;
 
 	onRunInTerminal: ((path: string) => void) | null = null;
 
@@ -217,7 +221,7 @@ export class EditorGroup {
 
 	declare openContent: (input: Extract<EditorInput, { kind: 'content' }>) => Promise<void> ;
 
-	declare openFile: (path: string, options?: { line?: number; column?: number; inactive?: boolean; restore?: boolean }) => Promise<void> ;
+	declare openFile: (path: string, options?: { line?: number; column?: number; inactive?: boolean; restore?: boolean; forceDefault?: boolean }) => Promise<void> ;
 
 	declare tryMountFastView: (editor: Editor, parent?: HTMLElement, indexed?: boolean, onEdit?: () => void) => Promise<boolean>;
 

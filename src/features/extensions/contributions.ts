@@ -388,6 +388,25 @@ export interface ManifestContributes {
 	snippets?: { language: string; path: string }[];
 	/** VS Code's `contributes.themes`: color themes added to the theme picker. */
 	themes?: { label: string; uiTheme?: string; path: string }[];
+	/** VS Code's `contributes.customEditors`: custom webview editors bound to file patterns. */
+	customEditors?: ManifestCustomEditor[];
+}
+
+/** One `contributes.customEditors` entry from an extension manifest. */
+export interface ManifestCustomEditor {
+	viewType: string;
+	displayName?: string;
+	selector?: { filenamePattern: string }[];
+	priority?: 'default' | 'option';
+}
+
+/** Normalized custom-editor contribution owned by an installed extension. */
+export interface DeclaredCustomEditor {
+	extId: string;
+	viewType: string;
+	displayName: string;
+	patterns: string[];
+	priority: 'default' | 'option';
 }
 
 /** One `contributes.keybindings` entry: `key` plus the per-platform overrides, and the
@@ -467,6 +486,112 @@ function applyExtensionViews(extId: string, contributes: ManifestContributes | u
  *  bar entries and sidebar sections from this list). */
 export function extensionViewContributions(): ExtensionViewContribution[] {
 	return [...viewContributions.values()];
+}
+
+const customEditorsByExt = new Map<string, DeclaredCustomEditor[]>();
+
+function applyExtensionCustomEditors(extId: string, contributes: ManifestContributes | undefined, nls: Record<string, string>): void {
+	const list: DeclaredCustomEditor[] = [];
+	for (const entry of contributes?.customEditors ?? []) {
+		if (!entry?.viewType) continue;
+		const patterns = (entry.selector ?? [])
+			.map((sel) => sel?.filenamePattern)
+			.filter((pat): pat is string => typeof pat === 'string' && pat.trim() !== '');
+		if (patterns.length === 0) continue;
+		list.push({
+			extId,
+			viewType: entry.viewType,
+			displayName: localize(entry.displayName, nls) || entry.viewType,
+			patterns,
+			priority: entry.priority === 'option' ? 'option' : 'default'
+		});
+	}
+	if (list.length > 0) customEditorsByExt.set(extId, list);
+	else customEditorsByExt.delete(extId);
+}
+
+/** Match a VS Code `filenamePattern` glob (e.g. `*.docx`, `file:`-prefixed globs, `*.{xls,xlsx}`)
+ *  against a local file path, case-insensitively. */
+function matchesFilenamePattern(pattern: string, filePath: string): boolean {
+	const normPath = filePath.replace(/\\/g, '/');
+	const fileName = normPath.split('/').pop() ?? normPath;
+	let normPat = pattern.trim().replace(/\\/g, '/');
+	// VS Code selectors may carry a URI scheme prefix (e.g. file:, vscode-vfs:, vscode-remote:).
+	// Local filesystem paths only match `file:` or scheme-less globs.
+	const schemeMatch = /^([a-z][a-z0-9+.-]+):(.*)$/i.exec(normPat);
+	if (schemeMatch) {
+		if (schemeMatch[1]!.toLowerCase() !== 'file') return false;
+		normPat = schemeMatch[2]!.replace(/^\/\//, '/');
+	}
+	const target = normPat.includes('/') ? (normPat.startsWith('/') && !normPath.startsWith('/') ? `/${normPath}` : normPath) : fileName;
+	const globToRegex = (glob: string): RegExp => {
+		let out = '^';
+		for (let i = 0; i < glob.length; i++) {
+			const ch = glob[i]!;
+			if (ch === '*') {
+				if (glob[i + 1] === '*') {
+					i++;
+					if (glob[i + 1] === '/') { i++; out += '(?:.*/)?'; }
+					else out += '.*';
+				} else {
+					out += '[^/]*';
+				}
+			} else if (ch === '?') {
+				out += '[^/]';
+			} else if (ch === '{') {
+				const close = glob.indexOf('}', i + 1);
+				if (close !== -1) {
+					const alts = glob.slice(i + 1, close).split(',').map((s) => s.replace(/[.+^$|()\[\]\\]/g, '\\$&'));
+					out += `(?:${alts.join('|')})`;
+					i = close;
+				} else {
+					out += '\\{';
+				}
+			} else if (/[.+^$|()\[\]\\]/.test(ch)) {
+				out += '\\' + ch;
+			} else {
+				out += ch;
+			}
+		}
+		return new RegExp(out + '$', 'i');
+	};
+	try {
+		return globToRegex(normPat).test(target);
+	} catch {
+		return false;
+	}
+}
+
+/** Every active extension's declared custom editors. */
+export function declaredCustomEditors(): DeclaredCustomEditor[] {
+	return [...customEditorsByExt.values()].flat();
+}
+
+/** Look up a declared custom editor by its `viewType`. */
+export function customEditorForViewType(viewType: string): DeclaredCustomEditor | undefined {
+	for (const list of customEditorsByExt.values()) {
+		const found = list.find((entry) => entry.viewType === viewType);
+		if (found) return found;
+	}
+	return undefined;
+}
+
+/** All declared custom editors whose `selector` matches `filePath` (`default` priority first). */
+export function matchingCustomEditors(filePath: string): DeclaredCustomEditor[] {
+	const matches: DeclaredCustomEditor[] = [];
+	for (const list of customEditorsByExt.values()) {
+		for (const entry of list) {
+			if (entry.patterns.some((pattern) => matchesFilenamePattern(pattern, filePath))) {
+				matches.push(entry);
+			}
+		}
+	}
+	return matches.sort((a, b) => (a.priority === b.priority ? 0 : a.priority === 'default' ? -1 : 1));
+}
+
+/** The default-priority custom editor matching `filePath`, if any. */
+export function defaultCustomEditorForFile(filePath: string): DeclaredCustomEditor | undefined {
+	return matchingCustomEditors(filePath).find((entry) => entry.priority === 'default');
 }
 
 /* ---------- Extension languages, snippets and themes (module 12's registries) ---------- */
@@ -630,6 +755,7 @@ export function applyContributions(extId: string, contributes: ManifestContribut
 	// language resolution (the snippet files and themes are read by the host, which
 	// registers them whole once their contents land).
 	applyExtensionViews(extId, contributes, nls);
+	applyExtensionCustomEditors(extId, contributes, nls);
 	registerDeclaredLanguages(extId, contributes?.languages ?? []);
 	if (!contributes) return;
 	const registered: ExtensionContributions = { commands: new Map(), menus: {}, dispatch };
@@ -686,6 +812,7 @@ export function applyContributions(extId: string, contributes: ManifestContribut
 export function removeContributions(extId: string): void {
 	extensionSettings.delete(extId);
 	viewContributions.delete(extId);
+	customEditorsByExt.delete(extId);
 	registerDeclaredLanguages(extId, []);
 	registerExtensionSnippets(extId, []);
 	registerExtensionThemes(extId, []);

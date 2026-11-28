@@ -2,7 +2,7 @@
 
 import { ExtensionHost } from './extensionHost';
 
-import { languageIdFor } from '../contributions';
+import { customEditorForViewType, languageIdFor } from '../contributions';
 import { themeById } from '../../../platform/settings';
 import { hook } from '../../../platform/hooks';
 import type { EditorTabSummary } from './sharedTypes';
@@ -29,7 +29,9 @@ export const pushesMethods: ThisType<ExtensionHost> = {
 			if (input.kind === 'diff') return { kind: 'diff', original: input.original, modified: input.modified };
 			const panelId = Number(id.slice(id.lastIndexOf(':') + 1));
 			if (!Number.isFinite(panelId)) return null;
-			const viewType = this.webviews.get(this.webviewKey(input.extId, panelId))?.viewType ?? '';
+			const record = this.webviews.get(this.webviewKey(input.extId, panelId));
+			const viewType = record?.viewType ?? '';
+			if (record?.customUri) return { kind: 'custom', viewType, uri: record.customUri, extId: input.extId, panelId };
 			return { kind: 'webview', viewType: `mainThreadWebview-${viewType}`, extId: input.extId, panelId };
 		};
 		return (this.tabGroupsSource?.() ?? []).map((group, index) => ({
@@ -126,6 +128,73 @@ export const pushesMethods: ThisType<ExtensionHost> = {
 		for (const page of this.pageFrames.values()) {
 			page.frame.contentWindow?.postMessage({ __ggsHost: true, type: 'event', event: { kind: 'documentSaved', path, languageId: languageIdFor(path) } }, '*');
 		}
+	},
+
+	async notifyWillSaveDocument(path: string, text: string, reason = 1): Promise<{ startLine: number; startCharacter: number; endLine: number; endCharacter: number; newText: string }[]> {
+		if (this.willSaveListeners.size === 0) return [];
+		const languageId = languageIdFor(path) || 'plaintext';
+		const edits: { startLine: number; startCharacter: number; endLine: number; endCharacter: number; newText: string }[] = [];
+		for (const extId of [...this.willSaveListeners]) {
+			const handle = this.frames.get(extId);
+			if (!handle) continue;
+			try {
+				const batch = await Promise.race([
+					this.callFrame(handle, 'document.willSave', [path, languageId, text, reason]),
+					new Promise<unknown[]>((resolve) => setTimeout(() => resolve([]), 1500))
+				]);
+				if (Array.isArray(batch)) {
+					for (const item of batch) {
+						if (item && typeof item === 'object' && typeof (item as { startLine?: unknown }).startLine === 'number') {
+							edits.push(item as { startLine: number; startCharacter: number; endLine: number; endCharacter: number; newText: string });
+						}
+					}
+				}
+			} catch {
+				// A failing pre-save hook never blocks saving the user's file.
+			}
+		}
+		return edits;
+	},
+
+	async handleUri(rawUri: string): Promise<boolean> {
+		let authority = '';
+		try {
+			const parsed = new URL(rawUri);
+			authority = (parsed.hostname || parsed.host || '').toLowerCase();
+		} catch {
+			const match = /^[a-z][a-z0-9+.-]*:\/\/([^/?#]+)/i.exec(rawUri);
+			authority = match?.[1]?.toLowerCase() ?? '';
+		}
+		if (!authority) return false;
+		let registration = this.uriHandlers.get(authority);
+		if (!registration) {
+			const ext = this.installedExts.find((candidate) => candidate.id.toLowerCase() === authority);
+			if (ext) {
+				await this.ensureActive(ext.id).catch(() => undefined);
+				registration = this.uriHandlers.get(authority);
+			}
+		}
+		if (!registration) return false;
+		try {
+			const handled = await this.callFrame(registration.handle, 'uriHandler.handle', [rawUri]);
+			return handled === true;
+		} catch {
+			return false;
+		}
+	},
+
+	async openCustomEditor(viewType: string, uri: unknown, column?: unknown): Promise<boolean> {
+		let registration = this.customEditorProviders.get(viewType);
+		if (!registration) {
+			const declared = customEditorForViewType(viewType);
+			if (!declared) return false;
+			await this.ensureActive(declared.extId).catch(() => undefined);
+			registration = this.customEditorProviders.get(viewType);
+		}
+		if (!registration) return false;
+		await this.ensureActive(registration.extId).catch(() => undefined);
+		const result = await this.callFrame(registration.handle, 'customEditor.open', [viewType, uri, column]);
+		return result === true;
 	},
 
 	noteLanguageOpened(fileName: string): void {

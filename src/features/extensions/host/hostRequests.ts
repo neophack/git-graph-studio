@@ -381,6 +381,50 @@ export const hostRequestsMethods: ThisType<ExtensionHost> = {
 				this.definitionProviders.delete(`${extId}/${declaration.id}`);
 				return Promise.resolve(undefined);
 			}
+			case 'webviewSerializer.register': {
+				const viewType = args[0];
+				if (typeof viewType === 'string' && viewType !== '') {
+					this.webviewPanelSerializers.set(viewType, { extId, handle });
+				}
+				return Promise.resolve(undefined);
+			}
+			case 'webviewSerializer.unregister': {
+				const viewType = args[0];
+				if (typeof viewType === 'string' && this.webviewPanelSerializers.get(viewType)?.extId === extId) {
+					this.webviewPanelSerializers.delete(viewType);
+				}
+				return Promise.resolve(undefined);
+			}
+			case 'uriHandler.register': {
+				this.uriHandlers.set(extId.toLowerCase(), { extId, handle });
+				return Promise.resolve(undefined);
+			}
+			case 'uriHandler.unregister': {
+				this.uriHandlers.delete(extId.toLowerCase());
+				return Promise.resolve(undefined);
+			}
+			case 'customEditor.register': {
+				const viewType = args[0];
+				if (typeof viewType === 'string' && viewType !== '') {
+					this.customEditorProviders.set(viewType, { extId, handle });
+				}
+				return Promise.resolve(undefined);
+			}
+			case 'customEditor.unregister': {
+				const viewType = args[0];
+				if (typeof viewType === 'string' && this.customEditorProviders.get(viewType)?.extId === extId) {
+					this.customEditorProviders.delete(viewType);
+				}
+				return Promise.resolve(undefined);
+			}
+			case 'workspace.willSaveRegister': {
+				this.willSaveListeners.add(extId);
+				return Promise.resolve(undefined);
+			}
+			case 'workspace.willSaveUnregister': {
+				this.willSaveListeners.delete(extId);
+				return Promise.resolve(undefined);
+			}
 			case 'languages.registerFormatting': {
 				// The frame registered a document formatting provider: `{ id, selectors }`.
 				// `editor.formatDocument` routes to the best-scoring provider for the document.
@@ -471,7 +515,7 @@ export const hostRequestsMethods: ThisType<ExtensionHost> = {
 				// A webview panel needs its extension's frame alive (events route back into it);
 				// an extension page has none and gets the clear error instead.
 				if (!this.frames.has(extId)) throw new Error('webview panels need a running extension frame');
-				const [framePanelId, viewType, title, column, preserveFocus] = args as [number | null, string, string, unknown, boolean | undefined];
+				const [framePanelId, viewType, title, column, preserveFocus, customUri] = args as [number | null, string, string, unknown, boolean | undefined, string | undefined];
 				const panelId = framePanelId ?? this.nextWebviewPanelId++;
 				const generation = this.webviewGenerations.get(extId) ?? 0;
 				// The panels an extension-host restart left behind (an older generation —
@@ -510,7 +554,7 @@ export const hostRequestsMethods: ThisType<ExtensionHost> = {
 						this.closeWebview(view.extId, view.panelId);
 					}
 				}
-			this.webviews.set(this.webviewKey(extId, panelId), { panelId, extId, title, viewType: typeof viewType === 'string' ? viewType : undefined, generation, html: '', frame: null, pending: [], loaded: false, painted: null, loadGrace: null, firstPaintTimer: null });
+			this.webviews.set(this.webviewKey(extId, panelId), { panelId, extId, title, viewType: typeof viewType === 'string' ? viewType : undefined, customUri: typeof customUri === 'string' && customUri !== '' ? customUri : undefined, generation, html: '', frame: null, pending: [], loaded: false, painted: null, loadGrace: null, firstPaintTimer: null });
 			extLog('info', 'host', `webview ${extId}#${panelId}: created ("${title}")`);
 			this.onOpenWebview?.(panelId, title, extId, ExtensionHost.placementOf(column), preserveFocus !== true);
 				for (const view of orphans) {

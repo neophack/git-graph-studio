@@ -323,13 +323,14 @@ export class Workbench {
 				void this.editors.openFile(path, line !== undefined ? { line, column: character } : undefined);
 			}
 		});
-		this.extensionHost.onOpenFile = (path, line, column, placement, extId) => {
+		this.editors.onOpenCustomEditor = (viewType, path) => this.extensionHost.openCustomEditor(viewType, { scheme: 'file', path, fsPath: path, query: '', fragment: '' });
+		this.extensionHost.onOpenFile = (path, line, column, placement, extId, forceDefault) => {
 			const claudeId = this.extensionHost.claudeExtId();
-			if (claudeId !== null && extId === claudeId && !this.shouldOpenInEditorDirectly(path)) {
+			if (claudeId !== null && extId === claudeId && !forceDefault && !this.shouldOpenInEditorDirectly(path)) {
 				this.previewExtensionFileInDefinition(path, line);
 				return;
 			}
-			void this.editors.openFile(path, line !== undefined ? { line, column } : undefined, placement);
+			void this.editors.openFile(path, { ...(line !== undefined ? { line, column } : {}), ...(forceDefault ? { forceDefault: true } : {}) }, placement);
 		};
 		this.extensionHost.activeText = () => this.editors.activeText();
 		// `openTextDocument` reads an open editor's buffer, `TextDocument.save()` saves it,

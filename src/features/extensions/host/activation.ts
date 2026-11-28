@@ -403,6 +403,14 @@ export const activationMethods: ThisType<ExtensionHost> = {
 		for (const [key, registration] of [...this.definitionProviders]) {
 			if (registration.extId === extId) this.definitionProviders.delete(key);
 		}
+		for (const [viewType, registration] of [...this.webviewPanelSerializers]) {
+			if (registration.extId === extId) this.webviewPanelSerializers.delete(viewType);
+		}
+		this.uriHandlers.delete(extId.toLowerCase());
+		for (const [viewType, registration] of [...this.customEditorProviders]) {
+			if (registration.extId === extId) this.customEditorProviders.delete(viewType);
+		}
+		this.willSaveListeners.delete(extId);
 		// The frame's decoration marks leave the editors with it.
 		for (const key of this.decorTypesByExt.get(extId) ?? []) this.onSetDecorations?.(null, key, []);
 		this.decorTypesByExt.delete(extId);

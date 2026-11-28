@@ -480,6 +480,12 @@ fn journal_key(method: &str, args: &Value) -> Option<Option<String>> {
         | "statusbar.dispose"
         | "fileDecorations.register"
         | "fileDecorations.unregister"
+        | "uriHandler.register"
+        | "uriHandler.unregister"
+        | "customEditor.register"
+        | "customEditor.unregister"
+        | "workspace.willSaveRegister"
+        | "workspace.willSaveUnregister"
         | "decoration.type"
         | "decoration.dispose" => Some(None),
         // A view's html is the page's only copy: a frontend that re-attaches (a page

@@ -275,12 +275,17 @@ export function buildWorkspace(s: ShimState) {
 			registerTaskProvider: (type: string, _provider: unknown) => inert(`workspace.registerTaskProvider(${type})`),
 			onDidSaveTextDocument: s.documentSaved.event,
 			onDidChangeTextDocument: s.documentChanged.event,
-			/** No pre-save interception point exists: the registration is accepted and never
-			 *  fires (firing after the save would let a formatter-on-save dirty the file
-			 *  again), and the first registration says so in the log. */
-			onWillSaveTextDocument: (listener: unknown, thisArgs?: unknown, disposables?: { dispose(): unknown }[]) => {
-				unsupported('workspace.onWillSaveTextDocument', 'there is no pre-save hook; edits-on-save do not run');
-				return silentEvent()(listener as never, thisArgs, disposables);
+			onWillSaveTextDocument: (listener: (event: { document: Record<string, unknown>; reason: number; waitUntil: (thenable: PromiseLike<unknown>) => void }) => unknown, thisArgs?: unknown, disposables?: { dispose(): unknown }[]) => {
+				const first = s.willSaveListeners.size === 0;
+				const entry = { listener, thisArgs };
+				s.willSaveListeners.add(entry);
+				if (first) s.send('workspace.willSaveRegister', []);
+				const disposable = new Disposable(() => {
+					s.willSaveListeners.delete(entry);
+					if (s.willSaveListeners.size === 0) s.send('workspace.willSaveUnregister', []);
+				});
+				disposables?.push(disposable);
+				return disposable;
 			},
 			onDidOpenTextDocument: s.documentOpened.event,
 			onDidCloseTextDocument: s.documentClosed.event,

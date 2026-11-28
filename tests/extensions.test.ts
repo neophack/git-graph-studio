@@ -4616,16 +4616,17 @@ describe('VS Code API fidelity: value types, configuration, edits, diagnostics (
 
 	it('an unsupported API is accepted, logged once, and never throws', () => {
 		const { api, requests } = shim();
-		// GGS-patch: hover providers are real (editorHovers.ts); the still-inert
-		// surfaces keep the one-log-then-accept contract.
 		const first = api.languages.registerHoverProvider('ts', { provideHover: () => undefined });
 		const second = api.languages.registerHoverProvider('js', { provideHover: () => undefined });
 		expect(first.dispose).toBeInstanceOf(Function);
 		expect(second.dispose).toBeInstanceOf(Function);
-		api.window.registerUriHandler({});
+		const uriHandler = api.window.registerUriHandler({ handleUri: () => undefined });
+		expect(requests.filter((request) => request.method === 'uriHandler.register')).toHaveLength(1);
+		uriHandler.dispose();
+		expect(requests.filter((request) => request.method === 'uriHandler.unregister')).toHaveLength(1);
 		const logs = requests.filter((request) => request.method === 'log').map((request) => String(request.args[1]));
 		expect(logs.filter((line) => line.includes('registerHoverProvider'))).toHaveLength(0);
-		expect(logs.some((line) => line.includes('registerUriHandler'))).toBe(true);
+		expect(logs.some((line) => line.includes('registerUriHandler'))).toBe(false);
 		expect(typeof new api.Hover('x').contents).toBe('object');
 		expect(new api.SemanticTokensBuilder().build().data).toBeInstanceOf(Uint32Array);
 	});

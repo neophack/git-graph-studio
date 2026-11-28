@@ -85,6 +85,7 @@ export class EditorArea {
 	/** Any group's set of tabs changed: the workbench snapshots the session. */
 	onTabsChange: (() => void) | null = null;
 	onFileSaved: ((path: string) => void) | null = null;
+	onWillSaveFile: ((path: string, text: string) => Promise<{ startLine: number; startCharacter: number; endLine: number; endCharacter: number; newText: string }[]>) | null = null;
 	/** A file editor's text changed, from whichever group (see EditorGroup). */
 	onDocumentEdited: ((path: string, text: () => string) => void) | null = null;
 	/** A file's last editor across every group closed. */
@@ -100,6 +101,7 @@ export class EditorArea {
 	/** A hosted page (e.g. Module Analysis call site) asked to preview a location in the
 	 *  bottom panel's Definition page without leaving the current editor tab. */
 	onShowDefinition: ((subject: DefinitionSubject) => void) | null = null;
+	onOpenCustomEditor: ((viewType: string, path: string) => Promise<boolean>) | null = null;
 	private welcomeRenderer: ((container: HTMLElement) => void) | null = null;
 	/** The welcome-page renderer, late-assigned by the workbench: setting it re-renders every
 	 *  group that is showing the welcome page, so a freshly-built shell does not sit blank. */
@@ -1073,6 +1075,7 @@ export class EditorArea {
 		// The tab menu's split family: the group the tab belongs to splits in the direction.
 		group.onSplit = (editor, direction) => this.splitGroupEditor(group, editor, direction);
 		group.onFileSaved = (path) => this.onFileSaved?.(path);
+		group.onWillSaveFile = (path, text) => (this.onWillSaveFile ? this.onWillSaveFile(path, text) : Promise.resolve([]));
 		group.onDocumentEdited = (path, text) => this.onDocumentEdited?.(path, text);
 		group.onDocumentClosed = (path) => {
 			if (!this.groups().some((candidate) => candidate.fileViewFor(path) !== null)) this.onDocumentClosed?.(path);
@@ -1083,6 +1086,7 @@ export class EditorArea {
 		group.onOpenPreviewToSide = (path) => void this.openMarkdownPreviewToSide(path);
 		group.onRunInTerminal = (path) => this.onRunInTerminal?.(path);
 		group.onShowDefinition = (subject) => this.onShowDefinition?.(subject);
+		group.onOpenCustomEditor = (viewType, path) => (this.onOpenCustomEditor ? this.onOpenCustomEditor(viewType, path) : Promise.resolve(false));
 		group.renderWelcome = (container) => this.renderWelcome?.(container);
 		group.renderHelp = (help, container) => this.renderHelp?.(help, container);
 		group.renderSelfTest = (container) => this.renderSelfTest?.(container);
@@ -1373,7 +1377,7 @@ export class EditorArea {
 
 	/** Everything else concerns the focused group's active editor; a placement moves the
 	 *  open into the group `groupForPlacement` picks (an extension's `ViewColumn`). */
-	openFile = (path: string, options?: { line?: number; column?: number; inactive?: boolean }, placement?: EditorPlacement) => this.groupForPlacement(placement).openFile(path, options);
+	openFile = (path: string, options?: { line?: number; column?: number; inactive?: boolean; forceDefault?: boolean }, placement?: EditorPlacement) => this.groupForPlacement(placement).openFile(path, options);
 	openDiff = (input: Extract<EditorInput, { kind: 'diff' }>, placement?: EditorPlacement) => this.groupForPlacement(placement).openDiff(input);
 	openContent = (input: Extract<EditorInput, { kind: 'content' }>, placement?: EditorPlacement) => this.groupForPlacement(placement).openContent(input);
 	openRevision = (revision: string, path: string, title: string, repo?: string) => this.activeGroup.openRevision(revision, path, title, repo);

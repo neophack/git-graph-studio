@@ -8,7 +8,7 @@ import { materializeRevisionFile, readFileAt } from '../../platform/ipc/revision
 import { scmBlame, scmDiff, scmOpenDiff, type DiffHunkData, type LineDiffData } from '../../platform/ipc/scm';
 import { symbolLookup, symbolMemberLookup, symbolScopeLookup } from '../../platform/ipc/symbols';
 import { hasBookmark } from './bookmarks';
-import { samePath, contextUri, menuSection, resourceContext } from '../extensions';
+import { samePath, contextUri, defaultCustomEditorForFile, menuSection, resourceContext } from '../extensions';
 import { loadAnalysisPages, loadCanViews, loadCallTree, loadDataViews, loadDbcView, loadDevTreeView, loadDumpViews, loadElfView, loadFileHistory, loadFolderCompare, loadHexCompare, loadDiffView, loadSymbolDbView, loadTextEditor } from '../../platform/lazy';
 import { imageMime, mediaMime, renderMarkdown } from '../../platform/markdown';
 import type { BlameLine } from '../scm/types';
@@ -141,7 +141,7 @@ export const openMethods: ThisType<EditorGroup> = {
 		this.add(editor, true, intent);
 	},
 
-	async openFile(path: string, options: { line?: number; column?: number; inactive?: boolean; restore?: boolean } = {}): Promise<void> {
+	async openFile(path: string, options: { line?: number; column?: number; inactive?: boolean; restore?: boolean; forceDefault?: boolean } = {}): Promise<void> {
 		const intent = this.beginOpen();
 		// Any spelling of an open file reveals its tab (an extension's backslashed path is
 		// the Explorer's forward-slashed one).
@@ -162,6 +162,14 @@ export const openMethods: ThisType<EditorGroup> = {
 			return;
 		}
 		const name = basename(path);
+		// An installed extension declaring a default-priority custom editor for this file
+		// (e.g. Office Viewer for .docx/.xlsx/.pptx/.pdf/.md) claims the open unless the
+		// caller explicitly asked for the default editor, a specific line jump, or a
+		// specialized built-in engineering viewer.
+		if (!options.forceDefault && options.line === undefined && !options.inactive && !options.restore && this.onOpenCustomEditor && !isCanLog(name) && !isDumpFile(name) && !isDbcFile(name) && !isElfImage(name) && !isDevTreeFile(name)) {
+			const custom = defaultCustomEditorForFile(path);
+			if (custom && (await this.onOpenCustomEditor(custom.viewType, path))) return;
+		}
 		const editor: Editor = {
 			input: { kind: 'file', path },
 			id: 'file:' + path,
