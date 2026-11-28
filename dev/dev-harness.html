@@ -1514,6 +1514,69 @@
 			}
 		</script>
 		<script type="module">
+			// The mirror-caret mode (?mirrorcaret=1): the DOM replica (module 19) over a page
+			// whose root stands in NORMAL FLOW — Kimi Code's shape, an h-screen column with the
+			// composer at its bottom — with the composer focused on the PC side and text
+			// arriving. Verify by eye: the blinking bar sits at the composer's caret in the copy
+			// (right) and follows the typing. Before 2026-11-28 the bar carried no top/left and
+			// sat at its static position one viewport lower — a page like this showed no cursor
+			// at all (kimi 远程时候输入框看不到光标); jsdom lays nothing out, so the pin is read here.
+			if (new URLSearchParams(location.search).has('mirrorcaret')) {
+				const { DomRecorder } = await import('/src/remote/mirror/recorder.ts');
+				const { MirrorViewer } = await import('/src/remote/mirror/viewer.ts');
+				const stage = document.createElement('div');
+				stage.style.cssText = 'position:fixed;inset:0;z-index:99999;background:#202020;font:12px sans-serif;color:#ddd';
+				document.body.appendChild(stage);
+				const pane = (label, left) => {
+					const title = document.createElement('div');
+					title.textContent = label;
+					title.style.cssText = `position:absolute;left:${left}px;top:8px;color:#9bd`;
+					stage.appendChild(title);
+					const host = document.createElement('div');
+					host.style.cssText = `position:absolute;left:${left}px;top:28px;width:380px;height:560px;background:#000`;
+					stage.appendChild(host);
+					return host;
+				};
+				const pcHost = pane('PC — the page under mirror', 16);
+				const copyHost = pane('REMOTE COPY — the caret must blink inside the composer', 432);
+				const pc = document.createElement('iframe');
+				pc.style.cssText = 'width:380px;height:560px;border:0';
+				pc.setAttribute('sandbox', 'allow-same-origin allow-scripts');
+				pcHost.appendChild(pc);
+				pc.srcdoc = `<!doctype html><html><head><style>
+					html,body{margin:0;height:100%;background:#141419;color:#ececf1;font:13px/1.4 sans-serif}
+					#root{height:100vh;display:flex;flex-direction:column}
+					.msgs{flex:1;overflow:auto;padding:12px}
+					.msg{padding:4px 8px;background:#23232e;border-radius:6px;margin:6px 0}
+					#composer{margin:8px;padding:8px 10px;background:#1f1f28;color:#f2f2f6;border:1px solid #3a3a4a;border-radius:8px;font:inherit;resize:none;height:44px}
+				</style></head><body><div id="root"><div class="msgs"><div class="msg">a message</div></div><textarea id="composer" placeholder="Ask…"></textarea></div></body></html>`;
+				await new Promise((done) => pc.addEventListener('load', done, { once: true }));
+				const doc = pc.contentDocument;
+				let viewer;
+				const recorder = new DomRecorder(doc, (ops, seq) => viewer.receive({ k: 'ops', to: '*', seq, ops }));
+				viewer = new MirrorViewer(copyHost, 'remote/1', { appBase: `${location.origin}/`, ggsBase: `${location.origin}/`, fluid: true, resnap: () => undefined });
+				viewer.receive({ k: 'snap', to: 'remote/1', ...recorder.snapshot() });
+				// A remote tap's replay focuses the composer on the PC: the caret crosses, the
+				// copy paints it.
+				const composer = doc.getElementById('composer');
+				composer.focus();
+				composer.setSelectionRange(0, 0);
+				recorder.flush();
+				// The remote types: the copy's bar follows.
+				const text = 'hello, mirror';
+				let typed = 0;
+				const type = () => {
+					if (typed >= text.length) return;
+					typed += 1;
+					composer.value = text.slice(0, typed);
+					composer.setSelectionRange(typed, typed);
+					recorder.flush();
+					setTimeout(type, 260);
+				};
+				setTimeout(type, 1200);
+			}
+		</script>
+		<script type="module">
 			// The rename mode (?rename=1): the rename dialog (module 5) over a scripted two-file
 			// C fixture whose preview answer is DERIVED from the sources — a word-boundary scan
 			// with comment spans masked — so the comment trap verifies by eye: beta.c carries a

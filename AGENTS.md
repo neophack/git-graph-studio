@@ -2760,7 +2760,15 @@ one password only — plan §20.14): through a Hub, the login page and the passw
   composer types in transparent text over a mirror layer, and a bar in the text colour
   was invisible. A flush puts a poll's earlier reads before its own — a caret read while
   it sat in a not-yet-serialized text node (the first character typed) once crossed last
-  as "no caret".
+  as "no caret". **The bar is pinned to the document's origin** (`top`/`left` 0; 2026-11-28,
+  the owner's report: kimi 远程时候输入框看不到光标): an absolutely positioned box without
+  them sits at its STATIC position, and the bar is the body's last flow child — on a page
+  whose root stands in normal flow (Kimi Code's `h-screen` column) that is one viewport
+  below the top-left, so every caret landed a screen too low and the composer showed no
+  cursor at all; Claude's root is out of flow, which is why the same bar answered there.
+  jsdom lays nothing out, so the cause was read off the real page in a standalone WebKit
+  probe (the recorder, the viewer and the page under test, outside the app); the dev
+  harness's `?mirrorcaret=1` surface stages the same shape for eyeballing.
   **The replica's wire economy** (2026-10-13, the owner's direction: 1/10 of the mirror
   traffic — "animations the page itself draws need no syncing; sync the core data and
   operations"; plan §22.8): the copy is a picture, not a renderer, so intermediate states

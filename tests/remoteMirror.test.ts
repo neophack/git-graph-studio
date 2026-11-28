@@ -239,6 +239,14 @@ describe('the recorder and the viewer', () => {
 		const bar = r.copy().querySelector('.mirror-caret')!;
 		expect(r.copy().querySelectorAll('.mirror-caret').length).toBe(1);
 		expect(bar.style.height).toMatch(/px$/);
+		// Pinned to the document's origin: an absolutely positioned box without top/left sits
+		// at its STATIC position, and the bar is the body's last flow child — on a page whose
+		// root stands in normal flow (Kimi Code's h-screen column) that is one viewport below
+		// the top-left, and every caret landed a screen too low (2026-11-28: kimi 远程输入框看不到光标).
+		// jsdom has no layout, so the pin is what the copy's own sheet declares.
+		expect(r.copy().defaultView!.getComputedStyle(bar).position).toBe('absolute');
+		expect(r.copy().defaultView!.getComputedStyle(bar).top).toBe('0px');
+		expect(r.copy().defaultView!.getComputedStyle(bar).left).toBe('0px');
 
 		// Focus leaves the editable: the bar goes away.
 		Object.defineProperty(r.pc, 'activeElement', { value: r.pc.body, configurable: true });

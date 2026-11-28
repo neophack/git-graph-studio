@@ -1020,7 +1020,13 @@ export class MirrorViewer {
 	}
 }
 
-/** The blink style + one bar element, appended to the copy's document (idempotent). */
+/** The blink style + one bar element, appended to the copy's document (idempotent).
+ *  Pinned to the document's origin (`top`/`left` 0): an absolutely positioned box without
+ *  them sits at its STATIC position, and the bar is the body's last flow child — on a page
+ *  whose root stands in normal flow (Kimi Code's `h-screen` column) that is one viewport
+ *  below the top-left, so every translate landed a screen too low and the composer showed
+ *  no cursor at all (2026-11-28, the owner's report; Claude's root is out of flow, which is
+ *  why the same bar answered there). */
 /** A computed colour that paints nothing. */
 function transparent(color: string): boolean {
 	return color === 'transparent' || /^rgba\(.*,\s*0(?:\.0+)?\)$/.test(color.trim());
@@ -1032,7 +1038,7 @@ function makeCaret(doc: Document): HTMLElement {
 		style = doc.createElement('style');
 		style.id = 'mirror-caret-style';
 		style.textContent =
-			'.mirror-caret{position:absolute;width:2px;margin:0;padding:0;border:0;pointer-events:none;z-index:2147483647;animation:mirror-caret-blink 1.06s steps(1) infinite}@keyframes mirror-caret-blink{50%{opacity:0}}';
+			'.mirror-caret{position:absolute;top:0;left:0;width:2px;margin:0;padding:0;border:0;pointer-events:none;z-index:2147483647;animation:mirror-caret-blink 1.06s steps(1) infinite}@keyframes mirror-caret-blink{50%{opacity:0}}';
 		(doc.head ?? doc.documentElement).appendChild(style);
 	}
 	const bar = doc.createElement('div');
