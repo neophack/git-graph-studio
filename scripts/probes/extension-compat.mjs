@@ -167,10 +167,11 @@ async function activateOne(id, extensionDir) {
 		const ms = Date.now() - started;
 		settled = true;
 		clearTimeout(killTimer);
-		if (/no handler registered for compat\.probe\.settle/.test(reply)) {
+		const activationError = gaps.find((gap) => /entry module did not load|activation failed/i.test(gap.message));
+		if (/no handler registered for compat\.probe\.settle/.test(reply) && !activationError) {
 			result = { id, verdict: 'activated', ms, gaps, commands: initReply.result?.capabilities?.commands?.length ?? 0 };
 		} else {
-			result = { id, verdict: 'failed', ms, gaps, error: reply.split('\n')[0] };
+			result = { id, verdict: 'failed', ms, gaps, error: activationError?.message ?? reply.split('\n')[0] };
 		}
 		child.stdin.end();
 		child.kill('SIGKILL');
