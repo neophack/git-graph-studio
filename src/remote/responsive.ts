@@ -198,10 +198,24 @@ function apply(): void {
 	scheduleSettle();
 }
 
+/** Chromium's layout-viewport keyboard mode is an opt-in meta key; WebKit logs an
+ *  unrecognized-key warning for it, so only the engines that implement it receive it. */
+export function applyInteractiveWidget(meta: HTMLMetaElement | null, userAgent = navigator.userAgent): void {
+	if (!meta) return;
+	const base = (meta.getAttribute('content') ?? '')
+		.split(',')
+		.map((part) => part.trim())
+		.filter((part) => part !== '' && !part.startsWith('interactive-widget='))
+		.join(', ');
+	const chromium = /(?:Chrome|Chromium)\//.test(userAgent);
+	meta.setAttribute('content', chromium ? `${base}, interactive-widget=resizes-content` : base);
+}
+
 /** Start following the viewport (rotation, resize, the virtual keyboard, the focus). The
  *  returned stop drops every listener (the remote page never stops; tests do). */
 export function initResponsive(): () => void {
 	document.documentElement.classList.add('remote-shell');
+	applyInteractiveWidget(document.querySelector<HTMLMetaElement>('meta[name="viewport"]'));
 	// The persisted override (§4.2) seeds <html> before the first settle — a forced form
 	// factor never flashes the algorithm's own answer first.
 	seedDeviceOverride();

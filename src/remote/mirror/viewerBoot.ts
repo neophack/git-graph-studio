@@ -13,6 +13,7 @@ import { HELLO_EVERY_MS, MIRROR_DOWN, MIRROR_UP, type DownMessage, type UpPayloa
 import { MirrorViewer } from './viewer';
 import { ViewerInput } from './viewerInput';
 import { modeUrl } from './uiMode';
+import { applyInteractiveWidget } from '../responsive';
 
 // Deliberately not platform/ui/dom's `el`: this page runs no workbench (the comment
 // above), and its call shape is the page's own — a text third argument, not a children
@@ -27,7 +28,8 @@ function el<K extends keyof HTMLElementTagNameMap>(tag: K, className: string, te
 /** The page's own viewport, zoomable: a phone pinches into the copy. */
 function allowZoom(): void {
 	const meta = document.querySelector<HTMLMetaElement>('meta[name="viewport"]');
-	meta?.setAttribute('content', 'width=device-width, initial-scale=1, viewport-fit=cover, interactive-widget=resizes-content');
+	meta?.setAttribute('content', 'width=device-width, initial-scale=1, viewport-fit=cover');
+	applyInteractiveWidget(meta);
 }
 
 export function bootMirrorViewer(transport: Transport, attached: Attached, basePath: string): void {

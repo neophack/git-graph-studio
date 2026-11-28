@@ -5,10 +5,10 @@
 <html lang="en" class="vscode-dark">
 <head>
 	<meta charset="UTF-8" />
-	<!-- §4.3: the layout viewport resizes under the soft keyboard where the browser
-	     honours `interactive-widget` (Android Chrome 108+); `visualViewport` covers the
-	     rest. `maximum-scale` is deliberately gone — pinch-zoom is a remote right. -->
-	<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, interactive-widget=resizes-content" />
+	<!-- §4.3: responsive.ts opts Chromium into `interactive-widget` so its layout
+	     viewport resizes under the soft keyboard; `visualViewport` covers the rest.
+	     `maximum-scale` is deliberately gone — pinch-zoom is a remote right. -->
+	<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
 	<meta name="theme-color" content="#1f1f1f" />
 	<title>Git Graph Studio — Remote</title>
 	<link id="theme-css" rel="stylesheet" href="/theme/dark-modern.css" />

@@ -25,7 +25,7 @@ import { setRemoteEnv } from '../src/remote/session';
 import { currentPage, editorPlaceholderShown, resetWorkbenchWatch } from '../src/remote/pages';
 import { installPageBack, pageBackAvailable, resetPageBack } from '../src/remote/pageBack';
 import { installQuickInputBack, resetQuickInputBack } from '../src/remote/quickInputBack';
-import { editableFocused, keyboardOpen } from '../src/remote/responsive';
+import { applyInteractiveWidget, editableFocused, keyboardOpen } from '../src/remote/responsive';
 import { applyContributions, applyExtensionSettings, removeContributions } from '../src/features/extensions';
 import { installLongPress, LONG_PRESS_MS } from '../src/remote/gestures';
 import { createTerminalKeys } from '../src/remote/terminalKeys';
@@ -1252,6 +1252,17 @@ describe('overlay back stack', () => {
 
 describe('keyboard and the editing row', () => {
 	afterEach(leavePhone);
+
+	it('enables interactive-widget only where Chromium recognizes it', () => {
+		const meta = document.createElement('meta');
+		meta.content = 'width=device-width, initial-scale=1, viewport-fit=cover';
+		applyInteractiveWidget(meta, 'Mozilla/5.0 (Macintosh) AppleWebKit/605.1.15 Version/26.0 Safari/605.1.15');
+		expect(meta.content).not.toContain('interactive-widget');
+		applyInteractiveWidget(meta, 'Mozilla/5.0 (iPhone) AppleWebKit/605.1.15 CriOS/143.0 Mobile/15E148 Safari/604.1');
+		expect(meta.content).not.toContain('interactive-widget');
+		applyInteractiveWidget(meta, 'Mozilla/5.0 (Linux; Android 15) AppleWebKit/537.36 Chrome/143.0.0.0 Mobile Safari/537.36');
+		expect(meta.content).toContain('interactive-widget=resizes-content');
+	});
 
 	it('reads a raised keyboard off the viewport and the focus', () => {
 		expect(keyboardOpen(420, 844, true)).toBe(true);

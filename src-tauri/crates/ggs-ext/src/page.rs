@@ -3,6 +3,7 @@
 //! `tauri::http` is this same crate), the boot-script composition into every HTML page,
 //! and the retired-version fallback that keeps a living page's assets answerable.
 
+use std::borrow::Cow;
 use std::path::Path;
 
 use ggs_base::fsx::percent_decode;
@@ -186,6 +187,8 @@ pub fn content_type(file: &Path) -> &'static str {
 /// authored view shells load their bridge before anything else), else right after the
 /// `<html>` tag (a script before the doctype would force quirks mode), else at the very start.
 pub fn compose_page(html: &str) -> String {
+    let cleaned = strip_viewport_interactive_widget(html);
+    let html = cleaned.as_ref();
     let boot = format!("<script>\n{}\n</script>\n", include_str!("page_boot.js"));
     for marker in ["<head>", "<HEAD>"] {
         if let Some(at) = html.find(marker) {
@@ -201,6 +204,151 @@ pub fn compose_page(html: &str) -> String {
         return format!("{}{}{}", &html[..end], boot, &html[end..]);
     }
     format!("{}{}", boot, html)
+}
+
+/// Remove the Chromium-only `interactive-widget=...` token from `<meta name="viewport">`
+/// tags so WebKit/WKWebView does not log `Viewport argument key "interactive-widget" not
+/// recognized and ignored.` on desktop extension webviews.
+pub(crate) fn strip_viewport_interactive_widget(html: &str) -> Cow<'_, str> {
+    if !html
+        .as_bytes()
+        .windows(b"interactive-widget".len())
+        .any(|w| w.eq_ignore_ascii_case(b"interactive-widget"))
+    {
+        return Cow::Borrowed(html);
+    }
+    let bytes = html.as_bytes();
+    let mut out = String::with_capacity(html.len());
+    let mut last = 0usize;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'<'
+            && i + 5 <= bytes.len()
+            && bytes[i + 1..i + 5].eq_ignore_ascii_case(b"meta")
+            && bytes
+                .get(i + 5)
+                .is_some_and(|b| b.is_ascii_whitespace() || *b == b'/' || *b == b'>')
+        {
+            let tag_start = i;
+            let mut j = i + 5;
+            let mut quote: Option<u8> = None;
+            while j < bytes.len() {
+                let b = bytes[j];
+                if let Some(q) = quote {
+                    if b == q {
+                        quote = None;
+                    }
+                } else if b == b'"' || b == b'\'' {
+                    quote = Some(b);
+                } else if b == b'>' {
+                    j += 1;
+                    break;
+                }
+                j += 1;
+            }
+            let tag = &html[tag_start..j];
+            if let Some(rewritten) = sanitize_viewport_meta_tag(tag) {
+                out.push_str(&html[last..tag_start]);
+                out.push_str(&rewritten);
+                last = j;
+            }
+            i = j;
+        } else {
+            i += 1;
+        }
+    }
+    if last == 0 {
+        return Cow::Borrowed(html);
+    }
+    out.push_str(&html[last..]);
+    Cow::Owned(out)
+}
+
+fn sanitize_viewport_meta_tag(tag: &str) -> Option<String> {
+    let lower = tag.to_ascii_lowercase();
+    if !lower.contains("viewport") || !lower.contains("interactive-widget") {
+        return None;
+    }
+    // Locate `content="..."` or `content='...'` inside the `<meta ...>` tag.
+    let bytes = tag.as_bytes();
+    let mut pos = 5; // after "<meta"
+    while pos < bytes.len() {
+        while pos < bytes.len() && bytes[pos].is_ascii_whitespace() {
+            pos += 1;
+        }
+        if pos >= bytes.len() || bytes[pos] == b'>' || bytes[pos] == b'/' {
+            break;
+        }
+        let attr_start = pos;
+        while pos < bytes.len()
+            && !bytes[pos].is_ascii_whitespace()
+            && bytes[pos] != b'='
+            && bytes[pos] != b'>'
+            && bytes[pos] != b'/'
+        {
+            pos += 1;
+        }
+        let attr_name = &tag[attr_start..pos];
+        while pos < bytes.len() && bytes[pos].is_ascii_whitespace() {
+            pos += 1;
+        }
+        if pos >= bytes.len() || bytes[pos] != b'=' {
+            continue;
+        }
+        pos += 1; // skip '='
+        while pos < bytes.len() && bytes[pos].is_ascii_whitespace() {
+            pos += 1;
+        }
+        if pos >= bytes.len() {
+            break;
+        }
+        let (val_start, val_end) = if bytes[pos] == b'"' || bytes[pos] == b'\'' {
+            let q = bytes[pos];
+            pos += 1;
+            let start = pos;
+            while pos < bytes.len() && bytes[pos] != q {
+                pos += 1;
+            }
+            let end = pos;
+            if pos < bytes.len() {
+                pos += 1;
+            }
+            (start, end)
+        } else {
+            let start = pos;
+            while pos < bytes.len() && !bytes[pos].is_ascii_whitespace() && bytes[pos] != b'>' {
+                pos += 1;
+            }
+            (start, pos)
+        };
+        if attr_name.eq_ignore_ascii_case("content") {
+            let val = &tag[val_start..val_end];
+            if !val
+                .as_bytes()
+                .windows(b"interactive-widget".len())
+                .any(|w| w.eq_ignore_ascii_case(b"interactive-widget"))
+            {
+                return None;
+            }
+            let kept: Vec<&str> = val
+                .split(',')
+                .map(str::trim)
+                .filter(|part| {
+                    if part.is_empty() {
+                        return false;
+                    }
+                    let key = part.split('=').next().unwrap_or("").trim();
+                    !key.eq_ignore_ascii_case("interactive-widget")
+                })
+                .collect();
+            let mut rebuilt = String::with_capacity(tag.len());
+            rebuilt.push_str(&tag[..val_start]);
+            rebuilt.push_str(&kept.join(", "));
+            rebuilt.push_str(&tag[val_end..]);
+            return Some(rebuilt);
+        }
+    }
+    None
 }
 
 /// Strip `//# sourceMappingURL=...` and `/*# sourceMappingURL=... */` directives from served
@@ -305,6 +453,25 @@ fn sourcemap_target_exists(parent: Option<&Path>, raw_url: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn strip_viewport_interactive_widget_removes_only_unsupported_key() {
+        let html = "<!doctype html><head><meta name=\"viewport\" content=\"width=device-width, initial-scale=1.0, interactive-widget=resizes-content\"></head>";
+        assert_eq!(
+            strip_viewport_interactive_widget(html),
+            "<!doctype html><head><meta name=\"viewport\" content=\"width=device-width, initial-scale=1.0\"></head>"
+        );
+        let single = "<meta content='interactive-widget=overlays-content, width=device-width' name='viewport' />";
+        assert_eq!(
+            strip_viewport_interactive_widget(single),
+            "<meta content='width=device-width' name='viewport' />"
+        );
+        let unchanged = "<meta name=\"viewport\" content=\"width=device-width, initial-scale=1.0\">";
+        assert!(matches!(
+            strip_viewport_interactive_widget(unchanged),
+            Cow::Borrowed(_)
+        ));
+    }
 
     #[test]
     fn serve_ext_asset_strips_missing_sourcemap_and_keeps_present_one() {
