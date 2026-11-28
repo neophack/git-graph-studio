@@ -159,8 +159,22 @@ export const dispatchMethods: ThisType<ExtensionHost> = {
 		if (id === 'workbench.action.toggleEditorGroupLayout' || id === 'workbench.action.keepEditor' || id === 'workbench.action.toggleDevTools') {
 			return Promise.resolve(undefined);
 		}
-		if (id === 'workbench.action.openSettings' || id === 'workbench.action.openSettingsJson' || id === 'workbench.action.openGlobalSettings') {
-			return commands.execute('workbench.openSettings');
+		if (
+			id === 'workbench.action.openSettings'
+			|| id === 'workbench.action.openSettings2'
+			|| id === 'workbench.action.openSettingsJson'
+			|| id === 'workbench.action.openGlobalSettings'
+			|| id === 'workbench.action.openApplicationSettings'
+			|| id === 'workbench.action.openWorkspaceSettings'
+			|| id === 'workbench.action.openUserSettings'
+		) {
+			const raw = args[0];
+			const query = typeof raw === 'string'
+				? raw.trim()
+				: raw && typeof raw === 'object' && typeof (raw as { query?: unknown }).query === 'string'
+					? (raw as { query: string }).query.trim()
+					: undefined;
+			return commands.execute('workbench.openSettings', query || undefined);
 		}
 		const alias = VSCODE_COMMAND_ALIASES[id];
 		if (alias) return commands.execute(alias);

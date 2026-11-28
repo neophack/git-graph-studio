@@ -12,7 +12,7 @@
 import { assocListDefaults } from '../platform/ipc/assoc';
 
 import { LOCALES, t, tf } from '../platform/i18n';
-import { DEFAULT_SETTINGS, SETTINGS_EVENT, SETTING_DEFS, THEMES, applyEnumSetting, isSettingModified, settings, updateSetting, type SettingDef } from '../platform/settings';
+import { DEFAULT_SETTINGS, SETTINGS_EVENT, SETTING_DEFS, THEMES, applyEnumSetting, isSettingModified, matchesExtensionSetting, parseSettingsQuery, settings, updateSetting, type ParsedSettingsQuery, type SettingDef } from '../platform/settings';
 import { extensionSettingDefs, type ExtensionSettingDef } from '../features/extensions';
 import { EXT_SETTINGS_EVENT, extSettings, saveExtSetting } from '../platform/state';
 import { el, icon, notify } from '../platform/ui/index';
@@ -164,8 +164,8 @@ function controlFor(def: SettingDef): HTMLElement {
 }
 
 /** One extension-declared setting as a row, its control chosen by the declared type. */
-function extensionSettingRow(def: ExtensionSettingDef, query: string): HTMLElement | null {
-	if (query !== '' && !`${def.extId} ${def.id} ${def.description}`.toLowerCase().includes(query)) return null;
+function extensionSettingRow(def: ExtensionSettingDef, parsed?: ParsedSettingsQuery): HTMLElement | null {
+	if (parsed && !matchesExtensionSetting(def, parsed)) return null;
 	const stored = extSettings(def.extId);
 	const value = def.id in stored ? stored[def.id] : def.default;
 	const described = `${def.extId} — ${def.description || t('settings.noDescription')}`;
@@ -228,11 +228,16 @@ function countModified(): number {
 	return builtins + extensions;
 }
 
-export function openSettingsPanel(): void {
+export function openSettingsPanel(initialQuery?: string): void {
 	// A dialog left over from a torn-down DOM (a test, a reload) must not block a fresh one.
 	if (openDialog && !openDialog.isConnected) openDialog = null;
 	if (openDialog) {
-		openDialog.querySelector<HTMLElement>('.settings-search, select, input')?.focus();
+		const input = openDialog.querySelector<HTMLInputElement>('.settings-search');
+		if (input && initialQuery !== undefined) {
+			input.value = initialQuery;
+			input.dispatchEvent(new Event('input', { bubbles: true }));
+		}
+		(input ?? openDialog.querySelector<HTMLElement>('select, input'))?.focus();
 		return;
 	}
 
@@ -244,6 +249,7 @@ export function openSettingsPanel(): void {
 	search.type = 'text';
 	search.placeholder = t('settings.searchPlaceholder');
 	search.spellcheck = false;
+	if (initialQuery) search.value = initialQuery;
 	// The live result count beside the search box: what a query narrowed the list to.
 	const searchCount = el('span', 'settings-search-count');
 	const close = el('button', 'settings-close', [icon('chrome-close')]);
@@ -256,14 +262,16 @@ export function openSettingsPanel(): void {
 	document.getElementById('overlays')!.appendChild(overlay);
 	openDialog = overlay;
 
-	let category: CategoryId = 'general';
+	let category: CategoryId = initialQuery && parseSettingsQuery(initialQuery).extId !== null ? 'extensions' : 'general';
 
 	const render = () => {
 		title.textContent = t('settings.title');
 		close.title = t('menu.openSettings');
 		search.placeholder = t('settings.searchPlaceholder');
 		nav.textContent = '';
-		const query = search.value.trim().toLowerCase();
+		const rawQuery = search.value.trim();
+		const parsed = parseSettingsQuery(rawQuery);
+		if (parsed.extId !== null) category = 'extensions';
 		const modifiedCount = countModified();
 		for (const id of CATEGORIES) {
 			// The label wraps in its own span so the Modified badge's count never joins the
@@ -277,6 +285,7 @@ export function openSettingsPanel(): void {
 				}
 			}
 			item.addEventListener('click', () => {
+				search.value = '';
 				category = id;
 				render();
 			});
@@ -286,27 +295,35 @@ export function openSettingsPanel(): void {
 		content.textContent = '';
 		const categoryTitle = (text: string) => content.appendChild(el('div', 'settings-category-title', [text]));
 
-		if (query !== '') {
+		if (rawQuery !== '') {
 			// A search spans every category (VS Code's Settings search does too), whatever
-			// the selected category — the extension declarations included.
-			const defs = extensionSettingDefs();
-			if (defs.length > 0) {
-				categoryTitle(t('settings.category.extensions'));
-				for (const def of defs) {
-					const row = extensionSettingRow(def, query);
-					if (row) content.appendChild(row);
-				}
+			// the selected category — the extension declarations included. An `@ext:<id>`
+			// filter scopes the results strictly to that extension's settings.
+			const extRows: HTMLElement[] = [];
+			for (const def of extensionSettingDefs()) {
+				const row = extensionSettingRow(def, parsed);
+				if (row) extRows.push(row);
 			}
-			categoryTitle(t('settings.allSettings'));
-			for (const def of SETTING_DEFS) {
-				if (def.windowsOnly && !IS_WINDOWS) continue;
-				const label = t(`settings.${def.key}` as 'settings.theme');
-				const description = t(`settings.${def.key}.description` as 'settings.theme.description');
-				if (!`${label} ${description} ${def.key}`.toLowerCase().includes(query)) continue;
-				content.appendChild(settingRow(label, description, controlFor(def), isSettingModified(def.key), {
-					wide: def.kind === 'extensionList',
-					onReset: () => updateSetting(def.key, DEFAULT_SETTINGS[def.key])
-				}));
+			if (extRows.length > 0) {
+				categoryTitle(t('settings.category.extensions'));
+				for (const row of extRows) content.appendChild(row);
+			}
+			if (parsed.extId === null) {
+				const builtinRows: HTMLElement[] = [];
+				for (const def of SETTING_DEFS) {
+					if (def.windowsOnly && !IS_WINDOWS) continue;
+					const label = t(`settings.${def.key}` as 'settings.theme');
+					const description = t(`settings.${def.key}.description` as 'settings.theme.description');
+					if (!`${label} ${description} ${def.key}`.toLowerCase().includes(parsed.text)) continue;
+					builtinRows.push(settingRow(label, description, controlFor(def), isSettingModified(def.key), {
+						wide: def.kind === 'extensionList',
+						onReset: () => updateSetting(def.key, DEFAULT_SETTINGS[def.key])
+					}));
+				}
+				if (builtinRows.length > 0) {
+					categoryTitle(t('settings.allSettings'));
+					for (const row of builtinRows) content.appendChild(row);
+				}
 			}
 		} else if (category === 'modified') {
 			// The audit list: every row that differs from its default, ready to reset.
@@ -320,7 +337,7 @@ export function openSettingsPanel(): void {
 				}));
 			}
 			for (const def of extensionSettingDefs()) {
-				const row = extensionSettingRow(def, '');
+				const row = extensionSettingRow(def);
 				if (row && row.classList.contains('modified')) content.appendChild(row);
 			}
 		} else {
@@ -329,7 +346,7 @@ export function openSettingsPanel(): void {
 				const defs = extensionSettingDefs();
 				if (defs.length > 0) {
 					for (const def of defs) {
-						const row = extensionSettingRow(def, '');
+						const row = extensionSettingRow(def);
 						if (row) content.appendChild(row);
 					}
 				} else {
@@ -348,13 +365,13 @@ export function openSettingsPanel(): void {
 				}));
 			}
 		}
-		if (category === 'modified' && query === '' && !content.querySelector('.settings-row')) {
+		if (category === 'modified' && rawQuery === '' && !content.querySelector('.settings-row')) {
 			content.appendChild(el('p', 'empty', [t('settings.noModified')]));
 		}
-		if (query !== '' && !content.querySelector('.settings-row')) {
+		if (rawQuery !== '' && !content.querySelector('.settings-row')) {
 			content.appendChild(el('p', 'empty', [t('settings.noMatching')]));
 		}
-		searchCount.textContent = query !== '' ? tf('settings.resultCount', content.querySelectorAll('.settings-row').length) : '';
+		searchCount.textContent = rawQuery !== '' ? tf('settings.resultCount', content.querySelectorAll('.settings-row').length) : '';
 	};
 	search.addEventListener('input', render);
 	render();

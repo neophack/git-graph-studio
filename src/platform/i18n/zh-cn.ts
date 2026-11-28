@@ -126,6 +126,7 @@ export const zhCn: typeof en = {
 	'extensions.restart': '重启后端进程',
 	'extensions.restartHost': '重启扩展宿主',
 	'extensions.restartFailed': '无法重启 {0}：{1}',
+	'extensions.settings': '扩展设置',
 	'extensions.details': '详情',
 	'extensions.installLocation': '安装位置',
 	'extensions.installLocationEmbedded': '内置（未作为安装包安装）',

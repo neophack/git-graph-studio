@@ -29,7 +29,7 @@ export interface Command {
 	 *  filter on the ACTIVE profile; absent means both. Visibility only: a programmatic
 	 *  `execute` keeps working (an extension's openSettings is not the user's menu row). */
 	profiles?: readonly CommandProfile[];
-	run: () => void | Promise<void>;
+	run: (...args: unknown[]) => void | Promise<void>;
 }
 
 /** Key names as they are spelled in keybindings ("Left") vs. KeyboardEvent ("ArrowLeft"). */
@@ -156,10 +156,10 @@ export class CommandRegistry {
 		return command !== undefined && (command.enabled === undefined || command.enabled());
 	}
 
-	async execute(id: string): Promise<boolean> {
+	async execute(id: string, ...args: unknown[]): Promise<boolean> {
 		const command = this.commands.get(id);
 		if (!command || !this.isEnabled(id)) return false;
-		await command.run();
+		await command.run(...args);
 		// The palette's MRU: only a settled run records — a refused or failing one never
 		// becomes "recently used". Every entry point (palette, menus, keys, extensions)
 		// executes here, so one line covers them all.

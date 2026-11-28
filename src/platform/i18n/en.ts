@@ -127,6 +127,7 @@ export const en = {
 	'extensions.restart': 'Restart backend',
 	'extensions.restartHost': 'Restart extension host',
 	'extensions.restartFailed': 'Could not restart {0}: {1}',
+	'extensions.settings': 'Extension Settings',
 	'extensions.details': 'Details',
 	'extensions.installLocation': 'Install location',
 	'extensions.installLocationEmbedded': 'Embedded (not installed as a package)',

@@ -336,6 +336,37 @@ export function applyEnumSetting(def: SettingDef, value: string): void {
 	else updateSetting(def.key, value as never);
 }
 
+/** Parsed Settings search query: VS Code's `@ext:<extensionId>` filter plus free-text terms. */
+export interface ParsedSettingsQuery {
+	extId: string | null;
+	text: string;
+}
+
+/** Parse a Settings search string, extracting any `@ext:<id>` filter token (case-insensitive). */
+export function parseSettingsQuery(raw: string): ParsedSettingsQuery {
+	let extId: string | null = null;
+	const text = raw
+		.replace(/(?:^|\s)@ext:([^\s]+)/gi, (_match, id: string) => {
+			extId = id.toLowerCase();
+			return ' ';
+		})
+		.trim()
+		.toLowerCase();
+	return { extId, text };
+}
+
+/** Match an extension-declared setting against a parsed Settings query (`@ext:<id>` and/or text). */
+export function matchesExtensionSetting(def: { extId: string; id: string; description: string }, parsed: ParsedSettingsQuery): boolean {
+	if (parsed.extId !== null) {
+		const idLower = def.extId.toLowerCase();
+		if (idLower !== parsed.extId && !idLower.endsWith(`.${parsed.extId}`)) return false;
+	}
+	if (parsed.text !== '') {
+		if (!`${def.extId} ${def.id} ${def.description}`.toLowerCase().includes(parsed.text)) return false;
+	}
+	return true;
+}
+
 /** Dispatched on document whenever a setting changes (`detail.key` is the one that changed). */
 export const SETTINGS_EVENT = 'app:settings-changed';
 /** Dispatched after the theme stylesheet finished loading - derived colors can be re-read. */

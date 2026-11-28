@@ -5,7 +5,8 @@
 import { beforeEach, describe, expect, it } from 'vitest';
 
 import { DEFAULT_SETTINGS, SETTING_DEFS, isSettingModified, loadSettingsFile, settings, updateSetting, type AppSettings } from '../src/platform/settings';
-import { applyContributions, extensionSettingDefs, removeContributions } from '../src/features/extensions';
+import { commands } from '../src/platform/commands';
+import { ExtensionHost, applyContributions, extensionSettingDefs, removeContributions } from '../src/features/extensions';
 import { openSettingsPanel } from '../src/workbench/settingsPanel';
 import { backend } from './tauriMock';
 import { click, texts, type } from './helpers';
@@ -125,6 +126,53 @@ describe('the generated dialog', () => {
 		expect(JSON.parse(localStorage.getItem('ggstudio.extSettings.test.ext')!)['test.ext.level']).toBe(7);
 		document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
 		removeContributions('test.ext');
+	});
+
+	it('filters extension settings on openSettingsPanel(query) and @ext:<id> (Kimi, Git Graph RS, etc.)', async () => {
+		applyContributions('moonshot-ai.kimi-code', {
+			configuration: {
+				properties: {
+					'kimi.yoloMode': { type: 'boolean', default: false, description: 'Auto-approve tool calls' },
+					'kimi.autosave': { type: 'boolean', default: true, description: 'Auto-save before edits' }
+				}
+			}
+		}, {}, () => undefined, () => true);
+		applyContributions('neophack.git-graph-rs', {
+			configuration: {
+				properties: {
+					'git-graph-rs.graph.style': { type: 'string', enum: ['rounded', 'angular'], default: 'rounded', description: 'Graph line style' },
+					'git-graph-rs.gerrit.remote': { type: 'string', default: 'origin', description: 'Gerrit remote name' }
+				}
+			}
+		}, {}, () => undefined, () => true);
+
+		commands.register({
+			id: 'workbench.openSettings',
+			title: 'Settings',
+			run: (query?: unknown) => openSettingsPanel(typeof query === 'string' ? query : undefined)
+		});
+		const host = new ExtensionHost();
+
+		// Kimi General Config calls workbench.action.openSettings with "kimi"
+		await host.executeCommand('workbench.action.openSettings', ['kimi']);
+		expect((document.querySelector('.settings-search') as HTMLInputElement).value).toBe('kimi');
+		expect(texts('.settings-row-label')).toEqual(['kimi.yoloMode', 'kimi.autosave']);
+		expect(texts('.settings-category-title')).toEqual(['Extensions']);
+
+		// Re-opening while already open with Git Graph RS's @ext: filter updates in place
+		await host.executeCommand('workbench.action.openSettings', ['@ext:neophack.git-graph-rs']);
+		expect((document.querySelector('.settings-search') as HTMLInputElement).value).toBe('@ext:neophack.git-graph-rs');
+		expect(texts('.settings-row-label')).toEqual(['git-graph-rs.graph.style', 'git-graph-rs.gerrit.remote']);
+		expect(texts('.settings-category-title')).toEqual(['Extensions']);
+		expect(document.querySelector('.settings-nav-item.active .settings-nav-label')?.textContent).toBe('Extensions');
+
+		// Combining @ext: with a keyword narrows within that extension only
+		await host.executeCommand('workbench.action.openSettings', [{ query: '@ext:neophack.git-graph-rs gerrit' }]);
+		expect(texts('.settings-row-label')).toEqual(['git-graph-rs.gerrit.remote']);
+
+		document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
+		removeContributions('moonshot-ai.kimi-code');
+		removeContributions('neophack.git-graph-rs');
 	});
 });
 

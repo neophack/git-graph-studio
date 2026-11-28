@@ -13,7 +13,7 @@
 import { commands, type Command } from '../platform/commands';
 import { extensionSettingDefs, type ExtensionSettingDef } from '../features/extensions';
 import { LOCALES, t, tf, type LocaleKey } from '../platform/i18n';
-import { SETTINGS_EVENT, SETTING_DEFS, THEMES, applyEnumSetting, isSettingModified, settings, updateSetting, type SettingDef } from '../platform/settings';
+import { SETTINGS_EVENT, SETTING_DEFS, THEMES, applyEnumSetting, isSettingModified, matchesExtensionSetting, parseSettingsQuery, settings, updateSetting, type SettingDef } from '../platform/settings';
 import { extSettings, saveExtSetting } from '../platform/state';
 import { notify } from '../platform/ui';
 import { extLog } from '../features/extensions';
@@ -347,30 +347,33 @@ function defMatches(def: SettingDef, q: string): boolean {
 }
 
 function fillRoot(level: HTMLElement): void {
-	const q = query.trim().toLowerCase();
-	if (q === '') {
+	const raw = query.trim();
+	if (raw === '') {
 		for (const category of CATEGORIES) {
 			level.appendChild(iconRow(category.icon, categoryLabel(category.id), () => pushLevel({ kind: 'category', id: category.id })));
 		}
 		return;
 	}
+	const parsed = parseSettingsQuery(raw);
 	let any = false;
-	for (const id of BUILTIN_CATEGORIES) {
-		const defs = SETTING_DEFS.filter((def) => def.category === id && defMatches(def, q));
-		if (defs.length === 0) continue;
-		any = true;
-		level.appendChild(sectionHeading(categoryLabel(id)));
-		for (const def of defs) level.appendChild(settingRowFor(def));
+	if (parsed.extId === null) {
+		for (const id of BUILTIN_CATEGORIES) {
+			const defs = SETTING_DEFS.filter((def) => def.category === id && defMatches(def, parsed.text));
+			if (defs.length === 0) continue;
+			any = true;
+			level.appendChild(sectionHeading(categoryLabel(id)));
+			for (const def of defs) level.appendChild(settingRowFor(def));
+		}
+		if (`${t('remote.layout')} ${t('setting.remote.layout')}`.toLowerCase().includes(parsed.text)) {
+			any = true;
+			level.append(sectionHeading(categoryLabel('remote')), layoutRow());
+		}
+		if (`${t('remote.drawer.dataSaver')} ${t('setting.remote.dataSaver')}`.toLowerCase().includes(parsed.text)) {
+			any = true;
+			level.append(sectionHeading(categoryLabel('remote')), dataSaverRow());
+		}
 	}
-	if (`${t('remote.layout')} ${t('setting.remote.layout')}`.toLowerCase().includes(q)) {
-		any = true;
-		level.append(sectionHeading(categoryLabel('remote')), layoutRow());
-	}
-	if (`${t('remote.drawer.dataSaver')} ${t('setting.remote.dataSaver')}`.toLowerCase().includes(q)) {
-		any = true;
-		level.append(sectionHeading(categoryLabel('remote')), dataSaverRow());
-	}
-	const extensions = extensionSettingDefs().filter((def) => `${def.extId} ${def.id} ${def.description}`.toLowerCase().includes(q));
+	const extensions = extensionSettingDefs().filter((def) => matchesExtensionSetting(def, parsed));
 	if (extensions.length > 0) {
 		any = true;
 		level.append(sectionHeading(categoryLabel('extensions')));
@@ -500,17 +503,26 @@ function armBack(): void {
 
 /* ---------- The page ---------- */
 
-export function openSettingsPage(): void {
+export function openSettingsPage(initialQuery?: string): void {
 	// A page left over from a torn-down DOM (a test, a reload) must not block a fresh one.
 	if (page && !page.isConnected) {
 		page = null;
 		stack = [];
 		releaseBack = null;
 	}
-	if (page) return;
+	if (page) {
+		if (initialQuery !== undefined) {
+			stack = [{ kind: 'root' }];
+			query = initialQuery;
+			const input = page.querySelector<HTMLInputElement>('.ggs-settings-searchbar input');
+			if (input) input.value = initialQuery;
+			showLevel('none');
+		}
+		return;
+	}
 	closeActionSheet();
 	stack = [{ kind: 'root' }];
-	query = '';
+	query = initialQuery ?? '';
 
 	const root = document.createElement('div');
 	root.className = 'ggs-settings-page';
@@ -538,6 +550,7 @@ export function openSettingsPage(): void {
 	const search = document.createElement('input');
 	search.type = 'search';
 	search.spellcheck = false;
+	search.value = query;
 	search.addEventListener('input', () => {
 		query = search.value;
 		rerender();
@@ -599,7 +612,7 @@ export function installPhoneSettingsEntry(phone: boolean): void {
 			title: desktopSettingsCommand?.title ?? 'Settings',
 			category: 'Preferences',
 			keybinding: desktopSettingsCommand?.keybinding,
-			run: () => openSettingsPage()
+			run: (q?: unknown) => openSettingsPage(typeof q === 'string' ? q : undefined)
 		});
 	} else if (desktopSettingsCommand && current !== desktopSettingsCommand) {
 		commands.register(desktopSettingsCommand);

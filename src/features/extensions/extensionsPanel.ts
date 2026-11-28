@@ -26,6 +26,8 @@ import type { ExtInfo, ExtProcessInfo, ExtensionHost, GalleryEntry } from './hos
 import type { GalleryProgress } from '../../platform/ipc/gallery';
 import { extGalleryInstallCancel } from '../../platform/ipc/gallery';
 import { extFileDataUrl } from '../../platform/extAssets';
+import { commands } from '../../platform/commands';
+import { extensionSettingDefs } from './contributions';
 import { extIconRelPath as iconRelPath, extTitle } from './host';
 import { renderMarkdown } from '../../platform/markdown';
 import { t, tf } from '../../platform/i18n';
@@ -215,6 +217,11 @@ export class ExtensionsPanel {
 			]),
 			// The marketplace is ahead of the install: the Update offer (or its busy state).
 			entry && compareVersions(ext.version, entry.version) < 0 ? this.galleryAction(entry, true) : null,
+			// Installed extensions that declare settings expose a direct Settings shortcut
+			// filtered to `@ext:<id>`, matching VS Code's Extensions view gear button.
+			ext.format !== 'bundled' && this.hasSettings(ext.id)
+				? actionButton('settings-gear', t('extensions.settings'), () => void commands.execute('workbench.openSettings', `@ext:${ext.id}`))
+				: null,
 			// A bundled entry that is not yet installed (an embedded-manifest offer): the
 			// bundled package is one click away. Installed entries: uninstall (a process
 			// package's backend dies with it — the Rust side stops it before removing the
@@ -389,8 +396,15 @@ export class ExtensionsPanel {
 	}
 
 	/** The page's header: the icon, the identity lines, and the actions a row also carries. */
+	private hasSettings(extId: string): boolean {
+		const needle = extId.toLowerCase();
+		return extensionSettingDefs().some((def) => def.extId.toLowerCase() === needle);
+	}
+
 	private detailHeader(ext: ExtInfo, processInfo: ExtProcessInfo | null): HTMLElement {
 		const backend = ext.capabilities?.backend ?? null;
+		const settingsButton = el('button', 'button secondary', [t('extensions.settings')]);
+		settingsButton.addEventListener('click', () => void commands.execute('workbench.openSettings', `@ext:${ext.id}`));
 		const uninstall = el('button', 'button secondary', [t('extensions.uninstallAction')]);
 		uninstall.addEventListener('click', () => void this.uninstall(ext));
 		const restart = el('button', 'button secondary', [this.restartLabel(ext)]);
@@ -407,6 +421,7 @@ export class ExtensionsPanel {
 				ext.description ? el('p', 'ext-detail-desc', [ext.description]) : null
 			]),
 			el('div', 'ext-detail-actions', [
+				ext.format !== 'bundled' && this.hasSettings(ext.id) ? settingsButton : null,
 				ext.format === 'bundled' ? install : ext.builtin ? null : uninstall,
 				backend ? restart : null
 			])
