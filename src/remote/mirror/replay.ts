@@ -9,7 +9,9 @@
 import { SYNTH_POINTER_ID, type Mods, type Spot, type UpMessage } from './protocol';
 import type { DomRecorder } from './recorder';
 
-const FOCUSABLE = 'input, textarea, select, button, a[href], [tabindex], [contenteditable]:not([contenteditable="false"])';
+const FOCUSABLE = 'input, textarea, select, button, a[href], [tabindex], [contenteditable]:not([contenteditable="false"]), [role="textbox"]';
+const EDITABLE_SELECTOR = 'input:not([type="button"]):not([type="checkbox"]):not([type="radio"]):not([type="range"]):not([type="file"]):not([type="submit"]):not([type="reset"]):not([type="color"]):not([type="image"]):not([type="hidden"]), textarea, [contenteditable]:not([contenteditable="false"])';
+const NON_OVERLAY_CONTROL = 'button, a[href], select, label, summary, [role="button"], [role="link"], [role="menuitem"], [role="tab"], [role="option"]';
 
 /** The elements Tauri's drag script treats as clickable — a mousedown on one without the
  *  drag-region attribute blocks the window drag (scripts/drag.js's isClickableElement). */
@@ -81,18 +83,34 @@ function modInit(m: Mods): { ctrlKey: boolean; shiftKey: boolean; altKey: boolea
 
 const BUTTONS = [1, 4, 2];
 
-/** The focused element at the bottom of the frame chain. */
-export function deepActive(doc: Document): Element {
-	let el: Element | null = doc.activeElement;
-	for (let depth = 0; depth < 8 && el && el.nodeName === 'IFRAME'; depth++) {
+/** The focused element at the bottom of the frame chain. When an outer document's
+ *  activeElement stayed on body/documentElement (e.g. a hidden or unfocused WKWebView
+ *  where focusing inside a nested iframe did not promote the outer frame element),
+ *  still descend into same-origin child iframes that hold a non-body activeElement. */
+export function deepActive(doc: Document, depth = 0): Element {
+	if (depth >= 8) return doc.activeElement ?? doc.body;
+	const el: Element | null = doc.activeElement;
+	if (el && el.nodeName === 'IFRAME') {
 		let inner: Document | null = null;
 		try {
 			inner = (el as HTMLIFrameElement).contentDocument;
 		} catch {
 			inner = null;
 		}
-		if (!inner) break;
-		el = inner.activeElement ?? inner.body;
+		if (inner) return deepActive(inner, depth + 1);
+	}
+	if (!el || el === doc.body || el === doc.documentElement) {
+		for (const frame of Array.from(doc.querySelectorAll('iframe'))) {
+			let inner: Document | null = null;
+			try {
+				inner = frame.contentDocument;
+			} catch {
+				inner = null;
+			}
+			if (!inner) continue;
+			const candidate = deepActive(inner, depth + 1);
+			if (candidate && candidate !== inner.body && candidate !== inner.documentElement) return candidate;
+		}
 	}
 	return el ?? doc.body;
 }
@@ -103,8 +121,19 @@ function isTextControl(el: Element): el is HTMLInputElement | HTMLTextAreaElemen
 	return !['button', 'checkbox', 'radio', 'range', 'file', 'submit', 'reset', 'color', 'image', 'hidden'].includes((el as HTMLInputElement).type);
 }
 
+function isContentEditable(el: Element): boolean {
+	if ((el as HTMLElement).isContentEditable === true) return true;
+	for (let node: Element | null = el; node; node = node.parentElement) {
+		const value = node.getAttribute('contenteditable');
+		if (value === null || value === 'inherit') continue;
+		if (value === 'false') return false;
+		return true;
+	}
+	return false;
+}
+
 function isEditable(el: Element): boolean {
-	return isTextControl(el) || (el as HTMLElement).isContentEditable === true;
+	return isTextControl(el) || isContentEditable(el);
 }
 
 /** The key code legacy handlers still read (`keyCode` / `which`), for the keys that have one. */
@@ -125,13 +154,110 @@ export function keyCodeFor(key: string): number {
 	return 0;
 }
 
+/** When a press lands on a non-interactive overlay (e.g. a rich-text placeholder div)
+ *  positioned over an editable inside the same composer container, resolve that editable. */
+function resolveEditableOverlay(el: Element, x: number, y: number): HTMLElement | null {
+	if (el.closest(NON_OVERLAY_CONTROL)) return null;
+	let container: Element | null = el.parentElement;
+	for (let depth = 0; container && depth < 3; depth += 1, container = container.parentElement) {
+		for (const candidate of Array.from(container.querySelectorAll(EDITABLE_SELECTOR))) {
+			const rect = candidate.getBoundingClientRect();
+			if (rect.width <= 0 || rect.height <= 0) continue;
+			if (x >= rect.left - 4 && x <= rect.right + 4 && y >= rect.top - 4 && y <= rect.bottom + 4) {
+				return candidate as HTMLElement;
+			}
+		}
+	}
+	return null;
+}
+
+/** Collapse a caret inside a contenteditable, descending into block leaves (e.g. `<p><br></p>`
+ *  in Lexical / ProseMirror / Slate) instead of parking after the root block. */
+function placeCaretInEditable(doc: Document, editable: HTMLElement, x?: number, y?: number): Range | null {
+	const selection = doc.getSelection();
+	if (!selection) return null;
+	if (x !== undefined && y !== undefined) {
+		const hit = (doc as Document & { caretRangeFromPoint?: (px: number, py: number) => Range | null }).caretRangeFromPoint?.(x, y);
+		if (hit && editable.contains(hit.startContainer)) {
+			selection.removeAllRanges();
+			selection.addRange(hit);
+			return hit;
+		}
+	}
+	let cur: Node = editable;
+	for (let depth = 0; depth < 8; depth += 1) {
+		const last = cur.lastChild;
+		if (!last) break;
+		if (last.nodeType === 3) {
+			const range = doc.createRange();
+			range.setStart(last, (last.nodeValue ?? '').length);
+			range.collapse(true);
+			selection.removeAllRanges();
+			selection.addRange(range);
+			return range;
+		}
+		if (last.nodeType === 1) {
+			const tag = (last as Element).tagName;
+			if (tag === 'BR' || tag === 'IMG' || tag === 'HR') break;
+			cur = last;
+			continue;
+		}
+		break;
+	}
+	const range = doc.createRange();
+	if (cur === editable) {
+		range.selectNodeContents(editable);
+		range.collapse(false);
+	} else {
+		range.setStart(cur, 0);
+		range.collapse(true);
+	}
+	selection.removeAllRanges();
+	selection.addRange(range);
+	return range;
+}
+
+function staticRangesOf(win: Win, selection: Selection | null): StaticRange[] | undefined {
+	if (!selection || selection.rangeCount === 0 || typeof win.StaticRange !== 'function') return undefined;
+	try {
+		return [new win.StaticRange(selection.getRangeAt(0))];
+	} catch {
+		return undefined;
+	}
+}
+
+function dispatchFocusEvents(target: Element, type: 'focus' | 'blur', related: Element | null): void {
+	const win = winOf(target);
+	if (!win) return;
+	const Ctor = typeof win.FocusEvent === 'function' ? win.FocusEvent : win.Event;
+	target.dispatchEvent(new Ctor(type, { bubbles: false, composed: true, relatedTarget: related } as FocusEventInit));
+	target.dispatchEvent(new Ctor(type === 'focus' ? 'focusin' : 'focusout', { bubbles: true, composed: true, relatedTarget: related } as FocusEventInit));
+}
+
 export class InputReplayer {
 	private viewers = new Map<string, ViewerInput>();
+	/** Fallback focused element for engines (unfocused / cross-origin WKWebView) where
+	 *  scripted `focus()` leaves `document.activeElement` on `body`. */
+	private focused: HTMLElement | null = null;
 
 	constructor(
 		private readonly recorder: DomRecorder,
 		private readonly root: Document
 	) {}
+
+	private setFocused(el: HTMLElement | null): void {
+		this.focused = el;
+		this.recorder.setFocusedHint(el);
+	}
+
+	private activeTarget(): Element {
+		const native = deepActive(this.root);
+		const doc = native.ownerDocument;
+		if (native && native !== doc.body && native !== doc.documentElement) return native;
+		if (this.focused?.isConnected) return this.focused;
+		if (this.focused) this.setFocused(null);
+		return native;
+	}
 
 	forget(viewer: string): void {
 		this.viewers.delete(viewer);
@@ -265,7 +391,7 @@ export class InputReplayer {
 				captured = null;
 				const pointer = this.fire(win, el, 'pointerdown', x, y, button, pressed, m, detail);
 				const mouse = pointer ? this.fire(win, el, 'mousedown', x, y, button, pressed, m, detail) : false;
-				if (mouse && button === 0) this.focusAt(el, x, y);
+				if (button === 0 && (mouse || isEditable(el))) this.focusAt(el, x, y);
 				state.down = el;
 				return;
 			}
@@ -293,6 +419,16 @@ export class InputReplayer {
 				if (button === 0) {
 					this.fire(commonWin, common, 'click', x, y, 0, 0, m, Math.max(1, detail));
 					if (detail === 2) this.fire(commonWin, common, 'dblclick', x, y, 0, 0, m, 2);
+					const after = deepActive(this.root);
+					if (after && after !== after.ownerDocument.body && after !== after.ownerDocument.documentElement) {
+						this.setFocused(after as HTMLElement);
+						if (isContentEditable(after)) {
+							const sel = after.ownerDocument.getSelection();
+							if (sel && (!sel.anchorNode || !after.contains(sel.anchorNode))) {
+								placeCaretInEditable(after.ownerDocument, after as HTMLElement);
+							}
+						}
+					}
 				} else if (button === 1) {
 					this.fire(commonWin, common, 'auxclick', x, y, 1, 0, m, 1);
 				}
@@ -314,19 +450,45 @@ export class InputReplayer {
 	 *  editable), or drop the focus when it landed on nothing focusable. */
 	private focusAt(el: Element, x: number, y: number): void {
 		const doc = el.ownerDocument;
-		const focusable = el.closest(FOCUSABLE) as HTMLElement | null;
+		const focusable = (el.closest(FOCUSABLE) as HTMLElement | null) ?? resolveEditableOverlay(el, x, y);
 		if (!focusable) {
 			const active = doc.activeElement as HTMLElement | null;
 			if (active && active !== doc.body) active.blur?.();
+			if (this.focused && this.focused !== active && this.focused.isConnected) {
+				dispatchFocusEvents(this.focused, 'blur', null);
+			}
+			this.setFocused(null);
 			return;
 		}
-		if (doc.activeElement !== focusable) focusable.focus({ preventScroll: true });
-		if (focusable.isContentEditable) {
-			const range = (doc as Document & { caretRangeFromPoint?: (x: number, y: number) => Range | null }).caretRangeFromPoint?.(x, y);
-			if (range && focusable.contains(range.startContainer)) {
-				const selection = doc.getSelection();
-				selection?.removeAllRanges();
-				selection?.addRange(range);
+		// Focus ancestor frame elements from outermost to innermost so outer documents'
+		// activeElement tracks into nested same-origin iframes.
+		const frames: HTMLElement[] = [];
+		for (let cur: Document | null = doc; cur && cur !== this.root; ) {
+			const frameEl = cur.defaultView?.frameElement as HTMLElement | null;
+			if (!frameEl) break;
+			frames.push(frameEl);
+			cur = frameEl.ownerDocument;
+		}
+		for (const frameEl of frames.reverse()) {
+			if (frameEl.ownerDocument.activeElement !== frameEl) frameEl.focus?.({ preventScroll: true });
+		}
+		const prev = this.focused;
+		this.setFocused(focusable);
+		if (doc.activeElement !== focusable) {
+			focusable.focus({ preventScroll: true });
+			// In an unfocused or cross-origin WKWebView, scripted focus() can leave
+			// activeElement on body without firing focus/focusin; dispatch them so
+			// frameworks (Lexical, ProseMirror, Slate, React) activate the editor.
+			if (doc.activeElement !== focusable) {
+				if (prev && prev !== focusable && prev.isConnected) dispatchFocusEvents(prev, 'blur', focusable);
+				dispatchFocusEvents(focusable, 'focus', prev);
+			}
+		}
+		if (isContentEditable(focusable)) {
+			const placed = placeCaretInEditable(doc, focusable, x, y);
+			if (placed) {
+				const win = winOf(focusable);
+				if (win) doc.dispatchEvent(new win.Event('selectionchange'));
 			}
 		}
 	}
@@ -361,7 +523,7 @@ export class InputReplayer {
 	}
 
 	private key(key: string, code: string, m: Mods): void {
-		const target = deepActive(this.root);
+		const target = this.activeTarget();
 		const win = winOf(target);
 		if (!win) return;
 		if (this.keyEvent(win, target, 'keydown', key, code, m)) this.defaultKey(target, key, m);
@@ -372,6 +534,7 @@ export class InputReplayer {
 	private defaultKey(target: Element, key: string, m: Mods): void {
 		if (!isEditable(target)) return;
 		const doc = target.ownerDocument;
+		const win = winOf(target);
 		const shift = (m & 2) !== 0;
 		const command = (m & 9) !== 0;
 		const exec = (name: string, value?: string) => {
@@ -388,17 +551,53 @@ export class InputReplayer {
 			else if (lower === 'y') exec('redo');
 			return;
 		}
+		const fallbackBeforeInput = (inputType: string) => {
+			if (isTextControl(target) || !win || typeof win.InputEvent !== 'function') return;
+			const targetRanges = staticRangesOf(win, doc.getSelection());
+			target.dispatchEvent(new win.InputEvent('beforeinput', { bubbles: true, cancelable: true, composed: true, inputType, ...(targetRanges ? { targetRanges } : {}) }));
+		};
+		const editControl = (mode: 'backspace' | 'delete' | 'newline') => {
+			if (!isTextControl(target) || !win) return;
+			const start = target.selectionStart ?? target.value.length;
+			const end = target.selectionEnd ?? target.value.length;
+			if (mode === 'newline') {
+				target.setRangeText('\n', start, end, 'end');
+				target.dispatchEvent(new win.InputEvent('input', { bubbles: true, inputType: 'insertLineBreak', data: '\n' }));
+			} else if (mode === 'backspace') {
+				const from = start === end ? Math.max(0, start - 1) : start;
+				if (from === end) return;
+				target.setRangeText('', from, end, 'end');
+				target.dispatchEvent(new win.InputEvent('input', { bubbles: true, inputType: 'deleteContentBackward' }));
+			} else {
+				const to = start === end ? Math.min(target.value.length, end + 1) : end;
+				if (start === to) return;
+				target.setRangeText('', start, to, 'end');
+				target.dispatchEvent(new win.InputEvent('input', { bubbles: true, inputType: 'deleteContentForward' }));
+			}
+		};
 		switch (key) {
-			case 'Backspace':
-				exec('delete');
+			case 'Backspace': {
+				const before = isTextControl(target) ? target.value : '';
+				if (!exec('delete') || (isTextControl(target) && target.value === before)) {
+					if (isTextControl(target)) editControl('backspace');
+					else fallbackBeforeInput('deleteContentBackward');
+				}
 				return;
-			case 'Delete':
-				exec('forwardDelete');
+			}
+			case 'Delete': {
+				const before = isTextControl(target) ? target.value : '';
+				if (!exec('forwardDelete') || (isTextControl(target) && target.value === before)) {
+					if (isTextControl(target)) editControl('delete');
+					else fallbackBeforeInput('deleteContentForward');
+				}
 				return;
+			}
 			case 'Enter':
-				if (target.nodeName === 'TEXTAREA') exec('insertText', '\n');
-				else if (target.nodeName === 'INPUT') (target as HTMLInputElement).form?.requestSubmit?.();
-				else exec(shift ? 'insertLineBreak' : 'insertParagraph');
+				if (target.nodeName === 'TEXTAREA') {
+					const before = (target as HTMLTextAreaElement).value;
+					if (!exec('insertText', '\n') || (target as HTMLTextAreaElement).value === before) editControl('newline');
+				} else if (target.nodeName === 'INPUT') (target as HTMLInputElement).form?.requestSubmit?.();
+				else if (!exec(shift ? 'insertLineBreak' : 'insertParagraph')) fallbackBeforeInput(shift ? 'insertLineBreak' : 'insertParagraph');
 				return;
 			case 'ArrowLeft':
 			case 'ArrowRight':
@@ -435,23 +634,68 @@ export class InputReplayer {
 
 	private text(value: string): void {
 		if (!value) return;
-		const target = deepActive(this.root);
+		const target = this.activeTarget();
 		const win = winOf(target);
 		if (!win) return;
 		if (isEditable(target)) {
-			const before = isTextControl(target) ? target.value : null;
+			if (isTextControl(target)) {
+				const before = target.value;
+				let inserted = false;
+				try {
+					inserted = target.ownerDocument.execCommand('insertText', false, value);
+				} catch {
+					inserted = false;
+				}
+				// An engine may answer true and change nothing: the field's value is the proof.
+				if (!inserted || target.value === before) {
+					const start = target.selectionStart ?? target.value.length;
+					const end = target.selectionEnd ?? target.value.length;
+					target.setRangeText(value, start, end, 'end');
+					target.dispatchEvent(new win.InputEvent('input', { bubbles: true, inputType: 'insertText', data: value }));
+				}
+				return;
+			}
+			// Contenteditable (Lexical, Slate, ProseMirror, Claude Code): ensure selection sits
+			// inside the editable, try execCommand first, and fall back to beforeinput/DOM insert
+			// only when execCommand neither fired input events nor changed the text.
+			const doc = target.ownerDocument;
+			const selection = doc.getSelection();
+			if (selection && (!selection.anchorNode || !target.contains(selection.anchorNode))) {
+				placeCaretInEditable(doc, target as HTMLElement);
+			}
+			const beforeText = target.textContent ?? '';
+			let heardInput = false;
+			const noteInput = () => { heardInput = true; };
+			target.addEventListener('beforeinput', noteInput, true);
+			target.addEventListener('input', noteInput, true);
 			let inserted = false;
 			try {
-				inserted = target.ownerDocument.execCommand('insertText', false, value);
+				inserted = doc.execCommand('insertText', false, value);
 			} catch {
 				inserted = false;
+			} finally {
+				target.removeEventListener('beforeinput', noteInput, true);
+				target.removeEventListener('input', noteInput, true);
 			}
-			// An engine may answer true and change nothing: the field's value is the proof.
-			if (isTextControl(target) && (!inserted || target.value === before)) {
-				const start = target.selectionStart ?? target.value.length;
-				const end = target.selectionEnd ?? target.value.length;
-				target.setRangeText(value, start, end, 'end');
-				target.dispatchEvent(new win.InputEvent('input', { bubbles: true, inputType: 'insertText', data: value }));
+			if (!heardInput && (!inserted || (target.textContent ?? '') === beforeText)) {
+				const targetRanges = staticRangesOf(win, selection);
+				const beforeEvt = typeof win.InputEvent === 'function'
+					? new win.InputEvent('beforeinput', { bubbles: true, cancelable: true, composed: true, inputType: 'insertText', data: value, ...(targetRanges ? { targetRanges } : {}) })
+					: new win.Event('beforeinput', { bubbles: true, cancelable: true });
+				if (target.dispatchEvent(beforeEvt) && selection && selection.rangeCount > 0) {
+					const range = selection.getRangeAt(0);
+					range.deleteContents();
+					const textNode = doc.createTextNode(value);
+					range.insertNode(textNode);
+					range.setStartAfter(textNode);
+					range.collapse(true);
+					selection.removeAllRanges();
+					selection.addRange(range);
+					const inputEvt = typeof win.InputEvent === 'function'
+						? new win.InputEvent('input', { bubbles: true, composed: true, inputType: 'insertText', data: value })
+						: new win.Event('input', { bubbles: true });
+					target.dispatchEvent(inputEvt);
+				}
 			}
 			return;
 		}
@@ -490,7 +734,7 @@ export class InputReplayer {
 	}
 
 	private selectionText(): string {
-		const target = deepActive(this.root);
+		const target = this.activeTarget();
 		if (isTextControl(target)) {
 			const start = target.selectionStart ?? 0;
 			const end = target.selectionEnd ?? 0;

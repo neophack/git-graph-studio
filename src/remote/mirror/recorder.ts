@@ -214,6 +214,9 @@ export class DomRecorder {
 	private viewport: Viewport = { w: 0, h: 0 };
 	private seq = 0;
 	private running = false;
+	/** Fallback focused element tracked by InputReplayer when an unfocused or cross-origin
+	 *  WKWebView refuses to promote document.activeElement off body. */
+	private focusedHint: Element | null = null;
 	private readonly appRoot: string;
 	private readonly onResize = () => this.schedule();
 
@@ -240,6 +243,10 @@ export class DomRecorder {
 
 	idOf(node: Node): number | undefined {
 		return this.ids.get(node);
+	}
+
+	setFocusedHint(el: Element | null): void {
+		this.focusedHint = el;
 	}
 
 	start(): void {
@@ -280,6 +287,7 @@ export class DomRecorder {
 		this.deferredAttrs.clear();
 		this.stormSince = 0;
 		this.lastEmpty = true;
+		this.focusedHint = null;
 	}
 
 	/** The whole tree as it stands, after the pending changes went out to the viewers
@@ -913,6 +921,20 @@ export class DomRecorder {
 		ops.push({ o: 'focus', f });
 	}
 
+	/** Find a watched same-origin child iframe of `doc` whose own document (or a deeper
+	 *  watched frame) holds a non-body activeElement: in a hidden or unfocused WKWebView,
+	 *  focusing inside a nested iframe (Antigravity's jetski-frame) can leave the outer
+	 *  document's activeElement on body. */
+	private activeChildFrame(doc: Document): { frame: HTMLIFrameElement; inner: Document } | null {
+		for (const [frame, inner] of this.frameDocs) {
+			if (!inner || frame.ownerDocument !== doc || !this.watched.has(inner)) continue;
+			const active = inner.activeElement;
+			if (active && active !== inner.body && active !== inner.documentElement) return { frame, inner };
+			if (this.activeChildFrame(inner)) return { frame, inner };
+		}
+		return null;
+	}
+
 	/** The focused element chain, one entry per document along the way (the root document's
 	 *  iframe element when focus sits in an extension webview, then the webview page's own
 	 *  focused element), descending only into same-origin frames this recorder also watches.
@@ -922,8 +944,12 @@ export class DomRecorder {
 		const out: FocusEntry[] = [];
 		let doc: Document | null = this.root;
 		for (let hop = 0; doc && hop < 8; hop += 1) {
-			const el = doc.activeElement as Element | null;
-			if (!el || el === doc.body || el === doc.documentElement) break;
+			let el = doc.activeElement as Element | null;
+			if (!el || el === doc.body || el === doc.documentElement) {
+				const child = this.activeChildFrame(doc);
+				if (!child) break;
+				el = child.frame;
+			}
 			const i = this.ids.get(el);
 			if (i === undefined) break;
 			let v: 1 | undefined;
@@ -942,7 +968,74 @@ export class DomRecorder {
 			}
 			break;
 		}
+		if (out.length === 0 && this.focusedHint?.isConnected) {
+			const chain: Element[] = [this.focusedHint];
+			for (let cur: Document | null = this.focusedHint.ownerDocument; cur && cur !== this.root && chain.length < 8; ) {
+				const frameEl = cur.defaultView?.frameElement as Element | null;
+				if (!frameEl) break;
+				chain.push(frameEl);
+				cur = frameEl.ownerDocument;
+			}
+			for (const el of chain.reverse()) {
+				const i = this.ids.get(el);
+				if (i !== undefined) out.push({ i });
+			}
+		}
 		return out;
+	}
+
+	/** Fallback caret anchor inside a contenteditable when Selection is empty or points
+	 *  outside/at an unregistered node (e.g. unfocused WKWebView or empty block editor). */
+	private caretAnchorIn(el: Element): { ci: number; co: number } | null {
+		let cur: Node = el;
+		for (let depth = 0; depth < 8; depth += 1) {
+			const last = cur.lastChild;
+			if (!last) break;
+			if (last.nodeType === 3) {
+				const ci = this.ids.get(last);
+				if (ci !== undefined) return { ci, co: (last.nodeValue ?? '').length };
+				break;
+			}
+			if (last.nodeType === 1) {
+				const tag = (last as Element).tagName;
+				if (tag === 'BR' || tag === 'IMG' || tag === 'HR') break;
+				if (this.ids.get(last) !== undefined) {
+					cur = last;
+					continue;
+				}
+			}
+			break;
+		}
+		const ci = this.ids.get(cur);
+		return ci === undefined ? null : { ci, co: 0 };
+	}
+
+	private caretForElement(el: Element): Extract<MirrorOp, { o: 'caret' }> | null {
+		const tag = el.tagName;
+		if (tag === 'TEXTAREA' || (tag === 'INPUT' && !['button', 'checkbox', 'radio', 'range', 'file', 'submit', 'reset', 'color', 'image'].includes((el as HTMLInputElement).type))) {
+			const i = this.ids.get(el);
+			if (i === undefined) return null;
+			const control = el as HTMLInputElement;
+			const s = control.selectionStart ?? control.value.length;
+			const e = control.selectionEnd ?? s;
+			return { o: 'caret', i, s, e };
+		}
+		if (contentEditable(el)) {
+			const doc = el.ownerDocument;
+			const selection = doc?.getSelection();
+			const node = selection?.anchorNode ?? null;
+			// The anchor is a text node at its offset, or an element at its child index —
+			// an empty editable (the Claude composer before its first character) anchors
+			// on itself, and that boundary paints as well: the bare element case once
+			// meant "no caret", and typing into the empty composer showed no cursor.
+			if (node && (node.nodeType === 3 || node.nodeType === 1) && el.contains(node)) {
+				const ci = this.ids.get(node);
+				return ci === undefined ? null : { o: 'caret', ci, co: selection!.anchorOffset };
+			}
+			const fallback = this.caretAnchorIn(el);
+			return fallback ? { o: 'caret', ...fallback } : null;
+		}
+		return null;
 	}
 
 	/** The focused editable's caret, following the active-element chain into the focused
@@ -951,37 +1044,23 @@ export class DomRecorder {
 	private readCaret(): Extract<MirrorOp, { o: 'caret' }> | null {
 		let doc: Document | null = this.root;
 		for (let hop = 0; doc && hop < 8; hop += 1) {
-			const el = doc.activeElement as HTMLElement | null;
-			if (!el) return null;
-			const tag = el.tagName;
-			if (tag === 'TEXTAREA' || (tag === 'INPUT' && !['button', 'checkbox', 'radio', 'range', 'file', 'submit', 'reset', 'color', 'image'].includes((el as HTMLInputElement).type))) {
-				const i = this.ids.get(el);
-				if (i === undefined) return null;
-				const control = el as HTMLInputElement;
-				const s = control.selectionStart ?? control.value.length;
-				const e = control.selectionEnd ?? s;
-				return { o: 'caret', i, s, e };
+			let el = doc.activeElement as HTMLElement | null;
+			if (!el || el === doc.body || el === doc.documentElement) {
+				const child = this.activeChildFrame(doc);
+				if (!child) {
+					return this.focusedHint?.isConnected ? this.caretForElement(this.focusedHint) : null;
+				}
+				el = child.frame;
 			}
-			if (contentEditable(el)) {
-				const selection = doc.getSelection();
-				const node = selection?.anchorNode ?? null;
-				// The anchor is a text node at its offset, or an element at its child index —
-				// an empty editable (the Claude composer before its first character) anchors
-				// on itself, and that boundary paints as well: the bare element case once
-				// meant "no caret", and typing into the empty composer showed no cursor.
-				if (!node || (node.nodeType !== 3 && node.nodeType !== 1)) return null;
-				const ci = this.ids.get(node);
-				return ci === undefined ? null : { o: 'caret', ci, co: selection!.anchorOffset };
-			}
-			// Descend into the focused same-origin frame the recorder also watches.
-			if (tag === 'IFRAME') {
-				const inner = (el as HTMLIFrameElement).contentDocument;
+			if (el.tagName === 'IFRAME') {
+				const inner: Document | null = (el as HTMLIFrameElement).contentDocument;
 				if (inner && this.watched.has(inner)) {
 					doc = inner;
 					continue;
 				}
+				return null;
 			}
-			return null;
+			return this.caretForElement(el);
 		}
 		return null;
 	}

@@ -31,7 +31,8 @@ export interface ViewerInputOptions {
 	parent?: HTMLElement;
 }
 
-const EDITABLE = 'input, textarea, [contenteditable]:not([contenteditable="false"]), .cm-content, .xterm';
+const EDITABLE = 'input, textarea, [contenteditable]:not([contenteditable="false"]), [role="textbox"], .cm-content, .xterm';
+const NON_OVERLAY_CONTROL = 'button, a[href], select, label, summary, [role="button"], [role="link"], [role="menuitem"], [role="tab"], [role="option"]';
 
 /** Elements the page itself put into the copy — the transfer entries the mirror appends to a
  *  mirrored menu (explorerTransfer.ts). Their touches and clicks stay here, native: never
@@ -40,12 +41,25 @@ function localTarget(target: EventTarget | null): boolean {
 	return Boolean((target as Element | null)?.closest?.('[data-ggs-local]'));
 }
 
-function editableAt(el: Element | null): boolean {
-	if (!el) return false;
-	const hit = el.closest(EDITABLE);
-	if (!hit) return false;
+function isEditableHit(hit: Element): boolean {
 	if (hit.nodeName === 'INPUT') return !['button', 'checkbox', 'radio', 'range', 'file', 'submit', 'reset', 'color', 'image'].includes((hit as HTMLInputElement).type);
 	return true;
+}
+
+function editableAt(el: Element | null, x?: number, y?: number): boolean {
+	if (!el) return false;
+	const hit = el.closest(EDITABLE);
+	if (hit) return isEditableHit(hit);
+	if (x === undefined || y === undefined || el.closest(NON_OVERLAY_CONTROL)) return false;
+	let container: Element | null = el.parentElement;
+	for (let depth = 0; container && depth < 3; depth += 1, container = container.parentElement) {
+		for (const candidate of Array.from(container.querySelectorAll(EDITABLE))) {
+			if (!isEditableHit(candidate)) continue;
+			const rect = candidate.getBoundingClientRect();
+			if (rect.width > 0 && rect.height > 0 && x >= rect.left - 4 && x <= rect.right + 4 && y >= rect.top - 4 && y <= rect.bottom + 4) return true;
+		}
+	}
+	return false;
 }
 
 /** A special key travels as a key; plain characters travel as text (so keyboard layouts
@@ -320,7 +334,7 @@ export class ViewerInput {
 		this.send({ k: 'ptr', ev: 'down', b: 0, m: 0, d, ...touch.spot });
 		this.send({ k: 'ptr', ev: 'up', b: 0, m: 0, d, ...touch.spot });
 		// Inside the tap's own gesture: the one moment a phone agrees to raise the keyboard.
-		if (editableAt(touch.target)) this.proxy.focus({ preventScroll: true });
+		if (editableAt(touch.target, touch.x, touch.y)) this.proxy.focus({ preventScroll: true });
 		else if (this.coarse) this.proxy.blur();
 	}
 

@@ -1366,4 +1366,132 @@ describe('a loopback-staged webview — the mirror runs inside the frame', () =>
 		sidebar.remove();
 	});
 
+	it('tracks caret, focus, and contenteditable typing inside a nested iframe even when the outer document activeElement stays on body', () => {
+		const outer = document.createElement('iframe');
+		document.body.appendChild(outer);
+		const pcDoc = outer.contentDocument!;
+		pcDoc.body.innerHTML = '<iframe id="jetski"></iframe>';
+		const nestedFrame = pcDoc.getElementById('jetski') as HTMLIFrameElement;
+		const nestedDoc = nestedFrame.contentDocument!;
+		nestedDoc.body.innerHTML = '<div id="composer" contenteditable="true" role="textbox"></div>';
+
+		const sent: DownMessage[] = [];
+		const host = document.createElement('div');
+		document.body.appendChild(host);
+		const copy = new MirrorViewer(host, 'remote/1', { appBase: 'https://p/main/', ggsBase: 'https://p/ggs/', resnap: () => undefined });
+		const recorder = new DomRecorder(pcDoc, (ops, seq) => {
+			const msg: DownMessage = { k: 'ops', to: '*', seq, ops };
+			sent.push(msg);
+			copy.receive(msg);
+		});
+		const replayer = new InputReplayer(recorder, pcDoc);
+		copy.receive({ k: 'snap', to: 'remote/1', ...recorder.snapshot() });
+
+		const composer = nestedDoc.getElementById('composer')!;
+		const copyNested = copy.root!.querySelector('iframe')!.contentDocument!;
+		const composerId = copy.idOf(copyNested.getElementById('composer')!)!;
+
+		// Simulate an unfocused WKWebView where focusing inside the nested iframe sets
+		// nestedDoc.activeElement while pcDoc.activeElement stays on pcDoc.body.
+		replayer.handle({ k: 'ptr', from: 'remote/1', ev: 'down', b: 0, m: 0, d: 1, i: composerId, fx: 0.5, fy: 0.5 });
+		replayer.handle({ k: 'ptr', from: 'remote/1', ev: 'up', b: 0, m: 0, d: 1, i: composerId, fx: 0.5, fy: 0.5 });
+		Object.defineProperty(pcDoc, 'activeElement', { value: pcDoc.body, configurable: true });
+		Object.defineProperty(nestedDoc, 'activeElement', { value: composer, configurable: true });
+		recorder.flush();
+
+		// Caret and focus still mirror into the nested copy document.
+		expect(copyNested.querySelector('.mirror-caret')).not.toBeNull();
+		expect(copyNested.getElementById('composer')!.classList.contains('mirror-focus')).toBe(true);
+
+		// Typing into the contenteditable falls back cleanly when execCommand is unavailable.
+		replayer.handle({ k: 'text', from: 'remote/1', v: 'hello' });
+		recorder.flush();
+		expect(composer.textContent).toBe('hello');
+		expect(copyNested.getElementById('composer')!.textContent).toBe('hello');
+
+		recorder.stop();
+		copy.dispose();
+		host.remove();
+		outer.remove();
+	});
+
+	it('keeps typing, focus, and caret working inside a nested iframe even when WKWebView leaves BOTH outer and inner activeElement on body', () => {
+		const outer = document.createElement('iframe');
+		document.body.appendChild(outer);
+		const pcDoc = outer.contentDocument!;
+		pcDoc.body.innerHTML = '<iframe id="nested"></iframe>';
+		const nestedFrame = pcDoc.getElementById('nested') as HTMLIFrameElement;
+		const nestedDoc = nestedFrame.contentDocument!;
+		nestedDoc.body.innerHTML = '<div id="composer" contenteditable="true" role="textbox"><p id="line"><br></p></div>';
+
+		const host = document.createElement('div');
+		document.body.appendChild(host);
+		const copy = new MirrorViewer(host, 'remote/1', { appBase: 'https://p/main/', ggsBase: 'https://p/ggs/', resnap: () => undefined });
+		const recorder = new DomRecorder(pcDoc, (ops, seq) => {
+			copy.receive({ k: 'ops', to: '*', seq, ops });
+		});
+		const replayer = new InputReplayer(recorder, pcDoc);
+		copy.receive({ k: 'snap', to: 'remote/1', ...recorder.snapshot() });
+
+		const composer = nestedDoc.getElementById('composer')!;
+		const line = nestedDoc.getElementById('line')!;
+		// Emulate an unfocused / cross-origin WKWebView where focus() is a no-op and
+		// activeElement stays pinned on body in both documents.
+		Object.defineProperty(pcDoc, 'activeElement', { get: () => pcDoc.body, configurable: true });
+		Object.defineProperty(nestedDoc, 'activeElement', { get: () => nestedDoc.body, configurable: true });
+		let focusEvents = 0;
+		let selectionChanges = 0;
+		composer.addEventListener('focusin', () => { focusEvents += 1; });
+		nestedDoc.addEventListener('selectionchange', () => { selectionChanges += 1; });
+
+		const copyNested = copy.root!.querySelector('iframe')!.contentDocument!;
+		const composerId = copy.idOf(copyNested.getElementById('composer')!)!;
+		replayer.handle({ k: 'ptr', from: 'remote/1', ev: 'down', b: 0, m: 0, d: 1, i: composerId, fx: 0.5, fy: 0.5 });
+		replayer.handle({ k: 'ptr', from: 'remote/1', ev: 'up', b: 0, m: 0, d: 1, i: composerId, fx: 0.5, fy: 0.5 });
+		recorder.flush();
+
+		expect(focusEvents).toBeGreaterThanOrEqual(1);
+		expect(selectionChanges).toBeGreaterThanOrEqual(1);
+		// Caret lands inside the block leaf (<p>), not after it on the root div.
+		expect(nestedDoc.getSelection()?.anchorNode).toBe(line);
+		expect(copyNested.querySelector('.mirror-caret')).not.toBeNull();
+		expect(copyNested.getElementById('composer')!.classList.contains('mirror-focus')).toBe(true);
+
+		// Typing still targets the composer even though activeElement stayed on body.
+		replayer.handle({ k: 'text', from: 'remote/1', v: 'hi' });
+		recorder.flush();
+		expect(composer.textContent).toBe('hi');
+		expect(copyNested.getElementById('composer')!.textContent).toBe('hi');
+
+		recorder.stop();
+		copy.dispose();
+		host.remove();
+		outer.remove();
+	});
+
+	it('still focuses an editable when mousedown calls preventDefault, while a non-editable toolbar button calling preventDefault does not steal focus', () => {
+		document.body.innerHTML = '<div id="ed" contenteditable="true"></div><button id="btn">Bold</button>';
+		const ed = document.getElementById('ed')!;
+		const btn = document.getElementById('btn')!;
+		ed.addEventListener('mousedown', (event) => event.preventDefault());
+		btn.addEventListener('mousedown', (event) => event.preventDefault());
+
+		const recorder = new DomRecorder(document, () => undefined);
+		recorder.snapshot();
+		const replayer = new InputReplayer(recorder, document);
+		const edId = recorder.idOf(ed)!;
+		const btnId = recorder.idOf(btn)!;
+
+		replayer.handle({ k: 'ptr', from: 'remote/1', ev: 'down', b: 0, m: 0, d: 1, i: edId, fx: 0.5, fy: 0.5 });
+		replayer.handle({ k: 'text', from: 'remote/1', v: 'abc' });
+		expect(ed.textContent).toBe('abc');
+
+		// Clicking a toolbar button that prevents mousedown keeps focus in the editable.
+		replayer.handle({ k: 'ptr', from: 'remote/1', ev: 'down', b: 0, m: 0, d: 1, i: btnId, fx: 0.5, fy: 0.5 });
+		replayer.handle({ k: 'text', from: 'remote/1', v: 'd' });
+		expect(ed.textContent).toBe('abcd');
+
+		recorder.stop();
+	});
+
 });
