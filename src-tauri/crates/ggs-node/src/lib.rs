@@ -247,6 +247,13 @@ impl Clone for Pump {
 }
 
 impl Pump {
+    pub(crate) fn new(tx: mpsc::Sender<Job>, wake: Arc<(Mutex<bool>, Condvar)>) -> Self {
+        Pump {
+            queue: Mutex::new(tx),
+            wake,
+        }
+    }
+
     pub(crate) fn send_job(&self, job: Job) {
         let _ = self.queue.lock().unwrap().send(job);
         self.wake();
@@ -625,6 +632,169 @@ pub fn serve_on<R: std::io::BufRead, W: std::io::Write + Send + 'static>(
     );
     pump.send_job(Job::Quit);
     let _ = js_thread.join();
+}
+
+/// Execute an isolated `worker_threads.Worker` on its own OS thread with its own Boa
+/// [`Context`] and thread-local [`State`]. Returns the worker exit code (`0` or `1`).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn run_worker_thread(
+    worker_id: u64,
+    thread_id: u64,
+    package_root: PathBuf,
+    script: String,
+    is_eval: bool,
+    worker_data: Value,
+    worker_pump: Pump,
+    rx: mpsc::Receiver<Job>,
+    wake: Arc<(Mutex<bool>, Condvar)>,
+    parent_pump: Pump,
+) -> i32 {
+    boa_engine::parser::stack_guard::arm(16 * 1024 * 1024);
+    STATE.with(|slot| *slot.borrow_mut() = Some(State::new(worker_pump, package_root.clone())));
+    alloc::enable_thread_cache();
+    let jobs = Arc::new(Mutex::new(rx));
+    with_state(|state| state.job_source = Some(Arc::clone(&jobs)));
+    let mut context = Context::builder()
+        .module_loader(std::rc::Rc::new(esm::NodeModuleLoader))
+        .build()
+        .expect("a worker Boa context builds");
+    context.set_optimizer_options(boa_engine::optimizer::OptimizerOptions::empty());
+    let _teardown = StateTeardown;
+
+    let init_res: Result<(), String> = (|| {
+        builtins::register_natives(&mut context).map_err(|e| e.to_string())?;
+        require::evaluate_cached_script("prelude", PRELUDE, &mut context)
+            .map_err(|e| format!("worker prelude failed: {e}"))?;
+        if let Ok(init_fn) = context
+            .global_object()
+            .get(key("__ggsInitWorkerContext"), &mut context)
+        {
+            if let Some(callable) = init_fn.as_callable() {
+                let meta = JsValue::from_json(
+                    &json!({
+                        "workerId": worker_id,
+                        "threadId": thread_id,
+                        "workerData": worker_data,
+                    }),
+                    &mut context,
+                )
+                .map_err(|e| e.to_string())?;
+                callable
+                    .call(&JsValue::undefined(), &[meta], &mut context)
+                    .map_err(|e| e.to_string())?;
+            }
+        }
+        parent_pump.send_job(Job::Native {
+            id: worker_id,
+            event: "online",
+            data: Value::Null,
+            bytes: None,
+        });
+        if is_eval {
+            let eval_fn = context
+                .global_object()
+                .get(key("__ggsEvalWorkerScript"), &mut context)
+                .map_err(|e| e.to_string())?
+                .as_callable()
+                .ok_or_else(|| "missing __ggsEvalWorkerScript".to_owned())?;
+            eval_fn
+                .call(
+                    &JsValue::undefined(),
+                    &[
+                        text(script),
+                        text(package_root.display().to_string()),
+                    ],
+                    &mut context,
+                )
+                .map_err(|e| e.to_string())?;
+        } else {
+            let entry_path = resolve_entry(&PathBuf::from(&script));
+            let parent_dir = entry_path
+                .parent()
+                .map(Path::to_path_buf)
+                .unwrap_or(package_root);
+            require::require(&parent_dir, &entry_path.display().to_string(), &mut context)
+                .map_err(|e| e.to_string())?;
+        }
+        let _ = context.run_jobs();
+        Ok(())
+    })();
+
+    if let Err(err) = init_res {
+        parent_pump.send_job(Job::Native {
+            id: worker_id,
+            event: "error",
+            data: json!({ "message": err }),
+            bytes: None,
+        });
+        boa_engine::parser::stack_guard::disarm();
+        return 1;
+    }
+
+    loop {
+        let mut quit = false;
+        while let Some(job) = next_job(&jobs) {
+            if contained(&mut context, "a worker job", |ctx| execute_job(ctx, job)) == Some(true) {
+                quit = true;
+            }
+        }
+        if quit {
+            break;
+        }
+        let due = with_state(|state| state.take_due_timers(Instant::now()));
+        for (callable, args) in due {
+            if let Some(object) = callable.as_object() {
+                contained(&mut context, "a worker timer", |ctx| {
+                    let _ = object.call(&JsValue::undefined(), &args, ctx);
+                });
+            }
+        }
+        contained(&mut context, "a worker promise job", |ctx| {
+            let _ = ctx.run_jobs();
+        });
+        let has_timers = with_state(|state| state.next_deadline().is_some());
+        let port_active = context
+            .global_object()
+            .get(key("__ggsWorkerKeepAlive"), &mut context)
+            .ok()
+            .and_then(|v| v.as_callable())
+            .and_then(|f| f.call(&JsValue::undefined(), &[], &mut context).ok())
+            .map(|v| v.to_boolean())
+            .unwrap_or(false);
+        if !has_timers && !port_active && next_job(&jobs).is_none() {
+            break;
+        }
+        let deadline = with_state(|state| state.next_deadline());
+        let (flag, condvar) = &*wake;
+        let mut guard = flag.lock().unwrap();
+        let mut arrived = None;
+        loop {
+            if *guard {
+                *guard = false;
+                break;
+            }
+            if let Some(job) = next_job(&jobs) {
+                arrived = Some(job);
+                break;
+            }
+            let timeout = deadline
+                .map(|at| at.saturating_duration_since(Instant::now()))
+                .unwrap_or(Duration::from_millis(200));
+            let (next_guard, waited) = condvar.wait_timeout(guard, timeout).unwrap();
+            guard = next_guard;
+            if waited.timed_out() {
+                break;
+            }
+        }
+        drop(guard);
+        if let Some(job) = arrived {
+            if contained(&mut context, "a worker job", |ctx| execute_job(ctx, job)) == Some(true) {
+                break;
+            }
+        }
+    }
+    boa_engine::parser::stack_guard::disarm();
+    0
 }
 
 /* ---------- the JS thread: bootstrap, then the one event loop ---------- */

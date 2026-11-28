@@ -20,6 +20,7 @@ mod os;
 mod path;
 mod support;
 mod tls_net;
+mod worker_threads;
 mod zlib_io;
 
 use std::path::{Path, PathBuf};
@@ -388,6 +389,31 @@ pub fn register_natives(context: &mut Context) -> JsResult<()> {
             "__ggsZlibCrc32",
             2,
             NativeFunction::from_fn_ptr(zlib_io::zlib_crc32),
+        ),
+        (
+            "__ggsWorkerSpawn",
+            1,
+            NativeFunction::from_fn_ptr(worker_threads::worker_spawn),
+        ),
+        (
+            "__ggsWorkerPostMessage",
+            2,
+            NativeFunction::from_fn_ptr(worker_threads::worker_post_message),
+        ),
+        (
+            "__ggsWorkerTerminate",
+            1,
+            NativeFunction::from_fn_ptr(worker_threads::worker_terminate),
+        ),
+        (
+            "__ggsParentPortPostMessage",
+            2,
+            NativeFunction::from_fn_ptr(worker_threads::parent_port_post_message),
+        ),
+        (
+            "__ggsParentPortClose",
+            1,
+            NativeFunction::from_fn_ptr(worker_threads::parent_port_close),
         ),
     ];
     for (name, length, function) in natives {

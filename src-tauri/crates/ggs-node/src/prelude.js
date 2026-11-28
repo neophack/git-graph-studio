@@ -2892,9 +2892,8 @@ for (const name of ['dispose', 'asyncDispose']) {
 		Worker: function Worker() {
 			throw new Error('worker threads are not available in the ggs-node runtime');
 		},
-		MessageChannel: function MessageChannel() {
-			throw new Error('MessageChannel is not available in the ggs-node runtime');
-		}
+		get MessageChannel() { return globalThis.MessageChannel; },
+		get MessagePort() { return globalThis.MessagePort; }
 	};
 	builtins.perf_hooks = { performance: globalThis.performance, PerformanceObserver: function PerformanceObserver() { this.observe = () => { }; this.disconnect = () => { }; } };
 	class AsyncLocalStorage {
@@ -6022,6 +6021,89 @@ for (const name of ['dispose', 'asyncDispose']) {
 			brotliDecompressSync: (b, o) => runSync('brotliDecompress', b, o),
 			crc32: (data, value = 0) => __ggsZlibCrc32(toBytes(data), Number(value) || 0)
 		};
+	})();
+	/* worker_threads.Worker — real multi-threaded OS worker threads with parentPort messaging. */
+	(() => {
+		let workerParentPort = null;
+		globalThis.__ggsInitWorkerContext = (meta) => {
+			builtins.worker_threads.isMainThread = false;
+			builtins.worker_threads.threadId = meta.threadId;
+			builtins.worker_threads.workerData = meta.workerData;
+			const port = new EventEmitter();
+			port.__closed = false;
+			port.__refed = true;
+			port.postMessage = (value) => {
+				if (!port.__closed) __ggsParentPortPostMessage(meta.workerId, value);
+			};
+			port.close = () => {
+				if (!port.__closed) {
+					port.__closed = true;
+					nativeRoutes.delete(1);
+					__ggsParentPortClose(meta.workerId);
+					tick(() => port.emit('close'));
+				}
+			};
+			port.ref = () => { port.__refed = true; return port; };
+			port.unref = () => { port.__refed = false; return port; };
+			port.start = () => {};
+			nativeRoutes.set(1, (event, data) => {
+				if (event === 'message') port.emit('message', data);
+			});
+			workerParentPort = port;
+			builtins.worker_threads.parentPort = port;
+		};
+		globalThis.__ggsWorkerKeepAlive = () => {
+			if (!workerParentPort || workerParentPort.__closed || !workerParentPort.__refed) return false;
+			return workerParentPort.listenerCount('message') > 0;
+		};
+		globalThis.__ggsEvalWorkerScript = (script, cwd) => {
+			const baseDir = cwd || process.cwd();
+			const filename = path.join(baseDir, '[worker eval]');
+			const req = builtins.module.createRequire(filename);
+			const mod = { exports: {} };
+			new Function('require', 'module', 'exports', '__filename', '__dirname', script)(req, mod, mod.exports, filename, baseDir);
+		};
+
+		class Worker extends EventEmitter {
+			constructor(filename, options = {}) {
+				super();
+				const script = filename instanceof URL ? fileURLToPath(filename) : String(filename);
+				const info = __ggsWorkerSpawn({
+					script,
+					eval: Boolean(options?.eval),
+					workerData: options?.workerData ?? null,
+					cwd: process.cwd()
+				});
+				this.__id = info.id;
+				this.threadId = info.threadId;
+				this.__exited = false;
+				this.__exitPromise = new Promise((resolve) => { this.__resolveExit = resolve; });
+				nativeRoutes.set(this.__id, (event, data) => {
+					if (event === 'online') this.emit('online');
+					else if (event === 'message') this.emit('message', data);
+					else if (event === 'error') this.emit('error', new Error(data?.message ?? 'worker error'));
+					else if (event === 'exit') {
+						nativeRoutes.delete(this.__id);
+						if (!this.__exited) {
+							this.__exited = true;
+							const code = Number(data?.code ?? 0);
+							this.__resolveExit(code);
+							this.emit('exit', code);
+						}
+					}
+				});
+			}
+			postMessage(value) {
+				if (!this.__exited) __ggsWorkerPostMessage(this.__id, value);
+			}
+			terminate() {
+				if (!this.__exited) __ggsWorkerTerminate(this.__id);
+				return this.__exitPromise;
+			}
+			ref() { return this; }
+			unref() { return this; }
+		}
+		builtins.worker_threads.Worker = Worker;
 	})();
 	/* path/posix and path/win32 — the one honest platform implementation. */
 	builtins['path/posix'] = path.posix;

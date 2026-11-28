@@ -3671,3 +3671,60 @@ ggs.onRequest(async () => {{
     assert_eq!(res["tlsRes"]["encrypted"], json!(true), "{res}");
     assert_eq!(res["httpsOk"], json!(true), "{res}");
 }
+#[test]
+fn worker_threads_worker_runs_isolated_thread_with_parent_port_and_worker_data() {
+    let tmp = tempfile::tempdir().unwrap();
+    let entry = make_package(
+        tmp.path(),
+        &[(
+            "main.js",
+            r#"
+const { Worker, isMainThread } = require('node:worker_threads');
+ggs.onRequest(async () => {
+    const worker = new Worker(
+        `
+        const { parentPort, workerData, isMainThread, threadId } = require('node:worker_threads');
+        parentPort.on('message', (msg) => {
+            parentPort.postMessage({
+                echo: msg.value * workerData.factor,
+                isMainThread,
+                threadId
+            });
+            parentPort.close();
+        });
+        `,
+        { eval: true, workerData: { factor: 3 } }
+    );
+    const messages = [];
+    let online = false;
+    worker.on('online', () => { online = true; });
+    worker.on('message', (m) => messages.push(m));
+    const exitCode = await new Promise((resolve, reject) => {
+        worker.on('error', reject);
+        worker.on('exit', resolve);
+        worker.postMessage({ value: 14 });
+    });
+    return {
+        parentIsMain: isMainThread,
+        workerThreadId: worker.threadId,
+        online,
+        messages,
+        exitCode,
+    };
+});
+"#,
+        )],
+    )
+    .join("main.js");
+    let answers = serve(entry, &[initialize(), run_command("worker", json!([]))]);
+    let res = answers[1].as_ref().expect("worker probe answered");
+    assert_eq!(res["parentIsMain"], json!(true), "{res}");
+    assert_eq!(res["online"], json!(true), "{res}");
+    assert_eq!(res["exitCode"], json!(0), "{res}");
+    assert_eq!(res["messages"][0]["echo"], json!(42), "{res}");
+    assert_eq!(res["messages"][0]["isMainThread"], json!(false), "{res}");
+    assert_eq!(
+        res["messages"][0]["threadId"], res["workerThreadId"],
+        "{res}"
+    );
+}
