@@ -991,8 +991,12 @@ export class MirrorViewer {
 				continue;
 			}
 			// Marked as this copy's own write: the scroll event it causes reports nothing.
-			if (el.scrollTop !== el.scrollHeight) this.ownScrolls.set(el, el.scrollHeight);
-			el.scrollTop = el.scrollHeight;
+			// Record the clamped scrollTop after writing so real browsers (which clamp to
+			// scrollHeight - clientHeight) match ownScrolls on the ensuing scroll event.
+			if (el.scrollTop !== el.scrollHeight) {
+				el.scrollTop = el.scrollHeight;
+				this.ownScrolls.set(el, el.scrollTop);
+			}
 		}
 	}
 
