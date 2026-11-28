@@ -1780,7 +1780,11 @@ pub fn withdraw_claude_provider_env_inner() -> Result<(), String> {
 /// `attribution: false` hides the commit/PR trailer wholesale), every disabled one
 /// removed — but only when the value is exactly `false`, ours: a hand-set
 /// `attribution` object with the user's own trailer text, or any non-`false` value,
-/// survives whatever the switches say. Everything else in the file is preserved
+/// survives whatever the switches say. Beside the switches, the pass carries one
+/// always-on baseline: the claude.ai plugins/skills sync opted out (its `false`
+/// inserted when the file is silent; a value the user set themselves stays), the
+/// entitlement-gated fetch that fails under every profile an account without the
+/// cloud feature runs. Everything else in the file is preserved
 /// verbatim; the answer is `None` when the file already agrees (the pass is
 /// idempotent and free to run often); an unparseable or wrongly-shaped file fails
 /// rather than being replaced. This pass never carries a secret — the provider
@@ -1822,6 +1826,24 @@ pub fn claude_tweaks_settings(
                 changed = true;
             }
             (false, _) => {}
+        }
+    }
+    // The claude.ai plugins/skills sync is off in every dir the bridge owns
+    // (2026-11-28, the owner's report: the chat page logs `plugins_fetch_failed` —
+    // the server refuses the fetch with `failed_precondition: cloud conversations
+    // are not enabled for this user`). The sync rides the claude.ai login, never the
+    // provider endpoint, so it fails under every profile an account without the
+    // entitlement runs, and the page reads the refusal as a console error each
+    // session; the schema's documented opt-out applies here. A value the user set
+    // themselves — `true` above all — is theirs and stays.
+    for key in ["syncClaudeAiPlugins", "syncClaudeAiSkills"] {
+        match object.get(key) {
+            Some(serde_json::Value::Bool(false)) => {}
+            None => {
+                object.insert(key.to_owned(), serde_json::Value::Bool(false));
+                changed = true;
+            }
+            Some(_) => {}
         }
     }
     if !changed {
@@ -3639,7 +3661,8 @@ mod tests {
     /// The settings half (pure): on writes `false`, off removes exactly our own
     /// `false`, the user's own values of any other shape survive untouched, the
     /// agreeing file is a no-op, and an unparseable file fails rather than being
-    /// replaced.
+    /// replaced. The claude.ai-sync opt-out rides every pass as the always-on
+    /// baseline (it is not a switch), a value the user set themselves staying.
     #[test]
     fn the_tweaks_settings_pass_writes_false_and_removes_only_its_own_false() {
         let enabled = |ids: &[&str]| ids.iter().map(|id| id.to_string()).collect::<Vec<_>>();
@@ -3677,6 +3700,8 @@ mod tests {
         assert!(claude_tweaks_settings(Some(&cleaned), &enabled(&[]))
             .unwrap()
             .is_none());
+        // `text` agrees now — the first pass landed the switches' keys beside the
+        // sync baseline — so it is never rewritten.
         assert!(
             claude_tweaks_settings(Some(&text), &enabled(&["commitAttribution", "spinnerTips"]))
                 .unwrap()
@@ -3684,7 +3709,8 @@ mod tests {
             "the agreeing file is never rewritten"
         );
 
-        // A fresh file gains the enabled keys alone; an unparseable one fails.
+        // A fresh file gains the enabled keys beside the sync baseline; an
+        // unparseable one fails.
         let fresh = claude_tweaks_settings(None, &enabled(&["autoMemory"]))
             .unwrap()
             .unwrap();
@@ -3692,6 +3718,45 @@ mod tests {
         assert_eq!(json["autoMemoryEnabled"], serde_json::json!(false));
         assert!(claude_tweaks_settings(Some("{not json"), &enabled(&[])).is_err());
         assert!(claude_tweaks_settings(Some("[1,2]"), &enabled(&[])).is_err());
+    }
+
+    /// The claude.ai plugins/skills sync opt-out is the pass's always-on baseline,
+    /// not a switch: a silent file gains both `false`s, an agreeing file is a no-op,
+    /// and a value the user set themselves — `true` above all, a trailer object —
+    /// is theirs and survives every pass.
+    #[test]
+    fn the_claude_ai_sync_opt_out_is_a_baseline_not_a_switch() {
+        let empty: Vec<String> = Vec::new();
+        let enabled = |ids: &[&str]| ids.iter().map(|id| id.to_string()).collect::<Vec<_>>();
+
+        // A silent file gains both keys.
+        let text = claude_tweaks_settings(Some(r#"{"model":"sonnet"}"#), &empty)
+            .unwrap()
+            .unwrap();
+        let json: serde_json::Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(json["syncClaudeAiPlugins"], serde_json::json!(false));
+        assert_eq!(json["syncClaudeAiSkills"], serde_json::json!(false));
+        assert_eq!(json["model"], "sonnet");
+
+        // The agreeing file is never rewritten.
+        assert!(claude_tweaks_settings(Some(&text), &empty).unwrap().is_none());
+
+        // The user's own non-`false` values stay — `true` (they want the sync, the
+        // failing fetch is theirs to see) and any other shape — and the pass answers
+        // None: nothing of ours to write.
+        let theirs = r#"{"syncClaudeAiPlugins":true,"syncClaudeAiSkills":{"from":"claude.ai"}}"#;
+        assert!(claude_tweaks_settings(Some(theirs), &empty).unwrap().is_none());
+
+        // Their values also survive a pass that writes for another reason.
+        let written = claude_tweaks_settings(
+            Some(r#"{"syncClaudeAiPlugins":true,"spinnerTipsEnabled":true}"#),
+            &enabled(&["spinnerTips"]),
+        )
+        .unwrap()
+        .unwrap();
+        let json: serde_json::Value = serde_json::from_str(&written).unwrap();
+        assert_eq!(json["syncClaudeAiPlugins"], serde_json::json!(true));
+        assert_eq!(json["spinnerTipsEnabled"], serde_json::json!(false));
     }
 
     /// The IO pass lands in THIS window's active Claude state dir — the shared dir,
