@@ -43,6 +43,10 @@ pub struct FsChange {
     pub root: String,
     /// Changed working-tree paths, repo-relative with forward slashes, sorted and unique.
     pub paths: Vec<String>,
+    /// The paths of [`FsChange::paths`] the OS watch named as creations.
+    pub created: Vec<String>,
+    /// The paths of [`FsChange::paths`] the OS watch named as removals.
+    pub deleted: Vec<String>,
     /// More paths changed than `paths` lists.
     pub truncated: bool,
     /// Something under `.git/` changed (index, HEAD, refs, a merge in progress…).
@@ -67,8 +71,11 @@ const NOISE_DIRS: &[&str] = &["node_modules", "target", ".svn", ".hg", ".ggs"];
 /// Fold one raw event path into the batch being built. Pure, so the classification is unit
 /// tested without a watcher: paths outside the root are dropped, `.git/` sets a flag (its
 /// own paths are never listed — the index a dedicated flag, HEAD/refs the git-changed one),
-/// noise folders are dropped, everything else is listed.
-pub(crate) fn fold_path(batch: &mut FsChange, root: &Path, path: &Path) {
+/// noise folders are dropped, everything else is listed — and the OS watch's own kind
+/// (`Create` / `Remove` / everything else) rides along: a creation lands in `created`, a
+/// removal in `deleted`, both subsets of `paths`, so a consumer that wants the kind has it
+/// and one that only refreshes keeps reading `paths` alone.
+pub(crate) fn fold_path(batch: &mut FsChange, root: &Path, path: &Path, kind: &notify::EventKind) {
     let Ok(relative) = path.strip_prefix(root) else {
         return;
     };
@@ -126,6 +133,25 @@ pub(crate) fn fold_path(batch: &mut FsChange, root: &Path, path: &Path) {
         return;
     }
     let joined = all.join("/");
+    // The kind rides the same fold: a creation or removal lands in its own list (sorted
+    // and unique like `paths`, its own cap raising the same truncated flag), everything
+    // else is a plain change.
+    let kind_list = match kind {
+        notify::EventKind::Create(_) => Some(&mut batch.created),
+        notify::EventKind::Remove(_) => Some(&mut batch.deleted),
+        _ => None,
+    };
+    if let Some(list) = kind_list {
+        if list.len() >= MAX_PATHS {
+            batch.truncated = true;
+        } else if let Err(at) = list.binary_search(&joined) {
+            list.insert(at, joined.clone());
+        }
+    }
+    if batch.paths.len() >= MAX_PATHS {
+        batch.truncated = true;
+        return;
+    }
     if let Err(at) = batch.paths.binary_search(&joined) {
         batch.paths.insert(at, joined);
     }
@@ -216,7 +242,7 @@ impl FolderWatcher {
     ) -> Result<FolderWatcher, String> {
         let cell = std::sync::Arc::new(StatusCell::new(root));
         let degrade_cell = std::sync::Arc::clone(&cell);
-        let (raw_tx, raw_rx) = mpsc::channel::<PathBuf>();
+        let (raw_tx, raw_rx) = mpsc::channel::<(PathBuf, notify::EventKind)>();
         let (stop, stopped) = mpsc::channel::<()>();
         let mut watcher =
             notify::recommended_watcher(move |result: notify::Result<notify::Event>| {
@@ -227,7 +253,7 @@ impl FolderWatcher {
                             return;
                         }
                         for path in event.paths {
-                            let _ = raw_tx.send(path);
+                            let _ = raw_tx.send((path, event.kind));
                         }
                     }
                     Err(error) => {
@@ -300,24 +326,24 @@ fn debounce_loop(
     root: &Path,
     canonical: Option<&Path>,
     root_label: &str,
-    raw: &mpsc::Receiver<PathBuf>,
+    raw: &mpsc::Receiver<(PathBuf, notify::EventKind)>,
     stopped: &mpsc::Receiver<()>,
     quiet_window: Duration,
     max_window: Duration,
     on_change: impl Fn(FsChange),
 ) {
-    let fold = |batch: &mut FsChange, path: &Path| {
-        fold_path(batch, root, path);
+    let fold = |batch: &mut FsChange, (path, kind): &(PathBuf, notify::EventKind)| {
+        fold_path(batch, root, path, kind);
         if let Some(canonical) = canonical {
             if canonical != root {
-                fold_path(batch, canonical, path);
+                fold_path(batch, canonical, path, kind);
             }
         }
     };
     loop {
         // Idle: block until the first event of a burst.
         let first = match raw.recv() {
-            Ok(path) => path,
+            Ok(event) => event,
             Err(_) => return,
         };
         if stopped.try_recv().is_ok() {
@@ -335,8 +361,8 @@ fn debounce_loop(
                 .saturating_sub(quiet_since.elapsed())
                 .min(max_window.saturating_sub(burst_started.elapsed()));
             match raw.recv_timeout(wait) {
-                Ok(path) => {
-                    fold(&mut batch, &path);
+                Ok(event) => {
+                    fold(&mut batch, &event);
                     quiet_since = Instant::now();
                 }
                 Err(mpsc::RecvTimeoutError::Timeout) => break,
@@ -344,6 +370,8 @@ fn debounce_loop(
             }
         }
         if !batch.paths.is_empty()
+            || !batch.created.is_empty()
+            || !batch.deleted.is_empty()
             || batch.git_changed
             || batch.git_index_changed
             || batch.truncated
@@ -367,18 +395,25 @@ mod tests {
             .fold(root.to_path_buf(), |p, seg| p.join(seg))
     }
 
+    /// The plain-modify kind most tests fold with (a write to an existing file).
+    const MOD_KIND: notify::EventKind =
+        notify::EventKind::Modify(notify::event::ModifyKind::Data(notify::event::DataChange::Any));
+    /// The creation and removal kinds the kind tests fold with.
+    const CREATE_KIND: notify::EventKind = notify::EventKind::Create(notify::event::CreateKind::File);
+    const REMOVE_KIND: notify::EventKind = notify::EventKind::Remove(notify::event::RemoveKind::File);
+
     #[test]
     fn folds_paths_relative_flags_git_and_drops_noise() {
         let root = &std::env::temp_dir().join("repo");
         let elsewhere = &std::env::temp_dir().join("elsewhere");
         let mut batch = FsChange::default();
-        fold_path(&mut batch, root, &under(root, "src/b.rs"));
-        fold_path(&mut batch, root, &under(root, "src/a.rs"));
-        fold_path(&mut batch, root, &under(root, "src/a.rs"));
-        fold_path(&mut batch, root, &under(root, ".git/refs/heads/main"));
-        fold_path(&mut batch, root, &under(root, "target/debug/x.o"));
-        fold_path(&mut batch, root, &under(root, "node_modules/m/index.js"));
-        fold_path(&mut batch, root, &under(elsewhere, "c.rs"));
+        fold_path(&mut batch, root, &under(root, "src/b.rs"), &MOD_KIND);
+        fold_path(&mut batch, root, &under(root, "src/a.rs"), &MOD_KIND);
+        fold_path(&mut batch, root, &under(root, "src/a.rs"), &MOD_KIND);
+        fold_path(&mut batch, root, &under(root, ".git/refs/heads/main"), &MOD_KIND);
+        fold_path(&mut batch, root, &under(root, "target/debug/x.o"), &MOD_KIND);
+        fold_path(&mut batch, root, &under(root, "node_modules/m/index.js"), &MOD_KIND);
+        fold_path(&mut batch, root, &under(elsewhere, "c.rs"), &MOD_KIND);
         assert_eq!(batch.paths, ["src/a.rs", "src/b.rs"]);
         assert!(batch.git_changed);
         assert!(!batch.truncated);
@@ -396,17 +431,17 @@ mod tests {
             "hooks/pre-commit",
             "COMMIT_EDITMSG",
         ] {
-            fold_path(&mut quiet, root, &under(root, &format!(".git/{noise}")));
+            fold_path(&mut quiet, root, &under(root, &format!(".git/{noise}")), &MOD_KIND);
         }
         assert!(!quiet.git_changed);
         assert!(!quiet.git_index_changed);
         assert!(quiet.paths.is_empty());
-        fold_path(&mut quiet, root, &under(root, ".git/index.lock"));
+        fold_path(&mut quiet, root, &under(root, ".git/index.lock"), &MOD_KIND);
         assert!(
             !quiet.git_index_changed,
             "the lock is the write's transient half"
         );
-        fold_path(&mut quiet, root, &under(root, ".git/index"));
+        fold_path(&mut quiet, root, &under(root, ".git/index"), &MOD_KIND);
         assert!(quiet.git_index_changed);
         assert!(
             !quiet.git_changed,
@@ -420,7 +455,7 @@ mod tests {
             "refs/remotes/origin/main",
         ] {
             let mut change = FsChange::default();
-            fold_path(&mut change, root, &under(root, &format!(".git/{signal}")));
+            fold_path(&mut change, root, &under(root, &format!(".git/{signal}")), &MOD_KIND);
             assert!(change.git_changed, "{signal}");
         }
     }
@@ -439,7 +474,7 @@ mod tests {
             "sub/fixture-sub/.git/objects/ab/cdef",
             ".git",
         ] {
-            fold_path(&mut quiet, root, &under(root, noise));
+            fold_path(&mut quiet, root, &under(root, noise), &MOD_KIND);
         }
         assert!(quiet.paths.is_empty(), "{:?}", quiet.paths);
         assert!(!quiet.git_changed);
@@ -451,11 +486,12 @@ mod tests {
             &mut change,
             root,
             &under(root, "sub/fixture-sub/.git/refs/heads/main"),
+            &MOD_KIND,
         );
         assert!(change.git_changed);
         assert!(change.paths.is_empty());
         // A working file beside it is still listed.
-        fold_path(&mut change, root, &under(root, "sub/fixture-sub/src/a.rs"));
+        fold_path(&mut change, root, &under(root, "sub/fixture-sub/src/a.rs"), &MOD_KIND);
         assert_eq!(change.paths, ["sub/fixture-sub/src/a.rs"]);
     }
 
@@ -474,7 +510,7 @@ mod tests {
             ".ggs/analysis/9f2c/project.ggs_xab",
             ".ggs/analysis/9f2c/symbols.bin.new",
         ] {
-            fold_path(&mut quiet, root, &under(root, noise));
+            fold_path(&mut quiet, root, &under(root, noise), &MOD_KIND);
         }
         assert!(quiet.paths.is_empty(), "{:?}", quiet.paths);
         assert!(!quiet.git_changed);
@@ -482,7 +518,7 @@ mod tests {
         assert!(!quiet.truncated);
 
         let mut change = FsChange::default();
-        fold_path(&mut change, root, &under(root, "src/a.rs"));
+        fold_path(&mut change, root, &under(root, "src/a.rs"), &MOD_KIND);
         assert_eq!(change.paths, ["src/a.rs"]);
     }
 
@@ -491,7 +527,7 @@ mod tests {
         let root = Path::new("/r");
         let mut batch = FsChange::default();
         for i in 0..(MAX_PATHS + 5) {
-            fold_path(&mut batch, root, &root.join(format!("f{i}")));
+            fold_path(&mut batch, root, &root.join(format!("f{i}")), &MOD_KIND);
         }
         assert_eq!(batch.paths.len(), MAX_PATHS);
         assert!(batch.truncated);
@@ -525,7 +561,7 @@ mod tests {
             )
         });
         raw_tx
-            .send(root.join(".git").join("index"))
+            .send((root.join(".git").join("index"), MOD_KIND))
             .expect("the watcher thread is alive");
         let batch = batch_rx
             .recv_timeout(Duration::from_secs(2))
@@ -539,6 +575,22 @@ mod tests {
         drop(raw_tx);
         stop_tx.send(()).ok();
         let _ = watcher.join();
+    }
+
+    #[test]
+    fn a_batch_names_its_creations_and_removals_beside_the_plain_changes() {
+        let root = &std::env::temp_dir().join("repo-kinds");
+        let mut batch = FsChange::default();
+        fold_path(&mut batch, root, &under(root, "src/new.rs"), &CREATE_KIND);
+        fold_path(&mut batch, root, &under(root, "src/new.rs"), &CREATE_KIND);
+        fold_path(&mut batch, root, &under(root, "src/gone.rs"), &REMOVE_KIND);
+        fold_path(&mut batch, root, &under(root, "src/a.rs"), &MOD_KIND);
+        // A write to a just-created file stays a creation, not a second class.
+        fold_path(&mut batch, root, &under(root, "src/new.rs"), &MOD_KIND);
+        assert_eq!(batch.paths, ["src/a.rs", "src/gone.rs", "src/new.rs"]);
+        assert_eq!(batch.created, ["src/new.rs"]);
+        assert_eq!(batch.deleted, ["src/gone.rs"]);
+        assert!(!batch.truncated);
     }
 
     #[test]
@@ -657,7 +709,7 @@ mod tests {
         let writer = std::thread::spawn(move || {
             for i in 0..60 {
                 let path = watched.join(format!("log{i}.txt"));
-                if raw_tx.send(path).is_err() {
+                if raw_tx.send((path, MOD_KIND)).is_err() {
                     break;
                 }
                 std::thread::sleep(Duration::from_millis(50));
