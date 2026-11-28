@@ -14,6 +14,7 @@ export function buildCommands(s: ShimState) {
 				s.ownCommands.set(full, wrapped);
 				s.bridge.registerCommandHandler(full, wrapped);
 				s.pendingCommandRegistrations.push(full);
+				s.scheduleCommandFlush();
 				return new Disposable(() => {
 					if (s.ownCommands.get(full) === wrapped) s.ownCommands.delete(full);
 					// Not flushed yet: leave the queue (a registration the workbench never saw
@@ -25,7 +26,7 @@ export function buildCommands(s: ShimState) {
 			},
 			registerTextEditorCommand: (id: string, handler: (editor: unknown, edit: unknown, ...args: unknown[]) => unknown, thisArg?: unknown) => {
 				const full = id.includes('.') ? id : `${s.ctx.extensionId}.${id}`;
-				s.bridge.registerCommandHandler(full, s.wrapHandler(full, async (...args: unknown[]) => {
+				const wrapped = s.wrapHandler(full, async (...args: unknown[]) => {
 					if (!s.activeEditor) {
 						shimLog('info', `text editor command ${full} ran with no active text editor`);
 						return undefined;
@@ -35,9 +36,13 @@ export function buildCommands(s: ShimState) {
 					const result = await handler.call(thisArg, editor, s.editBuilder(edits), ...args);
 					if (edits.length > 0) await s.bridge.request('editor.applyEdits', [null, edits]);
 					return result;
-				}));
+				});
+				s.ownCommands.set(full, wrapped);
+				s.bridge.registerCommandHandler(full, wrapped);
 				s.pendingCommandRegistrations.push(full);
+				s.scheduleCommandFlush();
 				return new Disposable(() => {
+					if (s.ownCommands.get(full) === wrapped) s.ownCommands.delete(full);
 					const queued = s.pendingCommandRegistrations.indexOf(full);
 					if (queued !== -1) s.pendingCommandRegistrations.splice(queued, 1);
 					else s.send('commands.unregister', [full]);

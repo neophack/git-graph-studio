@@ -518,11 +518,15 @@ export function buildWindow(s: ShimState) {
 				// wrapper above all); every level lands in the channel with its prefix.
 				const isLog = typeof options === 'object' && options?.log === true;
 				const format = (message: unknown, args: unknown[]) => `${message instanceof Error ? (message.stack ?? message.message) : String(message)}${args.length > 0 ? ' ' + args.map((arg) => (typeof arg === 'string' ? arg : arg instanceof Error ? (arg.stack ?? arg.message) : JSON.stringify(arg))).join(' ') : ''}`;
-				const logLine = (level: string, message: unknown, ...args: unknown[]) => s.pendingOutputLines.push([name, `${isLog ? `${new Date().toISOString()} ` : ''}[${level}] ${format(message, args)}\n`]);
+				const logLine = (level: string, message: unknown, ...args: unknown[]) => {
+					s.pendingOutputLines.push([name, `${isLog ? `${new Date().toISOString()} ` : ''}[${level}] ${format(message, args)}\n`]);
+					s.scheduleOutputFlush();
+				};
+				const logLevelChanged = new EventEmitter<number>();
 				return {
 					name,
 					logLevel: 3 as never,
-					onDidChangeLogLevel: silentEvent() as never,
+					onDidChangeLogLevel: logLevelChanged.event,
 					trace: (message: unknown, ...args: unknown[]) => logLine('trace', message, ...args),
 					debug: (message: unknown, ...args: unknown[]) => logLine('debug', message, ...args),
 					info: (message: unknown, ...args: unknown[]) => logLine('info', message, ...args),

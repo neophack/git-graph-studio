@@ -13,16 +13,17 @@ import type { ShimState } from './state';
  *  `extensions.getExtension(id)` answer the same object, as in VS Code, so a package
  *  reading its own `packageJSON` off either (cspell's activate does) sees one shape. */
 export function extensionEntry(context: HostContext): Record<string, unknown> {
-	return {
+	const entry: Record<string, unknown> = {
 		id: context.extensionId,
 		extensionPath: context.extensionPath,
 		extensionUri: Uri.file(context.extensionPath),
 		extensionKind: ExtensionKind.Workspace,
 		isActive: true,
-		exports: undefined,
+		exports: undefined as unknown,
 		packageJSON: context.packageJSON ?? {},
-		activate: async () => undefined
+		activate: async () => entry.exports
 	};
+	return entry;
 }
 
 /** Another installed extension as `extensions.getExtension` reports it: its manifest
@@ -53,7 +54,7 @@ export function buildExtensions(s: ShimState) {
 			 *  not cross hosts (each runs in its own), and reading them is logged. */
 			getExtension: (extensionId: string) => {
 				if (typeof extensionId !== 'string') return undefined;
-				if (extensionId.toLowerCase() === s.ctx.extensionId.toLowerCase()) return extensionEntry(s.ctx);
+				if (extensionId.toLowerCase() === s.ctx.extensionId.toLowerCase()) return s.selfExtension;
 				const other = (s.ctx.extensions ?? []).find((entry) => entry.id.toLowerCase() === extensionId.toLowerCase());
 				if (!other) {
 					shimLog('debug', `extensions.getExtension(${extensionId}): not installed`);
@@ -63,7 +64,7 @@ export function buildExtensions(s: ShimState) {
 			},
 			get all(): unknown[] {
 				const others = (s.ctx.extensions ?? []).filter((entry) => entry.id.toLowerCase() !== s.ctx.extensionId.toLowerCase()).map(foreignExtension);
-				return [extensionEntry(s.ctx), ...others];
+				return [s.selfExtension, ...others];
 			},
 			get allAcrossExtensionHosts(): unknown[] {
 				return this.all;

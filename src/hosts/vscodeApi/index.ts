@@ -78,6 +78,7 @@ export function createVscodeApi(ctx: HostContext, bridge: HostBridge) {
 		}
 	});
 	const s = createShimState(ctx, bridge);
+	s.selfExtension = extensionEntry(ctx);
 	installFlushHook(s);
 	const windowApi = buildWindow(s);
 	const workspaceApi = buildWorkspace(s);
@@ -156,6 +157,8 @@ export function createVscodeApi(ctx: HostContext, bridge: HostBridge) {
 		__mementos: { global: s.globalState, workspace: s.workspaceState },
 		__secrets: new SecretStorage(s.bridge),
 		__environment: new EnvironmentVariableCollection(s.ctx.extensionId, s.bridge),
+		__selfExtension: s.selfExtension,
+		__setExports: (value: unknown): void => { s.selfExtension.exports = value; },
 
 		/** Not part of VS Code's `vscode` module either: the host's tree plumbing — the
 		 *  frame's answer to the host calls `tree.getChildren` / `treeView.setVisible` /
@@ -798,7 +801,7 @@ export function activationContext(context: HostContext, api: VscodeApi): Record<
 		subscriptions: [] as Disposable[],
 		extensionPath: context.extensionPath,
 		extensionUri: Uri.file(context.extensionPath),
-		extension: extensionEntry(context),
+		extension: api.__selfExtension ?? extensionEntry(context),
 		extensionMode: ExtensionMode.Production, // neither host has a dev mode
 		extensionRuntime: 1,
 		globalState: api.__mementos.global,

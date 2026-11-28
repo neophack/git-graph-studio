@@ -21,6 +21,7 @@ import { guarded, shimLog } from './shimLog';
 
 export interface ShimState {
 	ctx: HostContext;
+	selfExtension: Record<string, unknown>;
 	clearConfigCache?: () => void;
 	bridge: HostBridge;
 	send: (method: string, args: unknown[]) => void;
@@ -108,7 +109,9 @@ export interface ShimState {
 	wrapHandler: (name: string, handler: (...args: unknown[]) => unknown, thisArg?: unknown) => (...args: unknown[]) => unknown;
 	ownCommands: Map<string, (...args: unknown[]) => unknown>;
 	pendingCommandRegistrations: string[];
+	commandFlushTimer: ReturnType<typeof setTimeout> | null;
 	flushCommandRegistrations: () => void;
+	scheduleCommandFlush: () => void;
 	pendingOutputLines: [string, string][];
 	outputFlushTimer: ReturnType<typeof setTimeout> | null;
 	flushOutputLines: () => void;
@@ -496,10 +499,23 @@ export function createShimState(ctx: HostContext, bridge: HostBridge): ShimState
 	 *  (`__ggsFlushRegistrations`, called by ggs-node's frame-program installer, the frame
 	 *  boot and the real-Node host) and before any `executeCommand`. */
 	s.pendingCommandRegistrations = [];
+	s.commandFlushTimer = null;
 	s.flushCommandRegistrations = (): void => {
+		if (s.commandFlushTimer !== null) {
+			clearTimeout(s.commandFlushTimer);
+			s.commandFlushTimer = null;
+		}
 		const batch = s.pendingCommandRegistrations;
 		s.pendingCommandRegistrations = [];
 		if (batch.length > 0) s.send('commands.registerBatch', [batch]);
+	};
+	/** Commands registered asynchronously after `activate()` settles (e.g. vscode-office's
+	 *  detached git-history init) cross within 50 ms so the workbench always learns them. */
+	const COMMAND_FLUSH_DELAY = 50;
+	s.scheduleCommandFlush = (): void => {
+		if (s.commandFlushTimer === null) {
+			s.commandFlushTimer = setTimeout(s.flushCommandRegistrations, COMMAND_FLUSH_DELAY);
+		}
 	};
 	/** Output-channel lines waiting to cross, for the same reason: an activation logs
 	 *  dozens of lines (claude-code: ~15 on activate) and each was its own round trip.
