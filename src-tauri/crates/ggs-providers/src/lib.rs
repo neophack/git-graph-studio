@@ -2539,6 +2539,7 @@ pub fn kimi_code_dir(home: &Path) -> PathBuf {
 
 /// Legacy Kimi CLI home directory (`~/.kimi`), returned only if it already exists on disk
 /// so we sync `mcp.json` for legacy CLI users without creating an unused `~/.kimi` folder.
+#[cfg_attr(not(test), allow(unused_variables))]
 fn legacy_kimi_dir(home: &Path) -> Option<PathBuf> {
     #[cfg(test)]
     let candidate = home.join(".kimi");
@@ -2709,6 +2710,7 @@ pub fn antigravity_config_dir(home: &Path) -> PathBuf {
 /// Legacy Google Antigravity MCP config directory (`~/.gemini/antigravity`), returned
 /// only if it already exists on disk so we sync `mcp_config.json` without creating an
 /// unused legacy folder.
+#[cfg_attr(not(test), allow(unused_variables))]
 fn legacy_antigravity_dir(home: &Path) -> Option<PathBuf> {
     #[cfg(test)]
     let candidate = home.join("gemini-antigravity");
