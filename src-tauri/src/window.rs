@@ -120,6 +120,642 @@ pub fn boot_stage(stage: String, page_ms: f64) {
         .and_then(|mut file| std::io::Write::write_all(&mut file, line.as_bytes()));
 }
 
+/// Called by the frontend once the workbench shell has painted its first frame (or when a
+/// fatal startup error needs to be shown). Reveals the main window and tears down the
+/// cross-platform pure-Rust `softbuffer` startup splash window.
+#[tauri::command]
+pub fn boot_ready(app: tauri::AppHandle) {
+    stamp("boot_ready received");
+    boot_splash::dismiss(&app);
+}
+
+/// Cross-platform pure-Rust startup splash window (`softbuffer` + `png`).
+///
+/// Creates a lightweight native `tauri::Window` (no WebView) before the main WebView is
+/// initialized, decodes the embedded `icon.png` with `png`, renders a High-DPI-aware dark
+/// HUD splash card into a `u32` pixel buffer, and blits it directly to the window surface
+/// via `softbuffer`. One unified, 100% safe-Rust implementation covers macOS, Windows, and
+/// Linux (X11 & Wayland) with automatic redraw on resize/scale-factor changes and graceful
+/// fallback if a display backend refuses software presentation.
+pub mod boot_splash {
+    use std::cell::RefCell;
+    use std::io::Cursor;
+    use std::num::NonZeroU32;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::Duration;
+    use tauri::Manager;
+
+    const SPLASH_LABEL: &str = "boot-splash";
+    const LOGICAL_W: f64 = 460.0;
+    const LOGICAL_H: f64 = 280.0;
+    const FALLBACK_TIMEOUT: Duration = Duration::from_secs(10);
+    const ICON_PNG: &[u8] = include_bytes!("../../static/icons/icon.png");
+
+    static DISMISSED: AtomicBool = AtomicBool::new(false);
+
+    /// Decoded RGBA8 bitmap.
+    pub(crate) struct RgbaImage {
+        pub(crate) width: u32,
+        pub(crate) height: u32,
+        pub(crate) pixels: Vec<u8>,
+    }
+
+    /// Main-thread splash resources. Field declaration order is load-bearing: `surface` and
+    /// `_context` drop before `window`, keeping native window/display handles valid while
+    /// `softbuffer` releases its backing store.
+    struct SplashState {
+        surface: Option<softbuffer::Surface<tauri::Window, tauri::Window>>,
+        _context: Option<softbuffer::Context<tauri::Window>>,
+        window: tauri::Window,
+        icon: Option<RgbaImage>,
+    }
+
+    thread_local! {
+        static SPLASH: RefCell<Option<SplashState>> = const { RefCell::new(None) };
+    }
+
+    pub(crate) fn decode_png(bytes: &[u8]) -> Option<RgbaImage> {
+        let mut decoder = png::Decoder::new(Cursor::new(bytes));
+        decoder.set_transformations(png::Transformations::EXPAND | png::Transformations::STRIP_16);
+        let mut reader = decoder.read_info().ok()?;
+        let buf_size = reader.output_buffer_size()?;
+        let mut raw = vec![0u8; buf_size];
+        let info = reader.next_frame(&mut raw).ok()?;
+        let data = &raw[..info.buffer_size()];
+        let pixel_count = (info.width as usize).checked_mul(info.height as usize)?;
+        let mut rgba = Vec::with_capacity(pixel_count * 4);
+        match info.color_type {
+            png::ColorType::Rgba => rgba.extend_from_slice(data),
+            png::ColorType::Rgb => {
+                for chunk in data.chunks_exact(3) {
+                    rgba.extend_from_slice(&[chunk[0], chunk[1], chunk[2], 255]);
+                }
+            }
+            png::ColorType::GrayscaleAlpha => {
+                for chunk in data.chunks_exact(2) {
+                    rgba.extend_from_slice(&[chunk[0], chunk[0], chunk[0], chunk[1]]);
+                }
+            }
+            png::ColorType::Grayscale => {
+                for &g in data {
+                    rgba.extend_from_slice(&[g, g, g, 255]);
+                }
+            }
+            png::ColorType::Indexed => return None,
+        }
+        if rgba.len() < pixel_count * 4 {
+            return None;
+        }
+        Some(RgbaImage {
+            width: info.width,
+            height: info.height,
+            pixels: rgba,
+        })
+    }
+
+    #[inline]
+    const fn pack_rgb(r: u8, g: u8, b: u8) -> u32 {
+        ((r as u32) << 16) | ((g as u32) << 8) | (b as u32)
+    }
+
+    #[inline]
+    fn blend_pixel(dst: u32, sr: u8, sg: u8, sb: u8, sa: u8) -> u32 {
+        if sa == 0 {
+            return dst;
+        }
+        if sa == 255 {
+            return pack_rgb(sr, sg, sb);
+        }
+        let dr = ((dst >> 16) & 0xff) as u32;
+        let dg = ((dst >> 8) & 0xff) as u32;
+        let db = (dst & 0xff) as u32;
+        let a = sa as u32;
+        let inv = 255 - a;
+        let r = ((sr as u32 * a + dr * inv + 127) / 255) as u8;
+        let g = ((sg as u32 * a + dg * inv + 127) / 255) as u8;
+        let b = ((sb as u32 * a + db * inv + 127) / 255) as u8;
+        pack_rgb(r, g, b)
+    }
+
+    fn fill_rect(
+        buf: &mut [u32],
+        bw: i32,
+        bh: i32,
+        x: i32,
+        y: i32,
+        w: i32,
+        h: i32,
+        color: u32,
+    ) {
+        let x0 = x.max(0).min(bw);
+        let y0 = y.max(0).min(bh);
+        let x1 = (x + w).max(0).min(bw);
+        let y1 = (y + h).max(0).min(bh);
+        if x0 >= x1 || y0 >= y1 {
+            return;
+        }
+        let bw_usize = bw as usize;
+        for row in y0..y1 {
+            let start = row as usize * bw_usize + x0 as usize;
+            let end = row as usize * bw_usize + x1 as usize;
+            buf[start..end].fill(color);
+        }
+    }
+
+    fn fill_rect_alpha(
+        buf: &mut [u32],
+        bw: i32,
+        bh: i32,
+        x: i32,
+        y: i32,
+        w: i32,
+        h: i32,
+        r: u8,
+        g: u8,
+        b: u8,
+        a: u8,
+    ) {
+        let x0 = x.max(0).min(bw);
+        let y0 = y.max(0).min(bh);
+        let x1 = (x + w).max(0).min(bw);
+        let y1 = (y + h).max(0).min(bh);
+        if x0 >= x1 || y0 >= y1 {
+            return;
+        }
+        let bw_usize = bw as usize;
+        for row in y0..y1 {
+            let base = row as usize * bw_usize;
+            for col in x0..x1 {
+                let idx = base + col as usize;
+                buf[idx] = blend_pixel(buf[idx], r, g, b, a);
+            }
+        }
+    }
+
+    /// Bilinearly resamples and alpha-blends `icon` into `(dst_x, dst_y, dst_w, dst_h)`.
+    fn blit_icon_bilinear(
+        buf: &mut [u32],
+        bw: i32,
+        bh: i32,
+        icon: &RgbaImage,
+        dst_x: i32,
+        dst_y: i32,
+        dst_w: i32,
+        dst_h: i32,
+    ) {
+        if icon.width == 0 || icon.height == 0 || dst_w <= 0 || dst_h <= 0 {
+            return;
+        }
+        let sw = icon.width as f64;
+        let sh = icon.height as f64;
+        let max_sx = (icon.width - 1) as usize;
+        let max_sy = (icon.height - 1) as usize;
+        let iw = icon.width as usize;
+        let bw_usize = bw as usize;
+
+        let x0 = dst_x.max(0).min(bw);
+        let y0 = dst_y.max(0).min(bh);
+        let x1 = (dst_x + dst_w).max(0).min(bw);
+        let y1 = (dst_y + dst_h).max(0).min(bh);
+
+        for py in y0..y1 {
+            let fy = ((py - dst_y) as f64 + 0.5) * sh / (dst_h as f64) - 0.5;
+            let sy0 = fy.floor().clamp(0.0, max_sy as f64) as usize;
+            let sy1 = (sy0 + 1).min(max_sy);
+            let ty = (fy - sy0 as f64).clamp(0.0, 1.0);
+            let wy0 = 1.0 - ty;
+            let wy1 = ty;
+
+            for px in x0..x1 {
+                let fx = ((px - dst_x) as f64 + 0.5) * sw / (dst_w as f64) - 0.5;
+                let sx0 = fx.floor().clamp(0.0, max_sx as f64) as usize;
+                let sx1 = (sx0 + 1).min(max_sx);
+                let tx = (fx - sx0 as f64).clamp(0.0, 1.0);
+                let wx0 = 1.0 - tx;
+                let wx1 = tx;
+
+                let sample = |sx: usize, sy: usize| -> [f64; 4] {
+                    let o = (sy * iw + sx) * 4;
+                    [
+                        icon.pixels[o] as f64,
+                        icon.pixels[o + 1] as f64,
+                        icon.pixels[o + 2] as f64,
+                        icon.pixels[o + 3] as f64,
+                    ]
+                };
+                let c00 = sample(sx0, sy0);
+                let c10 = sample(sx1, sy0);
+                let c01 = sample(sx0, sy1);
+                let c11 = sample(sx1, sy1);
+
+                let w00 = wx0 * wy0;
+                let w10 = wx1 * wy0;
+                let w01 = wx0 * wy1;
+                let w11 = wx1 * wy1;
+
+                let a = (c00[3] * w00 + c10[3] * w10 + c01[3] * w01 + c11[3] * w11)
+                    .round()
+                    .clamp(0.0, 255.0) as u8;
+                if a == 0 {
+                    continue;
+                }
+                let r = (c00[0] * w00 + c10[0] * w10 + c01[0] * w01 + c11[0] * w11)
+                    .round()
+                    .clamp(0.0, 255.0) as u8;
+                let g = (c00[1] * w00 + c10[1] * w10 + c01[1] * w01 + c11[1] * w11)
+                    .round()
+                    .clamp(0.0, 255.0) as u8;
+                let b = (c00[2] * w00 + c10[2] * w10 + c01[2] * w01 + c11[2] * w11)
+                    .round()
+                    .clamp(0.0, 255.0) as u8;
+
+                let idx = py as usize * bw_usize + px as usize;
+                buf[idx] = blend_pixel(buf[idx], r, g, b, a);
+            }
+        }
+    }
+
+    /// Minimal 5×7 monochrome bitmap glyphs for uppercase splash labels — zero OS font
+    /// dependencies, identical crisp rendering on macOS, Windows, and minimal Linux installs.
+    fn glyph_5x7(ch: char) -> [u8; 7] {
+        match ch {
+            'A' => [0x0e, 0x11, 0x11, 0x1f, 0x11, 0x11, 0x11],
+            'D' => [0x1e, 0x11, 0x11, 0x11, 0x11, 0x11, 0x1e],
+            'G' => [0x0e, 0x11, 0x10, 0x17, 0x11, 0x11, 0x0f],
+            'H' => [0x11, 0x11, 0x11, 0x1f, 0x11, 0x11, 0x11],
+            'I' => [0x0e, 0x04, 0x04, 0x04, 0x04, 0x04, 0x0e],
+            'L' => [0x10, 0x10, 0x10, 0x10, 0x10, 0x10, 0x1f],
+            'N' => [0x11, 0x19, 0x15, 0x13, 0x11, 0x11, 0x11],
+            'O' => [0x0e, 0x11, 0x11, 0x11, 0x11, 0x11, 0x0e],
+            'P' => [0x1e, 0x11, 0x11, 0x1e, 0x10, 0x10, 0x10],
+            'R' => [0x1e, 0x11, 0x11, 0x1e, 0x14, 0x12, 0x11],
+            'S' => [0x0f, 0x10, 0x10, 0x0e, 0x01, 0x01, 0x1e],
+            'T' => [0x1f, 0x04, 0x04, 0x04, 0x04, 0x04, 0x04],
+            'U' => [0x11, 0x11, 0x11, 0x11, 0x11, 0x11, 0x0e],
+            '.' => [0x00, 0x00, 0x00, 0x00, 0x00, 0x0c, 0x0c],
+            _ => [0x00; 7],
+        }
+    }
+
+    fn draw_centered_text(
+        buf: &mut [u32],
+        bw: i32,
+        bh: i32,
+        text: &str,
+        center_y: i32,
+        pixel_scale: i32,
+        letter_gap: i32,
+        color: u32,
+    ) {
+        let count = text.chars().count() as i32;
+        if count == 0 || pixel_scale <= 0 {
+            return;
+        }
+        let char_w = 5 * pixel_scale;
+        let char_h = 7 * pixel_scale;
+        let total_w = count * char_w + (count - 1).max(0) * letter_gap;
+        let start_x = (bw - total_w) / 2;
+        let start_y = center_y - char_h / 2;
+
+        for (i, ch) in text.chars().enumerate() {
+            let glyph = glyph_5x7(ch);
+            let gx = start_x + i as i32 * (char_w + letter_gap);
+            for (row, bits) in glyph.iter().enumerate() {
+                for col in 0..5 {
+                    if (bits & (1 << (4 - col))) != 0 {
+                        fill_rect(
+                            buf,
+                            bw,
+                            bh,
+                            gx + col * pixel_scale,
+                            start_y + row as i32 * pixel_scale,
+                            pixel_scale,
+                            pixel_scale,
+                            color,
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    /// Renders the static dark-HUD splash screen into `buf` (`0x00RRGGBB`, row-major).
+    pub(crate) fn render_splash(
+        buf: &mut [u32],
+        width: u32,
+        height: u32,
+        scale: f64,
+        icon: Option<&RgbaImage>,
+    ) {
+        let bw = width as i32;
+        let bh = height as i32;
+        if bw <= 0 || bh <= 0 || buf.len() < (width as usize).saturating_mul(height as usize) {
+            return;
+        }
+        let s = scale.clamp(0.5, 4.0);
+        let px = |logical: f64| -> i32 { (logical * s).round().max(1.0) as i32 };
+
+        // 1. Flat dark HUD background (#0a0f16)
+        buf[..(width as usize * height as usize)].fill(pack_rgb(10, 15, 22));
+
+        // 2. Subtle outer border (#1e3346)
+        let border = (s.round() as i32).max(1);
+        let border_color = pack_rgb(30, 51, 70);
+        fill_rect(buf, bw, bh, 0, 0, bw, border, border_color);
+        fill_rect(buf, bw, bh, 0, bh - border, bw, border, border_color);
+        fill_rect(buf, bw, bh, 0, 0, border, bh, border_color);
+        fill_rect(buf, bw, bh, bw - border, 0, border, bh, border_color);
+
+        // 3. Four cyan HUD corner brackets (rgba(53, 214, 255, 0.35))
+        let pad = px(14.0);
+        let len = px(14.0);
+        let thick = px(2.0);
+        let (cr, cg, cb, ca) = (53, 214, 255, 90);
+        // Top-left
+        fill_rect_alpha(buf, bw, bh, pad, pad, len, thick, cr, cg, cb, ca);
+        fill_rect_alpha(buf, bw, bh, pad, pad + thick, thick, len - thick, cr, cg, cb, ca);
+        // Top-right
+        fill_rect_alpha(buf, bw, bh, bw - pad - len, pad, len, thick, cr, cg, cb, ca);
+        fill_rect_alpha(
+            buf,
+            bw,
+            bh,
+            bw - pad - thick,
+            pad + thick,
+            thick,
+            len - thick,
+            cr,
+            cg,
+            cb,
+            ca,
+        );
+        // Bottom-left
+        fill_rect_alpha(buf, bw, bh, pad, bh - pad - thick, len, thick, cr, cg, cb, ca);
+        fill_rect_alpha(
+            buf,
+            bw,
+            bh,
+            pad,
+            bh - pad - len,
+            thick,
+            len - thick,
+            cr,
+            cg,
+            cb,
+            ca,
+        );
+        // Bottom-right
+        fill_rect_alpha(
+            buf,
+            bw,
+            bh,
+            bw - pad - len,
+            bh - pad - thick,
+            len,
+            thick,
+            cr,
+            cg,
+            cb,
+            ca,
+        );
+        fill_rect_alpha(
+            buf,
+            bw,
+            bh,
+            bw - pad - thick,
+            bh - pad - len,
+            thick,
+            len - thick,
+            cr,
+            cg,
+            cb,
+            ca,
+        );
+
+        // 4. Centered app emblem (static/icons/icon.png), scaled to ~84×84 logical px
+        let icon_size = px(84.0).min(bw - pad * 4).min(bh / 2);
+        let icon_x = (bw - icon_size) / 2;
+        let icon_y = (bh as f64 * 0.16).round() as i32;
+        if let Some(img) = icon {
+            blit_icon_bilinear(buf, bw, bh, img, icon_x, icon_y, icon_size, icon_size);
+        }
+
+        // 5. Crisp pixel wordmark: GIT GRAPH STUDIO
+        let title_scale = (s * 1.5).round().max(1.0) as i32;
+        let title_gap = (title_scale * 2).max(2);
+        let title_y = icon_y + icon_size + px(30.0);
+        draw_centered_text(
+            buf,
+            bw,
+            bh,
+            "GIT GRAPH STUDIO",
+            title_y,
+            title_scale,
+            title_gap,
+            pack_rgb(216, 228, 239),
+        );
+
+        // 6. Static cyan accent bar
+        let track_w = px(180.0).min(bw - pad * 4);
+        let track_h = px(3.0);
+        let track_x = (bw - track_w) / 2;
+        let track_y = title_y + px(24.0);
+        fill_rect(buf, bw, bh, track_x, track_y, track_w, track_h, pack_rgb(20, 32, 44));
+        let accent_w = (track_w / 3).max(px(40.0)).min(track_w);
+        let accent_x = (bw - accent_w) / 2;
+        fill_rect(buf, bw, bh, accent_x, track_y, accent_w, track_h, pack_rgb(53, 214, 255));
+
+        // 7. Subtle status caption
+        let sub_scale = s.round().max(1.0) as i32;
+        let sub_gap = (sub_scale * 2).max(2);
+        let sub_y = track_y + px(24.0);
+        draw_centered_text(
+            buf,
+            bw,
+            bh,
+            "LOADING...",
+            sub_y,
+            sub_scale,
+            sub_gap,
+            pack_rgb(100, 128, 154),
+        );
+    }
+
+    fn paint_state(state: &mut SplashState) -> bool {
+        if state._context.is_none() {
+            match softbuffer::Context::new(state.window.clone()) {
+                Ok(ctx) => state._context = Some(ctx),
+                Err(err) => {
+                    eprintln!("[boot] softbuffer context init failed: {err}");
+                    return false;
+                }
+            }
+        }
+        if state.surface.is_none() {
+            let Some(ctx) = state._context.as_ref() else {
+                return false;
+            };
+            match softbuffer::Surface::new(ctx, state.window.clone()) {
+                Ok(surface) => state.surface = Some(surface),
+                Err(err) => {
+                    eprintln!("[boot] softbuffer surface init failed: {err}");
+                    return false;
+                }
+            }
+        }
+
+        let scale = state.window.scale_factor().unwrap_or(1.0).clamp(0.5, 4.0);
+        let size = state.window.inner_size().ok();
+        let (raw_w, raw_h) = match size {
+            Some(s) if s.width > 0 && s.height > 0 => (s.width, s.height),
+            _ => (
+                (LOGICAL_W * scale).round().max(1.0) as u32,
+                (LOGICAL_H * scale).round().max(1.0) as u32,
+            ),
+        };
+        let w = raw_w.clamp(1, 4096);
+        let h = raw_h.clamp(1, 4096);
+        let (Some(nz_w), Some(nz_h)) = (NonZeroU32::new(w), NonZeroU32::new(h)) else {
+            return false;
+        };
+
+        let Some(surface) = state.surface.as_mut() else {
+            return false;
+        };
+        if let Err(err) = surface.resize(nz_w, nz_h) {
+            eprintln!("[boot] softbuffer resize failed: {err}");
+            return false;
+        }
+        let mut buffer = match surface.buffer_mut() {
+            Ok(b) => b,
+            Err(err) => {
+                eprintln!("[boot] softbuffer buffer_mut failed: {err}");
+                return false;
+            }
+        };
+        render_splash(&mut buffer, w, h, scale, state.icon.as_ref());
+        if let Err(err) = buffer.present() {
+            eprintln!("[boot] softbuffer present failed: {err}");
+            return false;
+        }
+        true
+    }
+
+    pub fn show_early(app: &tauri::AppHandle) {
+        DISMISSED.store(false, Ordering::SeqCst);
+
+        // Always arm the safety watchdog first so the main window can never stay hidden even
+        // if splash creation fails or the frontend never emits `boot_ready`.
+        let fallback_app = app.clone();
+        std::thread::Builder::new()
+            .name("ggs-splash-watchdog".to_owned())
+            .spawn(move || {
+                std::thread::sleep(FALLBACK_TIMEOUT);
+                if !DISMISSED.load(Ordering::SeqCst) {
+                    dismiss(&fallback_app);
+                }
+            })
+            .ok();
+
+        let splash = match tauri::Window::builder(app, SPLASH_LABEL)
+            .title("Git Graph Studio")
+            .inner_size(LOGICAL_W, LOGICAL_H)
+            .center()
+            .decorations(false)
+            .resizable(false)
+            .always_on_top(true)
+            .skip_taskbar(true)
+            .visible(false)
+            .background_color(tauri::window::Color(10, 15, 22, 255))
+            .build()
+        {
+            Ok(win) => win,
+            Err(err) => {
+                eprintln!("[boot] splash window creation failed: {err}");
+                return;
+            }
+        };
+
+        let mut state = SplashState {
+            surface: None,
+            _context: None,
+            window: splash.clone(),
+            icon: decode_png(ICON_PNG),
+        };
+
+        // Paint frame 0 before revealing so macOS & Windows show the rendered PNG immediately
+        // with zero blank frame. On Wayland/GTK3 backends where a native surface is only ready
+        // after mapping, retry right after `show()` and again on configure/resize events.
+        let painted_before_show = paint_state(&mut state);
+        let _ = state.window.show();
+        if !painted_before_show {
+            let _ = paint_state(&mut state);
+        }
+
+        // Re-present whenever the compositor resizes, rescales, or focuses the splash window
+        // (essential for Wayland configure events, Linux tiling WMs, and multi-DPI setups).
+        let app_for_events = app.clone();
+        splash.on_window_event(move |event| {
+            if DISMISSED.load(Ordering::SeqCst) {
+                return;
+            }
+            if matches!(
+                event,
+                tauri::WindowEvent::Resized(_)
+                    | tauri::WindowEvent::ScaleFactorChanged { .. }
+                    | tauri::WindowEvent::Focused(true)
+            ) {
+                let _ = app_for_events.run_on_main_thread(|| {
+                    if DISMISSED.load(Ordering::SeqCst) {
+                        return;
+                    }
+                    SPLASH.with(|cell| {
+                        if let Some(state) = cell.borrow_mut().as_mut() {
+                            let _ = paint_state(state);
+                        }
+                    });
+                });
+            }
+        });
+
+        SPLASH.with(|cell| {
+            if let Some(prev) = cell.borrow_mut().replace(state) {
+                let win = prev.window;
+                drop(prev.surface);
+                drop(prev._context);
+                let _ = win.destroy();
+            }
+        });
+    }
+
+    pub fn dismiss(app: &tauri::AppHandle) {
+        if DISMISSED.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        let app_clone = app.clone();
+        let _ = app.run_on_main_thread(move || {
+            if let Some(window) = app_clone.get_webview_window("main") {
+                let _ = window.show();
+                let _ = window.set_focus();
+            }
+            SPLASH.with(|cell| {
+                if let Some(state) = cell.borrow_mut().take() {
+                    // Drop `softbuffer` surface & context before destroying the native window.
+                    let SplashState {
+                        surface,
+                        _context,
+                        window,
+                        ..
+                    } = state;
+                    drop(surface);
+                    drop(_context);
+                    let _ = window.destroy();
+                }
+            });
+        });
+    }
+}
+
 /// The main window's liveness watcher (2026-10-27, the gray-window hang): two failure
 /// modes together leave the desktop window a gray rectangle the only way out of which is
 /// killing the process.
@@ -583,5 +1219,32 @@ mod asset_cache_tests {
             .unwrap();
         revalidate_assets(revalidate(), &mut missing);
         assert!(missing.headers().get(header::ETAG).is_none());
+    }
+}
+
+#[cfg(test)]
+mod boot_splash_tests {
+    use super::boot_splash;
+
+    #[test]
+    fn embedded_icon_decodes_and_renders_cleanly_across_scales() {
+        const ICON_PNG: &[u8] = include_bytes!("../../static/icons/icon.png");
+        let icon = boot_splash::decode_png(ICON_PNG).expect("icon.png must decode");
+        assert!(icon.width > 0 && icon.height > 0);
+        assert_eq!(icon.pixels.len(), (icon.width * icon.height * 4) as usize);
+
+        for (w, h, scale) in [(460u32, 280u32, 1.0), (920u32, 560u32, 2.0)] {
+            let mut buf = vec![0u32; (w * h) as usize];
+            boot_splash::render_splash(&mut buf, w, h, scale, Some(&icon));
+            // Outer border is drawn at (0, 0) as #1e3346.
+            assert_eq!(buf[0], 0x001e3346);
+            // Interior contains more than just background & border (icon, text, cyan bar).
+            let distinct: std::collections::HashSet<u32> = buf.iter().copied().collect();
+            assert!(
+                distinct.len() > 8,
+                "expected rich splash pixels, got {}",
+                distinct.len()
+            );
+        }
     }
 }

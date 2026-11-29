@@ -190,26 +190,46 @@ impl ExtHost {
         }
     }
 
-    /// Pre-warm up to `target` standby real-Node extension host processes in the
-    /// background so subsequent `start()` calls skip OS process spawn and V8 bootstrap.
+    /// Pre-warm up to `target` standby extension host processes (`ggs-node --standby` by
+    /// default, or real-Node when `GGS_REAL_NODE=1`) in the background so subsequent
+    /// `start()` calls skip OS process spawn, prelude, and vscode-shim bootstrap.
     pub fn prewarm_standby(&self, target: usize) {
-        if target == 0 || !crate::prefer_real_node() {
+        if target == 0 {
             return;
         }
-        let hooks_snapshot = self.hooks.lock().unwrap_or_else(|p| p.into_inner()).clone();
-        let (Some(node), Some(script)) = (
-            find_node_runtime(),
-            find_node_host_script_with(hooks_snapshot.as_deref()),
-        ) else {
-            return;
-        };
         let current = self.standby.lock().unwrap_or_else(|p| p.into_inner()).len();
         if current >= target {
             return;
         }
         let needed = target - current;
         let pool = Arc::clone(&self.standby);
-        let resources = hooks_snapshot.and_then(|h| h.node_host_resources.clone());
+        let hooks_snapshot = self.hooks.lock().unwrap_or_else(|p| p.into_inner()).clone();
+        let resources = hooks_snapshot.as_ref().and_then(|h| h.node_host_resources.clone());
+        if crate::prefer_real_node() {
+            let (Some(node), Some(script)) = (
+                find_node_runtime(),
+                find_node_host_script_with(hooks_snapshot.as_deref()),
+            ) else {
+                return;
+            };
+            std::thread::Builder::new()
+                .name("ggs-node-prewarm".to_owned())
+                .spawn(move || {
+                    for _ in 0..needed {
+                        if pool.lock().unwrap_or_else(|p| p.into_inner()).len() >= target {
+                            break;
+                        }
+                        if let Some(node_proc) = spawn_standby_node(&node, &script, resources.as_ref()) {
+                            pool.lock().unwrap_or_else(|p| p.into_inner()).push(node_proc);
+                        }
+                    }
+                })
+                .ok();
+            return;
+        }
+        let Ok(sidecar) = ggs_base::sidecar::resolve_host("ggs-node") else {
+            return;
+        };
         std::thread::Builder::new()
             .name("ggs-node-prewarm".to_owned())
             .spawn(move || {
@@ -217,8 +237,8 @@ impl ExtHost {
                     if pool.lock().unwrap_or_else(|p| p.into_inner()).len() >= target {
                         break;
                     }
-                    if let Some(node_proc) = spawn_standby_node(&node, &script, resources.as_ref()) {
-                        pool.lock().unwrap_or_else(|p| p.into_inner()).push(node_proc);
+                    if let Some(proc_ggs) = spawn_standby_ggs_node(&sidecar, resources.as_ref()) {
+                        pool.lock().unwrap_or_else(|p| p.into_inner()).push(proc_ggs);
                     }
                 }
             })
@@ -226,17 +246,28 @@ impl ExtHost {
     }
 
     /// Speculatively preload installed `node` extensions in the background at app launch so
-    /// V8 module parsing & evaluation finish while the workbench UI is still booting.
+    /// prelude, vscode-shim, and entry bytecode deserialization finish off the critical path.
     pub fn prewarm_installed_nodes(&self, exts_dir: &Path) {
-        if !crate::prefer_real_node() {
-            return;
-        }
         let hooks_snapshot = self.hooks.lock().unwrap_or_else(|p| p.into_inner()).clone();
-        let (Some(node), Some(script)) = (
-            find_node_runtime(),
-            find_node_host_script_with(hooks_snapshot.as_deref()),
-        ) else {
-            return;
+        let use_real_node = crate::prefer_real_node();
+        let real_pair = if use_real_node {
+            match (
+                find_node_runtime(),
+                find_node_host_script_with(hooks_snapshot.as_deref()),
+            ) {
+                (Some(node), Some(script)) => Some((node, script)),
+                _ => return,
+            }
+        } else {
+            None
+        };
+        let ggs_sidecar = if !use_real_node {
+            match ggs_base::sidecar::resolve_host("ggs-node") {
+                Ok(sidecar) => Some(sidecar),
+                Err(_) => return,
+            }
+        } else {
+            None
         };
         let exts_dir = exts_dir.to_path_buf();
         let preloaded = Arc::clone(&self.preloaded);
@@ -276,14 +307,27 @@ impl ExtHost {
                         continue;
                     };
                     let extra_env = spawn_env(&ext.id);
-                    if let Some(proc_node) = spawn_preloaded_node(
-                        &node,
-                        &script,
-                        &ext_dir,
-                        &entry,
-                        &extra_env,
-                        resources.as_ref(),
-                    ) {
+                    let spawned = if let Some((ref node, ref script)) = real_pair {
+                        spawn_preloaded_node(
+                            node,
+                            script,
+                            &ext_dir,
+                            &entry,
+                            &extra_env,
+                            resources.as_ref(),
+                        )
+                    } else if let Some(ref sidecar) = ggs_sidecar {
+                        spawn_preloaded_ggs_node(
+                            sidecar,
+                            &ext_dir,
+                            &entry,
+                            &extra_env,
+                            resources.as_ref(),
+                        )
+                    } else {
+                        None
+                    };
+                    if let Some(proc_node) = spawned {
                         preloaded
                             .lock()
                             .unwrap_or_else(|p| p.into_inner())
@@ -509,18 +553,26 @@ impl ExtHost {
         } else if backend.kind == "node" {
             let entry =
                 resolve_command(&ext_dir, backend.command_for(&crate::store::host_platform_key()))?;
-            let sidecar = ggs_base::sidecar::resolve_host("ggs-node")?;
-            spawn_direct_child(
-                &sidecar,
-                &ext_dir,
-                ext_id,
-                &extra_env,
-                true,
-                true,
-                hooks_snapshot.as_deref(),
-                &backend.args,
-                &[entry],
-            )?
+            if let Some(warm) = self.take_preloaded(ext_id) {
+                (warm.child, warm.stdin, warm.stdout, warm.stderr)
+            } else if let Some(warm) = self.take_standby() {
+                standby_entry = Some(entry);
+                self.prewarm_standby(2);
+                (warm.child, warm.stdin, warm.stdout, warm.stderr)
+            } else {
+                let sidecar = ggs_base::sidecar::resolve_host("ggs-node")?;
+                spawn_direct_child(
+                    &sidecar,
+                    &ext_dir,
+                    ext_id,
+                    &extra_env,
+                    true,
+                    true,
+                    hooks_snapshot.as_deref(),
+                    &backend.args,
+                    &[entry],
+                )?
+            }
         } else {
             let program =
                 resolve_command(&ext_dir, backend.command_for(&crate::store::host_platform_key()))?;
@@ -1248,6 +1300,91 @@ fn spawn_standby_node(
         }
     }
     command.arg("--v8-pool-size=2").arg(script).arg("--standby");
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        command.creation_flags(CREATE_NO_WINDOW);
+    }
+    let mut child = command.spawn().ok()?;
+    let stdin = child.stdin.take()?;
+    let stdout = child.stdout.take()?;
+    let stderr = child.stderr.take()?;
+    Some(StandbyNode {
+        child,
+        stdin,
+        stdout,
+        stderr,
+    })
+}
+
+/// Spawn one standby `ggs-node --standby` process with prelude + vscode-shim already
+/// warmed in memory, ready for immediate `initialize` dispatch.
+fn spawn_standby_ggs_node(
+    sidecar: &Path,
+    resources: Option<&(PathBuf, PathBuf)>,
+) -> Option<StandbyNode> {
+    let mut command = Command::new(sidecar);
+    command
+        .env("GGS_INSTANCE_ID", instance_id())
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    if let Some((shim, host_script)) = resources {
+        if shim.is_file() {
+            command.env("GGS_VSCODE_SHIM", shim);
+        }
+        if host_script.is_file() {
+            command.env("GGS_NODE_HOST_SCRIPT", host_script);
+        }
+    }
+    command.arg("--standby");
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        command.creation_flags(CREATE_NO_WINDOW);
+    }
+    let mut child = command.spawn().ok()?;
+    let stdin = child.stdin.take()?;
+    let stdout = child.stdout.take()?;
+    let stderr = child.stderr.take()?;
+    Some(StandbyNode {
+        child,
+        stdin,
+        stdout,
+        stderr,
+    })
+}
+
+/// Spawn one per-extension preloaded `ggs-node --preload <dir> <entry>` process so
+/// prelude, vscode-shim, and entry bytecode deserialization finish ahead of `initialize`.
+fn spawn_preloaded_ggs_node(
+    sidecar: &Path,
+    ext_dir: &Path,
+    entry: &Path,
+    extra_env: &[(String, String)],
+    resources: Option<&(PathBuf, PathBuf)>,
+) -> Option<StandbyNode> {
+    let mut command = Command::new(sidecar);
+    command
+        .current_dir(ext_dir)
+        .env("GGS_INSTANCE_ID", instance_id())
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    for (key, value) in extra_env {
+        command.env(key, value);
+    }
+    if let Some((shim, host_script)) = resources {
+        if shim.is_file() {
+            command.env("GGS_VSCODE_SHIM", shim);
+        }
+        if host_script.is_file() {
+            command.env("GGS_NODE_HOST_SCRIPT", host_script);
+        }
+    }
+    command.arg("--preload").arg(ext_dir).arg(entry);
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;

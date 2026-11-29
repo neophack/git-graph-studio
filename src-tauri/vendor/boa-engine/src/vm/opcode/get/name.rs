@@ -175,7 +175,17 @@ impl GetLocator {
     pub(crate) fn operation(index: VaryingOperand, context: &mut Context) -> JsResult<()> {
         let mut binding_locator =
             context.vm.frame().code_block.bindings[usize::from(index)].clone();
-        context.find_runtime_binding(&mut binding_locator)?;
+        // GGS-patch: skip `find_runtime_binding` walk when innermost declarative env is clean
+        // and the compile-time locator already targets a lexical/global declarative slot.
+        let clean_declarative = !matches!(binding_locator.scope(), BindingLocatorScope::GlobalObject)
+            && context
+                .vm
+                .environments
+                .current_declarative_ref()
+                .is_some_and(|env| !env.with() && !env.poisoned());
+        if !clean_declarative {
+            context.find_runtime_binding(&mut binding_locator)?;
+        }
 
         context.vm.frame_mut().binding_stack.push(binding_locator);
 

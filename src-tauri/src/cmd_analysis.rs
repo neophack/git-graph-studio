@@ -93,11 +93,15 @@ pub async fn analysis_module_overview(
             None
         };
         let vol_dir = index.volume_dir_if_fresh(&root);
+        let file_count = index
+            .with_store(&root, |store| store.file_count())
+            .ok_or_else(|| "The symbol index could not be built".to_owned())?;
+        let cached_vols = modules::load_cached_volume_metrics(vol_dir.as_deref(), file_count);
         index
             .with_store(&root, |store| {
-                modules::module_overview_from_store_with_vols(
+                modules::module_overview_from_store_with_cached_vols(
                     store,
-                    vol_dir.as_deref(),
+                    cached_vols.as_deref(),
                     scope.as_deref(),
                     depth,
                     &folders,

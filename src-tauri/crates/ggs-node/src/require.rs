@@ -32,7 +32,7 @@ const REGISTER_LOCALS_LIMIT: u32 = 4096;
 /// cap, v5) never decodes an older blob as the new format: the old entries simply miss
 /// and recompile once. Any change that re-lays an instruction or re-numbers an opcode
 /// must bump this.
-const BYTECODE_CACHE_FORMAT: &str = "v6-";
+const BYTECODE_CACHE_FORMAT: &str = "v7-";
 
 /// The extension→kind table `require` dispatches on, in Node's own order. A `.node` is a
 /// native addon: it loads through its NAPI registration (`native.rs` + `napi_host.rs` —
@@ -470,12 +470,260 @@ pub(crate) fn evaluate_cached_script(
     script.evaluate(context)
 }
 
+/// Pre-compile or deserialize a module's bytecode cache into memory ahead of `initialize`
+/// (`ggs-node --preload`). For CJS bundles this evaluates only the outer wrapper function
+/// expression `(function(exports, require, ...) { ... })` without invoking the module body;
+/// for ESM bundles it loads the cached `Module` record into `state.esm_cache`.
+pub(crate) fn preload_module(path: &Path, context: &mut Context) {
+    if kind_of(path) != Some(Kind::Js) {
+        return;
+    }
+    if super::esm::is_esm(path) {
+        super::esm::preload_esm(path, context);
+        return;
+    }
+    let Ok(raw_source) = std::fs::read_to_string(path) else {
+        return;
+    };
+    let source = accelerate_known_polyfills(&raw_source);
+    let wrapper =
+        format!("(function (exports, require, module, __filename, __dirname) {{\n{source}\n}})");
+    let cache_key = format!(
+        "{BYTECODE_CACHE_FORMAT}{}",
+        ggs_codec::hash::sha256(source.as_bytes())
+    );
+    let cached_block = read_bytecode_cache(&cache_key).and_then(|blob| {
+        let blob: boa_engine::vm::bytecode_cache::CacheBlob = bincode::deserialize(&blob).ok()?;
+        boa_engine::vm::bytecode_cache::from_mirror(blob, &wrapper, context.realm().scope())
+    });
+    let function = if let Some(cached) = cached_block {
+        let script = Script::from_compiled(
+            boa_engine::gc::Gc::new(*cached),
+            Some(path.to_path_buf()),
+            context.realm().clone(),
+        );
+        script.evaluate(context).ok().and_then(|v| v.as_object())
+    } else {
+        Script::reset_uninitialized_local_trip();
+        let compiled = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let src = Source::from_bytes(wrapper.as_bytes()).with_path(path);
+            let mut script = Script::parse(src, None, context)?;
+            if script.max_register_count(context) > REGISTER_LOCALS_LIMIT
+                || Script::tripped_uninitialized_local()
+            {
+                script = Script::parse_all_bindings_escaping(
+                    Source::from_bytes(wrapper.as_bytes()).with_path(path),
+                    None,
+                    context,
+                )?;
+            }
+            if let Ok(codeblock) = script.codeblock(context) {
+                if let Some(cache_path) = bytecode_cache_path(&cache_key) {
+                    if let Ok(blob) =
+                        bincode::serialize(&boa_engine::vm::bytecode_cache::to_mirror(&codeblock))
+                    {
+                        let tmp = cache_path.with_extension("tmp");
+                        if std::fs::write(&tmp, &blob).is_ok() {
+                            let _ = std::fs::rename(&tmp, &cache_path);
+                        }
+                    }
+                }
+            }
+            script.evaluate(context)
+        }));
+        match compiled {
+            Ok(Ok(val)) => val.as_object(),
+            _ => None,
+        }
+    };
+    if let Some(func) = function {
+        with_state(|state| {
+            state.precompiled_cjs.insert(path.to_path_buf(), func);
+        });
+    }
+}
+
 /// Evaluate one CommonJS module: the Node `(function(exports, require, module, __filename,
 /// __dirname) { … })` wrapper, a per-module `require` whose parent directory is this
 /// module's, and the cache-before-evaluate insert that makes a require cycle answer with
 /// the partial `exports`.
-fn evaluate_module(path: &Path, source: &str, context: &mut Context) -> JsResult<JsValue> {
+/// Transparently accelerate well-known pure-JS polyfill bottlenecks (such as
+/// `@bufbuild/protobuf`'s pure-JS `protoBase64.dec` and `FileDescriptorProto` binary
+/// schema decoder) by routing them to `ggs-node`'s Rust natives with automatic JS
+/// fallback. Runs before bytecode compilation so accelerated code is cached.
+fn accelerate_known_polyfills(source: &str) -> std::borrow::Cow<'_, str> {
+    let has_proto_desc = source.contains("FileDescriptorProtoSchema");
+    let has_proto_b64 = source.contains("invalid base64 string")
+        && source.contains("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/");
+    if !has_proto_desc && !has_proto_b64 {
+        return std::borrow::Cow::Borrowed(source);
+    }
+    let mut out = source.to_owned();
+    let mut changed = false;
+
+    // 1. Accelerate `@bufbuild/protobuf` `fileDesc(a, b)`:
+    //    `function <fn>(<a>,<b>){<a>=<fromBin>(<ns>.FileDescriptorProtoSchema,<b64>(<a>));`
+    if has_proto_desc {
+        let needle = ".FileDescriptorProtoSchema,";
+        let mut search_from = 0;
+        while let Some(rel) = out[search_from..].find(needle) {
+            let idx = search_from + rel;
+            let before = &out[..idx];
+            if let Some(open_paren) = before.rfind('(') {
+                let ns_part = &before[open_paren + 1..];
+                if !ns_part.is_empty()
+                    && ns_part
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'$')
+                {
+                    let call_before = &before[..open_paren];
+                    let fn_start = call_before
+                        .rfind(|c: char| !(c.is_ascii_alphanumeric() || c == '_' || c == '$'))
+                        .map_or(0, |i| i + 1);
+                    let from_bin_fn = &call_before[fn_start..];
+                    let after = &out[idx + needle.len()..];
+                    if let Some(b64_open) = after.find('(') {
+                        let b64_fn = &after[..b64_open];
+                        if !from_bin_fn.is_empty()
+                            && !b64_fn.is_empty()
+                            && b64_fn
+                                .bytes()
+                                .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'$')
+                        {
+                            let arg_rest = &after[b64_open + 1..];
+                            if let Some(arg_end) = arg_rest.find("))") {
+                                let arg_expr = &arg_rest[..arg_end];
+                                if !arg_expr.is_empty()
+                                    && arg_expr.len() <= 32
+                                    && !arg_expr.contains('(')
+                                    && !arg_expr.contains(')')
+                                    && !arg_expr.contains(';')
+                                {
+                                    let full_start = fn_start;
+                                    let full_end = idx + needle.len() + b64_open + 1 + arg_end + 2;
+                                    let orig_call = out[full_start..full_end].to_owned();
+                                    let replacement = format!(
+                                        "(__ggsDecodeFileDescriptorProto({arg_expr})||{orig_call})"
+                                    );
+                                    out.replace_range(full_start..full_end, &replacement);
+                                    search_from = full_start + replacement.len();
+                                    changed = true;
+                                    continue;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            search_from = idx + needle.len();
+        }
+    }
+
+    // 2. Accelerate `@bufbuild/protobuf` `protoBase64.dec` pure-JS loop:
+    //    `function <fn>(<a>){...throw Error("invalid base64 string")...return <c>.subarray(0,<d>)}`
+    if has_proto_b64 {
+        if let Some(err_pos) = out.find("throw Error(\"invalid base64 string\")") {
+            let window_start = err_pos.saturating_sub(900);
+            if let Some(fn_rel) = out[window_start..err_pos].rfind("function ") {
+                let fn_pos = window_start + fn_rel;
+                let sig_slice = &out[fn_pos..err_pos];
+                if let Some(brace_rel) = sig_slice.find('{') {
+                    let sig = &sig_slice[..brace_rel];
+                    if let (Some(p1), Some(p2)) = (sig.find('('), sig.find(')')) {
+                        let arg = sig[p1 + 1..p2].trim();
+                        if !arg.is_empty()
+                            && arg
+                                .bytes()
+                                .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'$')
+                        {
+                            let body_start = fn_pos + brace_rel;
+                            let mut depth = 0usize;
+                            let mut body_end = None;
+                            for (off, ch) in out[body_start..].char_indices().take(1500) {
+                                match ch {
+                                    '{' => depth += 1,
+                                    '}' => {
+                                        depth -= 1;
+                                        if depth == 0 {
+                                            body_end = Some(body_start + off);
+                                            break;
+                                        }
+                                    }
+                                    _ => {}
+                                }
+                            }
+                            if let Some(end) = body_end {
+                                if out[body_start..=end].contains(".subarray(0,") {
+                                    let replacement = format!("{{return __ggsProtoBase64Dec({arg})}}");
+                                    out.replace_range(body_start..=end, &replacement);
+                                    changed = true;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if changed {
+        std::borrow::Cow::Owned(out)
+    } else {
+        std::borrow::Cow::Borrowed(source)
+    }
+}
+
+fn evaluate_module(path: &Path, raw_source: &str, context: &mut Context) -> JsResult<JsValue> {
+    let source = accelerate_known_polyfills(raw_source);
+    let source: &str = &source;
     let dir = path.parent().map(Path::to_path_buf).unwrap_or_default();
+    let phase_trace = std::env::var("GGS_TRACE_BOOT").is_ok();
+    if let Some(function) = with_state(|state| state.precompiled_cjs.remove(path)) {
+        if phase_trace {
+            eprintln!("[perf] {} preloaded CJS wrapper hit", path.display());
+        }
+        let exports = JsObject::with_object_proto(context.intrinsics());
+        let module = JsObject::with_object_proto(context.intrinsics());
+        module.set(key("exports"), exports.clone(), false, context)?;
+        let require_function = make_require_function(&dir, context)?;
+        with_state(|state| {
+            state
+                .module_cache
+                .insert(path.to_path_buf(), exports.clone().into());
+        });
+        let exec_started = std::time::Instant::now();
+        let result = function.call(
+            &JsValue::undefined(),
+            &[
+                exports.clone().into(),
+                require_function.into(),
+                module.clone().into(),
+                text(path.display().to_string()),
+                text(dir.display().to_string()),
+            ],
+            context,
+        );
+        if result.is_err() {
+            with_state(|state| {
+                state.module_cache.remove(&path.to_path_buf());
+            });
+            result?;
+        }
+        if phase_trace {
+            eprintln!(
+                "[perf] {} executed in {} ms",
+                path.display(),
+                exec_started.elapsed().as_millis()
+            );
+        }
+        let final_exports = module.get(key("exports"), context)?;
+        with_state(|state| {
+            state
+                .module_cache
+                .insert(path.to_path_buf(), final_exports.clone());
+        });
+        return Ok(final_exports);
+    }
     // The wrapper compiles as a script — Node's own shape, a standalone function over its
     // five parameters in the global scope — parsed straight from the UTF-8 source and
     // tagged with the module's path (its stack frames name the file). The vendored Boa's
@@ -485,7 +733,6 @@ fn evaluate_module(path: &Path, source: &str, context: &mut Context) -> JsResult
     // module compiles exactly as a top-level one, pinned in `tests/vscode_shim_boa.rs`.
     // The indirect-eval route it replaces paid for a multi-megabyte JS string, a
     // concatenation and a UTF-16 re-read of every bundle before its parse began.
-    let phase_trace = std::env::var("GGS_TRACE_BOOT").is_ok();
     let compile_started = std::time::Instant::now();
     let wrapper =
         format!("(function (exports, require, module, __filename, __dirname) {{\n{source}\n}})");

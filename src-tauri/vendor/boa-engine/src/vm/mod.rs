@@ -312,7 +312,14 @@ impl Stack {
             .as_object()
     }
 
+    /// Reserve additional slots on the stack in one check (used by `CallRegister`).
+    #[inline(always)]
+    pub(crate) fn reserve(&mut self, additional: usize) {
+        self.stack.reserve(additional);
+    }
+
     /// Push a value on the stack.
+    #[inline(always)]
     pub(crate) fn push<T>(&mut self, value: T)
     where
         T: Into<JsValue>,
@@ -476,11 +483,13 @@ impl Vm {
         self.native_active_function = None;
     }
 
+    #[inline(always)]
     #[track_caller]
     pub(crate) fn set_register(&mut self, index: usize, value: JsValue) {
         self.stack.stack[self.frame.rp as usize + index] = value;
     }
 
+    #[inline(always)]
     #[track_caller]
     pub(crate) fn get_register(&self, index: usize) -> &JsValue {
         self.stack
@@ -490,12 +499,14 @@ impl Vm {
     }
 
     /// Retrieves the VM frame.
+    #[inline(always)]
     #[track_caller]
     pub(crate) fn frame(&self) -> &CallFrame {
         &self.frame
     }
 
     /// Retrieves the VM frame mutably.
+    #[inline(always)]
     #[track_caller]
     pub(crate) fn frame_mut(&mut self) -> &mut CallFrame {
         &mut self.frame

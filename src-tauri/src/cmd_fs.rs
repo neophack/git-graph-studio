@@ -96,6 +96,22 @@ pub async fn read_file_chunk(path: String, offset: u64, len: u32) -> Result<File
     read_chunk(&path, offset, len)
 }
 
+/// Raw-IPC chunk read for HexView and HexCompareView: returns `[u64 LE size][raw bytes]`
+/// directly via `tauri::ipc::Response`, eliminating Base64 1.33x inflation, JSON escaping,
+/// and JS `atob()` per-character decode loops.
+#[tauri::command]
+pub async fn read_file_chunk_raw(
+    path: String,
+    offset: u64,
+    len: u32,
+) -> Result<tauri::ipc::Response, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        read_chunk_raw(&path, offset, len).map(tauri::ipc::Response::new)
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
 /// The same read as `read_file_chunk`, but the bytes cross as a raw IPC payload instead
 /// of a base64 string inside JSON: the image viewer's whole-file read and the media
 /// viewer's no-protocol fallback skip the 1.33× text inflation and the webview's
@@ -149,6 +165,40 @@ pub async fn hex_search(
 /// Stop the running byte search (the hex view closing or clearing its box calls this).
 #[tauri::command]
 pub fn hex_search_cancel(state: State<'_, std::sync::Arc<ggs_fs::search::ByteSearchState>>) {
+    state.cancel();
+}
+
+/// Streamed address-aligned binary comparison for HexCompareView: both files are scanned
+/// backend-side in 4 MiB windows with 64-bit word-aligned fast-skip, streaming only
+/// coalesced differing ranges (`HexCompareRegion`) and progress over `on_event`.
+#[tauri::command]
+pub async fn hex_compare_scan(
+    state: State<'_, std::sync::Arc<ggs_fs::compare::HexCompareState>>,
+    left_path: String,
+    right_path: String,
+    coalesce: Option<u64>,
+    on_event: tauri::ipc::Channel<ggs_fs::compare::HexCompareEvent>,
+) -> Result<(), String> {
+    let generation = state.next();
+    let state = std::sync::Arc::clone(state.inner());
+    let coalesce = coalesce.unwrap_or(16);
+    tauri::async_runtime::spawn_blocking(move || {
+        let mut sink = crate::events::ChannelSink(on_event);
+        ggs_fs::compare::compare_files(
+            Path::new(&left_path),
+            Path::new(&right_path),
+            coalesce,
+            &|| !state.is_current(generation),
+            &mut sink,
+        )
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+/// Stop an in-flight binary comparison scan.
+#[tauri::command]
+pub fn hex_compare_cancel(state: State<'_, std::sync::Arc<ggs_fs::compare::HexCompareState>>) {
     state.cancel();
 }
 

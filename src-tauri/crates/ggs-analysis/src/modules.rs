@@ -16,15 +16,18 @@
 //!    under the store read lock and reads only the relevant `from`-side files outside the lock.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::SystemTime;
 
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 
 use ggs_index::symbols::sites;
-use ggs_index::symbols::store::{StoreDependencyFacts, SymbolStore};
+use ggs_index::symbols::store::{StoreDependencyFacts, SymbolStore, SYM_VOL_FILE, XR_VOL_FILE};
 use ggs_index::symbols::vol_reader::{
-    read_file_volume_metrics, read_xm_order, read_xr_event_counts, FileVolumeMetrics, XcBloomCache,
+    read_file_volume_metrics_vec, read_xm_order, read_xr_event_counts_vec, FileVolumeMetrics,
+    XcBloomCache,
 };
 
 use crate::imports::resolve_import;
@@ -298,6 +301,22 @@ fn relative_to_scope<'a>(path: &'a str, scope: &str) -> &'a str {
     }
 }
 
+/// Return the prefix of `path` containing the first `segments` slash-separated parts
+/// without allocating a temporary `Vec<&str>`.
+#[inline]
+fn take_slash_prefix(path: &str, segments: usize) -> &str {
+    let mut seen = 0usize;
+    for (idx, b) in path.bytes().enumerate() {
+        if b == b'/' {
+            seen += 1;
+            if seen == segments {
+                return &path[..idx];
+            }
+        }
+    }
+    path
+}
+
 /// Group an internal file into a module or file node at `depth` (`1`, `2`, or `>=3` for file).
 /// Returns `(node_id, label, is_file)`.
 fn internal_group(path: &str, scope: &str, depth: u8, folders: &[String]) -> (String, String, bool) {
@@ -305,46 +324,46 @@ fn internal_group(path: &str, scope: &str, depth: u8, folders: &[String]) -> (St
     if depth >= 3 {
         return (path.to_owned(), rel.to_owned(), true);
     }
-    let parts: Vec<&str> = rel.split('/').collect();
-    if parts.len() == 1 {
+    let dir_segments = rel.bytes().filter(|&b| b == b'/').count();
+    if dir_segments == 0 {
         return (path.to_owned(), rel.to_owned(), true);
     }
-    let dir_segments = parts.len() - 1;
     let min_folder_depth = if scope.is_empty() {
         folders
             .iter()
             .filter(|f| path == f.as_str() || path.starts_with(&format!("{f}/")))
-            .map(|f| f.split('/').count())
+            .map(|f| f.bytes().filter(|&b| b == b'/').count() + 1)
             .max()
             .unwrap_or(1)
     } else {
         1
     };
     let take = (depth as usize).max(min_folder_depth).min(dir_segments);
-    let rel_dir = parts[..take].join("/");
+    let rel_dir = take_slash_prefix(rel, take);
     let id = if scope.is_empty() {
-        rel_dir.clone()
+        rel_dir.to_owned()
     } else {
         format!("{scope}/{rel_dir}")
     };
-    (id, rel_dir, false)
+    (id, rel_dir.to_owned(), false)
 }
 
 /// Group an external file (outside `scope` or `folders`) into a concise external context bucket.
 fn external_group(path: &str, scope: &str, folders: &[String]) -> (String, String) {
-    let scope_top = scope.split('/').next().unwrap_or("");
-    let parts: Vec<&str> = path.split('/').collect();
-    if parts.len() == 1 {
+    let Some(first_slash) = path.find('/') else {
         return ("".to_owned(), "(root)".to_owned());
-    }
-    let shares_top = (!scope_top.is_empty() && parts[0] == scope_top)
+    };
+    let first_seg = &path[..first_slash];
+    let scope_top = scope.split('/').next().unwrap_or("");
+    let shares_top = (!scope_top.is_empty() && first_seg == scope_top)
         || folders
             .iter()
-            .any(|f| f.contains('/') && f.split('/').next() == Some(parts[0]));
-    let want = if shares_top && parts.len() >= 3 { 2 } else { 1 };
-    let take = want.min(parts.len() - 1);
-    let id = parts[..take].join("/");
-    (id.clone(), id)
+            .any(|f| f.contains('/') && f.split('/').next() == Some(first_seg));
+    let dir_segments = path.bytes().filter(|&b| b == b'/').count();
+    let want = if shares_top && dir_segments >= 2 { 2 } else { 1 };
+    let take = want.min(dir_segments);
+    let id = take_slash_prefix(path, take);
+    (id.to_owned(), id.to_owned())
 }
 
 /// Choose the cleanest architectural depth when `requested == 0` (Auto).
@@ -593,6 +612,69 @@ pub fn module_overview_from_store(
     module_overview_from_store_with_vols(store, None, scope, depth, folders, edge_types, import_edges)
 }
 
+/// Cached dense 9-volume per-file metrics (`.ggs_sym` + `.ggs_xr`) keyed by volume dir,
+/// file count, and file length/mtime so drill-downs, depth toggles, and edge-type filters
+/// never re-read tens of MB of volume files from disk or hold the symbol store lock during I/O.
+pub struct CachedVolumeMetrics {
+    dir: PathBuf,
+    file_count: usize,
+    sym_stamp: (u64, Option<SystemTime>),
+    xr_stamp: (u64, Option<SystemTime>),
+    pub sym_metrics: Vec<FileVolumeMetrics>,
+    pub xr_events: Vec<u32>,
+}
+
+fn file_stamp(path: PathBuf) -> Option<(u64, Option<SystemTime>)> {
+    let meta = std::fs::metadata(path).ok()?;
+    Some((meta.len(), meta.modified().ok()))
+}
+
+/// Load (or reuse cached) dense per-file 9-volume metrics outside the symbol store lock.
+pub fn load_cached_volume_metrics(
+    vol_dir: Option<&Path>,
+    file_count: usize,
+) -> Option<Arc<CachedVolumeMetrics>> {
+    let dir = vol_dir?;
+    if file_count == 0 {
+        return None;
+    }
+    let sym_stamp = file_stamp(dir.join(SYM_VOL_FILE))?;
+    let xr_stamp = file_stamp(dir.join(XR_VOL_FILE))?;
+    static CACHE: OnceLock<Mutex<Option<Arc<CachedVolumeMetrics>>>> = OnceLock::new();
+    let cell = CACHE.get_or_init(|| Mutex::new(None));
+    if let Ok(guard) = cell.lock() {
+        if let Some(ref hit) = *guard {
+            if hit.dir == dir
+                && hit.file_count == file_count
+                && hit.sym_stamp == sym_stamp
+                && hit.xr_stamp == xr_stamp
+            {
+                return Some(Arc::clone(hit));
+            }
+        }
+    }
+    let xm_valid = read_xm_order(dir).is_some_and(|xm| xm.len() == file_count);
+    if !xm_valid {
+        return None;
+    }
+    let sym_metrics = read_file_volume_metrics_vec(dir, file_count)
+        .unwrap_or_else(|| vec![FileVolumeMetrics::default(); file_count]);
+    let xr_events = read_xr_event_counts_vec(dir, file_count)
+        .unwrap_or_else(|| vec![0u32; file_count]);
+    let fresh = Arc::new(CachedVolumeMetrics {
+        dir: dir.to_path_buf(),
+        file_count,
+        sym_stamp,
+        xr_stamp,
+        sym_metrics,
+        xr_events,
+    });
+    if let Ok(mut guard) = cell.lock() {
+        *guard = Some(Arc::clone(&fresh));
+    }
+    Some(fresh)
+}
+
 /// Build the scoped, layered module architecture overview directly from `&SymbolStore`
 /// enriched with native 9-volume metrics (`.ggs_sym` complexity/lines/goto, `.ggs_xr`
 /// token event density, and `.ggs_xm` parse-order validation) when `vol_dir` is fresh.
@@ -606,23 +688,39 @@ pub fn module_overview_from_store_with_vols(
     edge_types: ModuleEdgeTypes,
     import_edges: Option<&[(u32, u32)]>,
 ) -> ModuleOverview {
+    let cached = load_cached_volume_metrics(vol_dir, store.file_count());
+    module_overview_from_store_with_cached_vols(
+        store,
+        cached.as_deref(),
+        scope,
+        depth,
+        folders,
+        edge_types,
+        import_edges,
+    )
+}
+
+/// Zero-I/O overview builder using preloaded [`CachedVolumeMetrics`] (loaded outside the
+/// symbol store read lock) and precomputed per-file language-family IDs.
+#[allow(clippy::too_many_arguments)]
+pub fn module_overview_from_store_with_cached_vols(
+    store: &SymbolStore,
+    vol_metrics: Option<&CachedVolumeMetrics>,
+    scope: Option<&str>,
+    depth: u8,
+    folders: &[String],
+    edge_types: ModuleEdgeTypes,
+    import_edges: Option<&[(u32, u32)]>,
+) -> ModuleOverview {
     let folders = normalize_scope(folders);
     let scope = normalize_single_scope(scope);
     let file_count = store.file_count();
-    // Load native 9-volume per-file metrics when volumes match the live file table.
-    let xm_valid = vol_dir
-        .and_then(read_xm_order)
-        .is_some_and(|xm| xm.len() == file_count);
-    let sym_vol_metrics: HashMap<u32, FileVolumeMetrics> = if xm_valid {
-        vol_dir.and_then(read_file_volume_metrics).unwrap_or_default()
-    } else {
-        HashMap::new()
-    };
-    let xr_events: HashMap<u32, u32> = if xm_valid {
-        vol_dir.and_then(read_xr_event_counts).unwrap_or_default()
-    } else {
-        HashMap::new()
-    };
+    let sym_vol_metrics: &[FileVolumeMetrics] = vol_metrics
+        .map(|v| v.sym_metrics.as_slice())
+        .unwrap_or(&[]);
+    let xr_events: &[u32] = vol_metrics
+        .map(|v| v.xr_events.as_slice())
+        .unwrap_or(&[]);
     let effective_depth = pick_effective_depth_iter(
         (0..file_count).filter_map(|fid| store.file_path(fid)),
         &scope,
@@ -635,8 +733,9 @@ pub fn module_overview_from_store_with_vols(
         scope.split('/').map(str::to_owned).collect()
     };
 
-    // Map every file_id -> (node_idx, is_internal) using integer indices (zero per-file String clones).
+    // Map every file_id -> (node_idx, is_internal) and 1-byte language family ID.
     let mut file_node: Vec<(u32, bool)> = Vec::with_capacity(file_count);
+    let mut file_lang: Vec<u8> = Vec::with_capacity(file_count);
     let mut node_id_to_idx: HashMap<String, u32> = HashMap::new();
     let mut nodes_acc: Vec<NodeAcc> = Vec::new();
     let mut total_files = 0usize;
@@ -645,12 +744,14 @@ pub fn module_overview_from_store_with_vols(
     for fid in 0..file_count {
         let Some(path) = store.file_path(fid) else {
             file_node.push((u32::MAX, false));
+            file_lang.push(0);
             continue;
         };
+        file_lang.push(sites::lang_family_id(path));
         let sym_count = store.file_symbol_count(fid) as u32;
         let fid_u32 = fid as u32;
-        let fmetrics = sym_vol_metrics.get(&fid_u32).copied().unwrap_or_default();
-        let fevents = xr_events.get(&fid_u32).copied().unwrap_or(0) as u64;
+        let fmetrics = sym_vol_metrics.get(fid).copied().unwrap_or_default();
+        let fevents = xr_events.get(fid).copied().unwrap_or(0) as u64;
         let internal = in_folders(path, &folders) && in_scope(path, &scope);
         if internal {
             total_files += 1;
@@ -739,7 +840,7 @@ pub fn module_overview_from_store_with_vols(
         });
 
         // 1a. Function/method calls — backed by AST `call_files_of` (actual call sites only,
-        // never comments, strings, docstrings, or non-call identifiers) + language-family check.
+        // never comments, strings, docstrings, or non-call identifiers) + O(1) language-family check.
         if edge_types.calls {
             for (name_id, slot) in decls.iter().enumerate() {
                 let dlen = slot.len as usize;
@@ -759,15 +860,14 @@ pub fn module_overview_from_store_with_vols(
                     continue;
                 }
                 for &caller_fid in callers {
-                    let Some(&(from_idx, from_internal)) = file_node.get(caller_fid as usize) else {
+                    let caller_idx = caller_fid as usize;
+                    let Some(&(from_idx, from_internal)) = file_node.get(caller_idx) else {
                         continue;
                     };
                     if from_idx == u32::MAX {
                         continue;
                     }
-                    let Some(caller_path) = store.file_path(caller_fid as usize) else {
-                        continue;
-                    };
+                    let caller_lang = file_lang[caller_idx];
                     for i in 0..dlen {
                         let bit = 1u8 << i;
                         if (slot.callable_mask & bit) == 0 {
@@ -777,17 +877,24 @@ pub fn module_overview_from_store_with_vols(
                         if caller_fid == callee_fid {
                             continue;
                         }
-                        let Some(callee_path) = store.file_path(callee_fid as usize) else {
-                            continue;
-                        };
-                        if !sites::same_lang_family(caller_path, callee_path) {
-                            continue;
-                        }
-                        let Some(&(to_idx, to_internal)) = file_node.get(callee_fid as usize) else {
+                        let callee_idx = callee_fid as usize;
+                        let Some(&(to_idx, to_internal)) = file_node.get(callee_idx) else {
                             continue;
                         };
                         if to_idx == u32::MAX || from_idx == to_idx || (!from_internal && !to_internal) {
                             continue;
+                        }
+                        let callee_lang = file_lang[callee_idx];
+                        if caller_lang != callee_lang {
+                            continue;
+                        }
+                        if caller_lang == 0 {
+                            let (Some(cp), Some(tp)) = (store.file_path(caller_idx), store.file_path(callee_idx)) else {
+                                continue;
+                            };
+                            if !sites::same_lang_family_ids(0, cp, 0, tp) {
+                                continue;
+                            }
                         }
                         let entry = edge_acc.entry(edge_key(from_idx, to_idx)).or_default();
                         entry.record_pair(caller_fid, callee_fid);
@@ -818,15 +925,14 @@ pub fn module_overview_from_store_with_vols(
                     continue;
                 }
                 for &caller_fid in refs {
-                    let Some(&(from_idx, from_internal)) = file_node.get(caller_fid as usize) else {
+                    let caller_idx = caller_fid as usize;
+                    let Some(&(from_idx, from_internal)) = file_node.get(caller_idx) else {
                         continue;
                     };
                     if from_idx == u32::MAX {
                         continue;
                     }
-                    let Some(caller_path) = store.file_path(caller_fid as usize) else {
-                        continue;
-                    };
+                    let caller_lang = file_lang[caller_idx];
                     for i in 0..dlen {
                         let bit = 1u8 << i;
                         if (slot.type_mask & bit) == 0 {
@@ -836,17 +942,24 @@ pub fn module_overview_from_store_with_vols(
                         if caller_fid == callee_fid {
                             continue;
                         }
-                        let Some(callee_path) = store.file_path(callee_fid as usize) else {
-                            continue;
-                        };
-                        if !sites::same_lang_family(caller_path, callee_path) {
-                            continue;
-                        }
-                        let Some(&(to_idx, to_internal)) = file_node.get(callee_fid as usize) else {
+                        let callee_idx = callee_fid as usize;
+                        let Some(&(to_idx, to_internal)) = file_node.get(callee_idx) else {
                             continue;
                         };
                         if to_idx == u32::MAX || from_idx == to_idx || (!from_internal && !to_internal) {
                             continue;
+                        }
+                        let callee_lang = file_lang[callee_idx];
+                        if caller_lang != callee_lang {
+                            continue;
+                        }
+                        if caller_lang == 0 {
+                            let (Some(cp), Some(tp)) = (store.file_path(caller_idx), store.file_path(callee_idx)) else {
+                                continue;
+                            };
+                            if !sites::same_lang_family_ids(0, cp, 0, tp) {
+                                continue;
+                            }
                         }
                         let entry = edge_acc.entry(edge_key(from_idx, to_idx)).or_default();
                         entry.record_pair(caller_fid, callee_fid);
@@ -872,31 +985,37 @@ pub fn module_overview_from_store_with_vols(
                 if dlen == 0 || dlen > MAX_DECL_FILES_FOR_BASE {
                     return;
                 }
-                let Some(&(from_idx, from_internal)) = file_node.get(derived_fid as usize) else {
+                let derived_idx = derived_fid as usize;
+                let Some(&(from_idx, from_internal)) = file_node.get(derived_idx) else {
                     return;
                 };
                 if from_idx == u32::MAX {
                     return;
                 }
-                let Some(derived_path) = store.file_path(derived_fid as usize) else {
-                    return;
-                };
+                let derived_lang = file_lang[derived_idx];
                 for i in 0..dlen {
                     let base_fid = slot.fids[i];
                     if derived_fid == base_fid {
                         continue;
                     }
-                    let Some(base_path) = store.file_path(base_fid as usize) else {
-                        continue;
-                    };
-                    if !sites::same_lang_family(derived_path, base_path) {
-                        continue;
-                    }
-                    let Some(&(to_idx, to_internal)) = file_node.get(base_fid as usize) else {
+                    let base_idx = base_fid as usize;
+                    let Some(&(to_idx, to_internal)) = file_node.get(base_idx) else {
                         continue;
                     };
                     if to_idx == u32::MAX || from_idx == to_idx || (!from_internal && !to_internal) {
                         continue;
+                    }
+                    let base_lang = file_lang[base_idx];
+                    if derived_lang != base_lang {
+                        continue;
+                    }
+                    if derived_lang == 0 {
+                        let (Some(dp), Some(bp)) = (store.file_path(derived_idx), store.file_path(base_idx)) else {
+                            continue;
+                        };
+                        if !sites::same_lang_family_ids(0, dp, 0, bp) {
+                            continue;
+                        }
                     }
                     let entry = edge_acc.entry(edge_key(from_idx, to_idx)).or_default();
                     entry.record_pair(derived_fid, base_fid);

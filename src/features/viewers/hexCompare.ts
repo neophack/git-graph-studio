@@ -13,7 +13,8 @@
 // viewer's own formats (hex, text, C array, Base64) from whichever pane the click landed
 // on - the two sides can differ, so Copy always names its source file.
 
-import { readFileChunk } from '../../platform/ipc/fs';
+import { hexCompareCancel, hexCompareScan, readFileChunkRaw, type HexCompareEvent } from '../../platform/ipc/fs';
+import { Channel } from '../../platform/ipc/core';
 import { writeText } from '@tauri-apps/plugin-clipboard-manager';
 
 import { t, tf } from '../../platform/i18n';
@@ -22,7 +23,7 @@ import { ScrollModel } from '../../scroll/model';
 import { Scrollbar } from '../../scroll/scrollbar';
 import { el, icon, notify, showContextMenu, type MenuEntry } from '../../platform/ui/index';
 import {
-	COPY_FORMAT_KEYS, COPY_LIMIT, OFFSET_DIGITS, ROW_LADDER, SLAB_BYTES, asciiChar, bytesPerRowFor, bytesToLatin1, decodeBase64,
+	COPY_FORMAT_KEYS, COPY_LIMIT, OFFSET_DIGITS, ROW_LADDER, SLAB_BYTES, asciiChar, bytesPerRowFor, bytesToLatin1,
 	formatBytes, groupSizeFor, hexAddress, hexByte, hexHeader, measureCharWidth, offsetDigitsFor, rowBytesAcross, rowGridTemplate,
 	type CopyFormat
 } from './hexShared';
@@ -295,6 +296,7 @@ export class HexCompareView {
 	destroy(): void {
 		this.destroyed = true;
 		this.scanToken++;
+		if (!this.scanDone) void hexCompareCancel().catch(() => undefined);
 		this.observer.disconnect();
 		this.scrollbar.dispose();
 		this.wheel.dispose();
@@ -447,11 +449,11 @@ export class HexCompareView {
 		const offset = index * SLAB_BYTES;
 		const size = store === this.leftSlabs ? this.sizeLeft : this.sizeRight;
 		if (size && offset >= size) return Promise.resolve(null);
-		const promise = readFileChunk(path, offset, SLAB_BYTES)
+		const promise = readFileChunkRaw(path, offset, SLAB_BYTES)
 			.then((chunk) => {
 				if (store === this.leftSlabs) this.sizeLeft = chunk.size;
 				else this.sizeRight = chunk.size;
-				const bytes = decodeBase64(chunk.base64);
+				const bytes = chunk.bytes;
 				store.pending.set(index, promise);
 				store.values.set(index, bytes);
 				// Insertion-ordered maps: the oldest slab beyond the limit is dropped.
@@ -488,6 +490,48 @@ export class HexCompareView {
 
 	private async runScan(): Promise<void> {
 		const token = ++this.scanToken;
+		this.regions = [];
+		this.differingBytes = 0;
+		this.scanned = 0;
+		this.scanDone = false;
+		// Primary path: Rust backend streams both files in 4 MiB windows with 64-bit word
+		// fast-skip, sending only coalesced DiffRegions over the Channel (zero file bytes
+		// cross IPC, zero JS heap churn).
+		let backendAnswered = false;
+		const finish = (): void => {
+			if (token !== this.scanToken) return;
+			this.scanDone = true;
+			this.updateStatus();
+			this.updateCounter();
+			if (this.regions.length) this.gotoRegion(0);
+			else this.counter.textContent = 'No differences';
+		};
+		const channel = new Channel<HexCompareEvent>((event) => {
+			if (token !== this.scanToken) return;
+			backendAnswered = true;
+			if (event.type === 'regions') {
+				this.regions.push(...event.regions);
+				this.differingBytes = event.differingBytes;
+				this.updateCounter();
+			} else if (event.type === 'progress') {
+				this.scanned = event.scanned;
+				this.differingBytes = event.differingBytes;
+				this.updateStatus();
+				this.updateCounter();
+			} else {
+				this.differingBytes = event.differingBytes;
+				if (!event.cancelled) finish();
+			}
+		});
+		try {
+			await hexCompareScan(this.leftPath, this.rightPath, DIFF_COALESCE, channel);
+			if (backendAnswered || token !== this.scanToken) {
+				if (!this.scanDone && token === this.scanToken) finish();
+				return;
+			}
+		} catch {
+			// Fall through to legacy chunked scan for unit-test stubs without hex_compare_scan.
+		}
 		const common = Math.min(this.sizeLeft, this.sizeRight);
 		const regions: DiffRegion[] = [];
 		let differing = 0;
@@ -503,19 +547,17 @@ export class HexCompareView {
 		while (offset < common) {
 			if (token !== this.scanToken) return;
 			const [a, b] = await Promise.all([
-				readFileChunk(this.leftPath, offset, SCAN_CHUNK).catch(() => null),
-				readFileChunk(this.rightPath, offset, SCAN_CHUNK).catch(() => null)
+				readFileChunkRaw(this.leftPath, offset, SCAN_CHUNK).catch(() => null),
+				readFileChunkRaw(this.rightPath, offset, SCAN_CHUNK).catch(() => null)
 			]);
 			if (token !== this.scanToken) return;
 			if (!a || !b) {
 				this.status.textContent = 'The scan failed: one side could not be read.';
 				return;
 			}
-			const left = decodeBase64(a.base64);
-			const right = decodeBase64(b.base64);
+			const left = a.bytes;
+			const right = b.bytes;
 			const length = Math.min(left.length, right.length);
-			// A side truncated since load() reads as an empty chunk before `common` is
-			// reached; advance is impossible, so stop the scan there instead of spinning.
 			if (length === 0) break;
 			for (let i = 0; i < length; i++) {
 				const at = offset + i;
@@ -535,20 +577,13 @@ export class HexCompareView {
 			this.updateCounter();
 		}
 		close(runEnd);
-		// Bytes beyond the smaller file's end exist on one side only - one last region,
-		// counted as differing to the last byte of the larger file.
 		if (this.sizeLeft !== this.sizeRight) {
 			regions.push({ start: common, end: Math.max(this.sizeLeft, this.sizeRight) });
 			differing += Math.abs(this.sizeLeft - this.sizeRight);
 		}
 		this.regions = regions;
 		this.differingBytes = differing;
-		this.scanDone = true;
-		this.updateStatus();
-		this.updateCounter();
-		// Beyond Compare lands on the first difference; so does the scan's first result.
-		if (regions.length) this.gotoRegion(0);
-		else this.counter.textContent = 'No differences';
+		finish();
 	}
 
 	private updateCounter(): void {
@@ -721,7 +756,7 @@ export class HexCompareView {
 	 *  selection's span is a one-off read, not the repeated small reads scrolling makes. */
 	private async readRange(path: string, start: number, count: number): Promise<Uint8Array | null> {
 		try {
-			return decodeBase64((await readFileChunk(path, start, count)).base64);
+			return (await readFileChunkRaw(path, start, count)).bytes;
 		} catch {
 			return null;
 		}

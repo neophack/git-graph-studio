@@ -406,6 +406,175 @@ pub(super) fn hex_decode(
     array_buffer(out, context)
 }
 
+/// GGS-patch: HMAC — `(algorithm, key, data) → raw digest bytes (ArrayBuffer)`.
+/// Supports sha1, sha256, sha512 directly in Rust without JS hex-regex conversion.
+pub(super) fn hmac_bytes(
+    _this: &JsValue,
+    args: &[JsValue],
+    context: &mut Context,
+) -> JsResult<JsValue> {
+    let algorithm = string_arg(args, 0, context)
+        .to_ascii_lowercase()
+        .replace('-', "");
+    let key = bytes_arg(args.get_or_undefined(1), context)
+        .ok_or_else(|| error("hmac: the key must be bytes"))?;
+    let data = bytes_arg(args.get_or_undefined(2), context)
+        .ok_or_else(|| error("hmac: the data must be bytes"))?;
+    let out = match algorithm.as_str() {
+        "sha1" => ggs_codec::hmac::hmac_sha1(&key, &data),
+        "sha256" => ggs_codec::hmac::hmac_sha256(&key, &data),
+        "sha512" => ggs_codec::hmac::hmac_sha512(&key, &data),
+        other => {
+            return Err(JsError::from_native(
+                JsNativeError::error().with_message(format!("Unknown HMAC digest {other}")),
+            ))
+        }
+    };
+    array_buffer(out, context)
+}
+
+/// Zero-copy Rust `Buffer.concat(list[, totalLength])` -> `ArrayBuffer`.
+pub(super) fn buffer_concat(
+    _this: &JsValue,
+    args: &[JsValue],
+    context: &mut Context,
+) -> JsResult<JsValue> {
+    let list_val = args.get_or_undefined(0);
+    let Some(list_obj) = list_val.as_object() else {
+        return Err(error("Buffer.concat: list must be an array"));
+    };
+    let len = list_obj.get(key("length"), context)?.to_length(context)? as usize;
+    let mut chunks: Vec<Vec<u8>> = Vec::with_capacity(len);
+    let mut total = 0usize;
+    for i in 0..len {
+        let item = list_obj.get(i as u32, context)?;
+        let bytes = bytes_arg(&item, context)
+            .ok_or_else(|| error("Buffer.concat: each element must be a Uint8Array/Buffer"))?;
+        total = total.saturating_add(bytes.len());
+        chunks.push(bytes);
+    }
+    let target_len = match args.get(1) {
+        Some(v) if !v.is_undefined() => {
+            let n = v.to_number(context)?;
+            if n < 0.0 || !n.is_finite() {
+                0
+            } else {
+                (n as usize).min(total)
+            }
+        }
+        _ => total,
+    };
+    let mut out = Vec::with_capacity(target_len);
+    let mut remaining = target_len;
+    for chunk in chunks {
+        if remaining == 0 {
+            break;
+        }
+        let take = chunk.len().min(remaining);
+        out.extend_from_slice(&chunk[..take]);
+        remaining -= take;
+    }
+    array_buffer(out, context)
+}
+
+/// Native Rust `Buffer.prototype.indexOf` / `lastIndexOf` over raw byte slices.
+pub(super) fn buffer_index_of(
+    _this: &JsValue,
+    args: &[JsValue],
+    context: &mut Context,
+) -> JsResult<JsValue> {
+    let haystack = bytes_arg(args.get_or_undefined(0), context)
+        .ok_or_else(|| error("buffer indexOf: haystack must be bytes"))?;
+    let needle = bytes_arg(args.get_or_undefined(1), context)
+        .ok_or_else(|| error("buffer indexOf: needle must be bytes"))?;
+    let from_raw = args.get_or_undefined(2).to_number(context).unwrap_or(0.0);
+    let last = args.get_or_undefined(3).to_boolean();
+    let hlen = haystack.len();
+    let nlen = needle.len();
+    if nlen == 0 {
+        let pos = if from_raw < 0.0 {
+            (hlen as f64 + from_raw).max(0.0) as usize
+        } else {
+            (from_raw as usize).min(hlen)
+        };
+        return Ok(JsValue::from(pos as f64));
+    }
+    if nlen > hlen {
+        return Ok(JsValue::from(-1));
+    }
+    if !last {
+        let start = if from_raw < 0.0 {
+            (hlen as f64 + from_raw).max(0.0) as usize
+        } else {
+            from_raw as usize
+        };
+        if start + nlen > hlen {
+            return Ok(JsValue::from(-1));
+        }
+        let found = if nlen == 1 {
+            let b = needle[0];
+            haystack[start..].iter().position(|&x| x == b).map(|i| start + i)
+        } else {
+            haystack[start..]
+                .windows(nlen)
+                .position(|w| w == needle.as_slice())
+                .map(|i| start + i)
+        };
+        Ok(JsValue::from(found.map_or(-1.0, |i| i as f64)))
+    } else {
+        let max_start = hlen - nlen;
+        let from = if from_raw < 0.0 {
+            let v = hlen as f64 + from_raw;
+            if v < 0.0 {
+                return Ok(JsValue::from(-1));
+            }
+            (v as usize).min(max_start)
+        } else {
+            (from_raw as usize).min(max_start)
+        };
+        let found = if nlen == 1 {
+            let b = needle[0];
+            haystack[..=from].iter().rposition(|&x| x == b)
+        } else {
+            haystack[..=(from + nlen - 1)]
+                .windows(nlen)
+                .rposition(|w| w == needle.as_slice())
+        };
+        Ok(JsValue::from(found.map_or(-1.0, |i| i as f64)))
+    }
+}
+
+/// Native Rust `Buffer.compare` (memcmp-speed lexicographical comparison).
+pub(super) fn buffer_compare(
+    _this: &JsValue,
+    args: &[JsValue],
+    context: &mut Context,
+) -> JsResult<JsValue> {
+    let a = bytes_arg(args.get_or_undefined(0), context)
+        .ok_or_else(|| error("buffer compare: arg 0 must be bytes"))?;
+    let b = bytes_arg(args.get_or_undefined(1), context)
+        .ok_or_else(|| error("buffer compare: arg 1 must be bytes"))?;
+    let ord = match a.cmp(&b) {
+        std::cmp::Ordering::Less => -1,
+        std::cmp::Ordering::Equal => 0,
+        std::cmp::Ordering::Greater => 1,
+    };
+    Ok(JsValue::from(ord))
+}
+
+/// Native Rust `Buffer.prototype.equals` (memcmp-speed equality).
+pub(super) fn buffer_equals(
+    _this: &JsValue,
+    args: &[JsValue],
+    context: &mut Context,
+) -> JsResult<JsValue> {
+    let a = bytes_arg(args.get_or_undefined(0), context)
+        .ok_or_else(|| error("buffer equals: arg 0 must be bytes"))?;
+    let b = bytes_arg(args.get_or_undefined(1), context)
+        .ok_or_else(|| error("buffer equals: arg 1 must be bytes"))?;
+    Ok(JsValue::from(a == b))
+}
+
 /// GGS-patch: HMAC-SHA256 — `(key, data) → hex digest`, what the prelude's
 /// `createHmac('sha256', …)` accumulates to (the pairing proofs Claude Remote's relay
 /// checks). Keys of any length follow RFC 2104 (longer than the block size hash first).
@@ -718,4 +887,295 @@ pub(super) fn set_env(
         }
     }
     Ok(JsValue::undefined())
+}
+
+/// Native WHATWG URL parser backed by the Rust `url` crate: `(input, base?) -> parts | null`.
+/// Replaces multi-regex JS parsing and `.` / `..` path normalization loops in `prelude.js`.
+pub(super) fn url_parse(
+    _this: &JsValue,
+    args: &[JsValue],
+    context: &mut Context,
+) -> JsResult<JsValue> {
+    let input = string_arg(args, 0, context);
+    let base_arg = args.get_or_undefined(1);
+    let parsed = if !base_arg.is_undefined() && !base_arg.is_null() {
+        let base_str = base_arg
+            .to_string(context)
+            .map(|s| s.to_std_string_escaped())
+            .unwrap_or_default();
+        match url::Url::parse(&base_str).and_then(|b| b.join(&input)) {
+            Ok(u) => u,
+            Err(_) => return Ok(JsValue::null()),
+        }
+    } else {
+        match url::Url::parse(&input) {
+            Ok(u) => u,
+            Err(_) => return Ok(JsValue::null()),
+        }
+    };
+    let obj = boa_engine::JsObject::with_object_proto(context.intrinsics());
+    let protocol = format!("{}:", parsed.scheme());
+    let hostname = parsed.host_str().unwrap_or("");
+    let port = parsed.port().map(|p| p.to_string()).unwrap_or_default();
+    let host = if port.is_empty() {
+        hostname.to_owned()
+    } else {
+        format!("{hostname}:{port}")
+    };
+    let search = parsed
+        .query()
+        .filter(|q| !q.is_empty())
+        .map(|q| format!("?{q}"))
+        .unwrap_or_default();
+    let hash = parsed
+        .fragment()
+        .filter(|f| !f.is_empty())
+        .map(|f| format!("#{f}"))
+        .unwrap_or_default();
+    let has_authority = parsed.has_authority() || parsed.scheme() == "file";
+    obj.set(key("protocol"), text(protocol), false, context)?;
+    obj.set(key("host"), text(host), false, context)?;
+    obj.set(key("hostname"), text(hostname), false, context)?;
+    obj.set(key("port"), text(port), false, context)?;
+    obj.set(key("username"), text(parsed.username()), false, context)?;
+    obj.set(
+        key("password"),
+        text(parsed.password().unwrap_or("")),
+        false,
+        context,
+    )?;
+    obj.set(key("pathname"), text(parsed.path()), false, context)?;
+    obj.set(key("search"), text(search), false, context)?;
+    obj.set(key("hash"), text(hash), false, context)?;
+    obj.set(
+        key("hasAuthority"),
+        JsValue::from(has_authority),
+        false,
+        context,
+    )?;
+    Ok(obj.into())
+}
+
+/// Native UTF-16LE / UCS-2 encode: `JsString` -> `ArrayBuffer` (single Rust pass).
+pub(super) fn utf16le_encode(
+    _this: &JsValue,
+    args: &[JsValue],
+    context: &mut Context,
+) -> JsResult<JsValue> {
+    let js_str = args.get_or_undefined(0).to_string(context)?;
+    let mut out = Vec::with_capacity(js_str.len() * 2);
+    for unit in js_str.iter() {
+        out.push((unit & 0xff) as u8);
+        out.push((unit >> 8) as u8);
+    }
+    array_buffer(out, context)
+}
+
+/// Native UTF-16LE / UCS-2 decode: bytes -> `JsString` (eliminates O(N²) JS string concat).
+pub(super) fn utf16le_decode(
+    _this: &JsValue,
+    args: &[JsValue],
+    context: &mut Context,
+) -> JsResult<JsValue> {
+    let bytes = bytes_arg(args.get_or_undefined(0), context)
+        .ok_or_else(|| error("utf16le decode needs bytes"))?;
+    let pairs = bytes.len() / 2;
+    let mut units = Vec::with_capacity(pairs);
+    for chunk in bytes.chunks_exact(2) {
+        units.push(u16::from_le_bytes([chunk[0], chunk[1]]));
+    }
+    Ok(JsValue::from(boa_engine::JsString::from(&units[..])))
+}
+
+/// Native byte-order swap (`swap16` / `swap32` / `swap64`): `(bytes, width) -> ArrayBuffer`.
+pub(super) fn buffer_swap(
+    _this: &JsValue,
+    args: &[JsValue],
+    context: &mut Context,
+) -> JsResult<JsValue> {
+    let mut bytes = bytes_arg(args.get_or_undefined(0), context)
+        .ok_or_else(|| error("buffer swap needs bytes"))?;
+    let width = args.get_or_undefined(1).to_number(context).unwrap_or(2.0) as usize;
+    if matches!(width, 2 | 4 | 8) {
+        for chunk in bytes.chunks_exact_mut(width) {
+            chunk.reverse();
+        }
+    }
+    array_buffer(bytes, context)
+}
+
+/// Native HTTP CRLF / CRLFCRLF scanner: `(bytes, from, double) -> index | -1`.
+pub(super) fn find_crlf(
+    _this: &JsValue,
+    args: &[JsValue],
+    context: &mut Context,
+) -> JsResult<JsValue> {
+    let bytes = bytes_arg(args.get_or_undefined(0), context)
+        .ok_or_else(|| error("findCrlf needs bytes"))?;
+    let from = args.get_or_undefined(1).to_number(context).unwrap_or(0.0).max(0.0) as usize;
+    let double = args.get_or_undefined(2).to_boolean();
+    if from >= bytes.len() {
+        return Ok(JsValue::from(-1));
+    }
+    let needle: &[u8] = if double { b"\r\n\r\n" } else { b"\r\n" };
+    let found = bytes[from..]
+        .windows(needle.len())
+        .position(|w| w == needle)
+        .map(|i| (from + i) as f64)
+        .unwrap_or(-1.0);
+    Ok(JsValue::from(found))
+}
+
+/// Native line splitter for `readline`: `(text) -> [completeLines[], remainder]`.
+pub(super) fn split_lines(
+    _this: &JsValue,
+    args: &[JsValue],
+    context: &mut Context,
+) -> JsResult<JsValue> {
+    let input = string_arg(args, 0, context);
+    let lines = boa_engine::object::builtins::JsArray::new(context);
+    let mut start = 0usize;
+    for (idx, b) in input.bytes().enumerate() {
+        if b == b'\n' {
+            let end = if idx > start && input.as_bytes()[idx - 1] == b'\r' {
+                idx - 1
+            } else {
+                idx
+            };
+            lines.push(text(&input[start..end]), context)?;
+            start = idx + 1;
+        }
+    }
+    let remainder = &input[start..];
+    let out = boa_engine::object::builtins::JsArray::new(context);
+    out.push(lines, context)?;
+    out.push(text(remainder), context)?;
+    Ok(out.into())
+}
+
+/// Native Rust recursive `structuredClone` for plain objects, arrays, primitives,
+/// `ArrayBuffer`, and plain `Uint8Array` with cycle tracking.
+/// Returns `[true, cloned]` on fast-path hit or `[false, undefined]` for exotic objects
+/// (`Date`, `RegExp`, `Map`, `Set`, `Buffer`, `Error`) so JS fallback handles them cleanly.
+pub(super) fn structured_clone_fast(
+    _this: &JsValue,
+    args: &[JsValue],
+    context: &mut Context,
+) -> JsResult<JsValue> {
+    let val = args.get_or_undefined(0);
+    let mut seen: std::collections::HashMap<usize, JsValue> = std::collections::HashMap::new();
+    match clone_value_rust(val, &mut seen, context, 0)? {
+        Some(cloned) => {
+            let out = boa_engine::object::builtins::JsArray::new(context);
+            out.push(JsValue::from(true), context)?;
+            out.push(cloned, context)?;
+            Ok(out.into())
+        }
+        None => {
+            let out = boa_engine::object::builtins::JsArray::new(context);
+            out.push(JsValue::from(false), context)?;
+            out.push(JsValue::undefined(), context)?;
+            Ok(out.into())
+        }
+    }
+}
+
+fn clone_value_rust(
+    val: &JsValue,
+    seen: &mut std::collections::HashMap<usize, JsValue>,
+    context: &mut Context,
+    depth: usize,
+) -> JsResult<Option<JsValue>> {
+    if depth > 64 {
+        return Ok(None);
+    }
+    if !val.is_object() {
+        if val.is_symbol() {
+            return Err(error("Symbol could not be cloned"));
+        }
+        return Ok(Some(val.clone()));
+    }
+    let obj = val.as_object().expect("checked is_object");
+    if obj.is_callable() {
+        return Err(error("Function could not be cloned"));
+    }
+    let ptr = obj.as_ref() as *const _ as usize;
+    if let Some(prev) = seen.get(&ptr) {
+        return Ok(Some(prev.clone()));
+    }
+    if obj.is_array() {
+        let len = obj.get(key("length"), context)?.to_length(context)? as usize;
+        let out = boa_engine::object::builtins::JsArray::new(context);
+        let out_val: JsValue = out.clone().into();
+        seen.insert(ptr, out_val.clone());
+        for i in 0..len {
+            let elem = obj.get(i as u32, context)?;
+            let Some(cloned) = clone_value_rust(&elem, seen, context, depth + 1)? else {
+                return Ok(None);
+            };
+            out.push(cloned, context)?;
+        }
+        return Ok(Some(out_val));
+    }
+    if let Ok(ab) = JsArrayBuffer::from_object(obj.clone()) {
+        if let Some(data) = ab.data() {
+            let copy = JsArrayBuffer::from_byte_block(crate::byte_block(data.to_vec()), context)?;
+            let out_val: JsValue = copy.into();
+            seen.insert(ptr, out_val.clone());
+            return Ok(Some(out_val));
+        }
+        return Ok(None);
+    }
+    if let Ok(u8a) = boa_engine::object::builtins::JsUint8Array::from_object(obj.clone()) {
+        let proto = obj.prototype();
+        let u8_proto = context.intrinsics().constructors().typed_uint8_array().prototype();
+        if proto.as_ref().is_some_and(|p| p == &u8_proto) {
+            if let Some(bytes) = bytes_arg(val, context) {
+                let ab = JsArrayBuffer::from_byte_block(crate::byte_block(bytes), context)?;
+                let copy = boa_engine::object::builtins::JsUint8Array::from_array_buffer(ab, context)?;
+                let out_val: JsValue = copy.into();
+                seen.insert(ptr, out_val.clone());
+                return Ok(Some(out_val));
+            }
+        }
+        let _ = u8a;
+        return Ok(None);
+    }
+    let proto = obj.prototype();
+    let obj_proto = context.intrinsics().constructors().object().prototype();
+    let is_plain = match proto {
+        None => true,
+        Some(ref p) => p == &obj_proto,
+    };
+    if !is_plain {
+        return Ok(None);
+    }
+    let out = if proto.is_none() {
+        boa_engine::JsObject::with_null_proto()
+    } else {
+        boa_engine::JsObject::with_object_proto(context.intrinsics())
+    };
+    let out_val: JsValue = out.clone().into();
+    seen.insert(ptr, out_val.clone());
+    let keys = obj.own_property_keys(context)?;
+    for k in keys {
+        if matches!(k, boa_engine::property::PropertyKey::Symbol(_)) {
+            continue;
+        }
+        let is_enum = obj
+            .borrow()
+            .properties()
+            .get(&k)
+            .and_then(|d| d.enumerable())
+            == Some(true);
+        if !is_enum {
+            continue;
+        }
+        let v = obj.get(k.clone(), context)?;
+        let Some(cloned) = clone_value_rust(&v, seen, context, depth + 1)? else {
+            return Ok(None);
+        };
+        out.set(k, cloned, false, context)?;
+    }
+    Ok(Some(out_val))
 }

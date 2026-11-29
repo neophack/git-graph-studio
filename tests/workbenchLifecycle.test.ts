@@ -830,13 +830,20 @@ describe("the menus' folder opens", () => {
 });
 
 describe('Quick Open in a multi-root workspace', () => {
-	it('lists every root\'s files, not just the first root the backend scorer knows', async () => {
-		// The backend scorer only ever sees the first root's list (relative paths).
-		backend.handlers.set('fuzzy_files', () => [{ path: 'one.txt', label: 'one.txt', ranges: [] }]);
+	it('delegates multi-root scoring to the Rust backend without pulling all files into JS heap', async () => {
+		const allHits = [
+			{ path: `${REPO_A}\\one\\one.txt`, label: 'one.txt', ranges: [] },
+			{ path: `${REPO_A}\\two\\two.txt`, label: 'two.txt', ranges: [] }
+		];
+		backend.handlers.set('fuzzy_files', ({ query }) => {
+			const q = String(query ?? '').toLowerCase();
+			return q ? allHits.filter((hit) => hit.label.toLowerCase().includes(q)) : allHits;
+		});
 		backend.handlers.set('list_files', ({ repo }) => (String(repo).endsWith('two') ? ['two.txt'] : ['one.txt']));
 		await workbench.openWorkspace('C:\\team.ggs-workspace');
 		await flush(8);
 		expect(workbench.currentRepo).toBe(`${REPO_A}\\one`);
+		backend.calls.length = 0;
 
 		void workbench.quickOpen('');
 		await flush(8);
@@ -851,7 +858,8 @@ describe('Quick Open in a multi-root workspace', () => {
 		click(Array.from(document.querySelectorAll('.quick-input .row')).find((row) => row.textContent!.includes('two.txt')));
 		await flush(8);
 		expect(workbench.editors.openFilePaths()).toEqual([`${REPO_A}\\two\\two.txt`]);
-		expect(backend.callsTo('fuzzy_files')).toEqual([]);
+		expect(backend.callsTo('fuzzy_files').length).toBeGreaterThan(0);
+		expect(backend.callsTo('list_files')).toEqual([]);
 	});
 });
 

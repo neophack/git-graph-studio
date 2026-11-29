@@ -238,9 +238,10 @@ impl CallRegister {
         let this = context.vm.get_register(this_reg.into()).clone();
         let func = context.vm.get_register(func_reg.into()).clone();
 
+        let argument_count = args.len();
+        context.vm.stack.reserve(argument_count + 2);
         context.vm.stack.push(this);
         context.vm.stack.push(func.clone());
-        let argument_count = args.len();
         for i in 0..argument_count {
             let value = context.vm.get_register(args.get(i) as usize).clone();
             context.vm.stack.push(value);

@@ -10,6 +10,7 @@
 //! Allowed dependencies: ggs-base, ggs-text (encoding), ignore, rayon, zip,
 //! base64, memchr. No tauri — the wire upload path and the zip walk are plain calls.
 
+pub mod compare;
 pub mod media;
 pub mod search;
 
@@ -210,6 +211,31 @@ pub fn read_chunk(path: &str, offset: u64, len: u32) -> Result<FileChunk, String
         size,
         base64: base64::engine::general_purpose::STANDARD.encode(bytes),
     })
+}
+
+/// Raw-IPC chunk payload: 8-byte little-endian file size followed by the requested slice.
+/// Eliminates Base64 1.33x inflation, JSON escaping, and webview `atob()` decode loops for
+/// HexView and HexCompareView slab paging and copy ranges.
+pub fn read_chunk_raw(path: &str, offset: u64, len: u32) -> Result<Vec<u8>, String> {
+    use std::io::{Read, Seek, SeekFrom};
+    let mut file = fs::File::open(path).map_err(|e| format!("{path}: {e}"))?;
+    let size = file.metadata().map_err(|e| format!("{path}: {e}"))?.len();
+    let start = offset.min(size);
+    let want = (len as u64).min(size - start).min(u32::MAX as u64) as usize;
+    file.seek(SeekFrom::Start(start))
+        .map_err(|e| format!("{path}: {e}"))?;
+    let mut payload = vec![0u8; 8 + want];
+    payload[..8].copy_from_slice(&size.to_le_bytes());
+    let mut filled = 0usize;
+    while filled < want {
+        match file.read(&mut payload[8 + filled..]) {
+            Ok(0) => break,
+            Ok(n) => filled += n,
+            Err(e) => return Err(format!("{path}: {e}")),
+        }
+    }
+    payload.truncate(8 + filled);
+    Ok(payload)
 }
 
 /// `read_chunk`'s raw half: the bytes themselves, unencoded (the `read_file_bytes_raw`

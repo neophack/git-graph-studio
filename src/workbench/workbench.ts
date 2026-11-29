@@ -4,7 +4,7 @@
 // the folder lifecycle (open / reopen last / close) that feeds them all.
 
 import { Channel } from '../platform/ipc/core';
-import { bootStage } from '../platform/ipc/app';
+import { bootReady, bootStage } from '../platform/ipc/app';
 import { encodings, listFiles, readFile, type WatcherReport } from '../platform/ipc/fs';
 import { workspaceSymbols } from '../platform/ipc/search';
 import { symbolLookup, symbolMemberLookup, symbolScopeLookup, symbolsRebuild, type SymbolIndexEvent } from '../platform/ipc/symbols';
@@ -389,9 +389,14 @@ export class Workbench {
 		// PC keeps the desktop UI) as one tiny message, and theirs land here. Silent until
 		// boot() is through: the boot's own wiring is housekeeping, not a user operation.
 		this.workbenchSync = hook('workbenchSync')(this);
-		// The shell is up: the boot splash (index.html) has done its job of filling the
-		// window while this module graph was still loading and parsing.
+		// The shell is up: remove any remote-page HTML splash, and once the first frame
+		// has painted on the desktop, dismiss the native startup splash overlay.
 		document.getElementById('boot-splash')?.remove();
+		if (commands.activeProfile() !== 'remote') {
+			requestAnimationFrame(() => {
+				void bootReady().catch(() => undefined);
+			});
+		}
 		// The title bar and menus are on screen: boot timing's last stamp.
 		void bootStage('title bar + menus', performance.now()).catch(() => undefined);
 	}
@@ -469,10 +474,9 @@ export class Workbench {
 
 	fileSource(): FilePickSource {
 		if (!this.filePicks) {
-			// A multi-root workspace concatenates its roots' lists as absolute paths, so the
-			// picker's rows open directly; a plain folder keeps the repo-relative spelling and
-			// lets the backend scorer answer (it only knows the first root's list, which is
-			// why the workspace scans in the page instead).
+			// Both single-root and multi-root workspaces score in Rust (`fuzzy_files` in
+			// cmd_fuzzy.rs) so the walked file trees never occupy hundreds of MB in the
+			// webview JS heap. The TS list loader remains only as the offline/test fallback.
 			const multiRoot = this.repoPaths.length > 1;
 			this.filePicks = new FilePickSource(async () => {
 				if (multiRoot) {
@@ -480,7 +484,7 @@ export class Workbench {
 					return lists.flatMap((files, index) => files.map((file) => joinRepo(this.repoPaths[index]!, file)));
 				}
 				return listFiles().catch(() => [] as string[]);
-			}, { backend: !multiRoot });
+			}, { backend: true });
 		}
 		this.filePicks.prefetch();
 		return this.filePicks;
@@ -530,18 +534,22 @@ export class Workbench {
 				this.fileSymbolsCache = { path, at: Date.now(), symbols };
 				return symbols;
 			},
-			workspaceSymbols: async () => {
-				if (this.workspaceSymbolsCache && Date.now() - this.workspaceSymbolsCache.at < 30000) return this.workspaceSymbolsCache.symbols;
+			workspaceSymbols: async (query = '') => {
+				// Query Rust's persistent symbol index on demand (top 60 per root) instead of
+				// pulling 10,000 symbols per root into the webview JS heap and filtering in JS.
+				const trimmed = query.trim();
+				if (trimmed === '' && this.workspaceSymbolsCache && Date.now() - this.workspaceSymbolsCache.at < 30000) {
+					return this.workspaceSymbolsCache.symbols;
+				}
 				let symbols: { name: string; kind: string; path: string; line: number }[] = [];
 				try {
-					// A multi-root workspace indexes each root; a symbol's path is relative to its own.
 					const roots = this.repoPaths.length > 1 ? this.repoPaths : [null];
-					const perRoot = await Promise.all(roots.map((root) => workspaceSymbols('', 10000, root)));
+					const perRoot = await Promise.all(roots.map((root) => workspaceSymbols(trimmed, 60, root)));
 					symbols = perRoot.flatMap((list, index) => (list ?? []).map((symbol) => ({ ...symbol, path: roots[index] ? joinRepo(roots[index]!, symbol.path) : symbol.path })));
 				} catch {
 					symbols = [];
 				}
-				this.workspaceSymbolsCache = { at: Date.now(), symbols };
+				if (trimmed === '') this.workspaceSymbolsCache = { at: Date.now(), symbols };
 				return symbols;
 			}
 		};
@@ -705,28 +713,32 @@ export class Workbench {
 
 	async gotoWorkspaceSymbol(): Promise<void> {
 		if (!this.repoPath) return;
-		let symbols: { kind: string; name: string; path: string; line: number }[];
+		const roots = this.repoPaths.length > 1 ? this.repoPaths : [null];
+		const queryBackend = async (query: string) => {
+			const perRoot = await Promise.all(roots.map((root) => workspaceSymbols(query.trim(), 60, root)));
+			return perRoot
+				.flatMap((list, index) => (list ?? []).map((symbol) => ({ ...symbol, path: roots[index] ? joinRepo(roots[index]!, symbol.path) : symbol.path })))
+				.slice(0, 60);
+		};
+		let initial: { kind: string; name: string; path: string; line: number }[];
 		try {
-			// A multi-root workspace indexes each root; a symbol's path is relative to its own.
-			const roots = this.repoPaths.length > 1 ? this.repoPaths : [null];
-			const perRoot = await Promise.all(roots.map((root) => workspaceSymbols('', 10000, root)));
-			symbols = perRoot.flatMap((list, index) => (list ?? []).map((symbol) => ({ ...symbol, path: roots[index] ? joinRepo(roots[index]!, symbol.path) : symbol.path })));
+			initial = await queryBackend('');
 		} catch (error) {
 			notify('error', String(error));
 			return;
 		}
-		if (symbols.length === 0) {
+		if (initial.length === 0) {
 			notify('info', 'The workspace symbol index is empty for this folder.');
 			return;
 		}
 		const chosen = await quickInput({
 			placeholder: 'Go to symbol in workspace',
-			items: (query) => {
-				const q = query.toLowerCase();
-				return symbols
-					.filter((s) => s.name.toLowerCase().includes(q))
-					.slice(0, 60)
-					.map((s) => ({ label: s.name, description: s.path, detail: `${s.kind} — line ${s.line + 1}`, icon: 'symbol-method', value: `${s.path}\u0000${s.line}` }));
+			items: {
+				query: async (query, _onPartial, isCancelled) => {
+					const list = query.trim() === '' ? initial : await queryBackend(query).catch(() => []);
+					if (isCancelled()) return [];
+					return list.map((s) => ({ label: s.name, description: s.path, detail: `${s.kind} — line ${s.line + 1}`, icon: 'symbol-method', value: `${s.path}\u0000${s.line}` }));
+				}
 			}
 		});
 		if (!chosen) return;
@@ -1469,7 +1481,7 @@ export function pickDefinition<T extends { line: number; endLine?: number }>(def
  *  trailing `:line[:column]` goto suffix, which the file source parses off before scoring. */
 export interface SymbolSources {
 	fileSymbols(): Promise<{ name: string; kind: string; line: number }[]>;
-	workspaceSymbols(): Promise<{ name: string; kind: string; path: string; line: number }[]>;
+	workspaceSymbols(query?: string): Promise<{ name: string; kind: string; path: string; line: number }[]>;
 }
 
 /** Ctrl/Cmd+C or +X without Alt: a key the browser itself turns into copy / cut. A user
@@ -1485,7 +1497,7 @@ export function quickOpenItems(files: FilePickSource, lineInfo: () => { line: nu
 			if (query.startsWith('?')) return quickOpenHelpItems();
 			if (query.startsWith(':')) return gotoLineItems(query.slice(1), lineInfo());
 			if (query.startsWith('@')) return fileSymbolItems(query.slice(1), await symbols.fileSymbols());
-			if (query.startsWith('#')) return workspaceSymbolItems(query.slice(1), await symbols.workspaceSymbols());
+			if (query.startsWith('#')) return workspaceSymbolItems(query.slice(1), await symbols.workspaceSymbols(query.slice(1)));
 			if (!query.startsWith('>')) {
 				// VS Code's anythingQuickAccess opening section: with nothing typed, the
 				// recently opened files lead and the walked list fills the rest (each recent

@@ -25,7 +25,8 @@ use serde::Serialize;
 
 use crate::symbols::projvol::{
     self, IndexRecord, SymSlot, VolumeHeader, XdirVolume, HEADER_BLOCK_SIZE, INDEX_PAGE_SIZE,
-    INDEX_RECS_PER_PAGE, INDEX_REC_SIZE, MAGIC_SYM, MAGIC_XVOL, SYM_REC_SIZE, XVOL_REC_SIZE,
+    INDEX_RECS_PER_PAGE, INDEX_REC_SIZE, MAGIC_SYM, MAGIC_XVOL, SYM_NAME_MAX, SYM_REC_SIZE,
+    XVOL_REC_SIZE,
 };
 use crate::symbols::projvol_indexgen::fold;
 use crate::symbols::projvol_sig::{sig_pair, SIG_HALF_A_AT, SIG_HALF_B_AT};
@@ -229,39 +230,84 @@ impl XcBloomCache {
     }
 }
 
+/// Read ONLY the live `0..header.count` symbol records of `project.ggs_sym` (skipping the
+/// entire spare/trailer region, which is often >50% of the file).
+fn read_sym_live_bytes(dir: &Path) -> Option<(usize, Vec<u8>)> {
+    let mut file = File::open(dir.join(SYM_VOL_FILE)).ok()?;
+    let file_len = file.metadata().ok()?.len() as usize;
+    let mut hdr = [0u8; HEADER_BLOCK_SIZE];
+    file.read_exact(&mut hdr).ok()?;
+    let header = VolumeHeader::parse_block(&hdr)?;
+    if header.magic != MAGIC_SYM || header.rec_size as usize != SYM_REC_SIZE {
+        return None;
+    }
+    let count = header.count as usize;
+    let live_bytes = count.checked_mul(SYM_REC_SIZE)?;
+    if file_len < HEADER_BLOCK_SIZE.checked_add(live_bytes)? {
+        return None;
+    }
+    let mut body = vec![0u8; live_bytes];
+    file.read_exact(&mut body).ok()?;
+    Some((count, body))
+}
+
+/// Zero-allocation raw-offset readers for the 180-byte `SymSlot` binary layout:
+/// +0..4 live sentinel, +4 name_len (<= 79), +5..5+len name, +84..88 line0,
+/// +108..112 raw108, +132..136 file_id, +144..148 name_tag.
+#[inline]
+fn slot_u32(slot: &[u8], off: usize) -> u32 {
+    u32::from_le_bytes([slot[off], slot[off + 1], slot[off + 2], slot[off + 3]])
+}
+
+#[inline]
+fn slot_name_bytes(slot: &[u8]) -> Option<&[u8]> {
+    let len = slot[4] as usize;
+    if len > SYM_NAME_MAX {
+        return None;
+    }
+    Some(&slot[5..5 + len])
+}
+
+#[inline]
+fn metrics_from_raw(raw108: u32, name_tag: u32) -> SymSlotMetrics {
+    SymSlotMetrics {
+        effective_lines: raw108 >> 16,
+        control_flow: raw108 & 0xFF,
+        goto_count: ((raw108 >> 8) & 0xFF) / 4,
+        lang_id: name_tag >> 8,
+        param_count: name_tag & 0xFF,
+    }
+}
+
 /// Look up a single symbol's native `SymSlotMetrics` directly from `project.ggs_sym`
-/// without allocating a map for the entire workspace.
+/// without allocating a map or decoding any symbol name into a heap `Vec`.
 pub fn read_single_sym_slot_metrics(
     dir: &Path,
     file_id: u32,
     line0: u32,
     name: &str,
 ) -> Option<SymSlotMetrics> {
-    let bytes = fs::read(dir.join(SYM_VOL_FILE)).ok()?;
-    let header = VolumeHeader::parse_block(bytes.get(..HEADER_BLOCK_SIZE)?)?;
-    if header.magic != MAGIC_SYM || header.rec_size as usize != SYM_REC_SIZE {
-        return None;
-    }
-    let count = header.count as usize;
-    let body = bytes.get(HEADER_BLOCK_SIZE..)?;
-    if body.len() < count.checked_mul(SYM_REC_SIZE)? {
-        return None;
-    }
+    let (count, body) = read_sym_live_bytes(dir)?;
     let name_bytes = name.as_bytes();
     let mut fallback: Option<SymSlotMetrics> = None;
     for i in 0..count {
-        let slot_bytes = &body[i * SYM_REC_SIZE..(i + 1) * SYM_REC_SIZE];
-        let Some(slot) = SymSlot::decode(slot_bytes) else {
+        let slot = &body[i * SYM_REC_SIZE..(i + 1) * SYM_REC_SIZE];
+        if !projvol::slot_is_live(slot) || slot_u32(slot, 132) != file_id {
+            continue;
+        }
+        let Some(sname) = slot_name_bytes(slot) else {
             continue;
         };
-        if slot.file_id != file_id || slot.name.as_slice() != name_bytes {
+        if sname != name_bytes {
             continue;
         }
-        if slot.raw108 == 0 && slot.name_tag == 0 {
+        let raw108 = slot_u32(slot, 108);
+        let name_tag = slot_u32(slot, 144);
+        if raw108 == 0 && name_tag == 0 {
             continue;
         }
-        let metrics = SymSlotMetrics::from_slot(&slot);
-        if slot.line0 == line0 {
+        let metrics = metrics_from_raw(raw108, name_tag);
+        if slot_u32(slot, 84) == line0 {
             return Some(metrics);
         }
         if fallback.is_none() {
@@ -363,27 +409,26 @@ impl PagedIndexReader {
 /// Read the live prefix of `project.ggs_sym` (slots `0..header.count`, stopping before
 /// the trailer area) and build a lookup map `(file_id, line0, name) -> SymSlotMetrics`.
 pub fn read_sym_slot_metrics(dir: &Path) -> Option<HashMap<(u32, u32, String), SymSlotMetrics>> {
-    let bytes = fs::read(dir.join(SYM_VOL_FILE)).ok()?;
-    let header = VolumeHeader::parse_block(bytes.get(..HEADER_BLOCK_SIZE)?)?;
-    if header.magic != MAGIC_SYM || header.rec_size as usize != SYM_REC_SIZE {
-        return None;
-    }
-    let count = header.count as usize;
-    let body = bytes.get(HEADER_BLOCK_SIZE..)?;
-    if body.len() < count.checked_mul(SYM_REC_SIZE)? {
-        return None;
-    }
-    let mut map = HashMap::with_capacity(count);
+    let (count, body) = read_sym_live_bytes(dir)?;
+    let mut map = HashMap::new();
     for i in 0..count {
-        let slot_bytes = &body[i * SYM_REC_SIZE..(i + 1) * SYM_REC_SIZE];
-        let Some(slot) = SymSlot::decode(slot_bytes) else {
-            continue;
-        };
-        if slot.raw108 == 0 && slot.name_tag == 0 {
+        let slot = &body[i * SYM_REC_SIZE..(i + 1) * SYM_REC_SIZE];
+        if !projvol::slot_is_live(slot) {
             continue;
         }
-        let name = String::from_utf8_lossy(&slot.name).into_owned();
-        map.insert((slot.file_id, slot.line0, name), SymSlotMetrics::from_slot(&slot));
+        let raw108 = slot_u32(slot, 108);
+        let name_tag = slot_u32(slot, 144);
+        if raw108 == 0 && name_tag == 0 {
+            continue;
+        }
+        let Some(sname) = slot_name_bytes(slot) else {
+            continue;
+        };
+        let name = String::from_utf8_lossy(sname).into_owned();
+        map.insert(
+            (slot_u32(slot, 132), slot_u32(slot, 84), name),
+            metrics_from_raw(raw108, name_tag),
+        );
     }
     Some(map)
 }
@@ -396,37 +441,31 @@ pub fn read_wanted_sym_slot_metrics(
     dir: &Path,
     wanted: &HashMap<(u32, u32), Vec<String>>,
 ) -> Option<HashMap<(u32, u32, String), SymSlotMetrics>> {
-    let bytes = fs::read(dir.join(SYM_VOL_FILE)).ok()?;
-    let header = VolumeHeader::parse_block(bytes.get(..HEADER_BLOCK_SIZE)?)?;
-    if header.magic != MAGIC_SYM || header.rec_size as usize != SYM_REC_SIZE {
-        return None;
-    }
-    let count = header.count as usize;
-    let body = bytes.get(HEADER_BLOCK_SIZE..)?;
-    if body.len() < count.checked_mul(SYM_REC_SIZE)? {
-        return None;
-    }
+    let (count, body) = read_sym_live_bytes(dir)?;
     let mut map: HashMap<(u32, u32, String), SymSlotMetrics> = HashMap::new();
     for i in 0..count {
-        let slot_bytes = &body[i * SYM_REC_SIZE..(i + 1) * SYM_REC_SIZE];
-        let Some(slot) = SymSlot::decode(slot_bytes) else {
-            continue;
-        };
-        if slot.raw108 == 0 && slot.name_tag == 0 {
+        let slot = &body[i * SYM_REC_SIZE..(i + 1) * SYM_REC_SIZE];
+        if !projvol::slot_is_live(slot) {
             continue;
         }
-        let Some(names) = wanted.get(&(slot.file_id, slot.line0)) else {
-            continue;
-        };
-        if !names.iter().any(|n| n.as_bytes() == slot.name.as_slice()) {
+        let raw108 = slot_u32(slot, 108);
+        let name_tag = slot_u32(slot, 144);
+        if raw108 == 0 && name_tag == 0 {
             continue;
         }
-        let key = (
-            slot.file_id,
-            slot.line0,
-            String::from_utf8_lossy(&slot.name).into_owned(),
-        );
-        map.insert(key, SymSlotMetrics::from_slot(&slot));
+        let file_id = slot_u32(slot, 132);
+        let line0 = slot_u32(slot, 84);
+        let Some(names) = wanted.get(&(file_id, line0)) else {
+            continue;
+        };
+        let Some(sname) = slot_name_bytes(slot) else {
+            continue;
+        };
+        if !names.iter().any(|n| n.as_bytes() == sname) {
+            continue;
+        }
+        let key = (file_id, line0, String::from_utf8_lossy(sname).into_owned());
+        map.insert(key, metrics_from_raw(raw108, name_tag));
     }
     Some(map)
 }
@@ -443,35 +482,66 @@ pub struct FileVolumeMetrics {
 }
 
 /// Aggregate per-file complexity, effective body lines, goto count, and function count
-/// directly from `project.ggs_sym` live slots.
-pub fn read_file_volume_metrics(dir: &Path) -> Option<HashMap<u32, FileVolumeMetrics>> {
-    let bytes = fs::read(dir.join(SYM_VOL_FILE)).ok()?;
-    let header = VolumeHeader::parse_block(bytes.get(..HEADER_BLOCK_SIZE)?)?;
-    if header.magic != MAGIC_SYM || header.rec_size as usize != SYM_REC_SIZE {
-        return None;
-    }
-    let count = header.count as usize;
-    let body = bytes.get(HEADER_BLOCK_SIZE..)?;
-    if body.len() < count.checked_mul(SYM_REC_SIZE)? {
-        return None;
-    }
-    let mut map: HashMap<u32, FileVolumeMetrics> = HashMap::new();
+/// directly from `project.ggs_sym` live slots into a dense `Vec` indexed by `file_id`
+/// (zero heap allocations per slot, skips trailer read).
+pub fn read_file_volume_metrics_vec(dir: &Path, file_count: usize) -> Option<Vec<FileVolumeMetrics>> {
+    let (count, body) = read_sym_live_bytes(dir)?;
+    let mut out = vec![FileVolumeMetrics::default(); file_count];
     for i in 0..count {
-        let slot_bytes = &body[i * SYM_REC_SIZE..(i + 1) * SYM_REC_SIZE];
-        let Some(slot) = SymSlot::decode(slot_bytes) else {
-            continue;
-        };
-        if slot.raw108 == 0 {
+        let slot = &body[i * SYM_REC_SIZE..(i + 1) * SYM_REC_SIZE];
+        if !projvol::slot_is_live(slot) {
             continue;
         }
-        let m = SymSlotMetrics::from_slot(&slot);
-        let entry = map.entry(slot.file_id).or_default();
-        entry.effective_lines = entry.effective_lines.saturating_add(m.effective_lines);
-        entry.control_flow = entry.control_flow.saturating_add(m.control_flow);
-        entry.goto_count = entry.goto_count.saturating_add(m.goto_count);
+        let raw108 = slot_u32(slot, 108);
+        if raw108 == 0 {
+            continue;
+        }
+        let Some(entry) = out.get_mut(slot_u32(slot, 132) as usize) else {
+            continue;
+        };
+        entry.effective_lines = entry.effective_lines.saturating_add(raw108 >> 16);
+        entry.control_flow = entry.control_flow.saturating_add(raw108 & 0xFF);
+        entry.goto_count = entry.goto_count.saturating_add(((raw108 >> 8) & 0xFF) / 4);
+        entry.function_count = entry.function_count.saturating_add(1);
+    }
+    Some(out)
+}
+
+/// Aggregate per-file complexity, effective body lines, goto count, and function count
+/// directly from `project.ggs_sym` live slots (zero heap allocations per slot).
+pub fn read_file_volume_metrics(dir: &Path) -> Option<HashMap<u32, FileVolumeMetrics>> {
+    let (count, body) = read_sym_live_bytes(dir)?;
+    let mut map: HashMap<u32, FileVolumeMetrics> = HashMap::new();
+    for i in 0..count {
+        let slot = &body[i * SYM_REC_SIZE..(i + 1) * SYM_REC_SIZE];
+        if !projvol::slot_is_live(slot) {
+            continue;
+        }
+        let raw108 = slot_u32(slot, 108);
+        if raw108 == 0 {
+            continue;
+        }
+        let entry = map.entry(slot_u32(slot, 132)).or_default();
+        entry.effective_lines = entry.effective_lines.saturating_add(raw108 >> 16);
+        entry.control_flow = entry.control_flow.saturating_add(raw108 & 0xFF);
+        entry.goto_count = entry.goto_count.saturating_add(((raw108 >> 8) & 0xFF) / 4);
         entry.function_count = entry.function_count.saturating_add(1);
     }
     Some(map)
+}
+
+/// Read per-file lexical event counts from `project.ggs_xr` into a dense `Vec<u32>`
+/// indexed by `file_id` (zero hash overhead).
+pub fn read_xr_event_counts_vec(dir: &Path, file_count: usize) -> Option<Vec<u32>> {
+    let bytes = fs::read(dir.join(XR_VOL_FILE)).ok()?;
+    let records = xvol_records(&bytes)?;
+    let mut out = vec![0u32; file_count];
+    for (fid, rec) in records {
+        if let Some(slot) = out.get_mut(fid as usize) {
+            *slot = u32::from_le_bytes(rec[4..8].try_into().ok()?);
+        }
+    }
+    Some(out)
 }
 
 /// Read per-file lexical event counts from `project.ggs_xr` (`XVolSlot::event_count`),
@@ -522,9 +592,11 @@ pub fn read_sym_slots_by_indices(
         if file.seek(SeekFrom::Start(offset)).is_err() || file.read_exact(&mut slot_buf).is_err() {
             continue;
         }
-        if let Some(slot) = SymSlot::decode(&slot_buf) {
-            let name = String::from_utf8_lossy(&slot.name).into_owned();
-            out.push((slot.file_id, slot.line0, name));
+        if projvol::slot_is_live(&slot_buf) {
+            if let Some(sname) = slot_name_bytes(&slot_buf) {
+                let name = String::from_utf8_lossy(sname).into_owned();
+                out.push((slot_u32(&slot_buf, 132), slot_u32(&slot_buf, 84), name));
+            }
         }
     }
     Some(out)
@@ -564,10 +636,10 @@ pub fn inspect_volume_stats(dir: &Path) -> VolumeStats {
         .and_then(|b| XdirVolume::parse(&b))
         .map(|d| d.pages_used)
         .unwrap_or(0);
-    let xm_entries = fs::read(dir.join(XM_VOL_FILE))
+    let xm_entries = fs::metadata(dir.join(XM_VOL_FILE))
         .ok()
-        .and_then(|b| projvol::parse_xm(&b))
-        .map(|v| v.len() as u32)
+        .filter(|m| m.len() % 4 == 0)
+        .map(|m| (m.len() / 4) as u32)
         .unwrap_or(0);
     VolumeStats {
         present: true,

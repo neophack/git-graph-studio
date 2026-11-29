@@ -67,6 +67,51 @@ export const readFile = (path: string) => invoke<FileContents>('read_file', { pa
 export const readFileRaw = (path: string, encoding?: string) => invoke<ArrayBuffer | Uint8Array>('read_file_raw', { path, encoding });
 export const readFileBase64 = (path: string) => invoke<string>('read_file_base64', { path });
 export const readFileChunk = (path: string, offset: number, len: number) => invoke<FileChunk>('read_file_chunk', { path, offset, len });
+/** Zero-Base64 raw-IPC chunk read (`read_file_chunk_raw`): returns `[u64 LE size][raw bytes]`
+ *  directly, eliminating 1.33x Base64 inflation and JS `atob()` decode loops. Falls back to
+ *  `read_file_chunk` when a test stub or older remote host only mocks the legacy command. */
+export async function readFileChunkRaw(path: string, offset: number, len: number): Promise<{ size: number; bytes: Uint8Array }> {
+	try {
+		const raw = await invoke<ArrayBuffer | Uint8Array>('read_file_chunk_raw', { path, offset, len });
+		const buf = raw instanceof Uint8Array ? raw : raw instanceof ArrayBuffer ? new Uint8Array(raw) : null;
+		if (buf && buf.byteLength >= 8) {
+			const view = new DataView(buf.buffer, buf.byteOffset, 8);
+			const lo = view.getUint32(0, true);
+			const hi = view.getUint32(4, true);
+			const size = hi * 0x100000000 + lo;
+			return { size, bytes: buf.subarray(8) };
+		}
+	} catch {
+		// Fall through to legacy Base64 chunk command for test stubs / older hosts.
+	}
+	const chunk = await readFileChunk(path, offset, len);
+	const binary = atob(chunk.base64);
+	const bytes = new Uint8Array(binary.length);
+	for (let i = 0; i < binary.length; i++) bytes[i] = binary.charCodeAt(i);
+	return { size: chunk.size, bytes };
+}
+
+/** One coalesced differing range from `hex_compare_scan`. */
+export interface HexCompareRegion {
+	start: number;
+	end: number;
+}
+
+/** One streamed event of the Rust backend binary comparison (`hex_compare_scan`). */
+export type HexCompareEvent =
+	| { type: 'progress'; scanned: number; total: number; differingBytes: number }
+	| { type: 'regions'; regions: HexCompareRegion[]; differingBytes: number }
+	| { type: 'done'; differingBytes: number; regionCount: number; elapsedMs: number; cancelled: boolean };
+
+/** Backend streamed address-aligned binary comparison (4 MiB windows, 64-bit fast-skip). */
+export const hexCompareScan = (
+	leftPath: string,
+	rightPath: string,
+	coalesce: number,
+	onEvent: Channel<HexCompareEvent>
+) => invoke<void>('hex_compare_scan', { leftPath, rightPath, coalesce, onEvent });
+export const hexCompareCancel = () => invoke<void>('hex_compare_cancel');
+
 /** The raw-bytes read (`read_file_bytes_raw`): the answer IS the bytes, no base64 — the
  *  image viewer's whole-file read, the media viewer's no-protocol fallback and any hot
  *  byte path skip the 1.33× text inflation and the webview's per-character decode loop.

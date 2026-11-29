@@ -22,41 +22,133 @@ pub struct SiteCall {
     pub column: usize,
 }
 
+/// Canonical language family id for zero-allocation cross-file call/reference checks.
+/// `0` denotes an unrecognized extension ("other", which falls back to extension equality).
+#[inline]
+pub fn lang_family_id(path: &str) -> u8 {
+    let ext = path.rsplit_once('.').map(|(_, e)| e).unwrap_or("");
+    if ext.eq_ignore_ascii_case("c")
+        || ext.eq_ignore_ascii_case("h")
+        || ext.eq_ignore_ascii_case("cpp")
+        || ext.eq_ignore_ascii_case("hpp")
+        || ext.eq_ignore_ascii_case("cc")
+        || ext.eq_ignore_ascii_case("hh")
+        || ext.eq_ignore_ascii_case("cxx")
+        || ext.eq_ignore_ascii_case("hxx")
+        || ext.eq_ignore_ascii_case("ipp")
+        || ext.eq_ignore_ascii_case("c++")
+        || ext.eq_ignore_ascii_case("h++")
+    {
+        1
+    } else if ext.eq_ignore_ascii_case("py")
+        || ext.eq_ignore_ascii_case("pyi")
+        || ext.eq_ignore_ascii_case("pyw")
+    {
+        2
+    } else if ext.eq_ignore_ascii_case("js")
+        || ext.eq_ignore_ascii_case("jsx")
+        || ext.eq_ignore_ascii_case("mjs")
+        || ext.eq_ignore_ascii_case("cjs")
+        || ext.eq_ignore_ascii_case("ts")
+        || ext.eq_ignore_ascii_case("tsx")
+        || ext.eq_ignore_ascii_case("mts")
+        || ext.eq_ignore_ascii_case("cts")
+    {
+        3
+    } else if ext.eq_ignore_ascii_case("rs") {
+        4
+    } else if ext.eq_ignore_ascii_case("go") {
+        5
+    } else if ext.eq_ignore_ascii_case("java") {
+        6
+    } else if ext.eq_ignore_ascii_case("cs") {
+        7
+    } else if ext.eq_ignore_ascii_case("rb") {
+        8
+    } else if ext.eq_ignore_ascii_case("php") {
+        9
+    } else if ext.eq_ignore_ascii_case("swift") {
+        10
+    } else if ext.eq_ignore_ascii_case("kt") || ext.eq_ignore_ascii_case("kts") {
+        11
+    } else if ext.eq_ignore_ascii_case("lua") {
+        12
+    } else if ext.eq_ignore_ascii_case("zig") {
+        13
+    } else {
+        0
+    }
+}
+
 /// Canonical language family for cross-file call/reference compatibility.
 /// C and C++ share a family (`c_cpp`) since they interoperate via headers/extern "C",
 /// while Python, Rust, JS/TS, Go, Java, C#, etc. stay isolated so unrelated languages
 /// never produce false call/dependency edges.
 pub fn lang_family(ext: &str) -> &'static str {
-    match ext.to_ascii_lowercase().as_str() {
-        "c" | "h" | "cpp" | "hpp" | "cc" | "hh" | "cxx" | "hxx" | "ipp" | "c++" | "h++" => "c_cpp",
-        "py" | "pyi" | "pyw" => "python",
-        "js" | "jsx" | "mjs" | "cjs" | "ts" | "tsx" | "mts" | "cts" => "js_ts",
-        "rs" => "rust",
-        "go" => "go",
-        "java" => "java",
-        "cs" => "csharp",
-        "rb" => "ruby",
-        "php" => "php",
-        "swift" => "swift",
-        "kt" | "kts" => "kotlin",
-        "lua" => "lua",
-        "zig" => "zig",
+    match lang_family_id(if ext.contains('.') { ext } else { "" }) {
+        _ if ext.eq_ignore_ascii_case("c")
+            || ext.eq_ignore_ascii_case("h")
+            || ext.eq_ignore_ascii_case("cpp")
+            || ext.eq_ignore_ascii_case("hpp")
+            || ext.eq_ignore_ascii_case("cc")
+            || ext.eq_ignore_ascii_case("hh")
+            || ext.eq_ignore_ascii_case("cxx")
+            || ext.eq_ignore_ascii_case("hxx")
+            || ext.eq_ignore_ascii_case("ipp")
+            || ext.eq_ignore_ascii_case("c++")
+            || ext.eq_ignore_ascii_case("h++") =>
+        {
+            "c_cpp"
+        }
+        _ if ext.eq_ignore_ascii_case("py")
+            || ext.eq_ignore_ascii_case("pyi")
+            || ext.eq_ignore_ascii_case("pyw") =>
+        {
+            "python"
+        }
+        _ if ext.eq_ignore_ascii_case("js")
+            || ext.eq_ignore_ascii_case("jsx")
+            || ext.eq_ignore_ascii_case("mjs")
+            || ext.eq_ignore_ascii_case("cjs")
+            || ext.eq_ignore_ascii_case("ts")
+            || ext.eq_ignore_ascii_case("tsx")
+            || ext.eq_ignore_ascii_case("mts")
+            || ext.eq_ignore_ascii_case("cts") =>
+        {
+            "js_ts"
+        }
+        _ if ext.eq_ignore_ascii_case("rs") => "rust",
+        _ if ext.eq_ignore_ascii_case("go") => "go",
+        _ if ext.eq_ignore_ascii_case("java") => "java",
+        _ if ext.eq_ignore_ascii_case("cs") => "csharp",
+        _ if ext.eq_ignore_ascii_case("rb") => "ruby",
+        _ if ext.eq_ignore_ascii_case("php") => "php",
+        _ if ext.eq_ignore_ascii_case("swift") => "swift",
+        _ if ext.eq_ignore_ascii_case("kt") || ext.eq_ignore_ascii_case("kts") => "kotlin",
+        _ if ext.eq_ignore_ascii_case("lua") => "lua",
+        _ if ext.eq_ignore_ascii_case("zig") => "zig",
         _ => "other",
     }
+}
+
+/// Fast path for comparing two precomputed `lang_family_id` values.
+#[inline]
+pub fn same_lang_family_ids(id_a: u8, path_a: &str, id_b: u8, path_b: &str) -> bool {
+    if id_a != id_b {
+        return false;
+    }
+    if id_a != 0 {
+        return true;
+    }
+    let ext_a = path_a.rsplit_once('.').map(|(_, e)| e).unwrap_or("");
+    let ext_b = path_b.rsplit_once('.').map(|(_, e)| e).unwrap_or("");
+    ext_a.eq_ignore_ascii_case(ext_b)
 }
 
 /// Whether two repo-relative file paths belong to the same callable language family.
 #[inline]
 pub fn same_lang_family(path_a: &str, path_b: &str) -> bool {
-    let ext_a = path_a.rsplit_once('.').map(|(_, e)| e).unwrap_or("");
-    let ext_b = path_b.rsplit_once('.').map(|(_, e)| e).unwrap_or("");
-    let fa = lang_family(ext_a);
-    let fb = lang_family(ext_b);
-    if fa == "other" && fb == "other" {
-        ext_a.eq_ignore_ascii_case(ext_b)
-    } else {
-        fa == fb
-    }
+    same_lang_family_ids(lang_family_id(path_a), path_a, lang_family_id(path_b), path_b)
 }
 
 /// The syntax keywords that are always followed by a `(` without being calls, per

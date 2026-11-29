@@ -23,9 +23,13 @@ impl GetPropertyByName {
         ),
         context: &mut Context,
     ) -> JsResult<()> {
-        let receiver = context.vm.get_register(receiver.into()).clone();
-        let object = context.vm.get_register(value.into()).clone();
-        let object = object.to_object(context)?;
+        // GGS-patch: avoid cloning `receiver` and `object` on the hot object+IC-hit path.
+        // 99%+ of property reads target an existing `JsObject` with a data slot, where
+        // `receiver` is never used and `to_object()` is a redundant clone.
+        let object = match context.vm.get_register(value.into()).as_object() {
+            Some(obj) => obj,
+            None => context.vm.get_register(value.into()).clone().to_object(context)?,
+        };
 
         let ic = &context.vm.frame().code_block().ic[usize::from(index)];
         let object_borrowed = object.borrow();
@@ -40,6 +44,7 @@ impl GetPropertyByName {
 
             drop(object_borrowed);
             if slot.attributes.has_get() && result.is_object() {
+                let receiver = context.vm.get_register(receiver.into()).clone();
                 result = result.as_object().expect("should contain getter").call(
                     &receiver,
                     &[],
@@ -57,10 +62,11 @@ impl GetPropertyByName {
         let shape_seen = object_borrowed.shape().clone();
         drop(object_borrowed);
 
+        let receiver = context.vm.get_register(receiver.into()).clone();
         let key: PropertyKey = ic.name.clone().into();
 
         let context = &mut InternalMethodPropertyContext::new(context);
-        let result = object.__get__(&key, receiver.clone(), context)?;
+        let result = object.__get__(&key, receiver, context)?;
 
         // Cache the property.
         let slot = *context.slot();

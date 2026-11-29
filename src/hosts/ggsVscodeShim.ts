@@ -71,6 +71,10 @@ interface InstallArgs {
 	extensionPath: string;
 	workspaceFolders?: string[];
 	packageJSON?: Record<string, unknown>;
+	/** When true (`ggs-node --preload`), construct the `vscode` API with a placeholder
+	 *  context without calling `host.env` so the entry module can evaluate in the
+	 *  background; `hydrate(realArgs)` fills in real workspace/settings on `initialize`. */
+	preload?: boolean;
 }
 
 interface InstalledVscode {
@@ -78,6 +82,7 @@ interface InstalledVscode {
 	 *  pushes (`handleHostEvent`) reach it. */
 	api: HostContext extends never ? never : VscodeApi;
 	activate: (moduleExports: { activate?: (context: unknown) => unknown }) => Promise<unknown>;
+	hydrate: (args: InstallArgs) => void;
 }
 
 const shim = globalThis as unknown as ShimGlobal;
@@ -154,36 +159,39 @@ shim.__ggsVscodeShimInstall = function (args: InstallArgs): InstalledVscode {
 		const raw = shim.__ggsHostRequest(method, JSON.stringify(requestArgs ?? []));
 		return raw === null || raw === undefined ? null : JSON.parse(raw);
 	};
-	const env = (hostRequest('host.env', []) ?? {}) as Partial<HostContext> & {
-		settings?: Record<string, unknown>;
-		state?: { global: Record<string, unknown>; workspace: Record<string, unknown> };
+	const buildContext = (targetArgs: InstallArgs, fetchEnv: boolean): HostContext => {
+		const env = (fetchEnv ? (hostRequest('host.env', []) ?? {}) : {}) as Partial<HostContext> & {
+			settings?: Record<string, unknown>;
+			state?: { global: Record<string, unknown>; workspace: Record<string, unknown> };
+		};
+		const ownPackageJSON = targetArgs.packageJSON
+			?? env.packageJSON
+			?? env.extensions?.find((entry) => entry.id.toLowerCase() === targetArgs.extensionId.toLowerCase())?.packageJSON
+			?? {};
+		return {
+			extensionId: targetArgs.extensionId,
+			extensionPath: targetArgs.extensionPath,
+			workspaceFolders: (targetArgs.workspaceFolders ?? []).map((uri, index) => ({ uri: Uri.file(uri), name: uri.split(/[\\/]/).pop() ?? uri, index })),
+			settings: { ...(env.settings ?? {}) },
+			language: env.language ?? 'en',
+			appVersion: env.appVersion,
+			themeKind: env.themeKind,
+			webviewResourceBase: env.webviewResourceBase ?? `ggs://localhost/${targetArgs.extensionId}/`,
+			state: { global: { ...(env.state?.global ?? {}) }, workspace: { ...(env.state?.workspace ?? {}) } },
+			packageJSON: ownPackageJSON,
+			// The same context extras the frame host gets (defaults, ~/.ggs storage, the
+			// installed list, the log threshold, the platform the host runs on).
+			defaults: env.defaults,
+			storage: env.storage,
+			extensions: env.extensions,
+			logLevel: env.logLevel,
+			platform: env.platform,
+			// The tab layout `window.tabGroups` starts from, and where this process's panel ids begin.
+			tabs: env.tabs,
+			webviewPanelBase: env.webviewPanelBase
+		};
 	};
-	const ownPackageJSON = args.packageJSON
-		?? env.packageJSON
-		?? env.extensions?.find((entry) => entry.id.toLowerCase() === args.extensionId.toLowerCase())?.packageJSON
-		?? {};
-	const context: HostContext = {
-		extensionId: args.extensionId,
-		extensionPath: args.extensionPath,
-		workspaceFolders: (args.workspaceFolders ?? []).map((uri, index) => ({ uri: Uri.file(uri), name: uri.split(/[\\/]/).pop() ?? uri, index })),
-		settings: { ...(env.settings ?? {}) },
-		language: env.language ?? 'en',
-		appVersion: env.appVersion,
-		themeKind: env.themeKind,
-		webviewResourceBase: env.webviewResourceBase ?? `ggs://localhost/${args.extensionId}/`,
-		state: { global: { ...(env.state?.global ?? {}) }, workspace: { ...(env.state?.workspace ?? {}) } },
-		packageJSON: ownPackageJSON,
-		// The same context extras the frame host gets (defaults, ~/.ggs storage, the
-		// installed list, the log threshold, the platform the host runs on).
-		defaults: env.defaults,
-		storage: env.storage,
-		extensions: env.extensions,
-		logLevel: env.logLevel,
-		platform: env.platform,
-		// The tab layout `window.tabGroups` starts from, and where this process's panel ids begin.
-		tabs: env.tabs,
-		webviewPanelBase: env.webviewPanelBase
-	};
+	const context: HostContext = buildContext(args, !args.preload);
 	const handlers = new Map<string, (...callArgs: unknown[]) => unknown>();
 	const docProviders = new Map<string, { provideTextDocumentContent?: (uri: unknown) => unknown }>();
 	const fsProviders = new Map<string, { readFile?: (uri: unknown) => unknown }>();
@@ -275,6 +283,11 @@ shim.__ggsVscodeShimInstall = function (args: InstallArgs): InstalledVscode {
 	shim.ggs.onRequest(dispatchHostCall);
 	return {
 		api,
+		hydrate: (realArgs: InstallArgs) => {
+			const nextContext = buildContext(realArgs, true);
+			Object.assign(context, nextContext);
+			raw.__hydrateContext(nextContext);
+		},
 		activate: (moduleExports) => Promise.resolve(moduleExports?.activate?.(activationContext(context, api)))
 	};
 };

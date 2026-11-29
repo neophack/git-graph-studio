@@ -351,6 +351,7 @@ mod desktop {
 .manage(ggs_csv::CsvState::default())
             .manage(ggs_dmp::DumpState::default())
             .manage(std::sync::Arc::new(ggs_fs::search::ByteSearchState::default()))
+            .manage(std::sync::Arc::new(ggs_fs::compare::HexCompareState::default()))
             .manage(ext_gallery::GalleryInstallState::default())
             .manage(app_update::AppUpdateState::default())
             // A clone of the app's one host (`ext_process::host()`), not a second,
@@ -504,15 +505,20 @@ mod desktop {
                     app.set_activation_policy(tauri::ActivationPolicy::Accessory);
                     build_main_window(app.handle(), false)?;
                     stamp("remote host mode: hidden desktop window");
-                } else {
+                } else if cfg!(debug_assertions) && std::env::var_os("GGS_DEV_HARNESS").is_some() {
                     #[cfg_attr(not(all(debug_assertions, target_os = "macos")), allow(unused_variables))]
                     let window = build_main_window(app.handle(), true)?;
                     // The automated harness run needs its timers firing: keep this window awake.
                     #[cfg(all(debug_assertions, target_os = "macos"))]
-                    if std::env::var_os("GGS_DEV_HARNESS").is_some() {
-                        crate::window::keep_awake_for_probe_runs(&window);
-                    }
-                    stamp("window + webview created");
+                    crate::window::keep_awake_for_probe_runs(&window);
+                    stamp("window + webview created (dev harness)");
+                } else {
+                    // Show the cross-platform pure-Rust `softbuffer` splash window BEFORE
+                    // creating the WebView so the static splash appears immediately on click
+                    // across macOS, Windows, and Linux with zero blank screen.
+                    crate::window::boot_splash::show_early(app.handle());
+                    let _window = build_main_window(app.handle(), false)?;
+                    stamp("window + webview created (softbuffer splash)");
                 }
                 // Remote Access (module 19): register with a local daemon when one runs.
                 remote_host::start(app.handle(), remote_host_only);
@@ -579,6 +585,7 @@ mod desktop {
                 super::boot::open_folder,
                 super::boot::close_folder,
                 super::window::boot_stage,
+                super::window::boot_ready,
                 super::window::open_devtools,
                 super::window::window_close_ack,
                 super::window::webview_beat,
@@ -593,9 +600,12 @@ mod desktop {
                 cmd_fs::read_file_base64,
                 cmd_media::media_info,
                 cmd_fs::read_file_chunk,
+                cmd_fs::read_file_chunk_raw,
                 cmd_fs::read_file_bytes_raw,
                 cmd_fs::hex_search,
                 cmd_fs::hex_search_cancel,
+                cmd_fs::hex_compare_scan,
+                cmd_fs::hex_compare_cancel,
                 cmd_fs::patch_file,
                 cmd_fs::write_file,
                 cmd_fs::fs_write_chunk,

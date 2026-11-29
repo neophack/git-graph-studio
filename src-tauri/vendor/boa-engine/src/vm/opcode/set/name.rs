@@ -125,9 +125,32 @@ impl SetNameByLocator {
             .expect("locator should have been popped before");
         let value = context.vm.get_register(value.into()).clone();
 
+        // GGS-patch: fast path for declarative stack/global bindings — check initialization
+        // and write in one lookup instead of calling `verify_initialized` + `set_binding`.
+        match binding_locator.scope() {
+            BindingLocatorScope::Stack(env_index) => {
+                if let Environment::Declarative(env) = context.environment_expect(env_index) {
+                    let idx = binding_locator.binding_index();
+                    if env.get(idx).is_some() {
+                        env.set(idx, value);
+                        return Ok(());
+                    }
+                }
+            }
+            BindingLocatorScope::GlobalDeclarative => {
+                let env = context.vm.environments.global();
+                let idx = binding_locator.binding_index();
+                if env.get(idx).is_some() {
+                    env.set(idx, value);
+                    return Ok(());
+                }
+            }
+            BindingLocatorScope::GlobalObject => {}
+        }
+
         verify_initialized(&binding_locator, context)?;
 
-        context.set_binding(&binding_locator, value.clone(), strict)?;
+        context.set_binding(&binding_locator, value, strict)?;
 
         Ok(())
     }

@@ -446,8 +446,9 @@ impl DirtyBuf {
 /// Server) and trailing digits attach to the word (BMI270, C2, AW9523); a lower run
 /// takes its trailing digits (fft2r → fft2); parts under two characters drop. ASCII
 /// names only — the name byte is ASCII throughout the format.
-pub fn camel_split(name: &[u8]) -> Vec<Vec<u8>> {
-    let mut parts: Vec<Vec<u8>> = Vec::new();
+/// Zero-allocation camel-split visitor: invokes `emit` on each kept slice (`len >= 2`).
+#[inline]
+fn for_each_camel_part<'a>(name: &'a [u8], mut emit: impl FnMut(&'a [u8])) {
     let n = name.len();
     let mut i = 0;
     while i < n {
@@ -473,7 +474,7 @@ pub fn camel_split(name: &[u8]) -> Vec<Vec<u8>> {
                 if j - 1 > i {
                     let cand = &name[i..j - 1];
                     if cand.len() >= 2 {
-                        parts.push(cand.to_vec());
+                        emit(cand);
                     }
                     i = j - 1;
                 }
@@ -486,7 +487,7 @@ pub fn camel_split(name: &[u8]) -> Vec<Vec<u8>> {
                 }
                 let cand = &name[i..k];
                 if cand.len() >= 2 {
-                    parts.push(cand.to_vec());
+                    emit(cand);
                 }
                 i = k;
             } else {
@@ -497,7 +498,7 @@ pub fn camel_split(name: &[u8]) -> Vec<Vec<u8>> {
                 }
                 let cand = &name[i..k];
                 if cand.len() >= 2 {
-                    parts.push(cand.to_vec());
+                    emit(cand);
                 }
                 i = k;
             }
@@ -513,10 +514,15 @@ pub fn camel_split(name: &[u8]) -> Vec<Vec<u8>> {
         }
         let cand = &name[i..j];
         if cand.len() >= 2 {
-            parts.push(cand.to_vec());
+            emit(cand);
         }
         i = j;
     }
+}
+
+pub fn camel_split(name: &[u8]) -> Vec<Vec<u8>> {
+    let mut parts: Vec<Vec<u8>> = Vec::new();
+    for_each_camel_part(name, |cand| parts.push(cand.to_vec()));
     parts
 }
 
@@ -630,14 +636,22 @@ pub fn gen_index_streams(
     files: &[&[u8]],
     options: &IndexGenOptions,
 ) -> (Vec<IndexRecord>, Vec<IndexRecord>) {
-    let xab_exceptions: HashMap<(u16, u32, bool), [u8; 4]> = XAB_KEY_EXCEPTIONS
-        .iter()
-        .map(|&(slot, size, flag, key)| ((slot, size, flag), key))
-        .collect();
-    let xsb_exceptions: HashMap<u16, ([u8; 4], u32, bool)> = XSB_ROW_EXCEPTIONS
-        .iter()
-        .map(|&(slot, key, size, flag)| (slot, (key, size, flag)))
-        .collect();
+    let xab_exceptions: HashMap<(u16, u32, bool), [u8; 4]> = if options.reference_history {
+        XAB_KEY_EXCEPTIONS
+            .iter()
+            .map(|&(slot, size, flag, key)| ((slot, size, flag), key))
+            .collect()
+    } else {
+        HashMap::new()
+    };
+    let xsb_exceptions: HashMap<u16, ([u8; 4], u32, bool)> = if options.reference_history {
+        XSB_ROW_EXCEPTIONS
+            .iter()
+            .map(|&(slot, key, size, flag)| (slot, (key, size, flag)))
+            .collect()
+    } else {
+        HashMap::new()
+    };
 
     // The volume's slot field is u16; a table beyond 65 536 slots is outside the
     // format's own addressing.
@@ -663,8 +677,9 @@ pub fn gen_index_streams(
                 let mut abuf = DirtyBuf::new();
                 let mut xbuf = DirtyBuf::new();
                 let mut prev_path: Option<&[u8]> = None;
-                let mut xab: Vec<(XabSortKey, IndexRecord)> = Vec::new();
-                let mut xsb: Vec<(XsbSortKey, IndexRecord)> = Vec::new();
+                let seg_len = end - start;
+                let mut xab: Vec<(XabSortKey, IndexRecord)> = Vec::with_capacity(seg_len * 3);
+                let mut xsb: Vec<(XsbSortKey, IndexRecord)> = Vec::with_capacity(seg_len);
                 for slot in start..end {
                     gen_index_slot(
                         sym,
@@ -683,15 +698,19 @@ pub fn gen_index_streams(
                 (xab, xsb)
             })
             .collect();
-    let mut xab: Vec<(XabSortKey, IndexRecord)> = Vec::new();
-    let mut xsb: Vec<(XsbSortKey, IndexRecord)> = Vec::new();
+    let total_xab: usize = per_segment.iter().map(|(a, _)| a.len()).sum();
+    let total_xsb: usize = per_segment.iter().map(|(_, b)| b.len()).sum();
+    let mut xab: Vec<(XabSortKey, IndexRecord)> = Vec::with_capacity(total_xab);
+    let mut xsb: Vec<(XsbSortKey, IndexRecord)> = Vec::with_capacity(total_xsb);
     for (segment_xab, segment_xsb) in per_segment {
         xab.extend(segment_xab);
         xsb.extend(segment_xsb);
     }
 
-    xab.par_sort_by(|a, b| a.0.cmp(&b.0));
-    xsb.par_sort_by(|a, b| a.0.cmp(&b.0));
+    rayon::join(
+        || xab.par_sort_by(|a, b| a.0.cmp(&b.0)),
+        || xsb.par_sort_by(|a, b| a.0.cmp(&b.0)),
+    );
     (
         xab.into_iter().map(|(_, r)| r).collect(),
         xsb.into_iter().map(|(_, r)| r).collect(),
@@ -750,16 +769,10 @@ fn gen_index_slot<'a>(
     }
 
     // ---- xab: the scope ancestors' words outermost first, then the own name's ----
-    let chain = scope_chain(sym, slot);
-    let mut tokens: Vec<Vec<u8>> = Vec::new();
-    for ancestor in chain.iter().rev() {
-        tokens.extend(camel_split(&sym[*ancestor].name));
-    }
-    tokens.extend(camel_split(&s.name));
-    let kept: Vec<&Vec<u8>> = tokens.iter().filter(|t| t.len() >= 2).collect();
     let fname = fold(&s.name);
-    for (i, token) in kept.iter().enumerate() {
-        let size = WORD_SIZE_BASE + WORD_SIZE_STEP * i as u32;
+    let mut word_idx = 0usize;
+    let mut emit_word = |token: &[u8]| {
+        let size = WORD_SIZE_BASE + WORD_SIZE_STEP * word_idx as u32;
         let flag = token.len() <= 4;
         let mut key = abuf.write(token);
         if options.reference_history {
@@ -773,11 +786,19 @@ fn gen_index_slot<'a>(
                 name: fname.clone(),
                 slot: slot as u16,
                 raw_last: 0,
-                wi: i as u16,
+                wi: word_idx as u16,
             },
             IndexRecord::from_sym(slot as u16, s, key, size | ((flag as u32) << 31)),
         ));
+        word_idx += 1;
+    };
+    if s.scope >= 0 {
+        let chain = scope_chain(sym, slot);
+        for ancestor in chain.iter().rev() {
+            for_each_camel_part(&sym[*ancestor].name, &mut emit_word);
+        }
     }
+    for_each_camel_part(&s.name, &mut emit_word);
     // the raw-name record: members only, after the word records
     if s.scope >= 0 && !NO_RAW_KINDS.contains(&s.kind) {
         let flag = s.name.len() <= 4;

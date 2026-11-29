@@ -661,7 +661,7 @@ impl CodeBlock {
                 format!(
                     "dst:{dst}, receiver:{receiver}, value:{value}, ic:[name:{}, shape:0x{:x}]",
                     ic.name.to_std_string_escaped(),
-                    ic.shape.borrow().to_addr_usize(),
+                    ic.addrs.get()[0],
                 )
             }
             Instruction::SetPropertyByName {
@@ -673,7 +673,7 @@ impl CodeBlock {
                 let ic = &self.ic[u32::from(*ic_index) as usize];
                 format!(
                     "object:{object}, receiver:{receiver}, value:{value}, ic:shape:0x{:x}",
-                    ic.shape.borrow().to_addr_usize(),
+                    ic.addrs.get()[0],
                 )
             }
             Instruction::GetPropertyByValue {

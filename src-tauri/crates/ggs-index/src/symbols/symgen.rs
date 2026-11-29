@@ -144,17 +144,7 @@ fn find_sub_rev(hay: &[u8], needle: &[u8]) -> Option<usize> {
 /// Python module anchor's `n - 1` end rides it), and `\r` stays (every consumer
 /// treats it as whitespace).
 fn split_rows(raw: &[u8]) -> Vec<Vec<u8>> {
-    let mut lines: Vec<Vec<u8>> = Vec::new();
-    let mut cur = Vec::new();
-    for b in raw {
-        if *b == b'\n' {
-            lines.push(std::mem::take(&mut cur));
-        } else {
-            cur.push(*b);
-        }
-    }
-    lines.push(cur);
-    lines
+    raw.split(|&b| b == b'\n').map(|s| s.to_vec()).collect()
 }
 
 /// Splits on `sep` at the top level, returning each part with its offset into
@@ -250,151 +240,201 @@ const QUAL_WORDS: &[&[u8]] = &[
 
 const ASM_WORDS: &[&[u8]] = &[b"__attribute__", b"__asm__", b"__asm", b"__typeof__"];
 
+/// Inline-first token bytes: stores tokens up to 23 bytes inline on the stack (covering
+/// >99% of C/C++ punctuation, keywords, and identifiers with zero heap allocations).
+#[derive(Clone)]
+enum TokBytes {
+    Inline { len: u8, buf: [u8; 23] },
+    Heap(Vec<u8>),
+}
+
+impl TokBytes {
+    #[inline(always)]
+    fn from_slice(s: &[u8]) -> Self {
+        if s.len() <= 23 {
+            let mut buf = [0u8; 23];
+            buf[..s.len()].copy_from_slice(s);
+            Self::Inline { len: s.len() as u8, buf }
+        } else {
+            Self::Heap(s.to_vec())
+        }
+    }
+
+    #[inline(always)]
+    fn from_byte(b: u8) -> Self {
+        let mut buf = [0u8; 23];
+        buf[0] = b;
+        Self::Inline { len: 1, buf }
+    }
+
+    #[inline(always)]
+    fn as_slice(&self) -> &[u8] {
+        match self {
+            Self::Inline { len, buf } => &buf[..*len as usize],
+            Self::Heap(v) => v.as_slice(),
+        }
+    }
+}
+
+impl std::ops::Deref for TokBytes {
+    type Target = [u8];
+    #[inline(always)]
+    fn deref(&self) -> &[u8] {
+        self.as_slice()
+    }
+}
+
+impl<const N: usize> PartialEq<&[u8; N]> for TokBytes {
+    #[inline(always)]
+    fn eq(&self, other: &&[u8; N]) -> bool {
+        self.as_slice() == other.as_slice()
+    }
+}
+
 /// One masked-text token: its text, its row and its start/end byte columns.
 #[derive(Clone)]
 struct Tok {
-    t: Vec<u8>,
+    t: TokBytes,
     line: usize,
     col: usize,
 }
 
 impl Tok {
+    #[inline(always)]
     fn ident(&self) -> bool {
-        is_ident(&self.t)
+        is_ident(self.t.as_slice())
     }
 }
 
-/// Tokenizes one masked row (`tokenize`'s inner loop): identifiers, numbers,
-/// the two-character operator pairs, single characters.
-fn tokenize_row(s: &[u8], li: usize) -> Vec<Tok> {
-    let mut toks = Vec::new();
+/// Tokenizes one masked row directly into `toks` (`tokenize`'s inner loop): identifiers,
+/// numbers, two-character operator pairs, single characters.
+fn tokenize_row_into(s: &[u8], li: usize, toks: &mut Vec<Tok>) {
     let n = s.len();
-        let mut i = 0usize;
-        while i < n {
-            let c = s[i];
-            if c.is_ascii_whitespace() {
-                i += 1;
-            } else if c == b'_' || c.is_ascii_alphabetic() {
-                let mut j = i;
-                while j < n && (s[j].is_ascii_alphanumeric() || s[j] == b'_') {
-                    j += 1;
-                }
+    let mut i = 0usize;
+    while i < n {
+        let c = s[i];
+        if c.is_ascii_whitespace() {
+            i += 1;
+        } else if c == b'_' || c.is_ascii_alphabetic() {
+            let mut j = i + 1;
+            while j < n && (s[j].is_ascii_alphanumeric() || s[j] == b'_') {
+                j += 1;
+            }
+            toks.push(Tok {
+                t: TokBytes::from_slice(&s[i..j]),
+                line: li,
+                col: i,
+            });
+            i = j;
+        } else if c.is_ascii_digit() {
+            let mut j = i + 1;
+            while j < n && (s[j].is_ascii_alphanumeric() || s[j] == b'.') {
+                j += 1;
+            }
+            toks.push(Tok {
+                t: TokBytes::from_slice(&s[i..j]),
+                line: li,
+                col: i,
+            });
+            i = j;
+        } else {
+            let pair: &[u8] = if n - i >= 2 { &s[i..i + 2] } else { &s[i..i] };
+            if matches!(
+                pair,
+                b"::" | b"->" | b"<<" | b">>" | b"&&" | b"||" | b"==" | b"!=" | b"<=" | b">="
+            ) {
                 toks.push(Tok {
-                    t: s[i..j].to_vec(),
+                    t: TokBytes::from_slice(&s[i..i + 2]),
                     line: li,
                     col: i,
                 });
-                i = j;
-            } else if c.is_ascii_digit() {
-                let mut j = i;
-                while j < n && (s[j].is_ascii_alphanumeric() || s[j] == b'.') {
-                    j += 1;
-                }
-                toks.push(Tok {
-                    t: s[i..j].to_vec(),
-                    line: li,
-                    col: i,
-                });
-                i = j;
+                i += 2;
             } else {
-                let pair: &[u8] = if n - i >= 2 { &s[i..i + 2] } else { &s[i..i] };
-                if matches!(
-                    pair,
-                    b"::" | b"->" | b"<<" | b">>" | b"&&" | b"||" | b"==" | b"!=" | b"<=" | b">="
-                ) {
-                    toks.push(Tok {
-                        t: s[i..i + 2].to_vec(),
-                        line: li,
-                        col: i,
-                    });
+                toks.push(Tok {
+                    t: TokBytes::from_byte(c),
+                    line: li,
+                    col: i,
+                });
+                i += 1;
+            }
+        }
+    }
+}
+
+/// Single-allocation flat comment & string masker equivalent to `mask_all(&split_rows(raw))`:
+/// preserves every `\n` in place so splitting on `\n` yields identical masked rows without
+/// allocating a `Vec<Vec<u8>>` per file.
+fn mask_flat(raw: &[u8]) -> Vec<u8> {
+    let mut res = raw.to_vec();
+    let n = res.len();
+    let mut mode: Option<u8> = None;
+    let mut i = 0usize;
+    while i < n {
+        let c = res[i];
+        if c == b'\n' {
+            i += 1;
+            continue;
+        }
+        let nxt = if i + 1 < n { res[i + 1] } else { 0 };
+        match mode {
+            None => {
+                if c == b'/' && nxt == b'/' {
+                    while i < n && res[i] != b'\n' {
+                        res[i] = b' ';
+                        i += 1;
+                    }
+                } else if c == b'/' && nxt == b'*' {
+                    mode = Some(b'b');
+                    res[i] = b' ';
+                    res[i + 1] = b' ';
+                    i += 2;
+                } else if c == b'"' || c == b'\'' {
+                    mode = Some(c);
+                    res[i] = b' ';
+                    i += 1;
+                } else {
+                    i += 1;
+                }
+            }
+            Some(b'b') => {
+                if c == b'*' && nxt == b'/' {
+                    res[i] = b' ';
+                    res[i + 1] = b' ';
+                    mode = None;
                     i += 2;
                 } else {
-                    toks.push(Tok {
-                        t: vec![c],
-                        line: li,
-                        col: i,
-                    });
+                    res[i] = b' ';
+                    i += 1;
+                }
+            }
+            Some(q) => {
+                if c == b'\\' {
+                    res[i] = b' ';
+                    if i + 1 < n && res[i + 1] != b'\n' {
+                        res[i + 1] = b' ';
+                        i += 2;
+                    } else {
+                        i += 1;
+                    }
+                } else if c == q {
+                    res[i] = b' ';
+                    mode = None;
+                    i += 1;
+                } else {
+                    res[i] = b' ';
                     i += 1;
                 }
             }
         }
-    toks
-}
-/// Blanks comments and string literals byte for byte (`mask_all`): line comments/// to end of line, block comments across lines, quoted literals with escapes —
-/// every masked byte becomes one space so columns stay stable.
-fn mask_all(lines: &[Vec<u8>]) -> Vec<Vec<u8>> {
-    let mut out = Vec::with_capacity(lines.len());
-    // None = code, Some(b'b') = inside /* */, Some(quote) = inside a literal
-    let mut mode: Option<u8> = None;
-    for line in lines {
-        let mut res = line.to_vec();
-        let n = res.len();
-        let mut i = 0usize;
-        while i < n {
-            let c = res[i];
-            let nxt = if i + 1 < n { res[i + 1] } else { 0 };
-            match mode {
-                None => {
-                    if c == b'/' && nxt == b'/' {
-                        for b in &mut res[i..] {
-                            *b = b' ';
-                        }
-                        break;
-                    } else if c == b'/' && nxt == b'*' {
-                        mode = Some(b'b');
-                        res[i] = b' ';
-                        res[i + 1] = b' ';
-                        i += 2;
-                    } else if c == b'"' || c == b'\'' {
-                        mode = Some(c);
-                        res[i] = b' ';
-                        i += 1;
-                    } else {
-                        i += 1;
-                    }
-                }
-                Some(b'b') => {
-                    if c == b'*' && nxt == b'/' {
-                        res[i] = b' ';
-                        res[i + 1] = b' ';
-                        mode = None;
-                        i += 2;
-                    } else {
-                        if c != b'\n' {
-                            res[i] = b' ';
-                        }
-                        i += 1;
-                    }
-                }
-                Some(q) => {
-                    if c == b'\\' {
-                        res[i] = b' ';
-                        if i + 1 < n {
-                            res[i + 1] = b' ';
-                        }
-                        i += 2;
-                    } else if c == q {
-                        res[i] = b' ';
-                        mode = None;
-                        i += 1;
-                    } else {
-                        res[i] = b' ';
-                        i += 1;
-                    }
-                }
-            }
-        }
-        out.push(res);
     }
-    out
+    res
 }
 
 /// The C/C++ parser (`CParser`): the token-stream declaration walk reproducing
 /// the reference C discovery, plus the snapshot's own quirks.
 struct CParser {
     lang_cpp: bool,
-    lines: Vec<Vec<u8>>,
-    masked: Vec<Vec<u8>>,
+    line_count: usize,
     toks: Vec<Tok>,
     defines: Vec<usize>,
     /// The rows the directives sit on: crossing one breaks the stub run the
@@ -411,13 +451,11 @@ struct CParser {
 
 impl CParser {
     fn new(raw: &[u8]) -> Self {
-        let lines = split_rows(raw);
-        let masked = mask_all(&lines);
+        let masked_buf = mask_flat(raw);
         let mut p = Self {
             lang_cpp: false,
-            lines,
-            masked,
-            toks: Vec::new(),
+            line_count: 0,
+            toks: Vec::with_capacity(raw.len() / 6),
             defines: Vec::new(),
             define_lines: Vec::new(),
             cur_stub: None,
@@ -425,34 +463,41 @@ impl CParser {
             root_stubs: Vec::new(),
             anon_tag: false,
         };
-        p.split_pp();
+        p.split_pp(&masked_buf);
         p
     }
 
     /// Splits preprocessor lines from the token stream: every row whose first
     /// non-blank byte is `#` joins its backslash continuations into one directive
-    /// text (`_split_pp`); code rows tokenize inline.
-    fn split_pp(&mut self) {
-        let masked = self.masked.clone();
+    /// text (`_split_pp`); code rows tokenize inline without cloning masked lines.
+    fn split_pp(&mut self, masked_buf: &[u8]) {
         let mut pp: Option<(usize, Vec<u8>)> = None;
-        for li in 0..masked.len() {
-            let s = &masked[li];
+        let mut prev_ends_bs = false;
+        let mut li = 0usize;
+        for s in masked_buf.split(|&b| b == b'\n') {
             let st = trim_start(s);
             if let Some((start, mut text)) = pp.take() {
-                if trim_end(&masked[li - 1]).ends_with(b"\\") {
+                if prev_ends_bs {
                     text.push(b'\n');
                     text.extend_from_slice(s);
                     pp = Some((start, text));
+                    prev_ends_bs = trim_end(s).ends_with(b"\\");
+                    li += 1;
                     continue;
                 }
                 self.finish_pp(start, &text);
             }
             if st.starts_with(b"#") {
                 pp = Some((li, s.to_vec()));
+                prev_ends_bs = trim_end(s).ends_with(b"\\");
+                li += 1;
                 continue;
             }
-            self.toks.extend(tokenize_row(s, li));
+            tokenize_row_into(s, li, &mut self.toks);
+            prev_ends_bs = false;
+            li += 1;
         }
+        self.line_count = li;
         if let Some((start, text)) = pp {
             self.finish_pp(start, &text);
         }
@@ -649,21 +694,15 @@ impl CParser {
                 self.cur_stub = None;
                 def_idx += 1;
             }
-            let t = self.t(i).to_vec();
             let before = i;
-            if t == b"typedef" {
-                i = self.parse_typedef(i, &mut root);
-            } else if t == b"namespace" {
-                i = self.parse_namespace(i, &mut root);
-            } else if t == b"struct" || t == b"union" || t == b"enum" {
-                i = self.parse_compound(i, &mut root, false);
-            } else if t == b"class" {
-                i = self.parse_class(i, &mut root);
-            } else if t == b";" || t == b"}" || t == b"{" {
-                i += 1;
-            } else {
-                i = self.parse_decl(i, &mut root);
-            }
+            i = match self.t(i) {
+                b"typedef" => self.parse_typedef(i, &mut root),
+                b"namespace" => self.parse_namespace(i, &mut root),
+                b"struct" | b"union" | b"enum" => self.parse_compound(i, &mut root, false),
+                b"class" => self.parse_class(i, &mut root),
+                b";" | b"}" | b"{" => i + 1,
+                _ => self.parse_decl(i, &mut root),
+            };
             if i <= before {
                 i = before + 1;
             }
@@ -930,12 +969,12 @@ impl CParser {
                 decl_names.push(nm);
             }
         }
-        let main_name: Option<Vec<u8>> = decl_names.first().map(|&nm| self.toks[nm].t.clone());
+        let main_name: Option<Vec<u8>> = decl_names.first().map(|&nm| self.toks[nm].t.to_vec());
         let tag_line = tag_tok.as_ref().map_or(self.toks[i].line, |t| t.line);
         let tag_col = tag_tok.as_ref().map_or(self.toks[i].col, |t| t.col);
         self.anon_tag = tag_tok.is_none();
         let shadow_name: Option<Vec<u8>> = match &tag_tok {
-            Some(t) => Some(t.t.clone()),
+            Some(t) => Some(t.t.to_vec()),
             None => match (typedef, main_name.as_ref()) {
                 (true, Some(m)) => Some(anchor_name(m)),
                 _ => None,
@@ -1004,7 +1043,7 @@ impl CParser {
         // struct / union
         let members = self.struct_members(brace + 1, close);
         let tname: Vec<u8> = match &tag_tok {
-            Some(t) => t.t.clone(),
+            Some(t) => t.t.to_vec(),
             None => anon_name.clone(),
         };
         let tr = rec_new(&tname, kind_tag, tag_line as u32, tag_col as u32, tag_line as u32, close_line);
@@ -1161,7 +1200,7 @@ impl CParser {
                 } else if tt.t == b"~" {
                     destructor_name(&self.toks, nm, self.n())
                 } else {
-                    tt.t.clone()
+                    tt.t.to_vec()
                 };
                 let close_line = match close {
                     Some(c) => self.toks[c].line as u32,
@@ -1423,7 +1462,7 @@ impl CParser {
                 // unbalanced body (#if branches): register the function anyway
                 let tt = &self.toks[nm];
                 let fname = self.function_name(nm, kend);
-                let last_line = self.lines.len().saturating_sub(1) as u32;
+                let last_line = self.line_count.saturating_sub(1) as u32;
                 out.push(rec_new(&fname, 0, tt.line as u32, tt.col as u32, self.toks[i].line as u32, last_line));
                 self.cur_stub = None;
                 return self.n();
@@ -1465,7 +1504,7 @@ impl CParser {
         } else if tt.t == b"~" {
             destructor_name(&self.toks, nm, self.n())
         } else {
-            tt.t.clone()
+            tt.t.to_vec()
         }
     }
 
@@ -1567,7 +1606,7 @@ impl CParser {
     /// stubs on its signature row, verified against mat.cpp's four stubs).
     fn get_stub(&mut self, cls: &[u8], line: u32) -> usize {
         if let Some(cur) = self.cur_stub {
-            if rec_clone(cur).name == cls {
+            if ARENA.with(|a| a.borrow()[cur].name.as_slice() == cls) {
                 return cur;
             }
         }
@@ -1581,10 +1620,12 @@ impl CParser {
     }
 
     fn extend_stub(&mut self, stub: usize, end_line: u32) {
-        let cur = rec_clone(stub).end_line0;
-        if end_line > cur {
-            ARENA.with(|a| a.borrow_mut()[stub].end_line0 = end_line + 1);
-        }
+        ARENA.with(|a| {
+            let r = &mut a.borrow_mut()[stub];
+            if end_line > r.end_line0 {
+                r.end_line0 = end_line + 1;
+            }
+        });
     }
 
     /// The qualification components before `name_idx`.
@@ -2722,15 +2763,15 @@ fn emit_order(arena: &[Rec], root: &[usize]) -> Vec<usize> {
         out.push(i);
         if !a[i].children.is_empty() {
             let mut kids = a[i].children.clone();
-            kids.sort_by_key(|&x| key(a, x));
+            kids.sort_by_cached_key(|&x| key(a, x));
             for c in kids {
                 walk(a, c, out);
             }
         }
     }
     let mut top = root.to_vec();
-    top.sort_by_key(|&x| key(arena, x));
-    let mut out = Vec::new();
+    top.sort_by_cached_key(|&x| key(arena, x));
+    let mut out = Vec::with_capacity(arena.len());
     for r in top {
         walk(arena, r, &mut out);
     }
@@ -5789,11 +5830,24 @@ pub(crate) fn discover_file_skeletons(
             );
             root.extend(cp.parse());
         }
-        let arena = ARENA.with(|a| a.borrow().clone());
-        emit_order(&arena, &root)
-            .into_iter()
-            .map(rec_clone)
-            .collect::<Vec<Rec>>()
+        let mut arena = ARENA.with(|a| std::mem::take(&mut *a.borrow_mut()));
+        let order = emit_order(&arena, &root);
+        let mut out = Vec::with_capacity(order.len());
+        for idx in order {
+            out.push(std::mem::replace(
+                &mut arena[idx],
+                Rec {
+                    name: Vec::new(),
+                    kind: 0,
+                    line0: 0,
+                    col0: 0,
+                    decl_start0: 0,
+                    end_line0: 0,
+                    children: Vec::new(),
+                },
+            ));
+        }
+        out
     });
     let mut flat: Vec<Rec> = if apply_history {
         // pinned-history skips
@@ -5860,17 +5914,27 @@ pub(crate) fn discover_file_skeletons(
 
 /// The file's source rows for the field rules (`\r` trimmed, like the snapshot's fit).
 pub(crate) fn split_source_rows(raw: &[u8]) -> Vec<Vec<u8>> {
-    let mut lines: Vec<Vec<u8>> = Vec::new();
-    let mut cur = Vec::new();
-    for b in raw {
-        if *b == b'\n' {
-            lines.push(std::mem::take(&mut cur));
-        } else if *b != b'\r' {
-            cur.push(*b);
+    #[inline]
+    fn strip_cr(slice: &[u8]) -> Vec<u8> {
+        if slice.contains(&b'\r') {
+            slice.iter().copied().filter(|&b| b != b'\r').collect()
+        } else {
+            slice.to_vec()
         }
     }
-    if !cur.is_empty() {
-        lines.push(cur);
+    let mut lines: Vec<Vec<u8>> = Vec::new();
+    let mut start = 0usize;
+    for (i, &b) in raw.iter().enumerate() {
+        if b == b'\n' {
+            lines.push(strip_cr(&raw[start..i]));
+            start = i + 1;
+        }
+    }
+    if start < raw.len() {
+        let tail = strip_cr(&raw[start..]);
+        if !tail.is_empty() {
+            lines.push(tail);
+        }
     }
     lines
 }

@@ -359,6 +359,19 @@ pub(crate) struct State {
     /// Set by [`run_command`] when it parked this request's promise: the `Job::Request`
     /// arm then leaves the reply to the park poll. Cleared before each request runs.
     command_parked: bool,
+    /// Whether `vscode-shim.cjs` has already been evaluated in this Boa context
+    /// (`--standby` / `--preload` warm pool).
+    vscode_shim_loaded: bool,
+    /// Resolved entry path supplied by `--preload` or `initialize.params.entryOverride`.
+    preloaded_entry: Option<PathBuf>,
+    /// Pre-compiled CJS wrapper functions `(function(exports, require, ...) { ... })`
+    /// evaluated ahead of `initialize` by `--preload` without running the module body.
+    precompiled_cjs: HashMap<PathBuf, boa_engine::JsObject>,
+    /// Installed vscode shim object (`{ api, activate, hydrate }`) created during
+    /// `--preload` with a placeholder context before `initialize` arrives.
+    preloaded_shim: Option<boa_engine::JsObject>,
+    /// Evaluated `module.exports` of the extension entry pre-executed during `--preload`.
+    preloaded_exports: Option<JsValue>,
 }
 
 /// One runCommand whose answer waits on the user: the handler's promise and the wire
@@ -409,6 +422,11 @@ impl State {
             async_host_requests: HashMap::new(),
             parked_commands: Vec::new(),
             command_parked: false,
+            vscode_shim_loaded: false,
+            preloaded_entry: None,
+            precompiled_cjs: HashMap::new(),
+            preloaded_shim: None,
+            preloaded_exports: None,
         }
     }
 
@@ -540,8 +558,19 @@ pub(crate) fn native_callable(
 
 /* ---------- the process entry and the protocol loop ---------- */
 
-/// The binary's entry (`src/bin/ggs_node.rs`): `ggs-node <entry.js>` runs the package's
-/// main as its backend, over real stdio.
+/// How `ggs-node` was launched: directly for an extension entry, as a warm `--standby`
+/// process waiting for `initialize.params.entryOverride`, or as a per-extension
+/// `--preload <ext_dir> <entry>` process with prelude, vscode-shim, and entry bytecode
+/// already warmed in memory.
+#[derive(Clone, Debug)]
+pub enum LaunchMode {
+    Direct(PathBuf),
+    Standby,
+    Preload { ext_dir: PathBuf, entry: PathBuf },
+}
+
+/// The binary's entry (`src/bin/ggs_node.rs`): `ggs-node <entry.js>`, `ggs-node --standby`,
+/// or `ggs-node --preload <ext_dir> <entry.js>`.
 pub fn run() {
     // Parity with `ggs-ext/1`'s convention (`ext_process.rs`): a backend that keeps
     // per-instance state can tell two concurrently running windows apart.
@@ -550,12 +579,21 @@ pub fn run() {
         "[ggs-node] starting (pid {}, instance {instance})",
         std::process::id()
     );
-    let Some(entry) = std::env::args().nth(1).map(PathBuf::from) else {
-        eprintln!("[ggs-node] usage: ggs-node <entry.js>");
-        std::process::exit(2);
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let mode = match args.first().map(String::as_str) {
+        Some("--standby") => LaunchMode::Standby,
+        Some("--preload") if args.len() >= 3 => LaunchMode::Preload {
+            ext_dir: PathBuf::from(&args[1]),
+            entry: PathBuf::from(&args[2]),
+        },
+        Some(entry) => LaunchMode::Direct(PathBuf::from(entry)),
+        None => {
+            eprintln!("[ggs-node] usage: ggs-node [--standby | --preload <ext_dir> <entry.js> | <entry.js>]");
+            std::process::exit(2);
+        }
     };
-    serve_on(
-        entry,
+    serve_mode(
+        mode,
         std::io::BufReader::new(std::io::stdin()),
         std::io::stdout(),
     );
@@ -571,13 +609,26 @@ pub fn serve_on<R: std::io::BufRead, W: std::io::Write + Send + 'static>(
     reader: R,
     writer: W,
 ) {
+    serve_mode(LaunchMode::Direct(entry), reader, writer);
+}
+
+/// Same as [`serve_on`], parameterized by [`LaunchMode`] (`Direct`, `Standby`, `Preload`).
+pub fn serve_mode<R: std::io::BufRead, W: std::io::Write + Send + 'static>(
+    mode: LaunchMode,
+    reader: R,
+    writer: W,
+) {
     let (tx, rx) = mpsc::channel();
     let wake: Arc<(Mutex<bool>, Condvar)> = Arc::new((Mutex::new(false), Condvar::new()));
     let pump = Pump {
         queue: Mutex::new(tx),
         wake: Arc::clone(&wake),
     };
-    let package_root = find_package_root(&entry);
+    let package_root = match &mode {
+        LaunchMode::Direct(entry) => find_package_root(entry),
+        LaunchMode::Preload { ext_dir, .. } => ext_dir.clone(),
+        LaunchMode::Standby => std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")),
+    };
     let js_pump = pump.clone();
     let serve_pump = pump.clone();
     let js_thread = std::thread::Builder::new()
@@ -586,7 +637,7 @@ pub fn serve_on<R: std::io::BufRead, W: std::io::Write + Send + 'static>(
         .spawn(move || {
             boa_engine::parser::stack_guard::arm(JS_THREAD_STACK);
             STATE.with(|slot| *slot.borrow_mut() = Some(State::new(js_pump, package_root)));
-            js_main(rx, wake, entry);
+            js_main(rx, wake, mode);
             boa_engine::parser::stack_guard::disarm();
         })
         .expect("the ggs-node JS thread spawns");
@@ -809,7 +860,7 @@ pub(crate) fn run_worker_thread(
 
 /* ---------- the JS thread: bootstrap, then the one event loop ---------- */
 
-fn js_main(rx: mpsc::Receiver<Job>, wake: Arc<(Mutex<bool>, Condvar)>, entry: PathBuf) {
+fn js_main(rx: mpsc::Receiver<Job>, wake: Arc<(Mutex<bool>, Condvar)>, mode: LaunchMode) {
     // This thread does all the heavy lifting (every parse, compile and run): its small
     // allocations skip the shared pool's lock (a no-op where `GgsAlloc` is not installed).
     alloc::enable_thread_cache();
@@ -835,7 +886,7 @@ fn js_main(rx: mpsc::Receiver<Job>, wake: Arc<(Mutex<bool>, Condvar)>, entry: Pa
     // over a freed heap aborted the process intermittently).
     let _teardown = StateTeardown;
     let booted = contained(&mut context, "the bootstrap", |context| {
-        bootstrap(context, &entry)
+        bootstrap_mode(context, &mode)
     });
     match booted {
         Some(Ok(())) => {}
@@ -1171,30 +1222,18 @@ fn is_frame_program_source(source: &str) -> bool {
         || source.contains("from 'vscode'")
 }
 
-fn bootstrap(context: &mut Context, entry: &Path) -> Result<(), String> {
-    builtins::register_natives(context).map_err(|e| e.to_string())?;
-    napi_host::install(context as *mut Context);
-    // The prelude is declarations-free (IIFEs and `globalThis` assignments), so it rides
-    // the module bytecode cache like any bundle: parse and compile once per machine, a
-    // blob read on every start (see `require::evaluate_cached_script`).
-    require::evaluate_cached_script("prelude", PRELUDE, context)
-        .map_err(|e| format!("the prelude failed: {e}"))?;
-    // A VS Code extension's main is a real frame program: it `require`s 'vscode' and runs
-    // on the API. Only the fact is established here — the shim bundle's evaluation waits
-    // for the activation job (`initialize`'s), so a handshake that must turn around in
-    // milliseconds never pays it. Without the shim bundle on disk the activation job logs
-    // the honest skip.
-    // Both module systems count: `require('vscode')`, aliased bundler requires such as
-    // `const r = require; r('vscode')` (Google Antigravity's Closure/esbuild bundle),
-    // dynamic `import('vscode')`, and an ES module's `import … from "vscode"`.
-    let entry = resolve_entry(entry);
-    let frame_program = std::fs::read_to_string(&entry)
-        .map(|source| is_frame_program_source(&source))
-        .unwrap_or(false);
-    if frame_program {
-        with_state(|state| state.frame_program = true);
-        return Ok(());
+fn preload_vscode_shim(context: &mut Context) {
+    if with_state(|state| state.vscode_shim_loaded) {
+        return;
     }
+    if let Some(Ok(source)) = find_vscode_shim().map(|path| std::fs::read_to_string(&path)) {
+        if require::evaluate_cached_script("vscode-shim", &source, context).is_ok() {
+            with_state(|state| state.vscode_shim_loaded = true);
+        }
+    }
+}
+
+fn load_non_frame_entry(context: &mut Context, entry: &Path) {
     let specifier = entry.display().to_string();
     let parent = entry
         .parent()
@@ -1208,12 +1247,120 @@ fn bootstrap(context: &mut Context, entry: &Path) -> Result<(), String> {
             if let Some(exports) = exports.as_object() {
                 with_state(|state| state.main_exports = Some(exports.clone().into()));
             }
-            Ok(())
         }
         Err(error) => {
             with_state(|state| {
                 state.log("warn", &format!("the entry module did not load: {error}"))
             });
+        }
+    }
+}
+
+fn preload_frame_program(context: &mut Context, ext_dir: &Path, resolved: &Path) -> Result<(), String> {
+    if !with_state(|state| state.vscode_shim_loaded) {
+        return Err("vscode shim not loaded".to_owned());
+    }
+    let package_json = std::fs::read_to_string(ext_dir.join("package.json"))
+        .ok()
+        .and_then(|text| serde_json::from_str::<Value>(text.trim_start_matches('\u{feff}')).ok())
+        .filter(Value::is_object);
+    let extension_id = package_json
+        .as_ref()
+        .and_then(|pkg| {
+            let pub_name = pkg.get("publisher").and_then(Value::as_str)?;
+            let name = pkg.get("name").and_then(Value::as_str)?;
+            Some(format!("{pub_name}.{name}"))
+        })
+        .unwrap_or_else(|| "extension".to_owned());
+    let global = context.global_object().clone();
+    let install = global
+        .get(key("__ggsVscodeShimInstall"), context)
+        .map_err(|e| e.to_string())?
+        .as_object()
+        .ok_or("the vscode shim exposes no installer")?
+        .clone();
+    let args = JsValue::from_json(
+        &json!({
+            "extensionId": extension_id,
+            "extensionPath": ext_dir.display().to_string(),
+            "workspaceFolders": [],
+            "packageJSON": package_json,
+            "preload": true,
+        }),
+        context,
+    )
+    .map_err(|e| e.to_string())?;
+    let installed = install
+        .call(&JsValue::undefined(), &[args], context)
+        .map_err(|e| e.to_string())?;
+    let Some(installed) = installed.as_object() else {
+        return Err("preload shim install returned nothing".to_owned());
+    };
+    let api = installed
+        .get(key("api"), context)
+        .map_err(|e| e.to_string())?;
+    with_state(|state| state.vscode_api = Some(api));
+    let entry_str = resolved.display().to_string();
+    let exports = require::require(ext_dir, &entry_str, context).map_err(|e| e.to_string())?;
+    with_state(|state| {
+        state.preloaded_shim = Some(installed);
+        state.preloaded_exports = Some(exports);
+    });
+    Ok(())
+}
+
+fn bootstrap_mode(context: &mut Context, mode: &LaunchMode) -> Result<(), String> {
+    builtins::register_natives(context).map_err(|e| e.to_string())?;
+    napi_host::install(context as *mut Context);
+    // The prelude is declarations-free (IIFEs and `globalThis` assignments), so it rides
+    // the module bytecode cache like any bundle: parse and compile once per machine, a
+    // blob read on every start (see `require::evaluate_cached_script`).
+    require::evaluate_cached_script("prelude", PRELUDE, context)
+        .map_err(|e| format!("the prelude failed: {e}"))?;
+    match mode {
+        LaunchMode::Standby => {
+            // Warm `vscode-shim` ahead of `initialize` so standby handoff skips both
+            // OS spawn, prelude evaluation, and shim evaluation.
+            preload_vscode_shim(context);
+            Ok(())
+        }
+        LaunchMode::Preload { ext_dir, entry } => {
+            with_state(|state| state.package_root = ext_dir.clone());
+            preload_vscode_shim(context);
+            let resolved = resolve_entry(entry);
+            let frame_program = std::fs::read_to_string(&resolved)
+                .map(|source| is_frame_program_source(&source))
+                .unwrap_or(false);
+            if frame_program {
+                with_state(|state| {
+                    state.frame_program = true;
+                    state.preloaded_entry = Some(resolved.clone());
+                });
+                // Speculatively install the vscode shim with a placeholder context and
+                // evaluate `require(entry)` in the background so heavy top-level module
+                // initialization (e.g. Antigravity's Protobuf FileDescriptorProto decoding)
+                // finishes completely off the user-facing critical path.
+                if preload_frame_program(context, ext_dir, &resolved).is_err() {
+                    require::preload_module(&resolved, context);
+                }
+                return Ok(());
+            }
+            load_non_frame_entry(context, &resolved);
+            Ok(())
+        }
+        LaunchMode::Direct(entry) => {
+            let resolved = resolve_entry(entry);
+            let frame_program = std::fs::read_to_string(&resolved)
+                .map(|source| is_frame_program_source(&source))
+                .unwrap_or(false);
+            if frame_program {
+                with_state(|state| {
+                    state.frame_program = true;
+                    state.preloaded_entry = Some(resolved);
+                });
+                return Ok(());
+            }
+            load_non_frame_entry(context, &resolved);
             Ok(())
         }
     }
@@ -1264,11 +1411,50 @@ fn handle_request(
                 if let Some(path) = params.get("extensionPath").and_then(Value::as_str) {
                     let path = PathBuf::from(path);
                     if path.is_dir() {
+                        let _ = std::env::set_current_dir(&path);
                         state.package_root = path;
                     }
                 }
                 state.launcher = read_launcher(&state.package_root);
             });
+            // Apply per-extension environment overrides forwarded when reusing a `--standby`
+            // process (both OS process env and JS `process.env`).
+            if let Some(env_map) = params.get("env").and_then(Value::as_object) {
+                let process_env = context
+                    .global_object()
+                    .get(key("process"), context)
+                    .ok()
+                    .and_then(|p| p.as_object())
+                    .and_then(|p| p.get(key("env"), context).ok())
+                    .and_then(|e| e.as_object());
+                for (k, v) in env_map {
+                    if let Some(val) = v.as_str() {
+                        std::env::set_var(k, val);
+                        if let Some(ref js_env) = process_env {
+                            let _ = js_env.set(
+                                boa_engine::JsString::from(k.as_str()),
+                                text(val),
+                                false,
+                                context,
+                            );
+                        }
+                    }
+                }
+            }
+            if let Some(entry_override) = params.get("entryOverride").and_then(Value::as_str) {
+                let resolved = resolve_entry(Path::new(entry_override));
+                let is_frame = std::fs::read_to_string(&resolved)
+                    .map(|source| is_frame_program_source(&source))
+                    .unwrap_or(false);
+                if is_frame {
+                    with_state(|state| {
+                        state.frame_program = true;
+                        state.preloaded_entry = Some(resolved);
+                    });
+                } else {
+                    load_non_frame_entry(context, &resolved);
+                }
+            }
             merge_env(context, params);
             // A frame program activates as the very next job, not inside the handshake: a
             // real bundle's parse-and-compile is seconds on the interpreter, and the
@@ -1360,28 +1546,33 @@ fn handle_request(
 /// runs to settlement — the package's own program, hosted.
 fn install_frame_program(context: &mut Context, params: &Value) -> Result<(), String> {
     let trace = std::env::var("GGS_TRACE_BOOT").is_ok();
-    match find_vscode_shim().map(|path| std::fs::read_to_string(&path)) {
-        Some(Ok(source)) => {
-            if trace {
-                eprintln!(
-                    "[boot] evaluating the vscode shim bundle ({} bytes)",
-                    source.len()
+    if !with_state(|state| state.vscode_shim_loaded) {
+        match find_vscode_shim().map(|path| std::fs::read_to_string(&path)) {
+            Some(Ok(source)) => {
+                if trace {
+                    eprintln!(
+                        "[boot] evaluating the vscode shim bundle ({} bytes)",
+                        source.len()
+                    );
+                }
+                // The shim is a strict-mode IIFE with no top-level declarations — the
+                // bytecode cache applies (see `require::evaluate_cached_script`).
+                require::evaluate_cached_script("vscode-shim", &source, context)
+                    .map_err(|e| format!("the vscode shim failed: {e}"))?;
+                with_state(|state| state.vscode_shim_loaded = true);
+            }
+            Some(Err(e)) => {
+                return Err(format!("the vscode shim is unreadable ({e})"));
+            }
+            None => {
+                return Err(
+                    "the entry is a workbench frame program and no vscode shim ships with this host"
+                        .to_owned(),
                 );
             }
-            // The shim is a strict-mode IIFE with no top-level declarations — the
-            // bytecode cache applies (see `require::evaluate_cached_script`).
-            require::evaluate_cached_script("vscode-shim", &source, context)
-                .map_err(|e| format!("the vscode shim failed: {e}"))?;
         }
-        Some(Err(e)) => {
-            return Err(format!("the vscode shim is unreadable ({e})"));
-        }
-        None => {
-            return Err(
-                "the entry is a workbench frame program and no vscode shim ships with this host"
-                    .to_owned(),
-            );
-        }
+    } else if trace {
+        eprintln!("[boot] vscode shim already preloaded");
     }
     let extension_id = params
         .get("extensionId")
@@ -1404,13 +1595,6 @@ fn install_frame_program(context: &mut Context, params: &Value) -> Result<(), St
                 .collect()
         })
         .unwrap_or_default();
-    let global = context.global_object().clone();
-    let install = global
-        .get(key("__ggsVscodeShimInstall"), context)
-        .map_err(|e| e.to_string())?
-        .as_object()
-        .ok_or("the vscode shim exposes no installer")?
-        .clone();
     let args = JsValue::from_json(
         &json!({
             "extensionId": extension_id,
@@ -1421,33 +1605,64 @@ fn install_frame_program(context: &mut Context, params: &Value) -> Result<(), St
         context,
     )
     .map_err(|e| e.to_string())?;
-    let installed = install
-        .call(&JsValue::undefined(), &[args], context)
-        .map_err(|e| e.to_string())?;
-    if trace {
-        eprintln!("[boot] the shim install call returned");
-    }
-    let installed = settle(context, installed).map_err(|e| e.to_string())?;
-    if trace {
-        eprintln!("[boot] the shim install settled");
-    }
-    let Some(installed) = installed.as_object() else {
-        return Err("the vscode shim installer answered nothing".to_owned());
+    let preloaded = with_state(|state| (state.preloaded_shim.take(), state.preloaded_exports.take()));
+    let (installed, exports) = if let (Some(installed), Some(exports)) = preloaded {
+        if trace {
+            eprintln!("[boot] reusing preloaded shim + evaluated entry module");
+        }
+        if let Ok(hydrate) = installed.get(key("hydrate"), context) {
+            if let Some(hydrate) = hydrate.as_object() {
+                hydrate
+                    .call(&installed.clone().into(), &[args], context)
+                    .map_err(|e| e.to_string())?;
+            }
+        }
+        if trace {
+            eprintln!("[boot] preloaded shim hydrated");
+        }
+        (installed, exports)
+    } else {
+        let global = context.global_object().clone();
+        let install = global
+            .get(key("__ggsVscodeShimInstall"), context)
+            .map_err(|e| e.to_string())?
+            .as_object()
+            .ok_or("the vscode shim exposes no installer")?
+            .clone();
+        let installed = install
+            .call(&JsValue::undefined(), &[args], context)
+            .map_err(|e| e.to_string())?;
+        if trace {
+            eprintln!("[boot] the shim install call returned");
+        }
+        let installed = settle(context, installed).map_err(|e| e.to_string())?;
+        if trace {
+            eprintln!("[boot] the shim install settled");
+        }
+        let Some(installed) = installed.as_object() else {
+            return Err("the vscode shim installer answered nothing".to_owned());
+        };
+        let api = installed
+            .get(key("api"), context)
+            .map_err(|e| e.to_string())?;
+        with_state(|state| state.vscode_api = Some(api.clone()));
+        let (package_root, preloaded_entry) = with_state(|state| {
+            (
+                state.package_root.display().to_string(),
+                state.preloaded_entry.clone(),
+            )
+        });
+        let entry = preloaded_entry
+            .unwrap_or_else(|| PathBuf::from(&package_root).join(find_entry(&package_root)))
+            .display()
+            .to_string();
+        let parent = PathBuf::from(&package_root);
+        let exports = require::require(&parent, &entry, context).map_err(|e| e.to_string())?;
+        if trace {
+            eprintln!("[boot] the entry module loaded");
+        }
+        (installed, exports)
     };
-    let api = installed
-        .get(key("api"), context)
-        .map_err(|e| e.to_string())?;
-    with_state(|state| state.vscode_api = Some(api.clone()));
-    let package_root = with_state(|state| state.package_root.display().to_string());
-    let entry = PathBuf::from(&package_root)
-        .join(find_entry(&package_root))
-        .display()
-        .to_string();
-    let parent = PathBuf::from(&package_root);
-    let exports = require::require(&parent, &entry, context).map_err(|e| e.to_string())?;
-    if trace {
-        eprintln!("[boot] the entry module loaded");
-    }
     let activate = installed
         .get(key("activate"), context)
         .map_err(|e| e.to_string())?;

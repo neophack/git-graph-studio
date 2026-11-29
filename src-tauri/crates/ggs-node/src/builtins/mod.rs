@@ -10,6 +10,7 @@
 //! The per-domain implementations sit beside this file: [`child`], [`fs`], [`path`],
 //! [`os`], [`core`] (the prelude's natives), [`support`] (shared helpers).
 
+mod accel;
 mod child;
 mod cookie_jar;
 mod core;
@@ -18,6 +19,7 @@ mod h2_net;
 mod net;
 mod os;
 mod path;
+mod protobuf;
 mod support;
 mod tls_net;
 mod worker_threads;
@@ -235,6 +237,31 @@ pub fn register_natives(context: &mut Context) -> JsResult<()> {
             NativeFunction::from_fn_ptr(core::hmac_sha256_hex),
         ),
         (
+            "__ggsHmacBytes",
+            3,
+            NativeFunction::from_fn_ptr(core::hmac_bytes),
+        ),
+        (
+            "__ggsBufferConcat",
+            2,
+            NativeFunction::from_fn_ptr(core::buffer_concat),
+        ),
+        (
+            "__ggsBufferIndexOf",
+            4,
+            NativeFunction::from_fn_ptr(core::buffer_index_of),
+        ),
+        (
+            "__ggsBufferCompare",
+            2,
+            NativeFunction::from_fn_ptr(core::buffer_compare),
+        ),
+        (
+            "__ggsBufferEquals",
+            2,
+            NativeFunction::from_fn_ptr(core::buffer_equals),
+        ),
+        (
             "__ggsHkdfSha256",
             4,
             NativeFunction::from_fn_ptr(core::hkdf_sha256),
@@ -265,6 +292,21 @@ pub fn register_natives(context: &mut Context) -> JsResult<()> {
             NativeFunction::from_fn_ptr(core::base64_decode),
         ),
         (
+            "__ggsProtoBase64Dec",
+            1,
+            NativeFunction::from_fn_ptr(protobuf::proto_base64_dec),
+        ),
+        (
+            "__ggsProtoBase64Enc",
+            1,
+            NativeFunction::from_fn_ptr(protobuf::proto_base64_enc),
+        ),
+        (
+            "__ggsDecodeFileDescriptorProto",
+            1,
+            NativeFunction::from_fn_ptr(protobuf::decode_file_descriptor_proto),
+        ),
+        (
             "__ggsBtoa",
             1,
             NativeFunction::from_fn_ptr(core::btoa_native),
@@ -293,6 +335,56 @@ pub fn register_natives(context: &mut Context) -> JsResult<()> {
             "__ggsHexDecode",
             1,
             NativeFunction::from_fn_ptr(core::hex_decode),
+        ),
+        (
+            "__ggsUrlParse",
+            2,
+            NativeFunction::from_fn_ptr(core::url_parse),
+        ),
+        (
+            "__ggsUtf16LeEncode",
+            1,
+            NativeFunction::from_fn_ptr(core::utf16le_encode),
+        ),
+        (
+            "__ggsUtf16LeDecode",
+            1,
+            NativeFunction::from_fn_ptr(core::utf16le_decode),
+        ),
+        (
+            "__ggsBufferSwap",
+            2,
+            NativeFunction::from_fn_ptr(core::buffer_swap),
+        ),
+        (
+            "__ggsFindCrlf",
+            3,
+            NativeFunction::from_fn_ptr(core::find_crlf),
+        ),
+        (
+            "__ggsSplitLines",
+            1,
+            NativeFunction::from_fn_ptr(core::split_lines),
+        ),
+        (
+            "__ggsStructuredClone",
+            1,
+            NativeFunction::from_fn_ptr(core::structured_clone_fast),
+        ),
+        (
+            "__ggsDiffLines",
+            2,
+            NativeFunction::from_fn_ptr(accel::diff_lines),
+        ),
+        (
+            "__ggsGlobMatch",
+            2,
+            NativeFunction::from_fn_ptr(accel::glob_match),
+        ),
+        (
+            "__ggsParseSse",
+            1,
+            NativeFunction::from_fn_ptr(accel::parse_sse),
         ),
         ("__ggsNetEnd", 1, NativeFunction::from_fn_ptr(net::end)),
         (

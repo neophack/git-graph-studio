@@ -393,8 +393,10 @@ pub struct SymSlot {
 }
 
 impl SymSlot {
-    pub fn encode(&self) -> Vec<u8> {
-        let mut out = vec![0u8; SYM_REC_SIZE];
+    /// Zero-allocation stack encoding into a 180-byte buffer.
+    #[inline]
+    pub fn encode_into(&self, out: &mut [u8; SYM_REC_SIZE]) {
+        out.fill(0);
         out[..4].copy_from_slice(&LIVE_SENTINEL.to_le_bytes());
         let name = &self.name[..self.name.len().min(SYM_NAME_MAX)];
         out[4] = name.len() as u8;
@@ -416,7 +418,12 @@ impl SymSlot {
         let kind_flags = ((self.flags as u32) << 16) | self.kind as u32;
         out[140..144].copy_from_slice(&kind_flags.to_le_bytes());
         out[144..148].copy_from_slice(&self.name_tag.to_le_bytes());
-        out
+    }
+
+    pub fn encode(&self) -> Vec<u8> {
+        let mut buf = [0u8; SYM_REC_SIZE];
+        self.encode_into(&mut buf);
+        buf.to_vec()
     }
 
     /// Decodes one live record; `None` on width, sentinel or name-length violations.
@@ -481,55 +488,64 @@ pub fn emit_sym_volume(header: &VolumeHeader, records: &[SymSlot], spare_slots: 
 }
 
 /// The streaming [`emit_volume`]: header block, every slot's bytes, then `spare_slots`
-/// zero records poured straight to `out` — byte-identical, never a whole volume buffer.
+/// zero records poured straight to `out` through a 64 KiB buffer — byte-identical,
+/// never a whole volume buffer.
 pub fn write_volume<W: std::io::Write>(
-    mut out: W,
+    out: W,
     header: &VolumeHeader,
     slots: &[&[u8]],
     spare_slots: u32,
 ) -> std::io::Result<()> {
+    use std::io::Write;
     debug_assert!(slots.iter().all(|s| s.len() as u32 == header.rec_size));
-    out.write_all(&header.emit_block())?;
+    let mut bw = std::io::BufWriter::with_capacity(64 * 1024, out);
+    bw.write_all(&header.emit_block())?;
     for slot in slots {
-        out.write_all(slot)?;
+        bw.write_all(slot)?;
     }
-    let zero_slot = vec![0u8; header.rec_size as usize];
-    for _ in 0..spare_slots {
-        out.write_all(&zero_slot)?;
+    if spare_slots > 0 {
+        let zero_slot = vec![0u8; header.rec_size as usize];
+        for _ in 0..spare_slots {
+            bw.write_all(&zero_slot)?;
+        }
     }
-    Ok(())
+    bw.flush()
 }
 
-/// The streaming [`emit_sym_volume`]: header block, every record's encoded bytes, then
-/// the spare records — the first one carrying the store trailer (`trailer`, written
-/// length-prefixed exactly where the in-memory form copies it). Byte-identical; the
-/// volume never sits in memory whole.
+/// The streaming [`emit_sym_volume`]: header block, every record's encoded bytes (stack
+/// encoded with zero per-record heap allocation), then the spare records — the first one
+/// carrying the store trailer (`trailer`, written length-prefixed exactly where the
+/// in-memory form copies it). Byte-identical; the volume never sits in memory whole.
 pub fn write_sym_volume<W: std::io::Write>(
-    mut out: W,
+    out: W,
     header: &VolumeHeader,
     records: &[SymSlot],
     spare_slots: u32,
     trailer: &[u8],
 ) -> std::io::Result<()> {
+    use std::io::Write;
     debug_assert_eq!(header.rec_size as usize, SYM_REC_SIZE);
-    out.write_all(&header.emit_block())?;
+    let mut bw = std::io::BufWriter::with_capacity(64 * 1024, out);
+    bw.write_all(&header.emit_block())?;
+    let mut rec_buf = [0u8; SYM_REC_SIZE];
     for record in records {
-        out.write_all(&record.encode())?;
+        record.encode_into(&mut rec_buf);
+        bw.write_all(&rec_buf)?;
     }
     // The spare area is one contiguous byte region, not slot-aligned records: the
     // length-prefixed trailer starts right after the last live record and the zero
     // padding runs to the volume's end.
-    out.write_all(&(trailer.len() as u32).to_le_bytes())?;
-    out.write_all(trailer)?;
+    bw.write_all(&(trailer.len() as u32).to_le_bytes())?;
+    bw.write_all(trailer)?;
     let pad = spare_slots as usize * SYM_REC_SIZE - 4 - trailer.len();
     let zero_slot = [0u8; SYM_REC_SIZE];
     let mut left = pad;
     while left > 0 {
         let n = left.min(SYM_REC_SIZE);
-        out.write_all(&zero_slot[..n])?;
+        bw.write_all(&zero_slot[..n])?;
         left -= n;
     }
-    Ok(())
+    bw.flush()
 }
 
 /* ---------- .ggs_xf / .ggs_xr / .ggs_xc — signature volumes ---------- */

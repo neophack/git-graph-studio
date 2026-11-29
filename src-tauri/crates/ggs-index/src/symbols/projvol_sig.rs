@@ -47,19 +47,48 @@ pub const SIG_HALF_B_AT: usize = 1022;
 
 /* ---------- character classes (the CRT's C-locale sets, ASCII only) ---------- */
 
+/// Static 256-byte lookup table for token-body bytes (`alnum | _ | ~ | $`), eliminating
+/// branch chains in the hottest inner loop of `.ggs_xr`/`.ggs_xf`/`.ggs_xc` generation.
+const TOKEN_BODY_LUT: [bool; 256] = {
+    let mut t = [false; 256];
+    let mut i = 0usize;
+    while i < 256 {
+        let b = i as u8;
+        t[i] = b.is_ascii_alphanumeric() || b == b'_' || b == b'~' || b == b'$';
+        i += 1;
+    }
+    t
+};
+
 /// A token-body character: `alnum | _ | ~ | $` (the token walk's class). Every byte
 /// past 7 bits is a separator — the reference's `isalnum` is C-locale.
+#[inline(always)]
 fn is_token_body(b: u8) -> bool {
-    b.is_ascii_alphanumeric() || matches!(b, b'_' | b'~' | b'$')
+    TOKEN_BODY_LUT[b as usize]
 }
 
 /// Python `bytes.strip()`'s default set (ASCII whitespace) — the mask scanners trim
 /// directive prefixes against it.
+#[inline(always)]
 fn is_ascii_ws(b: u8) -> bool {
     matches!(b, b' ' | b'\t' | b'\n' | b'\r' | 0x0B | 0x0C)
 }
 
 /* ---------- the pair hash ---------- */
+
+/// Unchecked fast pair hash for tokens already validated by [`token_spans`] or
+/// [`for_each_word_part`] (length 2..=128, all bytes in `TOKEN_BODY_LUT`, valid first byte).
+#[inline(always)]
+fn sig_pair_valid(name: &[u8]) -> u32 {
+    let mut h1: u16 = 5381;
+    let mut h2: u16 = 0;
+    for &byte in name {
+        let folded = (byte | 0x20) as u16;
+        h2 = h2.wrapping_mul(63).wrapping_add(folded);
+        h1 = h1.wrapping_mul(33).wrapping_add(folded);
+    }
+    ((u32::from(h1) % SIG_HASH_MODULUS) << 16) | (u32::from(h2) % SIG_HASH_MODULUS)
+}
 
 /// The pair hash: djb2 (seed 5381, ×33) and a ×63 variant (seed 0), both
 /// folded at 16 bits over the token's `|0x20` lowercase shape — which the original
@@ -78,7 +107,7 @@ pub fn sig_pair(name: &[u8]) -> Option<u32> {
     let mut h1: u16 = 5381;
     let mut h2: u16 = 0;
     for &byte in name {
-        if !byte.is_ascii_alphanumeric() && !matches!(byte, b'_' | b'~' | b'$') {
+        if !is_token_body(byte) {
             return None;
         }
         let folded = (byte | 0x20) as i8 as i16;
@@ -149,17 +178,20 @@ impl Iterator for TokenSpans<'_> {
 /// or backs up one when the next char is lower (`HTTPServer` → `HTTP` + `Server`).
 /// Parts whose first char is not alpha never emit; single capitals drop (length < 2);
 /// at most 200 parts.
-pub fn split_word_parts(name: &[u8]) -> Vec<&[u8]> {
-    let mut parts = Vec::new();
+/// Zero-allocation camel/snake word-part visitor: calls `emit` for each part (at most 200).
+#[inline]
+fn for_each_word_part<'a>(name: &'a [u8], mut emit: impl FnMut(&'a [u8])) {
+    let mut emitted = 0usize;
     let mut i = 0usize;
-    while i < name.len() && parts.len() < 200 {
+    let n = name.len();
+    while i < n && emitted < 200 {
         let c = name[i];
         if !c.is_ascii_alphanumeric() {
             i += 1;
             continue; // `_ ~ $` separators break
         }
         if c.is_ascii_digit() {
-            while i < name.len() && name[i].is_ascii_digit() {
+            while i < n && name[i].is_ascii_digit() {
                 i += 1;
             }
             continue; // a leading digit run never starts a part
@@ -167,14 +199,15 @@ pub fn split_word_parts(name: &[u8]) -> Vec<&[u8]> {
         if c.is_ascii_lowercase() {
             let start = i;
             i += 1;
-            while i < name.len() && name[i].is_ascii_lowercase() {
+            while i < n && name[i].is_ascii_lowercase() {
                 i += 1;
             }
-            while i < name.len() && name[i].is_ascii_digit() {
+            while i < n && name[i].is_ascii_digit() {
                 i += 1;
             }
             if i - start >= 2 {
-                parts.push(&name[start..i]);
+                emit(&name[start..i]);
+                emitted += 1;
             }
             continue;
         }
@@ -184,49 +217,70 @@ pub fn split_word_parts(name: &[u8]) -> Vec<&[u8]> {
         match name.get(i).copied() {
             Some(c2) if c2.is_ascii_lowercase() || c2.is_ascii_digit() => {
                 if c2.is_ascii_lowercase() {
-                    while i < name.len() && name[i].is_ascii_lowercase() {
+                    while i < n && name[i].is_ascii_lowercase() {
                         i += 1;
                     }
                 }
-                while i < name.len() && name[i].is_ascii_digit() {
+                while i < n && name[i].is_ascii_digit() {
                     i += 1;
                 }
                 if i - start >= 2 {
-                    parts.push(&name[start..i]);
+                    emit(&name[start..i]);
+                    emitted += 1;
                 }
             }
             Some(c2) if c2.is_ascii_uppercase() => {
-                while i < name.len() && name[i].is_ascii_uppercase() {
+                while i < n && name[i].is_ascii_uppercase() {
                     i += 1;
                 }
-                if i < name.len() && name[i].is_ascii_digit() {
-                    while i < name.len() && name[i].is_ascii_digit() {
+                if i < n && name[i].is_ascii_digit() {
+                    while i < n && name[i].is_ascii_digit() {
                         i += 1;
                     }
-                } else if i < name.len() && name[i].is_ascii_lowercase() {
+                } else if i < n && name[i].is_ascii_lowercase() {
                     i -= 1; // backtrack: the last upper starts the next part (`Cdef`)
                 }
                 if i - start >= 2 {
-                    parts.push(&name[start..i]);
+                    emit(&name[start..i]);
+                    emitted += 1;
                 }
             }
             _ => {} // a single capital: no part
         }
     }
+}
+
+pub fn split_word_parts(name: &[u8]) -> Vec<&[u8]> {
+    let mut parts = Vec::new();
+    for_each_word_part(name, |p| parts.push(p));
     parts
 }
 
 /* ---------- the xc scanner masks ---------- */
 
-/// `data.find(needle, from)`: the first `needle` occurrence at or after `from`.
+/// Fast byte-slice substring search at or after `from` (1-byte fast path vectorizes
+/// cleanly; multi-byte needles jump by first byte).
+#[inline]
 fn find_sub(hay: &[u8], needle: &[u8], from: usize) -> Option<usize> {
-    if from > hay.len() {
+    let nlen = needle.len();
+    if nlen == 0 || from + nlen > hay.len() {
         return None;
     }
-    hay[from..]
-        .windows(needle.len())
-        .position(|w| w == needle)
-        .map(|p| p + from)
+    let first = needle[0];
+    if nlen == 1 {
+        return hay[from..].iter().position(|&b| b == first).map(|p| p + from);
+    }
+    let mut pos = from;
+    let limit = hay.len() - nlen;
+    while pos <= limit {
+        let rel = hay[pos..=limit].iter().position(|&b| b == first)?;
+        let at = pos + rel;
+        if &hay[at + 1..at + nlen] == &needle[1..] {
+            return Some(at);
+        }
+        pos = at + 1;
+    }
+    None
 }
 
 /// `_span_str`: one quoted literal starting at `i` with quote char `quote`, bounded by
@@ -566,6 +620,7 @@ pub fn mask_spans(data: &[u8], lang: SigLang) -> Vec<(usize, usize)> {
 /// `token_masked`: is the byte position inside any masked span — a binary search over
 /// the discovery-ordered span list, ported verbatim from the Python reference (whose
 /// mask functions produce non-decreasing starts).
+#[cfg(test)]
 fn token_masked(pos: usize, spans: &[(usize, usize)]) -> bool {
     let mut lo = 0usize;
     let mut hi = spans.len();
@@ -1754,6 +1809,23 @@ pub fn ext_key(path: &[u8]) -> String {
     }
 }
 
+/// Fast exclusion check: every built-in stop-word is <= 16 bytes long, so longer
+/// identifiers skip the HashSet lookup in one branch.
+#[inline(always)]
+fn is_excluded(excl: &ExclSet, tok: &[u8]) -> bool {
+    !excl.is_empty() && tok.len() <= 16 && excl.contains(tok)
+}
+
+/// Advance a monotone span cursor so `spans[cursor]` is the first span with `end > pos`,
+/// returning whether `pos` falls inside it. Amortized O(1) per token instead of O(log N).
+#[inline(always)]
+fn advance_masked(pos: usize, spans: &[(usize, usize)], cursor: &mut usize) -> bool {
+    while *cursor < spans.len() && spans[*cursor].1 <= pos {
+        *cursor += 1;
+    }
+    *cursor < spans.len() && pos >= spans[*cursor].0
+}
+
 /// The xr + xf pass: every walked token not in the
 /// exclusion set sets its whole-name pair into `xr`, splits into word parts whose
 /// length ≥ 3 set their pairs into `xf`, and counts one +4 reference event. Returns the
@@ -1767,19 +1839,15 @@ fn build_xr_xf_bits(
     let mut count = 0u32;
     for (pos, end) in token_spans(data) {
         let tok = &data[pos..end];
-        if excl.contains(tok) {
+        if is_excluded(excl, tok) {
             continue;
         }
-        if let Some(pair) = sig_pair(tok) {
-            set_pair(xr, pair);
-        }
-        for part in split_word_parts(tok) {
+        set_pair(xr, sig_pair_valid(tok));
+        for_each_word_part(tok, |part| {
             if part.len() >= 3 {
-                if let Some(pair) = sig_pair(part) {
-                    set_pair(xf, pair);
-                }
+                set_pair(xf, sig_pair_valid(part));
             }
-        }
+        });
         count += 1;
     }
     count
@@ -1817,6 +1885,27 @@ pub fn build_xf_record(file_id: u32, data: &[u8], excl: &ExclSet) -> [u8; XVOL_R
     build_xr_xf_records(file_id, data, excl).1
 }
 
+#[inline(always)]
+fn xc_token<'a>(data: &'a [u8], tok: &'a [u8], end: usize) -> Option<&'a [u8]> {
+    if tok[0] != b'~' {
+        return Some(tok);
+    }
+    // A '~'-glued token is never hashed as-is: the scanner sees operator + operand.
+    // A destructor — the next '(' follows over whitespace only — survives whole.
+    let mut k = end;
+    while k < data.len() && is_ascii_ws(data[k]) {
+        k += 1;
+    }
+    if k < data.len() && data[k] == b'(' {
+        Some(tok)
+    } else {
+        match tok.get(1) {
+            Some(&c) if c.is_ascii_alphabetic() || c == b'_' || c == b'$' => Some(&tok[1..]),
+            _ => None,
+        }
+    }
+}
+
 /// One file's `.ggs_xc` record: the same bit placement over the
 /// scanner-filtered token feed — masked regions contribute nothing, a `~`-glued token
 /// splits into operator + operand except the `~Name(` destructor — under the AND-form
@@ -1829,29 +1918,15 @@ pub fn build_xc_record(
 ) -> [u8; XVOL_REC_SIZE] {
     let mut rec = [0u8; XVOL_REC_SIZE];
     let spans = mask_spans(data, lang);
+    let mut span_cursor = 0usize;
     for (pos, end) in token_spans(data) {
-        if token_masked(pos, &spans) {
+        if advance_masked(pos, &spans, &mut span_cursor) {
             continue;
         }
         let tok = &data[pos..end];
-        // A '~'-glued token is never hashed as-is: the scanner sees operator + operand.
-        // A destructor — the next '(' follows over whitespace only — survives whole.
-        let kept: Option<&[u8]> = if tok[0] == b'~' {
-            match find_sub(data, b"(", end) {
-                Some(paren) if data[end..paren].iter().all(|&b| is_ascii_ws(b)) => Some(tok),
-                _ => match tok[1..].first() {
-                    Some(&c) if c.is_ascii_alphabetic() || c == b'_' || c == b'$' => Some(&tok[1..]),
-                    _ => None,
-                },
-            }
-        } else {
-            Some(tok)
-        };
-        if let Some(t) = kept {
-            if !excl.contains(t) {
-                if let Some(pair) = sig_pair(t) {
-                    set_pair(&mut rec, pair);
-                }
+        if let Some(t) = xc_token(data, tok, end) {
+            if t.len() >= 2 && !is_excluded(excl, t) {
+                set_pair(&mut rec, sig_pair_valid(t));
             }
         }
     }
@@ -1859,9 +1934,8 @@ pub fn build_xc_record(
     rec
 }
 
-/// The one-call generator: a project file's extension key ([`ext_key`]) and its raw
-/// bytes in, the three finished records out. This is the "source text → payload bytes"
-/// path — the snapshot volumes are only ever read as expectations, never as input.
+/// The one-call generator: single-pass fused `xr` + `xf` + `xc` builder over `token_spans`
+/// with zero per-token heap allocations and amortized O(1) mask-span cursor tracking.
 pub fn build_file_records(
     file_id: u32,
     ext: &str,
@@ -1872,8 +1946,50 @@ pub fn build_file_records(
     [u8; XVOL_REC_SIZE],
 ) {
     let tables = builtin_tables();
-    let (xr, xf, _) = build_xr_xf_records(file_id, data, tables.xr_xf(ext));
-    let xc = build_xc_record(file_id, data, lang_for_ext(ext), tables.xc(ext));
+    let xr_excl = tables.xr_xf(ext);
+    let xc_excl = tables.xc(ext);
+    let spans = mask_spans(data, lang_for_ext(ext));
+    let mut xr = [0u8; XVOL_REC_SIZE];
+    let mut xf = [0u8; XVOL_REC_SIZE];
+    let mut xc = [0u8; XVOL_REC_SIZE];
+    let mut count = 0u32;
+    let mut span_cursor = 0usize;
+    for (pos, end) in token_spans(data) {
+        let tok = &data[pos..end];
+        let pair_opt = if !is_excluded(xr_excl, tok) {
+            let pair = sig_pair_valid(tok);
+            set_pair(&mut xr, pair);
+            for_each_word_part(tok, |part| {
+                if part.len() >= 3 {
+                    set_pair(&mut xf, sig_pair_valid(part));
+                }
+            });
+            count += 1;
+            Some(pair)
+        } else {
+            None
+        };
+        if !advance_masked(pos, &spans, &mut span_cursor) {
+            if tok[0] != b'~' {
+                if !is_excluded(xc_excl, tok) {
+                    let pair = pair_opt.unwrap_or_else(|| sig_pair_valid(tok));
+                    set_pair(&mut xc, pair);
+                }
+            } else if let Some(t) = xc_token(data, tok, end) {
+                if t.len() >= 2 && !is_excluded(xc_excl, t) {
+                    let pair = if t.len() == tok.len() {
+                        pair_opt.unwrap_or_else(|| sig_pair_valid(t))
+                    } else {
+                        sig_pair_valid(t)
+                    };
+                    set_pair(&mut xc, pair);
+                }
+            }
+        }
+    }
+    assemble_record(file_id, count, &mut xr);
+    assemble_record(file_id, 0, &mut xf);
+    assemble_record(file_id, 0, &mut xc);
     (xr, xf, xc)
 }
 

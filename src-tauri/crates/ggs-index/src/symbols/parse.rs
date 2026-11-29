@@ -77,6 +77,29 @@ pub struct ParsedFile {
     pub imports: Vec<String>,
 }
 
+/// Slim symbol record for workspace indexing (`SymbolStore::build` / incremental updates):
+/// omits `complexity`, `nesting`, `signature`, `params`, and `scope` so index builds skip
+/// per-function body AST walks and 120-char signature allocations.
+#[derive(Clone, Debug)]
+pub struct IndexSymbol {
+    pub kind: &'static str,
+    pub name: String,
+    pub line: usize,
+    pub column: usize,
+    pub end_line: usize,
+    pub container: Option<String>,
+    pub exported: bool,
+    pub bases: Vec<String>,
+}
+
+/// Slim file extraction for workspace indexing: global declarations + deduplicated callee
+/// names (no locals, imports, receivers, or per-function complexity walks).
+#[derive(Default, Clone, Debug)]
+pub struct IndexParsedFile {
+    pub symbols: Vec<IndexSymbol>,
+    pub calls: Vec<String>,
+}
+
 /// A pathological file cannot stall the pipeline: the extractions stop at these caps.
 const MAX_SYMBOLS: usize = 20_000;
 const MAX_CALLS: usize = 100_000;
@@ -453,6 +476,8 @@ thread_local! {
     /// One parser per language per rayon worker (a parser holds grammar state; sharing it
     /// across threads is neither possible nor wanted).
     static PARSERS: RefCell<HashMap<Lang, Parser>> = RefCell::new(HashMap::new());
+    /// One reusable QueryCursor per rayon worker (avoids repeated internal buffer allocs).
+    static QUERY_CURSOR: RefCell<QueryCursor> = RefCell::new(QueryCursor::new());
 }
 
 fn parse_tree(lang: Lang, text: &str) -> Option<Tree> {
@@ -525,85 +550,275 @@ pub fn parse_file(text: &str, ext: &str) -> ParsedFile {
         return ParsedFile::default();
     };
     let mut out = ParsedFile::default();
-    let mut cursor = QueryCursor::new();
-    let mut matches = cursor.matches(query, tree.root_node(), text.as_bytes());
-    while let Some(match_) = matches.next() {
-        // One match carries one def capture, or a call (with an optional require source);
-        // imports are their own patterns. Copy positions out before `next()` lends the
-        // match again.
-        let mut call: Option<(String, Option<String>, usize, usize)> = None;
-        let mut require_source: Option<String> = None;
-        for cap in match_.captures {
-            let node = cap.node;
-            let capture = query.capture_names()[cap.index as usize];
-            let text_of = |node: tree_sitter::Node| &text[node.byte_range()];
-            if let Some(kind) = capture.strip_prefix("def.") {
-                // A JS/TS declarator with a function value is already indexed as the
-                // function (`const f = () => …`); the plain-variable pattern matches the
-                // same node and would double-list it.
-                if shadowed_by_function(lang, kind, node) {
+    QUERY_CURSOR.with(|cell| {
+        let mut cursor = cell.borrow_mut();
+        let mut matches = cursor.matches(query, tree.root_node(), text.as_bytes());
+        while let Some(match_) = matches.next() {
+            // One match carries one def capture, or a call (with an optional require source);
+            // imports are their own patterns. Copy positions out before `next()` lends the
+            // match again.
+            let mut call: Option<(String, Option<String>, usize, usize)> = None;
+            let mut require_source: Option<String> = None;
+            for cap in match_.captures {
+                let node = cap.node;
+                let capture = query.capture_names()[cap.index as usize];
+                let text_of = |node: tree_sitter::Node| &text[node.byte_range()];
+                if let Some(kind) = capture.strip_prefix("def.") {
+                    // A JS/TS declarator with a function value is already indexed as the
+                    // function (`const f = () => …`); the plain-variable pattern matches the
+                    // same node and would double-list it.
+                    if shadowed_by_function(lang, kind, node) {
+                        continue;
+                    }
+                    let symbol = symbol_of(lang, kind, node, text);
+                    if symbol.scope.is_some() {
+                        if out.locals.len() < MAX_SYMBOLS {
+                            out.locals.push(symbol);
+                        }
+                    } else if kind == "param" {
+                        // A parameter never lives at file scope: one whose enclosing-function
+                        // walk finds nothing sits in a TYPE position — a prototype's, a
+                        // function-pointer typedef's, a callback parameter's inner list. It
+                        // defines nothing anywhere (not a local, not a global); indexing it
+                        // made the hover's global fallback show another function's parameter
+                        // for a name the scope half could not capture (2026-11-19).
+                        continue;
+                    } else if out.symbols.len() < MAX_SYMBOLS {
+                        out.symbols.push(symbol);
+                    }
+                } else if capture == "call" || capture == "call.new" {
+                    let mut name = text_of(node).to_owned();
+                    let mut receiver = call_receiver(lang, node, text);
+                    // A C++ qualified call spells `A::f()`; the qualifier is the receiver.
+                    if lang == Lang::Cpp {
+                        let split = name
+                            .split_once("::")
+                            .map(|(q, t)| (q.to_owned(), t.to_owned()));
+                        if let Some((qualifier, tail)) = split {
+                            name = tail;
+                            receiver = Some(qualifier);
+                        }
+                    }
+                    call = Some((
+                        name,
+                        receiver,
+                        node.start_position().row,
+                        node.start_position().column,
+                    ));
+                } else if capture == "import" {
+                    out.imports.push(import_of(lang, node, text));
+                } else if capture == "import.req" {
+                    require_source = Some(unquote(text_of(node)));
+                }
+            }
+            if let Some((name, receiver, line, column)) = call {
+                // `require('x')` is an import, not a call edge.
+                if require_source.is_some() && name == "require" {
+                    if let Some(source) = require_source {
+                        out.imports.push(source);
+                    }
                     continue;
                 }
-                let symbol = symbol_of(lang, kind, node, text);
-                if symbol.scope.is_some() {
-                    if out.locals.len() < MAX_SYMBOLS {
-                        out.locals.push(symbol);
-                    }
-                } else if kind == "param" {
-                    // A parameter never lives at file scope: one whose enclosing-function
-                    // walk finds nothing sits in a TYPE position — a prototype's, a
-                    // function-pointer typedef's, a callback parameter's inner list. It
-                    // defines nothing anywhere (not a local, not a global); indexing it
-                    // made the hover's global fallback show another function's parameter
-                    // for a name the scope half could not capture (2026-11-19).
-                    continue;
-                } else if out.symbols.len() < MAX_SYMBOLS {
-                    out.symbols.push(symbol);
+                if out.calls.len() < MAX_CALLS {
+                    out.calls.push(CallSite {
+                        name,
+                        receiver,
+                        line,
+                        column,
+                    });
                 }
-            } else if capture == "call" || capture == "call.new" {
-                let mut name = text_of(node).to_owned();
-                let mut receiver = call_receiver(lang, node, text);
-                // A C++ qualified call spells `A::f()`; the qualifier is the receiver.
-                if lang == Lang::Cpp {
-                    let split = name
-                        .split_once("::")
-                        .map(|(q, t)| (q.to_owned(), t.to_owned()));
-                    if let Some((qualifier, tail)) = split {
-                        name = tail;
-                        receiver = Some(qualifier);
-                    }
-                }
-                call = Some((
-                    name,
-                    receiver,
-                    node.start_position().row,
-                    node.start_position().column,
-                ));
-            } else if capture == "import" {
-                out.imports.push(import_of(lang, node, text));
-            } else if capture == "import.req" {
-                require_source = Some(unquote(text_of(node)));
             }
         }
-        if let Some((name, receiver, line, column)) = call {
-            // `require('x')` is an import, not a call edge.
-            if require_source.is_some() && name == "require" {
-                if let Some(source) = require_source {
-                    out.imports.push(source);
-                }
-                continue;
-            }
-            if out.calls.len() < MAX_CALLS {
-                out.calls.push(CallSite {
-                    name,
-                    receiver,
-                    line,
-                    column,
-                });
-            }
-        }
-    }
+    });
     out
+}
+
+/// Fast-path extraction for `SymbolStore` indexing: produces the exact same global
+/// declarations and deduplicated call names as [`parse_file`], while skipping per-function
+/// complexity AST walks, 120-char signature allocations, parameter/local allocations,
+/// import parsing, and call-receiver extraction.
+pub fn parse_for_index(text: &str, ext: &str) -> IndexParsedFile {
+    let Some(lang) = lang_of(ext) else {
+        return IndexParsedFile {
+            symbols: outline_fallback(text, ext)
+                .into_iter()
+                .map(|s| IndexSymbol {
+                    kind: s.kind,
+                    name: s.name,
+                    line: s.line,
+                    column: s.column,
+                    end_line: s.end_line,
+                    container: s.container,
+                    exported: s.exported,
+                    bases: s.bases,
+                })
+                .collect(),
+            calls: Vec::new(),
+        };
+    };
+    if language(lang).is_none() {
+        return IndexParsedFile {
+            symbols: outline_fallback(text, ext)
+                .into_iter()
+                .map(|s| IndexSymbol {
+                    kind: s.kind,
+                    name: s.name,
+                    line: s.line,
+                    column: s.column,
+                    end_line: s.end_line,
+                    container: s.container,
+                    exported: s.exported,
+                    bases: s.bases,
+                })
+                .collect(),
+            calls: Vec::new(),
+        };
+    }
+    let Some(tree) = parse_tree(lang, text) else {
+        return IndexParsedFile::default();
+    };
+    let Some(query) = query(lang) else {
+        return IndexParsedFile::default();
+    };
+    let mut out = IndexParsedFile::default();
+    let mut seen_calls: std::collections::HashSet<&str> = std::collections::HashSet::new();
+    let mut call_count = 0usize;
+    let capture_names = query.capture_names();
+    QUERY_CURSOR.with(|cell| {
+        let mut cursor = cell.borrow_mut();
+        let mut matches = cursor.matches(query, tree.root_node(), text.as_bytes());
+        while let Some(match_) = matches.next() {
+            let mut call_name: Option<&str> = None;
+            let mut has_require_source = false;
+            for cap in match_.captures {
+                let node = cap.node;
+                let capture = capture_names[cap.index as usize];
+                if let Some(kind) = capture.strip_prefix("def.") {
+                    // Parameters are never indexed globally.
+                    if kind == "param" {
+                        continue;
+                    }
+                    if shadowed_by_function(lang, kind, node) {
+                        continue;
+                    }
+                    // Skip function-scoped local variables before allocating anything.
+                    if kind == "variable" && enclosing_scope(lang, node).is_some() {
+                        continue;
+                    }
+                    if out.symbols.len() < MAX_SYMBOLS {
+                        out.symbols.push(index_symbol_of(lang, kind, node, text));
+                    }
+                } else if capture == "call" || capture == "call.new" {
+                    let mut raw = &text[node.byte_range()];
+                    if lang == Lang::Cpp {
+                        if let Some((_, tail)) = raw.split_once("::") {
+                            raw = tail;
+                        }
+                    }
+                    call_name = Some(raw);
+                } else if capture == "import.req" {
+                    has_require_source = true;
+                }
+            }
+            if let Some(name) = call_name {
+                if has_require_source && name == "require" {
+                    continue;
+                }
+                if call_count < MAX_CALLS {
+                    call_count += 1;
+                    if seen_calls.insert(name) {
+                        out.calls.push(name.to_owned());
+                    }
+                }
+            }
+        }
+    });
+    out.calls.sort_unstable();
+    out
+}
+
+/// Slim counterpart of [`symbol_of`] for workspace indexing: omits `complexity_of`,
+/// `signature`, `params`, and `scope`.
+fn index_symbol_of(
+    lang: Lang,
+    capture_kind: &'static str,
+    name_node: tree_sitter::Node,
+    text: &str,
+) -> IndexSymbol {
+    let decl = name_node.parent();
+    let scope = if matches!(lang, Lang::C | Lang::Cpp) {
+        let mut node = decl;
+        while let Some(current) = node {
+            if current.kind().ends_with("declarator") {
+                node = current.parent();
+            } else {
+                break;
+            }
+        }
+        node.or(decl)
+    } else {
+        decl
+    };
+    let raw_name = &text[name_node.byte_range()];
+    let (name, name_container) = if raw_name.contains("::") && matches!(lang, Lang::Cpp) {
+        let head = raw_name
+            .split("::")
+            .find(|p| !p.is_empty())
+            .unwrap_or(raw_name);
+        let tail = raw_name
+            .rsplit("::")
+            .find(|p| !p.is_empty())
+            .unwrap_or(raw_name);
+        (tail.to_owned(), Some(head.to_owned()))
+    } else {
+        (raw_name.to_owned(), None)
+    };
+    let container = name_container
+        .or_else(|| container_of(lang, scope, text))
+        .filter(|c| !c.is_empty());
+    let kind = match lang {
+        Lang::Go if capture_kind == "type" => {
+            let type_kind = decl
+                .and_then(|d| d.child_by_field_name("type"))
+                .map(|t| t.kind())
+                .unwrap_or("");
+            match type_kind {
+                "struct_type" => "struct",
+                "interface_type" => "interface",
+                _ => "type",
+            }
+        }
+        Lang::Rust | Lang::Python if capture_kind == "function" && container.is_some() => "method",
+        _ => capture_kind,
+    };
+    let (line, column) = {
+        let typedef_start = if matches!(lang, Lang::C | Lang::Cpp) && kind == "type" {
+            scope
+                .filter(|s| s.kind() == "type_definition")
+                .map(|s| s.start_position())
+        } else {
+            None
+        };
+        let p = typedef_start.unwrap_or_else(|| name_node.start_position());
+        (p.row, p.column)
+    };
+    let end_line = scope.map(end_row_of).unwrap_or(line);
+    let exported = exported_of(lang, scope, &name, text);
+    let bases = if matches!(kind, "class" | "struct" | "interface") {
+        base_names(lang, decl, text)
+    } else {
+        Vec::new()
+    };
+    IndexSymbol {
+        kind,
+        name,
+        line,
+        column,
+        end_line,
+        container,
+        exported,
+        bases,
+    }
 }
 
 /// The outline scan dressed as parsed symbols — the fallback for a language whose grammar

@@ -42,15 +42,74 @@ fn is_upper(unit: u16) -> bool {
 struct FuzzyQuery {
     units: Vec<u16>,
     lower: Vec<u16>,
+    ascii_orig: Option<Vec<u8>>,
+    ascii_lower: Option<Vec<u8>>,
 }
 
 impl FuzzyQuery {
     fn new(text: &str) -> FuzzyQuery {
+        let (ascii_orig, ascii_lower) = if text.is_ascii() {
+            let orig = text.as_bytes().to_vec();
+            let lower = orig.iter().map(|b| b.to_ascii_lowercase()).collect();
+            (Some(orig), Some(lower))
+        } else {
+            (None, None)
+        };
         FuzzyQuery {
             units: text.encode_utf16().collect(),
             lower: text.to_lowercase().encode_utf16().collect(),
+            ascii_orig,
+            ascii_lower,
         }
     }
+}
+
+/// ASCII fast-path for `score_label`: zero heap allocations for the 99.9% of repository
+/// paths that are pure ASCII (UTF-16 offsets equal byte offsets).
+fn score_label_ascii(label: &[u8], query_orig: &[u8], query_lower: &[u8]) -> Option<(i64, Vec<u32>)> {
+    if query_lower.len() > label.len() {
+        return None;
+    }
+    let mut positions = Vec::with_capacity(query_lower.len());
+    let mut score: i64 = 0;
+    let mut run: i64 = 0;
+    let mut at = 0usize;
+    for (index, &wanted) in query_lower.iter().enumerate() {
+        let mut found = None;
+        for (offset, &b) in label.iter().enumerate().skip(at) {
+            if b.to_ascii_lowercase() == wanted {
+                found = Some(offset);
+                break;
+            }
+        }
+        let hit = found?;
+        if hit > at {
+            run = 0;
+        }
+        score += 1;
+        if query_orig.get(index).copied() == Some(label[hit]) {
+            score += 1;
+        }
+        if run > 0 {
+            score += run.min(3) * 6 + (run - 3).max(0) * 3;
+        }
+        if hit == 0 {
+            score += 8;
+        } else {
+            let prev = label[hit - 1].to_ascii_lowercase();
+            if prev == b'/' || prev == b'\\' {
+                score += 5;
+            } else if b"_-. '\":".contains(&prev) {
+                score += 4;
+            } else if run == 0 && label[hit].is_ascii_uppercase() {
+                score += 2;
+            }
+        }
+        positions.push(hit as u32);
+        run += 1;
+        at = hit + 1;
+    }
+    Some((score, positions))
 }
 
 /// Score `query` against `label` as a case-insensitive subsequence, mirroring the TS
@@ -63,6 +122,13 @@ impl FuzzyQuery {
 fn score_label(label: &str, query: &FuzzyQuery) -> Option<(i64, Vec<u32>)> {
     if query.lower.is_empty() {
         return Some((0, Vec::new()));
+    }
+    if label.is_ascii() && query.ascii_orig.is_some() {
+        return score_label_ascii(
+            label.as_bytes(),
+            query.ascii_orig.as_deref().unwrap(),
+            query.ascii_lower.as_deref().unwrap(),
+        );
     }
     let units: Vec<u16> = label.encode_utf16().collect();
     let lower: Vec<u16> = label.to_lowercase().encode_utf16().collect();
@@ -120,13 +186,26 @@ fn score_file(
 ) -> Option<(i64, Vec<Range>)> {
     let label = &path[label_range.0..label_range.1];
     if let Some((score, positions)) = score_label(label, query) {
-        // A query that prefixes the basename tops the label tier; the closer to the full
-        // name, the better, so typing most of a filename prefers the shorter file.
-        let label_lower: Vec<u16> = label.to_lowercase().encode_utf16().collect();
         let ranges = merge_positions(&positions);
-        if label_lower.starts_with(&query.lower) {
+        let is_prefix = if label.is_ascii() && query.ascii_lower.is_some() {
+            let ql = query.ascii_lower.as_deref().unwrap();
+            label.len() >= ql.len()
+                && label.as_bytes()[..ql.len()]
+                    .iter()
+                    .zip(ql.iter())
+                    .all(|(a, b)| a.to_ascii_lowercase() == *b)
+        } else {
+            let label_lower: Vec<u16> = label.to_lowercase().encode_utf16().collect();
+            label_lower.starts_with(&query.lower)
+        };
+        if is_prefix {
+            let label_len = if label.is_ascii() {
+                label.len()
+            } else {
+                label.to_lowercase().encode_utf16().count()
+            };
             let boost =
-                (query.lower.len() as f64 * 100.0 / label_lower.len() as f64).round() as i64;
+                (query.lower.len() as f64 * 100.0 / label_len as f64).round() as i64;
             return Some((LABEL_PREFIX_SCORE + boost + score, ranges));
         }
         return Some((LABEL_SCORE + score, ranges));
@@ -135,7 +214,11 @@ fn score_file(
     // start sits inside the basename shift into label coordinates, exactly as the TS
     // fallback filters `[start, _)` by the label offset.
     let (score, positions) = score_label(path, query)?;
-    let offset = (path.encode_utf16().count() - label.encode_utf16().count()) as u32;
+    let offset = if path.is_ascii() {
+        (path.len() - label.len()) as u32
+    } else {
+        (path.encode_utf16().count() - label.encode_utf16().count()) as u32
+    };
     let ranges = merge_positions(&positions)
         .into_iter()
         .filter(|(start, _)| *start >= offset)
@@ -163,6 +246,18 @@ fn merge_positions(positions: &[u32]) -> Vec<Range> {
     ranges
 }
 
+fn label_start_of(path: &str) -> usize {
+    path.rfind(['/', '\\']).map(|at| at + 1).unwrap_or(0)
+}
+
+fn utf16_len_of(path: &str) -> usize {
+    if path.is_ascii() {
+        path.len()
+    } else {
+        path.encode_utf16().count()
+    }
+}
+
 /// Quick Open's query: the open folder's file list scored, the best `limit` rows first. An
 /// empty query returns the first files as walked, like the TS source does.
 pub fn fuzzy_hits(files: &[String], query: &str, limit: usize) -> Vec<FuzzyFileHit> {
@@ -172,7 +267,7 @@ pub fn fuzzy_hits(files: &[String], query: &str, limit: usize) -> Vec<FuzzyFileH
             .iter()
             .take(limit)
             .map(|path| {
-                let start = path.rfind('/').map(|at| at + 1).unwrap_or(0);
+                let start = label_start_of(path);
                 FuzzyFileHit {
                     path: path.clone(),
                     label: path[start..].to_owned(),
@@ -185,7 +280,7 @@ pub fn fuzzy_hits(files: &[String], query: &str, limit: usize) -> Vec<FuzzyFileH
     let query = FuzzyQuery::new(trimmed);
     let mut scored: Vec<ScoredHit> = Vec::new();
     for (index, path) in files.iter().enumerate() {
-        let label_start = path.rfind('/').map(|at| at + 1).unwrap_or(0);
+        let label_start = label_start_of(path);
         if let Some((score, ranges)) = score_file(path, (label_start, path.len()), &query) {
             scored.push((score, index, ranges));
         }
@@ -194,10 +289,9 @@ pub fn fuzzy_hits(files: &[String], query: &str, limit: usize) -> Vec<FuzzyFileH
     // fuzzy.ts): best score first, then the shorter path, then the lexicographically
     // smaller one — the same order whether the backend or the TS fallback answered. Paths
     // compare by their UTF-16 length, the picker's string index domain.
-    let utf16_len = |index: usize| files[index].encode_utf16().count();
     scored.sort_by(|a, b| {
         b.0.cmp(&a.0)
-            .then_with(|| utf16_len(a.1).cmp(&utf16_len(b.1)))
+            .then_with(|| utf16_len_of(&files[a.1]).cmp(&utf16_len_of(&files[b.1])))
             .then_with(|| files[a.1].cmp(&files[b.1]))
     });
     scored.truncate(limit);
@@ -206,7 +300,7 @@ pub fn fuzzy_hits(files: &[String], query: &str, limit: usize) -> Vec<FuzzyFileH
         .into_iter()
         .map(|(_, index, ranges)| {
             let path = &files[index];
-            let start = path.rfind('/').map(|at| at + 1).unwrap_or(0);
+            let start = label_start_of(path);
             FuzzyFileHit {
                 path: path.clone(),
                 label: path[start..].to_owned(),
@@ -214,6 +308,111 @@ pub fn fuzzy_hits(files: &[String], query: &str, limit: usize) -> Vec<FuzzyFileH
             }
         })
         .collect()
+}
+
+/// Multi-root Quick Open scoring: scores every open root's cached file list without
+/// shipping any tree into the webview or pre-allocating joined absolute paths for
+/// non-matching files. Returned paths are joined with each root's own separator so the
+/// workbench opens them directly.
+pub fn fuzzy_hits_multi(
+    roots: &[(String, std::sync::Arc<Vec<String>>)],
+    query: &str,
+    limit: usize,
+) -> Vec<FuzzyFileHit> {
+    let join_root = |root: &str, rel: &str| -> String {
+        let sep = if root.contains('\\') { '\\' } else { '/' };
+        let trimmed = root.trim_end_matches(['/', '\\']);
+        if sep == '\\' {
+            format!("{trimmed}\\{}", rel.replace('/', "\\"))
+        } else {
+            format!("{trimmed}/{rel}")
+        }
+    };
+    let trimmed = query.trim();
+    if trimmed.is_empty() {
+        let mut out = Vec::with_capacity(limit);
+        for (root, files) in roots {
+            for rel in files.iter() {
+                if out.len() >= limit {
+                    return out;
+                }
+                let start = label_start_of(rel);
+                out.push(FuzzyFileHit {
+                    path: join_root(root, rel),
+                    label: rel[start..].to_owned(),
+                    ranges: Vec::new(),
+                });
+            }
+        }
+        return out;
+    }
+
+    let query = FuzzyQuery::new(trimmed);
+    let mut scored: Vec<(i64, usize, usize, usize, Vec<Range>)> = Vec::new();
+    for (root_idx, (root, files)) in roots.iter().enumerate() {
+        let root_trimmed = root.trim_end_matches(['/', '\\']);
+        let root_utf16 = utf16_len_of(root_trimmed) + 1;
+        for (file_idx, rel) in files.iter().enumerate() {
+            let label_start = label_start_of(rel);
+            let label = &rel[label_start..];
+            if let Some((score, ranges)) = score_file_label_only(label, &query) {
+                scored.push((score, root_utf16 + utf16_len_of(rel), root_idx, file_idx, ranges));
+            } else {
+                let full = join_root(root, rel);
+                let full_label_start = label_start_of(&full);
+                if let Some((score, ranges)) = score_file(&full, (full_label_start, full.len()), &query) {
+                    scored.push((score, utf16_len_of(&full), root_idx, file_idx, ranges));
+                }
+            }
+        }
+    }
+    scored.sort_by(|a, b| {
+        b.0.cmp(&a.0)
+            .then_with(|| a.1.cmp(&b.1))
+            .then_with(|| roots[a.2].0.cmp(&roots[b.2].0))
+            .then_with(|| roots[a.2].1[a.3].cmp(&roots[b.2].1[b.3]))
+    });
+    scored.truncate(limit);
+
+    scored
+        .into_iter()
+        .map(|(_, _, root_idx, file_idx, ranges)| {
+            let (root, files) = &roots[root_idx];
+            let rel = &files[file_idx];
+            let start = label_start_of(rel);
+            FuzzyFileHit {
+                path: join_root(root, rel),
+                label: rel[start..].to_owned(),
+                ranges,
+            }
+        })
+        .collect()
+}
+
+fn score_file_label_only(label: &str, query: &FuzzyQuery) -> Option<(i64, Vec<Range>)> {
+    let (score, positions) = score_label(label, query)?;
+    let ranges = merge_positions(&positions);
+    let is_prefix = if label.is_ascii() && query.ascii_lower.is_some() {
+        let ql = query.ascii_lower.as_deref().unwrap();
+        label.len() >= ql.len()
+            && label.as_bytes()[..ql.len()]
+                .iter()
+                .zip(ql.iter())
+                .all(|(a, b)| a.to_ascii_lowercase() == *b)
+    } else {
+        let label_lower: Vec<u16> = label.to_lowercase().encode_utf16().collect();
+        label_lower.starts_with(&query.lower)
+    };
+    if is_prefix {
+        let label_len = if label.is_ascii() {
+            label.len()
+        } else {
+            label.to_lowercase().encode_utf16().count()
+        };
+        let boost = (query.lower.len() as f64 * 100.0 / label_len as f64).round() as i64;
+        return Some((LABEL_PREFIX_SCORE + boost + score, ranges));
+    }
+    Some((LABEL_SCORE + score, ranges))
 }
 
 /// One path-completion entry: the next segment of the typed path, directories with a

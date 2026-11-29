@@ -658,24 +658,30 @@ for (const name of ['dispose', 'asyncDispose']) {
 	// in Node's shapes — the only digest both serves is sha256, which is what the pairing
 	// and frame-key derivations of Claude Remote ask for; other algorithms throw honestly.
 	globalThis.crypto.createHmac = (algorithm, key) => {
-		if (String(algorithm).toLowerCase().replace(/-/g, '') !== 'sha256') {
-			throw new Error(`Unknown HMAC digest ${algorithm}`);
+		const algo = String(algorithm).toLowerCase().replace(/-/g, '');
+		if (algo !== 'sha1' && algo !== 'sha256' && algo !== 'sha512') {
+			throw new Error('Unknown HMAC digest ' + algorithm);
 		}
 		const keyBytes = asBytes(key);
 		const parts = [];
 		return {
-			update(data) {
-				parts.push(asBytes(data));
+			update(data, inputEncoding) {
+				if (typeof data === 'string' && inputEncoding && inputEncoding !== 'utf8' && inputEncoding !== 'utf-8') {
+					parts.push(new Uint8Array(globalThis.__ggsBufferClass.from(data, inputEncoding)));
+				} else {
+					parts.push(asBytes(data));
+				}
 				return this;
 			},
 			digest(encoding) {
-				const hex = __ggsHmacSha256Hex(keyBytes, partsToBytes(parts));
-				if (encoding === 'hex') return hex;
-				const bytes = new Uint8Array(hex.match(/../g).map((pair) => parseInt(pair, 16)));
+				const bytes = new Uint8Array(__ggsHmacBytes(algo, keyBytes, partsToBytes(parts)));
+				if (encoding === 'hex') return __ggsHexEncode(bytes);
+				if (encoding === 'base64') return __ggsBase64Encode(bytes, false);
+				if (encoding === 'base64url') return __ggsBase64Encode(bytes, true);
+				if (encoding === 'latin1' || encoding === 'binary') return __ggsLatin1Decode(bytes);
 				const buf = new globalThis.__ggsBufferClass(bytes);
 				if (encoding === undefined || encoding === 'buffer') return buf;
-				if (encoding === 'base64' || encoding === 'base64url' || encoding === 'latin1' || encoding === 'binary') return buf.toString(encoding);
-				throw new Error(`Unknown digest encoding ${encoding}`);
+				return buf.toString(encoding);
 			}
 		};
 	};
@@ -890,38 +896,39 @@ for (const name of ['dispose', 'asyncDispose']) {
 	class URL {
 		constructor(input, base) {
 			input = String(input);
-			if (base !== undefined && !/^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(input)) {
-				input = URL._resolve(String(base), input);
-			}
-			const match = /^([a-zA-Z][a-zA-Z0-9+.-]*:)?(\/\/([^/?#]*))?([^?#]*)(\?([^#]*))?(#(.*))?/.exec(input) || [];
-			this.protocol = match[1] ?? '';
-			this.host = match[3] ?? '';
-			// `file:///x` keeps its empty authority: the `//` is part of the href.
-			Object.defineProperty(this, '__authority', { value: match[2] !== undefined || this.protocol === 'file:', enumerable: false });
-			const authority = this.host;
-			const at = authority.lastIndexOf('@');
-			const hostPart = at === -1 ? authority : authority.slice(at + 1);
-			const colon = hostPart.lastIndexOf(':');
-			this.hostname = colon === -1 ? hostPart : hostPart.slice(0, colon);
-			this.port = colon === -1 ? '' : hostPart.slice(colon + 1);
-			this.username = at === -1 ? '' : authority.slice(0, at).split(':')[0] ?? '';
-			this.password = at === -1 ? '' : (authority.slice(0, at).split(':')[1] ?? '');
-			this.pathname = match[4] ?? '';
-			// Hierarchical paths lose their `.` / `..` segments, as WHATWG parsing does
-			// (`new URL('../x.mjs', import.meta.url)`).
-			if (this.pathname.startsWith('/') && /(^|\/)\.\.?(\/|$)/.test(this.pathname)) {
-				const out = [];
-				const segments = this.pathname.split('/').slice(1);
-				segments.forEach((segment, at) => {
-					const last = at === segments.length - 1;
-					if (segment === '.') {
-						if (last) out.push('');
-					} else if (segment === '..') {
-						if (out.length > 0) out.pop();
-						if (last) out.push('');
-					} else out.push(segment);
-				});
-				this.pathname = '/' + out.join('/');
+			const nativeParts = __ggsUrlParse(input, base === undefined ? undefined : String(base));
+			let rawSearch = '';
+			let rawHash = '';
+			if (nativeParts !== null) {
+				this.protocol = nativeParts.protocol;
+				this.host = nativeParts.host;
+				Object.defineProperty(this, '__authority', { value: nativeParts.hasAuthority, enumerable: false });
+				this.hostname = nativeParts.hostname;
+				this.port = nativeParts.port;
+				this.username = nativeParts.username;
+				this.password = nativeParts.password;
+				this.pathname = nativeParts.pathname;
+				rawSearch = nativeParts.search;
+				rawHash = nativeParts.hash;
+			} else {
+				if (base !== undefined && !/^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(input)) {
+					input = URL._resolve(String(base), input);
+				}
+				const match = /^([a-zA-Z][a-zA-Z0-9+.-]*:)?(\/\/([^/?#]*))?([^?#]*)(\?([^#]*))?(#(.*))?/.exec(input) || [];
+				this.protocol = match[1] ?? '';
+				this.host = match[3] ?? '';
+				Object.defineProperty(this, '__authority', { value: match[2] !== undefined || this.protocol === 'file:', enumerable: false });
+				const authority = this.host;
+				const at = authority.lastIndexOf('@');
+				const hostPart = at === -1 ? authority : authority.slice(at + 1);
+				const colon = hostPart.lastIndexOf(':');
+				this.hostname = colon === -1 ? hostPart : hostPart.slice(0, colon);
+				this.port = colon === -1 ? '' : hostPart.slice(colon + 1);
+				this.username = at === -1 ? '' : authority.slice(0, at).split(':')[0] ?? '';
+				this.password = at === -1 ? '' : (authority.slice(0, at).split(':')[1] ?? '');
+				this.pathname = match[4] ?? '';
+				rawSearch = match[6] !== undefined ? '?' + match[6] : '';
+				rawHash = match[8] !== undefined ? '#' + match[8] : '';
 			}
 			let searchValue = '';
 			const syncSearchFromParams = () => {
@@ -939,7 +946,7 @@ for (const name of ['dispose', 'asyncDispose']) {
 					this.searchParams = new URLSearchParams(stripped, syncSearchFromParams);
 				}
 			});
-			this.search = match[6] !== undefined ? '?' + match[6] : '';
+			this.search = rawSearch;
 			let hashValue = '';
 			Object.defineProperty(this, 'hash', {
 				enumerable: true,
@@ -950,7 +957,7 @@ for (const name of ['dispose', 'asyncDispose']) {
 					hashValue = text === '' || text === '#' ? '' : text.startsWith('#') ? text : '#' + text;
 				}
 			});
-			this.hash = match[8] !== undefined ? '#' + match[8] : '';
+			this.hash = rawHash;
 		}
 		get origin() {
 			return this.protocol + '//' + this.host;
@@ -1058,15 +1065,9 @@ for (const name of ['dispose', 'asyncDispose']) {
 		static allocUnsafe(size) {
 			return new Buffer(Number(size) || 0);
 		}
-		static concat(list) {
-			const total = list.reduce((sum, item) => sum + item.length, 0);
-			const out = new Buffer(total);
-			let at = 0;
-			for (const item of list) {
-				out.set(item, at);
-				at += item.length;
-			}
-			return out;
+		static concat(list, totalLength) {
+			if (!list || list.length === 0) return new Buffer(0);
+			return new Buffer(new Uint8Array(__ggsBufferConcat(list, totalLength)));
 		}
 		static byteLength(value, encoding = 'utf8') {
 			if (typeof value === 'string') return Buffer._fromString(value, encoding).length;
@@ -1086,13 +1087,7 @@ for (const name of ['dispose', 'asyncDispose']) {
 					return new Buffer(new Uint8Array(__ggsHexDecode(text)));
 				}
 				case 'ucs2': case 'ucs-2': case 'utf16le': case 'utf-16le': {
-					const out = new Buffer(text.length * 2);
-					for (let i = 0; i < text.length; i += 1) {
-						const unit = text.charCodeAt(i);
-						out[i * 2] = unit & 0xff;
-						out[i * 2 + 1] = unit >> 8;
-					}
-					return out;
+					return new Buffer(new Uint8Array(__ggsUtf16LeEncode(text)));
 				}
 				case 'base64': case 'base64url': {
 					// Both alphabets decode, as in Node (base64url's - and _ are + and /), natively:
@@ -1108,9 +1103,7 @@ for (const name of ['dispose', 'asyncDispose']) {
 			encoding = String(encoding ?? 'utf8').toLowerCase();
 			switch (encoding) {
 				case 'ucs2': case 'ucs-2': case 'utf16le': case 'utf-16le': {
-					let out = '';
-					for (let i = 0; i + 1 < bytes.length; i += 2) out += String.fromCharCode(bytes[i] | (bytes[i + 1] << 8));
-					return out;
+					return __ggsUtf16LeDecode(bytes);
 				}
 				case 'utf8': case 'utf-8':
 					// Lossy decode on the Rust side — exact Node `from_utf8_lossy` parity.
@@ -1135,7 +1128,8 @@ for (const name of ['dispose', 'asyncDispose']) {
 			return { type: 'Buffer', data: [...this] };
 		}
 		equals(other) {
-			return this.length === other.length && this.every((b, i) => b === other[i]);
+			if (!ArrayBuffer.isView(other)) throw new TypeError('The "otherBuffer" argument must be an instance of Buffer or Uint8Array.');
+			return __ggsBufferEquals(this, other);
 		}
 		/* Node's `buf.copy(target[, targetStart[, sourceStart[, sourceEnd]]])`: the bytes
 		 * copied are the answer; streaming consumers (the extension machinery's chunk
@@ -1195,26 +1189,22 @@ for (const name of ['dispose', 'asyncDispose']) {
 		}
 		/* indexOf / lastIndexOf / includes take a byte, a string or a Buffer, like Node. */
 		indexOf(value, byteOffset = 0, encoding) {
-			if (typeof value === 'number') return Uint8Array.prototype.indexOf.call(this, value & 255, byteOffset);
-			const needle = typeof value === 'string' ? Buffer._fromString(value, encoding ?? 'utf8') : new Uint8Array(value.buffer, value.byteOffset, value.byteLength);
-			let from = Number(byteOffset) || 0;
-			if (from < 0) from = Math.max(0, this.length + from);
-			if (needle.length === 0) return Math.min(from, this.length);
-			outer: for (let at = from; at + needle.length <= this.length; at += 1) {
-				for (let k = 0; k < needle.length; k += 1) if (this[at + k] !== needle[k]) continue outer;
-				return at;
-			}
-			return -1;
+			if (typeof byteOffset === 'string') { encoding = byteOffset; byteOffset = 0; }
+			const needle = typeof value === 'number'
+				? new Uint8Array([value & 255])
+				: typeof value === 'string'
+					? Buffer._fromString(value, encoding ?? 'utf8')
+					: new Uint8Array(value.buffer, value.byteOffset, value.byteLength);
+			return __ggsBufferIndexOf(this, needle, Number(byteOffset) || 0, false);
 		}
 		lastIndexOf(value, byteOffset = this.length - 1, encoding) {
-			if (typeof value === 'number') return Uint8Array.prototype.lastIndexOf.call(this, value & 255, byteOffset);
-			const needle = typeof value === 'string' ? Buffer._fromString(value, encoding ?? 'utf8') : new Uint8Array(value.buffer, value.byteOffset, value.byteLength);
-			for (let at = Math.min(Number(byteOffset), this.length - needle.length); at >= 0; at -= 1) {
-				let match = true;
-				for (let k = 0; k < needle.length && match; k += 1) match = this[at + k] === needle[k];
-				if (match) return at;
-			}
-			return -1;
+			if (typeof byteOffset === 'string') { encoding = byteOffset; byteOffset = this.length - 1; }
+			const needle = typeof value === 'number'
+				? new Uint8Array([value & 255])
+				: typeof value === 'string'
+					? Buffer._fromString(value, encoding ?? 'utf8')
+					: new Uint8Array(value.buffer, value.byteOffset, value.byteLength);
+			return __ggsBufferIndexOf(this, needle, Number(byteOffset), true);
 		}
 		includes(value, byteOffset, encoding) {
 			return this.indexOf(value, byteOffset, encoding) !== -1;
@@ -1222,8 +1212,7 @@ for (const name of ['dispose', 'asyncDispose']) {
 		compare(target, targetStart = 0, targetEnd = target.length, sourceStart = 0, sourceEnd = this.length) {
 			const a = this.subarray(sourceStart, sourceEnd);
 			const b = target.subarray(targetStart, targetEnd);
-			for (let at = 0; at < Math.min(a.length, b.length); at += 1) if (a[at] !== b[at]) return a[at] < b[at] ? -1 : 1;
-			return a.length === b.length ? 0 : a.length < b.length ? -1 : 1;
+			return __ggsBufferCompare(a, b);
 		}
 		static compare(a, b) {
 			return Buffer.prototype.compare.call(a, b);
@@ -1235,15 +1224,15 @@ for (const name of ['dispose', 'asyncDispose']) {
 			return Buffer.alloc(size);
 		}
 		swap16() {
-			for (let at = 0; at + 1 < this.length; at += 2) [this[at], this[at + 1]] = [this[at + 1], this[at]];
+			this.set(new Uint8Array(__ggsBufferSwap(this, 2)));
 			return this;
 		}
 		swap32() {
-			for (let at = 0; at + 3 < this.length; at += 4) this.subarray(at, at + 4).reverse();
+			this.set(new Uint8Array(__ggsBufferSwap(this, 4)));
 			return this;
 		}
 		swap64() {
-			for (let at = 0; at + 7 < this.length; at += 8) this.subarray(at, at + 8).reverse();
+			this.set(new Uint8Array(__ggsBufferSwap(this, 8)));
 			return this;
 		}
 		__view() {
@@ -1972,17 +1961,62 @@ for (const name of ['dispose', 'asyncDispose']) {
 	};
 	fs.unwatchFile = (filename, listener) => undefined;
 	fs.watch = (filename, options, listener) => {
-		// Event-name-compatible shell over the runtime's own change pushes: a real watch
-		// would need the native watcher's routing; callers get a closeable stand-in.
-		const watchers = new Set();
-		return {
-			close: () => watchers.clear(),
-			on: (event, handler) => { watchers.add(handler); return this; },
-			once: (event, handler) => { watchers.add(handler); return this; },
-			addListener: function (event, handler) { watchers.add(handler); return this; },
-			removeListener: (event, handler) => { watchers.delete(handler); return this; },
-			[Symbol.iterator]: undefined
+		if (typeof options === 'function') { listener = options; options = {}; }
+		options = typeof options === 'string' ? { encoding: options } : (options ?? {});
+		const target = String(filename);
+		const watcher = new globalThis.EventEmitter();
+		if (typeof listener === 'function') watcher.on('change', listener);
+		let closed = false;
+		const snapshot = () => {
+			try {
+				const st = raw.stat(target, false);
+				if (st.kind === 'dir') {
+					const map = new Map();
+					for (const name of raw.readdir(target)) {
+						try {
+							const s = raw.stat(target + '/' + name, true);
+							map.set(name, s.mtimeMs + ':' + s.size);
+						} catch {}
+					}
+					return { kind: 'dir', map };
+				}
+				return { kind: 'file', sig: st.mtimeMs + ':' + st.size };
+			} catch {
+				return null;
+			}
 		};
+		let prev = snapshot();
+		const interval = Math.max(50, Number(options.interval) || 500);
+		const baseName = target.split(/[\\/]/).pop() || target;
+		const timer = setInterval(() => {
+			if (closed) return;
+			const next = snapshot();
+			if (!prev && next) { prev = next; watcher.emit('change', 'rename', baseName); return; }
+			if (prev && !next) { prev = null; watcher.emit('change', 'rename', baseName); return; }
+			if (!prev || !next) return;
+			if (next.kind === 'file') {
+				if (prev.sig !== next.sig) { prev = next; watcher.emit('change', 'change', baseName); }
+			} else if (next.kind === 'dir' && prev.kind === 'dir') {
+				for (const [name, sig] of next.map) {
+					if (!prev.map.has(name)) watcher.emit('change', 'rename', name);
+					else if (prev.map.get(name) !== sig) watcher.emit('change', 'change', name);
+				}
+				for (const name of prev.map.keys()) {
+					if (!next.map.has(name)) watcher.emit('change', 'rename', name);
+				}
+				prev = next;
+			}
+		}, interval);
+		if (options.persistent === false && timer.unref) timer.unref();
+		watcher.close = () => {
+			if (closed) return;
+			closed = true;
+			clearInterval(timer);
+			watcher.emit('close');
+		};
+		watcher.ref = () => { if (timer.ref) timer.ref(); return watcher; };
+		watcher.unref = () => { if (timer.unref) timer.unref(); return watcher; };
+		return watcher;
 	};
 	globalThis.fs = fs;
 	delete globalThis.__ggsFs;
@@ -2298,6 +2332,92 @@ for (const name of ['dispose', 'asyncDispose']) {
 		const words = shellWords(String(command));
 		return execFileSync(words[0], words.slice(1), options);
 	}
+	function fork(modulePath, args, options) {
+		if (!Array.isArray(args)) {
+			options = args;
+			args = [];
+		}
+		options = options ?? {};
+		const { Worker } = globalThis.__ggsBuiltins.worker_threads;
+		const { Readable } = streams();
+		const child = new ChildProcess();
+		child.connected = true;
+		child.spawnfile = process.execPath;
+		child.spawnargs = [process.execPath, String(modulePath), ...args.map(String)];
+		child.stdout = options.silent ? new Readable({ read() {} }) : null;
+		child.stderr = options.silent ? new Readable({ read() {} }) : null;
+		child.stdio = [null, child.stdout, child.stderr, null];
+		const resolved = globalThis.__ggsResolve(options.cwd ?? process.cwd(), String(modulePath));
+		const bootstrapScript = [
+			"const { parentPort, workerData } = require('worker_threads');",
+			"process.argv = [process.execPath, workerData.modulePath, ...(workerData.args || [])];",
+			"process.connected = true;",
+			"process.send = (msg, _h, _o, cb) => {",
+			"  if (typeof _h === 'function') cb = _h; else if (typeof _o === 'function') cb = _o;",
+			"  if (!process.connected) { if (cb) cb(new Error('IPC channel closed')); return false; }",
+			"  parentPort.postMessage({ __ggsIpc: true, payload: msg });",
+			"  if (cb) queueMicrotask(() => cb(null)); return true;",
+			"};",
+			"process.disconnect = () => {",
+			"  if (!process.connected) return; process.connected = false;",
+			"  parentPort.postMessage({ __ggsIpcDisconnect: true }); parentPort.close(); process.emit('disconnect');",
+			"};",
+			"parentPort.on('message', (ev) => {",
+			"  if (ev && ev.__ggsIpcDisconnect) { process.connected = false; parentPort.close(); process.emit('disconnect'); return; }",
+			"  if (ev && ev.__ggsIpc) process.emit('message', ev.payload);",
+			"});",
+			"require(workerData.modulePath);"
+		].join('\n');
+		const worker = new Worker(bootstrapScript, {
+			eval: true,
+			workerData: { modulePath: resolved, args: args.map(String) }
+		});
+		child.pid = worker.threadId;
+		child.send = (message, _sendHandle, _opts, callback) => {
+			if (typeof _sendHandle === 'function') callback = _sendHandle;
+			else if (typeof _opts === 'function') callback = _opts;
+			if (!child.connected) {
+				const err = Object.assign(new Error('Channel closed'), { code: 'ERR_IPC_CHANNEL_CLOSED' });
+				if (typeof callback === 'function') queueMicrotask(() => callback(err));
+				return false;
+			}
+			worker.postMessage({ __ggsIpc: true, payload: message });
+			if (typeof callback === 'function') queueMicrotask(() => callback(null));
+			return true;
+		};
+		child.disconnect = () => {
+			if (!child.connected) return;
+			child.connected = false;
+			worker.postMessage({ __ggsIpcDisconnect: true });
+			child.emit('disconnect');
+		};
+		child.kill = (signal = 'SIGTERM') => {
+			if (child.exitCode !== null) return false;
+			child.killed = true;
+			child.connected = false;
+			child.signalCode = typeof signal === 'string' ? signal : 'SIGTERM';
+			worker.terminate();
+			return true;
+		};
+		worker.on('online', () => child.emit('spawn'));
+		worker.on('message', (envelope) => {
+			if (envelope && envelope.__ggsIpcDisconnect) {
+				if (child.connected) { child.connected = false; child.emit('disconnect'); }
+				return;
+			}
+			if (envelope && envelope.__ggsIpc) child.emit('message', envelope.payload);
+		});
+		worker.on('error', (err) => child.emit('error', err));
+		worker.on('exit', (code) => {
+			child.connected = false;
+			child.exitCode = code;
+			if (child.stdout) child.stdout.push(null);
+			if (child.stderr) child.stderr.push(null);
+			child.emit('exit', code, child.signalCode);
+			child.emit('close', code, child.signalCode);
+		});
+		return child;
+	}
 	const childProcess = {
 		ChildProcess,
 		spawn,
@@ -2306,9 +2426,7 @@ for (const name of ['dispose', 'asyncDispose']) {
 		execFile,
 		execSync,
 		execFileSync,
-		fork() {
-			throw Object.assign(new Error('child_process.fork is not available in the ggs-node runtime'), { code: 'ERR_NOT_SUPPORTED' });
-		}
+		fork
 	};
 	globalThis.child_process = childProcess;
 	delete globalThis.__ggsChildProcess;
@@ -2457,7 +2575,10 @@ for (const name of ['dispose', 'asyncDispose']) {
 		seen.set(value, out);
 		return out;
 	};
-	define('structuredClone', (value) => clone(value, new Map()));
+	define('structuredClone', (value) => {
+		const [ok, result] = __ggsStructuredClone(value);
+		return ok ? result : clone(value, new Map());
+	});
 
 	class EventTarget {
 		constructor() {
@@ -3148,48 +3269,238 @@ for (const name of ['dispose', 'asyncDispose']) {
 		get MessageChannel() { return globalThis.MessageChannel; },
 		get MessagePort() { return globalThis.MessagePort; }
 	};
-	builtins.perf_hooks = { performance: globalThis.performance, PerformanceObserver: function PerformanceObserver() { this.observe = () => { }; this.disconnect = () => { }; } };
-	class AsyncLocalStorage {
-		getStore() {
-			return this.__store;
+	(() => {
+		const perfEntries = [];
+		const observers = new Set();
+		const notifyObservers = (entry) => {
+			for (const obs of [...observers]) {
+				if (obs.__types.includes(entry.entryType)) {
+					const list = {
+						getEntries: () => [entry],
+						getEntriesByName: (n, t) => (entry.name === n && (!t || entry.entryType === t) ? [entry] : []),
+						getEntriesByType: (t) => (entry.entryType === t ? [entry] : [])
+					};
+					try { obs.__cb(list, obs); } catch {}
+				}
+			}
+		};
+		const perf = globalThis.performance;
+		perf.mark = (name, options = {}) => {
+			const startTime = typeof options?.startTime === 'number' ? options.startTime : perf.now();
+			const entry = { name: String(name), entryType: 'mark', startTime, duration: 0, detail: options?.detail ?? null };
+			perfEntries.push(entry);
+			notifyObservers(entry);
+			return entry;
+		};
+		perf.measure = (name, startOrOptions, endMark) => {
+			let startTime = 0;
+			let endTime = perf.now();
+			let detail = null;
+			const findMark = (m) => {
+				if (typeof m === 'number') return m;
+				for (let i = perfEntries.length - 1; i >= 0; i--) {
+					if (perfEntries[i].entryType === 'mark' && perfEntries[i].name === m) return perfEntries[i].startTime;
+				}
+				return 0;
+			};
+			if (startOrOptions && typeof startOrOptions === 'object') {
+				detail = startOrOptions.detail ?? null;
+				if (startOrOptions.start !== undefined) startTime = findMark(startOrOptions.start);
+				if (startOrOptions.end !== undefined) endTime = findMark(startOrOptions.end);
+				else if (typeof startOrOptions.duration === 'number') endTime = startTime + startOrOptions.duration;
+			} else {
+				if (startOrOptions !== undefined) startTime = findMark(startOrOptions);
+				if (endMark !== undefined) endTime = findMark(endMark);
+			}
+			const entry = { name: String(name), entryType: 'measure', startTime, duration: endTime - startTime, detail };
+			perfEntries.push(entry);
+			notifyObservers(entry);
+			return entry;
+		};
+		perf.getEntries = () => [...perfEntries];
+		perf.getEntriesByName = (name, type) => perfEntries.filter((e) => e.name === name && (!type || e.entryType === type));
+		perf.getEntriesByType = (type) => perfEntries.filter((e) => e.entryType === type);
+		perf.clearMarks = (name) => {
+			for (let i = perfEntries.length - 1; i >= 0; i--) {
+				if (perfEntries[i].entryType === 'mark' && (name === undefined || perfEntries[i].name === name)) perfEntries.splice(i, 1);
+			}
+		};
+		perf.clearMeasures = (name) => {
+			for (let i = perfEntries.length - 1; i >= 0; i--) {
+				if (perfEntries[i].entryType === 'measure' && (name === undefined || perfEntries[i].name === name)) perfEntries.splice(i, 1);
+			}
+		};
+		perf.timerify = (fn) => function (...args) {
+			const t0 = perf.now();
+			try { return fn.apply(this, args); }
+			finally {
+				const entry = { name: fn.name || 'anonymous', entryType: 'function', startTime: t0, duration: perf.now() - t0 };
+				perfEntries.push(entry);
+				notifyObservers(entry);
+			}
+		};
+		class PerformanceObserver {
+			constructor(cb) {
+				if (typeof cb !== 'function') throw new TypeError('PerformanceObserver callback must be a function');
+				this.__cb = cb;
+				this.__types = [];
+			}
+			observe(options = {}) {
+				this.__types = options.entryTypes ? [...options.entryTypes] : (options.type ? [options.type] : []);
+				observers.add(this);
+			}
+			disconnect() { observers.delete(this); }
+			takeRecords() { return []; }
+			static supportedEntryTypes = ['mark', 'measure', 'function', 'gc', 'node'];
 		}
-		run(store, fn, ...args) {
-			const previous = this.__store;
-			this.__store = store;
+		const monitorEventLoopDelay = () => ({
+			enable() { return true; },
+			disable() { return true; },
+			reset() {},
+			percentile: () => 0,
+			min: 0, max: 0, mean: 0, stddev: 0, exceeds: 0, count: 0
+		});
+		builtins.perf_hooks = {
+			performance: perf,
+			PerformanceObserver,
+			monitorEventLoopDelay,
+			constants: { NODE_PERFORMANCE_GC_MAJOR: 1, NODE_PERFORMANCE_GC_MINOR: 2, NODE_PERFORMANCE_GC_INCREMENTAL: 4, NODE_PERFORMANCE_GC_WEAKCB: 8 }
+		};
+	})();
+	(() => {
+		const alsInstances = new Set();
+		let activeAlsCount = 0;
+		let asyncPatched = false;
+		const captureSnapshot = () => {
+			if (activeAlsCount === 0) return null;
+			const snap = [];
+			for (const inst of alsInstances) {
+				if (inst.__hasStore) snap.push([inst, inst.__store]);
+			}
+			return snap.length > 0 ? snap : null;
+		};
+		const runWithSnapshot = (snap, fn, thisArg, args) => {
+			if (!snap) return fn.apply(thisArg, args);
+			const prev = snap.map(([inst]) => [inst, inst.__hasStore, inst.__store]);
+			for (const [inst, val] of snap) {
+				if (!inst.__hasStore) activeAlsCount += 1;
+				inst.__hasStore = true;
+				inst.__store = val;
+			}
 			try {
-				return fn(...args);
-			} finally {
-				this.__store = previous;
-			}
-		}
-		enterWith(store) {
-			this.__store = store;
-		}
-		exit(fn, ...args) {
-			return this.run(undefined, fn, ...args);
-		}
-		disable() {
-			this.__store = undefined;
-		}
-	}
-	builtins.async_hooks = {
-		AsyncLocalStorage,
-		AsyncResource: class AsyncResource {
-			runInAsyncScope(fn, thisArg, ...args) {
 				return fn.apply(thisArg, args);
+			} finally {
+				for (const [inst, had, val] of prev) {
+					if (inst.__hasStore && !had) activeAlsCount -= 1;
+					else if (!inst.__hasStore && had) activeAlsCount += 1;
+					inst.__hasStore = had;
+					inst.__store = val;
+				}
 			}
-			bind(fn) {
-				return fn;
+		};
+		const wrapFn = (fn) => {
+			if (typeof fn !== 'function' || activeAlsCount === 0) return fn;
+			const snap = captureSnapshot();
+			if (!snap) return fn;
+			return function (...args) {
+				return runWithSnapshot(snap, fn, this, args);
+			};
+		};
+		const ensureAsyncPatched = () => {
+			if (asyncPatched) return;
+			asyncPatched = true;
+			const origThen = Promise.prototype.then;
+			Promise.prototype.then = function (onFulfilled, onRejected) {
+				if (activeAlsCount === 0) return origThen.call(this, onFulfilled, onRejected);
+				return origThen.call(this, wrapFn(onFulfilled), wrapFn(onRejected));
+			};
+			const origSetTimeout = globalThis.setTimeout;
+			globalThis.setTimeout = (fn, ms, ...args) => origSetTimeout(wrapFn(fn), ms, ...args);
+			const origSetInterval = globalThis.setInterval;
+			globalThis.setInterval = (fn, ms, ...args) => origSetInterval(wrapFn(fn), ms, ...args);
+			const origSetImmediate = globalThis.setImmediate;
+			globalThis.setImmediate = (fn, ...args) => origSetImmediate(wrapFn(fn), ...args);
+			const origQueueMicrotask = globalThis.queueMicrotask;
+			globalThis.queueMicrotask = (fn) => origQueueMicrotask(wrapFn(fn));
+			const origNextTick = process.nextTick;
+			process.nextTick = (fn, ...args) => origNextTick(wrapFn(fn), ...args);
+		};
+		class AsyncLocalStorage {
+			constructor() {
+				this.__store = undefined;
+				this.__hasStore = false;
+				alsInstances.add(this);
 			}
-			static bind(fn) {
-				return fn;
+			getStore() { return this.__hasStore ? this.__store : undefined; }
+			run(store, fn, ...args) {
+				ensureAsyncPatched();
+				const prevHas = this.__hasStore;
+				const prevVal = this.__store;
+				if (!prevHas) activeAlsCount += 1;
+				this.__hasStore = true;
+				this.__store = store;
+				try { return fn(...args); }
+				finally {
+					if (!prevHas) activeAlsCount -= 1;
+					this.__hasStore = prevHas;
+					this.__store = prevVal;
+				}
 			}
-			emitDestroy() { }
-		},
-		createHook: () => ({ enable() { return this; }, disable() { return this; } }),
-		executionAsyncId: () => 1,
-		triggerAsyncId: () => 0
-	};
+			enterWith(store) {
+				ensureAsyncPatched();
+				if (!this.__hasStore) activeAlsCount += 1;
+				this.__hasStore = true;
+				this.__store = store;
+			}
+			exit(fn, ...args) {
+				const prevHas = this.__hasStore;
+				const prevVal = this.__store;
+				if (prevHas) activeAlsCount -= 1;
+				this.__hasStore = false;
+				this.__store = undefined;
+				try { return fn(...args); }
+				finally {
+					if (prevHas) activeAlsCount += 1;
+					this.__hasStore = prevHas;
+					this.__store = prevVal;
+				}
+			}
+			disable() {
+				if (this.__hasStore) activeAlsCount -= 1;
+				this.__hasStore = false;
+				this.__store = undefined;
+			}
+			static bind(fn) { ensureAsyncPatched(); return wrapFn(fn); }
+			static snapshot() {
+				ensureAsyncPatched();
+				const snap = captureSnapshot();
+				return (fn, ...args) => runWithSnapshot(snap, fn, undefined, args);
+			}
+		}
+		class AsyncResource {
+			constructor(type) {
+				this.type = String(type ?? 'AsyncResource');
+				this.__snap = captureSnapshot();
+			}
+			runInAsyncScope(fn, thisArg, ...args) { return runWithSnapshot(this.__snap, fn, thisArg, args); }
+			bind(fn, thisArg) {
+				const self = this;
+				return function (...args) { return self.runInAsyncScope(fn, thisArg ?? this, ...args); };
+			}
+			static bind(fn, _type, thisArg) { return new AsyncResource(_type).bind(fn, thisArg); }
+			asyncId() { return 1; }
+			triggerAsyncId() { return 0; }
+			emitDestroy() { return this; }
+		}
+		builtins.async_hooks = {
+			AsyncLocalStorage,
+			AsyncResource,
+			createHook: () => ({ enable() { return this; }, disable() { return this; } }),
+			executionAsyncId: () => 1,
+			triggerAsyncId: () => 0,
+			executionAsyncResource: () => ({})
+		};
+	})();
 	const diagChannels = new Map();
 	class DiagnosticsChannel {
 		constructor(name) { this.name = name; this._subscribers = new Set(); this._stores = []; }
@@ -3447,12 +3758,9 @@ for (const name of ['dispose', 'asyncDispose']) {
 			};
 			const onData = (chunk) => {
 				buffered += typeof chunk === 'string' ? chunk : Buffer.from(chunk).toString('utf8');
-				let at;
-				while ((at = buffered.indexOf('\n')) >= 0) {
-					const line = buffered.slice(0, at).replace(/\r$/, '');
-					buffered = buffered.slice(at + 1);
-					rl.emit('line', line);
-				}
+				const [lines, rest] = __ggsSplitLines(buffered);
+				buffered = rest;
+				for (let i = 0; i < lines.length; i += 1) rl.emit('line', lines[i]);
 			};
 			input && input.on && input.on('data', onData);
 			input && input.on && input.on('end', close);
@@ -3582,7 +3890,13 @@ for (const name of ['dispose', 'asyncDispose']) {
 			return this.readableFlowing === false;
 		}
 		pipe(destination, options) {
-			this.on('data', (chunk) => void destination.write(chunk));
+			const onDrain = () => this.resume();
+			this.on('data', (chunk) => {
+				if (destination.write(chunk) === false) {
+					this.pause();
+					destination.once && destination.once('drain', onDrain);
+				}
+			});
 			if (!options || options.end !== false) this.once('end', () => void destination.end());
 			destination.emit && destination.emit('pipe', this);
 			return destination;
@@ -3733,15 +4047,23 @@ for (const name of ['dispose', 'asyncDispose']) {
 				tick(() => (done ? done(error) : this.emit('error', error)));
 				return false;
 			}
+			const chunkSize = this.writableObjectMode ? 1 : (chunk && typeof chunk.length === 'number' ? chunk.length : 1);
+			this.writableLength += chunkSize;
+			const belowWatermark = this.writableLength < this.writableHighWaterMark;
+			if (!belowWatermark) this.writableNeedDrain = true;
 			this.__pendingWrites += 1;
 			this.__writeImpl(chunk, enc, (error) => {
 				this.__pendingWrites -= 1;
+				this.writableLength = Math.max(0, this.writableLength - chunkSize);
 				if (error) this.emit('error', error);
 				if (done) done(error ?? null);
-				if (this.__pendingWrites === 0) this.emit('drain');
+				if (this.__pendingWrites === 0 && (this.writableNeedDrain || this.writableLength < this.writableHighWaterMark)) {
+					this.writableNeedDrain = false;
+					this.emit('drain');
+				}
 				if (this.writableEnded && this.__pendingWrites === 0) this.__finishOnce();
 			});
-			return true;
+			return belowWatermark;
 		},
 		end(chunk, encoding, callback) {
 			const done = typeof chunk === 'function' ? chunk : typeof encoding === 'function' ? encoding : callback;
@@ -3763,6 +4085,9 @@ for (const name of ['dispose', 'asyncDispose']) {
 		target.writableEnded = false;
 		target.writableFinished = false;
 		target.writableObjectMode = Boolean(options.objectMode ?? options.writableObjectMode);
+		target.writableHighWaterMark = Number(options.highWaterMark ?? options.writableHighWaterMark ?? (target.writableObjectMode ? 16 : 16384));
+		target.writableLength = 0;
+		target.writableNeedDrain = false;
 		target.__pendingWrites = 0;
 		target.__writeImpl = (chunk, encoding, callback) => (options.write ? options.write.call(target, chunk, encoding, callback) : target._write(chunk, encoding, callback));
 		const finalImpl = (callback) => (options.final ? options.final.call(target, callback) : target._final(callback));
@@ -4239,12 +4564,7 @@ for (const name of ['dispose', 'asyncDispose']) {
 	}
 
 	/** Find `\r\n\r\n` (or `\r\n` when `double` is false) in `bytes` from `from`. */
-	const findBreak = (bytes, from, double) => {
-		for (let at = from; at + (double ? 3 : 1) < bytes.length; at += 1) {
-			if (bytes[at] === 13 && bytes[at + 1] === 10 && (!double || (bytes[at + 2] === 13 && bytes[at + 3] === 10))) return at;
-		}
-		return -1;
-	};
+	const findBreak = (bytes, from, double) => __ggsFindCrlf(bytes, from, Boolean(double));
 	const joinBytes = (a, b) => {
 		if (a.length === 0) return b;
 		const out = new Buffer(a.length + b.length);

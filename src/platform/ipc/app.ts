@@ -42,6 +42,9 @@ export interface BootContext {
 }
 
 export const bootStage = (stage: string, pageMs: number) => invoke<void>('boot_stage', { stage, pageMs });
+/** Tells the backend that the workbench shell has painted its first frame and the
+ *  native startup splash overlay can be dismissed (or the main window revealed). */
+export const bootReady = () => invoke<void>('boot_ready');
 /** The page's answer to the backend's liveness probe (window.rs's sweep): proof the page is
  *  alive, which stands the reload decision down. */
 export const webviewBeat = () => invoke<void>('webview_beat');

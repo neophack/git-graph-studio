@@ -406,6 +406,13 @@ fn mark_escaping_esm_hash(hash: &str) {
     }
 }
 
+/// Preload an ES module record into `state.esm_cache` ahead of `initialize` (used by
+/// `ggs-node --preload` so deserializing the bytecode cache blob finishes off the critical
+/// activation path).
+pub(crate) fn preload_esm(path: &Path, context: &mut Context) {
+    let _ = load_path(path, context);
+}
+
 pub(crate) fn require_esm(path: &Path, context: &mut Context) -> JsResult<JsValue> {
     let fail = |message: String| {
         JsError::from_native(

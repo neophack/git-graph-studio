@@ -26,7 +26,7 @@
 // end. A data inspector line under the rows reads the caret byte as u8..u64, floats
 // and text.
 
-import { patchFile, readFileChunk, hexSearch, hexSearchCancel, type ByteSearchEvent } from '../../platform/ipc/fs';
+import { patchFile, readFileChunkRaw, hexSearch, hexSearchCancel, type ByteSearchEvent } from '../../platform/ipc/fs';
 import { Channel } from '../../platform/ipc/core';
 import { readText, writeText } from '@tauri-apps/plugin-clipboard-manager';
 import { t, tf } from '../../platform/i18n';
@@ -35,7 +35,7 @@ import { ScrollModel } from '../../scroll/model';
 import { Scrollbar } from '../../scroll/scrollbar';
 import { el, icon, notify, quickInput, showContextMenu, type MenuEntry } from '../../platform/ui/index';
 import {
-	COPY_FORMAT_KEYS, COPY_LIMIT, OFFSET_DIGITS, ROW_LADDER, SLAB_BYTES, asciiChar, bytesPerRowFor, bytesToLatin1, decodeBase64,
+	COPY_FORMAT_KEYS, COPY_LIMIT, OFFSET_DIGITS, ROW_LADDER, SLAB_BYTES, asciiChar, bytesPerRowFor, bytesToLatin1,
 	formatBytes, groupSizeFor, hexAddress, hexByte, hexHeader, measureCharWidth, offsetDigitsFor, parseAddress, rowBytesAcross,
 	rowGridTemplate, type CopyFormat
 } from './hexShared';
@@ -480,10 +480,10 @@ export class HexView {
 			// content — landing them would park stale bytes back into the freshly
 			// cleared cache.
 			const gen = this.slabGen;
-			promise = readFileChunk(this.path, offset, SLAB_BYTES)
+			promise = readFileChunkRaw(this.path, offset, SLAB_BYTES)
 				.then((chunk) => {
 					this.size = chunk.size;
-					const bytes = decodeBase64(chunk.base64);
+					const bytes = chunk.bytes;
 					// Kept decoded so byte edits can read neighbours synchronously —
 					// but bounded, like hexCompare's slab cache: paging a
 					// multi-gigabyte binary must not park the whole file in the
@@ -957,7 +957,7 @@ export class HexView {
 	private async readRange(start: number, count: number): Promise<Uint8Array | null> {
 		let bytes: Uint8Array;
 		try {
-			bytes = decodeBase64((await readFileChunk(this.path, start, count)).base64);
+			bytes = (await readFileChunkRaw(this.path, start, count)).bytes;
 		} catch {
 			return null;
 		}

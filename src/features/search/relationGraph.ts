@@ -274,36 +274,36 @@ function detailRows(node: GraphNode): DetailRow[] {
 
 /* ---------- Crossing-Minimizing Sugiyama Layer Ordering ---------- */
 
-/** Count edge crossings between two adjacent ordered layers. */
-function countPairCrossings(
-	upper: GraphNode[],
-	lower: GraphNode[],
+/** Compute the exact crossing delta of swapping two adjacent nodes `(a, b)` against one
+ *  neighboring layer whose node indices are pre-mapped in `nbPos`. A negative result means
+ *  swapping `a` and `b` strictly reduces crossings. Runs in O(deg(a) * deg(b)) with zero
+ *  map/array allocations instead of recomputing the whole layer pair in O(E^2). */
+function swapCrossingDelta(
+	aKey: string,
+	bKey: string,
+	nbPos: Map<string, number>,
 	adj: Map<string, Set<string>>
 ): number {
-	const posLower = new Map<string, number>();
-	lower.forEach((n, i) => posLower.set(n.key, i));
-	const pairs: [number, number][] = [];
-	upper.forEach((u, ui) => {
-		const nbs = adj.get(u.key);
-		if (!nbs) return;
-		for (const v of nbs) {
-			const vi = posLower.get(v);
-			if (vi !== undefined) pairs.push([ui, vi]);
-		}
-	});
-	let crossings = 0;
-	for (let i = 0; i < pairs.length; i++) {
-		const [u1, v1] = pairs[i]!;
-		for (let j = i + 1; j < pairs.length; j++) {
-			const [u2, v2] = pairs[j]!;
-			if ((u1 < u2 && v1 > v2) || (u1 > u2 && v1 < v2)) crossings++;
+	const na = adj.get(aKey);
+	const nb = adj.get(bKey);
+	if (!na || !nb || na.size === 0 || nb.size === 0) return 0;
+	let before = 0;
+	let after = 0;
+	for (const va of na) {
+		const pa = nbPos.get(va);
+		if (pa === undefined) continue;
+		for (const vb of nb) {
+			const pb = nbPos.get(vb);
+			if (pb === undefined) continue;
+			if (pa > pb) before++;
+			else if (pa < pb) after++;
 		}
 	}
-	return crossings;
+	return after - before;
 }
 
-/** Order nodes within each depth layer using multi-pass barycenter sweeps + adjacent-swap
- *  crossing reduction over BOTH tree edges and cross edges. */
+/** Order nodes within each depth layer using multi-pass barycenter sweeps + O(deg(a)*deg(b))
+ *  adjacent-swap crossing reduction over BOTH tree edges and cross edges. */
 function orderRelationLayers(
 	visible: GraphNode[],
 	edges: GraphEdge[],
@@ -382,26 +382,29 @@ function orderRelationLayers(
 		}
 	}
 
-	// Local adjacent-swap polish: swap adjacent siblings in a layer whenever it strictly
-	// reduces total crossings with the neighboring layers.
+	// Local adjacent-swap polish: compute exact O(deg(a)*deg(b)) crossing delta per pair.
 	for (let i = 1; i < layerKeys.length; i++) {
 		const prev = byLayer.get(layerKeys[i - 1]!)!;
 		const list = byLayer.get(layerKeys[i]!)!;
-		if (list.length < 2 || list.length > 32) continue;
+		if (list.length < 2 || list.length > 128) continue;
 		const next = i + 1 < layerKeys.length ? byLayer.get(layerKeys[i + 1]!)! : null;
+		const prevPos = new Map<string, number>();
+		for (let k = 0; k < prev.length; k++) prevPos.set(prev[k]!.key, k);
+		const nextPos = next ? new Map<string, number>() : null;
+		if (next && nextPos) {
+			for (let k = 0; k < next.length; k++) nextPos.set(next[k]!.key, k);
+		}
 		let improved = true;
 		for (let iter = 0; iter < 3 && improved; iter++) {
 			improved = false;
 			for (let j = 0; j < list.length - 1; j++) {
-				const before = countPairCrossings(prev, list, neighbors)
-					+ (next ? countPairCrossings(list, next, neighbors) : 0);
-				[list[j], list[j + 1]] = [list[j + 1]!, list[j]!];
-				const after = countPairCrossings(prev, list, neighbors)
-					+ (next ? countPairCrossings(list, next, neighbors) : 0);
-				if (after < before) {
-					improved = true;
-				} else {
+				const aKey = list[j]!.key;
+				const bKey = list[j + 1]!.key;
+				const delta = swapCrossingDelta(aKey, bKey, prevPos, neighbors)
+					+ (nextPos ? swapCrossingDelta(aKey, bKey, nextPos, neighbors) : 0);
+				if (delta < 0) {
 					[list[j], list[j + 1]] = [list[j + 1]!, list[j]!];
+					improved = true;
 				}
 			}
 		}

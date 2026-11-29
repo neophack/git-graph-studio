@@ -5,7 +5,7 @@
 
 import '@vscode/codicons/dist/codicon.css';
 import './workbench/shell.css';
-import { bootStage, webviewBeat } from './platform/ipc/app';
+import { bootReady, bootStage, webviewBeat } from './platform/ipc/app';
 import { installGlobalContextMenu } from './platform/ui/globalContextMenu';
 import { initSettings, loadSettingsFile } from './platform/settings';
 import { installDesktopRemoteHooks } from './remote/desktopHooks';
@@ -35,15 +35,19 @@ declare global {
 }
 window.__ggsAliveProbe = () => { void webviewBeat().catch(() => undefined); };
 
+function showBootError(message: string): void {
+	const errorEl = document.getElementById('boot-error');
+	if (errorEl) {
+		errorEl.textContent = message;
+		errorEl.hidden = false;
+	}
+}
+
 // Tauri injects the IPC bridge before any page script runs; its absence means a plain
 // browser opened the dev server's root - the workbench is the desktop window's content
-// and has no backend to boot against there. The splash states the two doors that do work
-// (the real backend under `tauri dev`, the harness's scripted one) instead of the boot
-// dying mid-flight on the first invoke with an uncaught error. (The bridge check rides
-// the one helper the seam allows to read Tauri's internals.)
+// and has no backend to boot against there.
 if (!tauriBridgePresent()) {
-	const status = document.querySelector('#boot-splash .boot-status');
-	if (status) status.textContent = 'The workbench needs the desktop backend - run "npx tauri dev", or open /dev/dev-harness.html for the scripted harness.';
+	showBootError('The workbench needs the desktop backend - run "npx tauri dev", or open /dev/dev-harness.html for the scripted harness.');
 } else {
 	// The persisted theme (and display language) take effect before the shell loads, so the
 	// window never flashes the default theme at the user. A hand-edited ~/.ggs/settings.json
@@ -62,9 +66,9 @@ if (!tauriBridgePresent()) {
 		// shell's first frame is up (a no-op while the mode is Auto).
 		.then(() => installDeviceShell())
 		.catch((error) => {
-			const splash = document.getElementById('boot-splash');
-			// Even on failure the user should see more than a black window.
-			splash?.replaceChildren(`The workbench failed to start: ${String(error)}`);
+			// Even on failure the user should see more than a blank window.
+			showBootError(`The workbench failed to start: ${String(error)}`);
+			void bootReady().catch(() => undefined);
 			throw error;
 		});
 
@@ -72,10 +76,5 @@ if (!tauriBridgePresent()) {
 	// workbench sync) install before the workbench loads — the composition root's wiring.
 	installDesktopRemoteHooks();
 
-	// Boot timing: report when the splash first paints, so the log shows how long the window
-	// spent dark between process start and the first frame (the Rust side prints both stamps).
-	void bootStage('splash module ran', performance.now()).catch((e) => console.error('boot_stage failed:', e));
-	requestAnimationFrame(() => {
-		void bootStage('splash painted', performance.now()).catch(() => undefined);
-	});
+	void bootStage('boot module ran', performance.now()).catch((e) => console.error('boot_stage failed:', e));
 }

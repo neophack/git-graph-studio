@@ -29,9 +29,10 @@ impl SetPropertyByName {
         context: &mut Context,
     ) -> JsResult<()> {
         let value = context.vm.get_register(value.into()).clone();
-        let receiver = context.vm.get_register(receiver.into()).clone();
-        let object = context.vm.get_register(object.into()).clone();
-        let object = object.to_object(context)?;
+        let object = match context.vm.get_register(object.into()).as_object() {
+            Some(obj) => obj,
+            None => context.vm.get_register(object.into()).clone().to_object(context)?,
+        };
 
         let ic = &context.vm.frame().code_block().ic[usize::from(index)];
 
@@ -51,6 +52,7 @@ impl SetPropertyByName {
 
                 drop(object_borrowed);
                 if slot.attributes.has_set() && result.is_object() {
+                    let receiver = context.vm.get_register(receiver.into()).clone();
                     result.as_object().expect("should contain getter").call(
                         &receiver,
                         std::slice::from_ref(&value),
@@ -61,11 +63,11 @@ impl SetPropertyByName {
                 let prototype = shape.prototype().expect("prototype should have value");
                 let mut prototype = prototype.borrow_mut();
 
-                prototype.properties_mut().storage[slot_index] = value.clone();
+                prototype.properties_mut().storage[slot_index] = value;
             } else {
                 drop(object_borrowed);
                 let mut object_borrowed = object.borrow_mut();
-                object_borrowed.properties_mut().storage[slot_index] = value.clone();
+                object_borrowed.properties_mut().storage[slot_index] = value;
             }
             return Ok(());
         }
@@ -76,10 +78,11 @@ impl SetPropertyByName {
         let shape_seen = object_borrowed.shape().clone();
         drop(object_borrowed);
 
+        let receiver = context.vm.get_register(receiver.into()).clone();
         let name: PropertyKey = ic.name.clone().into();
 
         let context = &mut InternalMethodPropertyContext::new(context);
-        let succeeded = object.__set__(name.clone(), value.clone(), receiver.clone(), context)?;
+        let succeeded = object.__set__(name.clone(), value, receiver, context)?;
         if !succeeded && context.vm.frame().code_block.strict() {
             return Err(JsNativeError::typ()
                 .with_message(format!("cannot set non-writable property: {name}"))

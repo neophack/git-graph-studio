@@ -100,12 +100,16 @@ tree-sitter-c = "0.24"
 tree-sitter-cpp = "0.23"
 tree-sitter-c-sharp = "0.23"
 big-code-analysis = { version = "2.2", default-features = false }
-tauri = { version = "2", features = ["devtools"] }
+tauri = { version = "2", features = ["devtools", "unstable"] }
 tauri-plugin-dialog = "2"
 tauri-plugin-opener = "2"
 tauri-plugin-clipboard-manager = "2"
 tauri-plugin-notification = "2"
 tauri-build = { version = "2", features = [] }
+# Cross-platform pure-Rust startup splash (window.rs::boot_splash): both crates are
+# already in Tauri's dependency tree (softbuffer via tauri-runtime-wry, png via tauri).
+softbuffer = "0.4"
+png = "0.18"
 portable-pty = "0.9"
 winreg = "0.52"
 webview2-com = "0.39"
@@ -276,6 +280,9 @@ tokio = { workspace = true }
 # The file-system watcher behind "external changes show up by themselves" (watcher.rs).
 notify = { workspace = true }
 trash = { workspace = true }
+# Cross-platform pure-Rust pixel splash (window.rs::boot_splash).
+softbuffer = { workspace = true }
+png = { workspace = true }
 # The File Associations service (cmd_assoc): per-user ProgIds and the
 # RegisteredApplications entry under HKCU.
 [target.'cfg(windows)'.dependencies]

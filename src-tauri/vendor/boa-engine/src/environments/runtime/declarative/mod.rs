@@ -65,6 +65,7 @@ impl DeclarativeEnvironment {
     /// # Panics
     ///
     /// Panics if the binding value is out of range or not initialized.
+    #[inline(always)]
     #[track_caller]
     pub(crate) fn get(&self, index: u32) -> Option<JsValue> {
         self.kind.get(index)
@@ -75,6 +76,7 @@ impl DeclarativeEnvironment {
     /// # Panics
     ///
     /// Panics if the binding value is out of range.
+    #[inline(always)]
     #[track_caller]
     pub(crate) fn set(&self, index: u32, value: JsValue) {
         self.kind.set(index, value);
@@ -105,11 +107,13 @@ impl DeclarativeEnvironment {
     }
 
     /// Returns `true` if this environment is poisoned.
+    #[inline(always)]
     pub(crate) fn poisoned(&self) -> bool {
         self.kind.poisoned()
     }
 
     /// Returns `true` if this environment is inside a `with` environment.
+    #[inline(always)]
     pub(crate) fn with(&self) -> bool {
         self.kind.with()
     }
@@ -177,6 +181,7 @@ impl DeclarativeEnvironmentKind {
     /// # Panics
     ///
     /// Panics if the binding value is out of range or not initialized.
+    #[inline(always)]
     #[track_caller]
     pub(crate) fn get(&self, index: u32) -> Option<JsValue> {
         match self {
@@ -192,6 +197,7 @@ impl DeclarativeEnvironmentKind {
     /// # Panics
     ///
     /// Panics if the binding value is out of range.
+    #[inline(always)]
     #[track_caller]
     pub(crate) fn set(&self, index: u32, value: JsValue) {
         match self {
@@ -295,6 +301,7 @@ impl PoisonableEnvironment {
     /// # Panics
     ///
     /// Panics if the binding value is out of range.
+    #[inline(always)]
     #[track_caller]
     fn get(&self, index: u32) -> Option<JsValue> {
         self.bindings.borrow()[index as usize].clone()
@@ -305,17 +312,20 @@ impl PoisonableEnvironment {
     /// # Panics
     ///
     /// Panics if the binding value is out of range.
+    #[inline(always)]
     #[track_caller]
     pub(crate) fn set(&self, index: u32, value: JsValue) {
         self.bindings.borrow_mut()[index as usize] = Some(value);
     }
 
     /// Returns `true` if this environment is poisoned.
+    #[inline(always)]
     fn poisoned(&self) -> bool {
         self.poisoned.get()
     }
 
     /// Returns `true` if this environment is inside a `with` environment.
+    #[inline(always)]
     fn with(&self) -> bool {
         self.with
     }
