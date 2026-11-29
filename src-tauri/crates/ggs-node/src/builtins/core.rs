@@ -459,7 +459,7 @@ pub(super) fn buffer_concat(
             if n < 0.0 || !n.is_finite() {
                 0
             } else {
-                (n as usize).min(total)
+                n as usize
             }
         }
         _ => total,
@@ -473,6 +473,9 @@ pub(super) fn buffer_concat(
         let take = chunk.len().min(remaining);
         out.extend_from_slice(&chunk[..take]);
         remaining -= take;
+    }
+    if out.len() < target_len {
+        out.resize(target_len, 0);
     }
     array_buffer(out, context)
 }
@@ -492,7 +495,9 @@ pub(super) fn buffer_index_of(
     let hlen = haystack.len();
     let nlen = needle.len();
     if nlen == 0 {
-        let pos = if from_raw < 0.0 {
+        let pos = if from_raw.is_nan() {
+            if last { hlen } else { 0 }
+        } else if from_raw < 0.0 {
             (hlen as f64 + from_raw).max(0.0) as usize
         } else {
             (from_raw as usize).min(hlen)
@@ -503,12 +508,14 @@ pub(super) fn buffer_index_of(
         return Ok(JsValue::from(-1));
     }
     if !last {
-        let start = if from_raw < 0.0 {
+        let start = if from_raw.is_nan() {
+            0
+        } else if from_raw < 0.0 {
             (hlen as f64 + from_raw).max(0.0) as usize
         } else {
             from_raw as usize
         };
-        if start + nlen > hlen {
+        if start > hlen - nlen {
             return Ok(JsValue::from(-1));
         }
         let found = if nlen == 1 {
@@ -523,7 +530,9 @@ pub(super) fn buffer_index_of(
         Ok(JsValue::from(found.map_or(-1.0, |i| i as f64)))
     } else {
         let max_start = hlen - nlen;
-        let from = if from_raw < 0.0 {
+        let from = if from_raw.is_nan() {
+            max_start
+        } else if from_raw < 0.0 {
             let v = hlen as f64 + from_raw;
             if v < 0.0 {
                 return Ok(JsValue::from(-1));

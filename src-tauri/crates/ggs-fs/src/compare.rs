@@ -176,6 +176,9 @@ pub fn compare_files(
             for k in 0..8 {
                 let at = offset + (i + k) as u64;
                 if a[i + k] != b[i + k] {
+                    if run_start.is_some() && at - run_end >= coalesce {
+                        close_run!();
+                    }
                     differing_bytes += 1;
                     if run_start.is_none() {
                         run_start = Some(at);
@@ -192,6 +195,9 @@ pub fn compare_files(
         while i < len {
             let at = offset + i as u64;
             if a[i] != b[i] {
+                if run_start.is_some() && at - run_end >= coalesce {
+                    close_run!();
+                }
                 differing_bytes += 1;
                 if run_start.is_none() {
                     run_start = Some(at);

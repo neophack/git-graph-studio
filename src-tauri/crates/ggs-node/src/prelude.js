@@ -1066,7 +1066,10 @@ for (const name of ['dispose', 'asyncDispose']) {
 			return new Buffer(Number(size) || 0);
 		}
 		static concat(list, totalLength) {
-			if (!list || list.length === 0) return new Buffer(0);
+			if (!list || list.length === 0) {
+				const n = Number(totalLength);
+				return new Buffer(Number.isFinite(n) && n > 0 ? Math.floor(n) : 0);
+			}
 			return new Buffer(new Uint8Array(__ggsBufferConcat(list, totalLength)));
 		}
 		static byteLength(value, encoding = 'utf8') {

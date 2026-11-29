@@ -232,7 +232,7 @@ fn fsync_callbacks_support_kimis_atomic_session_writes() {
                 r#"
 const fs = require('node:fs');
 const path = require('node:path');
-const file = path.join(process.cwd(), 'session.json');
+const file = path.join(__dirname, 'session.json');
 const fd = fs.openSync(file, 'w');
 fs.writeSync(fd, '{}');
 let sync = 'pending';
@@ -3546,7 +3546,7 @@ const info = Buffer.from([0xf0,0xf1,0xf2,0xf3,0xf4,0xf5,0xf6,0xf7,0xf8,0xf9]);
 const okm = Buffer.from(crypto.hkdfSync('sha256', ikm, salt, info, 42)).toString('hex');
 const stringInputs = crypto.createHmac('sha256', Buffer.from('key')).update(Buffer.from('data')).digest('base64');
 let threw = '';
-try { crypto.createHmac('sha1', 'k'); } catch (e) { threw = String(e.message); }
+try { crypto.createHmac('md5', 'k'); } catch (e) { threw = String(e.message); }
 module.exports.dispatch = (cmd) => ({ mac, multi, okm, stringInputs, threw });
 "#,
         )],
