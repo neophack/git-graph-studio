@@ -423,8 +423,13 @@ fn fs_utimes_sync(_this: &JsValue, args: &[JsValue], context: &mut Context) -> J
     #[cfg(windows)]
     {
         // A lock directory needs a handle too; backup semantics let Windows open one.
+        // SetFileTime demands FILE_WRITE_ATTRIBUTES on the handle — GENERIC_READ
+        // alone answers ACCESS_DENIED for every target (libuv's utime discipline).
         use std::os::windows::fs::OpenOptionsExt;
-        options.custom_flags(0x0200_0000);
+        const FILE_WRITE_ATTRIBUTES: u32 = 0x0100;
+        const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
+        options.access_mode(FILE_WRITE_ATTRIBUTES);
+        options.custom_flags(FILE_FLAG_BACKUP_SEMANTICS);
     }
     let file = options.open(&path).map_err(|e| io_error(&path, &e))?;
     file.set_times(
