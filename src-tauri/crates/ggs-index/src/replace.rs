@@ -99,6 +99,7 @@ fn replace_per_line(
     bytes: &[u8],
     matcher: &Regex,
     replacement: &str,
+    is_regex: bool,
     preserve_case: bool,
 ) -> (Vec<u8>, usize) {
     let mut out = Vec::with_capacity(bytes.len());
@@ -116,8 +117,13 @@ fn replace_per_line(
         let replaced =
             matcher.replace_all(&bytes[start..line_end], |caps: &regex::bytes::Captures| {
                 count += 1;
-                let mut expanded = Vec::new();
-                caps.expand(replacement.as_bytes(), &mut expanded);
+                let expanded = if is_regex {
+                    let mut buf = Vec::new();
+                    caps.expand(replacement.as_bytes(), &mut buf);
+                    buf
+                } else {
+                    replacement.as_bytes().to_vec()
+                };
                 if preserve_case {
                     let matched = String::from_utf8_lossy(&caps[0]).into_owned();
                     let expanded = String::from_utf8_lossy(&expanded).into_owned();
@@ -215,9 +221,13 @@ pub fn replace_one_in_file(
                 }
                 let matched =
                     String::from_utf8_lossy(&line[whole.start()..whole.end()]).into_owned();
-                let mut expanded = Vec::new();
-                caps.expand(replacement.as_bytes(), &mut expanded);
-                let expanded = String::from_utf8_lossy(&expanded).into_owned();
+                let expanded = if is_regex {
+                    let mut buf = Vec::new();
+                    caps.expand(replacement.as_bytes(), &mut buf);
+                    String::from_utf8_lossy(&buf).into_owned()
+                } else {
+                    replacement.to_owned()
+                };
                 let done = if preserve_case {
                     apply_preserved_case(&matched, &expanded)
                 } else {
@@ -279,7 +289,7 @@ pub fn replace_root(
         .map(|relative| {
             let path = Path::new(root).join(&relative);
             let (text, encoding) = read_searchable(&path)?;
-            let (replaced, count) = replace_per_line(&text, &matcher, replacement, preserve_case);
+            let (replaced, count) = replace_per_line(&text, &matcher, replacement, is_regex, preserve_case);
             // Report a failed write instead of discarding the count, which would make the
             // replace look like it never matched anything.
             let failed =
@@ -703,5 +713,29 @@ mod tests {
             (decoded.text.as_str(), decoded.encoding),
             ("first 2nd\n", "utf-16le")
         );
+    }
+
+    #[test]
+    fn literal_replace_preserves_dollar_signs_verbatim() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("price.txt");
+        std::fs::write(&file, "cost is OLD\n").unwrap();
+        let root = dir.path().display().to_string();
+        let outcome = replace_root(
+            ggs_fs::walk_files(&root),
+            &root,
+            "OLD",
+            "$100",
+            false,
+            true,
+            false,
+            false,
+        )
+        .unwrap();
+        assert_eq!(outcome.replacements, 1);
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "cost is $100\n");
+
+        replace_one_in_file(&file, 1, 9, "$100", "$PATH", false, true, false, false).unwrap();
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "cost is $PATH\n");
     }
 }

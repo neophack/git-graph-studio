@@ -357,9 +357,9 @@ pub fn parse(text: &str) -> Result<DbcDocument, String> {
     let mut version = String::new();
     let mut nodes: Vec<String> = Vec::new();
     let mut messages: Vec<DbcMessage> = Vec::new();
-    let mut by_id: HashMap<u32, usize> = HashMap::new();
-    let mut values: Vec<((u32, String), (f64, String))> = Vec::new();
-    let mut comments: Vec<((u32, Option<String>), String)> = Vec::new();
+    let mut by_id: HashMap<(bool, u32), usize> = HashMap::new();
+    let mut values: Vec<((bool, u32, String), (f64, String))> = Vec::new();
+    let mut comments: Vec<((bool, u32, Option<String>), String)> = Vec::new();
     let mut saw_dbc_keyword = false;
     let mut i = 0;
     let lines: Vec<&str> = text.lines().collect();
@@ -414,7 +414,7 @@ pub fn parse(text: &str) -> Result<DbcDocument, String> {
             "BO_" => {
                 saw_dbc_keyword = true;
                 if let Some(msg) = parse_message_line(rest) {
-                    by_id.insert(msg.id, messages.len());
+                    by_id.insert((msg.extended, msg.id), messages.len());
                     messages.push(msg);
                 }
             }
@@ -432,13 +432,13 @@ pub fn parse(text: &str) -> Result<DbcDocument, String> {
                 let toks = tokens(body);
                 if toks.len() >= 3 {
                     if let Some(id) = parse_int(toks[0]).map(|v| v as u64) {
-                        let (_, id) = canonical_id(id);
+                        let (ext, id) = canonical_id(id);
                         let sig = toks[1].to_string();
                         let mut k = 2;
                         while k + 1 < toks.len() {
                             if let (Some(v), Some(label)) = (parse_num(toks[k]), toks.get(k + 1)) {
                                 let clean = label.trim_end_matches(';').trim_matches('"');
-                                values.push(((id, sig.clone()), (v, unescape(clean))));
+                                values.push(((ext, id, sig.clone()), (v, unescape(clean))));
                             }
                             k += 2;
                         }
@@ -457,8 +457,8 @@ pub fn parse(text: &str) -> Result<DbcDocument, String> {
                 let text = collect_quoted(&lines, &mut i, line);
                 if (kind == "BO_" || kind == "SG_") && !id_tok.is_empty() {
                     if let Some(raw) = parse_int(id_tok) {
-                        let (_, id) = canonical_id(raw as u64);
-                        comments.push(((id, sig), text));
+                        let (ext, id) = canonical_id(raw as u64);
+                        comments.push(((ext, id, sig), text));
                     }
                 }
                 continue;
@@ -482,15 +482,15 @@ pub fn parse(text: &str) -> Result<DbcDocument, String> {
         }
     }
     // Fold the value tables and the comments in.
-    for ((id, sig), pair) in values {
-        if let Some(&mi) = by_id.get(&id) {
+    for ((ext, id, sig), pair) in values {
+        if let Some(&mi) = by_id.get(&(ext, id)) {
             if let Some(s) = messages[mi].signals.iter_mut().find(|s| s.name == sig) {
                 s.values.push(pair);
             }
         }
     }
-    for ((id, sig), text) in comments {
-        if let Some(&mi) = by_id.get(&id) {
+    for ((ext, id, sig), text) in comments {
+        if let Some(&mi) = by_id.get(&(ext, id)) {
             match sig {
                 Some(name) => {
                     if let Some(s) = messages[mi].signals.iter_mut().find(|s| s.name == name) {
@@ -620,14 +620,18 @@ fn signal_raw(sig: &DbcSignal, data: &[u8]) -> Option<i64> {
     }
 }
 
-/// Decodes one frame: `id` is the canonical identifier, `data` the payload bytes. The
-/// answer carries every signal that fits the bytes — an ordinary one always, a
-/// multiplexed member only when the frame's multiplexer switch points at its group.
-pub fn decode_message(doc: &DbcDocument, id: u32, data: &[u8]) -> Option<Vec<DecodedSignal>> {
+/// Decodes one frame with an explicit `extended` flag (so 29-bit extended frames whose
+/// canonical ID is `<= 0x7ff` decode properly without colliding with 11-bit standard IDs).
+pub fn decode_message_ext(
+    doc: &DbcDocument,
+    id: u32,
+    extended: bool,
+    data: &[u8],
+) -> Option<Vec<DecodedSignal>> {
     let msg = doc
         .messages
         .iter()
-        .find(|m| m.id == id && m.extended == (id > 0x7ff))?;
+        .find(|m| m.id == id && m.extended == extended)?;
     let mut out = Vec::new();
     let mut mux_value: Option<i64> = None;
     // The switch first, so the members know their group.
@@ -642,7 +646,10 @@ pub fn decode_message(doc: &DbcDocument, id: u32, data: &[u8]) -> Option<Vec<Dec
             continue;
         }
         if let Some(mark) = sig.multiplex.as_deref() {
-            let group: Option<i64> = mark.strip_prefix('m').and_then(|g| g.parse().ok());
+            let group: Option<i64> = mark
+                .strip_prefix('m')
+                .map(|g| g.trim_end_matches('M'))
+                .and_then(|g| g.parse().ok());
             match (group, mux_value) {
                 (Some(g), Some(v)) if g != v => continue,
                 (Some(_), None) => continue,
@@ -658,6 +665,15 @@ pub fn decode_message(doc: &DbcDocument, id: u32, data: &[u8]) -> Option<Vec<Dec
     } else {
         Some(out)
     }
+}
+
+/// Decodes one frame: `id` is the canonical identifier (or carries the `0x8000_0000`
+/// extended flag bit), `data` the payload bytes. The answer carries every signal that
+/// fits the bytes — an ordinary one always, a multiplexed member only when the frame's
+/// multiplexer switch points at its group.
+pub fn decode_message(doc: &DbcDocument, id: u32, data: &[u8]) -> Option<Vec<DecodedSignal>> {
+    let (extended, canon_id) = canonical_id(u64::from(id));
+    decode_message_ext(doc, canon_id, extended, data)
 }
 
 fn physical(sig: &DbcSignal, raw: i64) -> DecodedSignal {
@@ -1030,5 +1046,30 @@ VAL_ 655 BKeyMntrCnctReqHop 0 "Idle" 65535 "Invalid";
             doc.messages[0].signals[0].values,
             vec![(65535.0, "无效值".to_string())]
         );
+    }
+
+    #[test]
+    fn decodes_low_extended_id_and_separates_standard_id_metadata() {
+        let text = r#"VERSION ""
+BO_ 256 StdMsg: 8 ECU
+ SG_ StdSig : 0|8@1+ (1,0) [0|255] "" GW
+BO_ 2147483904 ExtMsg: 8 ECU
+ SG_ ExtSig : 0|8@1+ (1,0) [0|255] "" GW
+CM_ BO_ 256 "std comment";
+CM_ BO_ 2147483904 "ext comment";
+"#;
+        let doc = parse(text).unwrap();
+        assert_eq!(doc.messages[0].comment.as_deref(), Some("std comment"));
+        assert_eq!(doc.messages[1].comment.as_deref(), Some("ext comment"));
+        let std_out = decode_message_ext(&doc, 256, false, &[42]).unwrap();
+        assert_eq!(std_out[0].name, "StdSig");
+        assert_eq!(std_out[0].raw, 42);
+        let ext_out = decode_message_ext(&doc, 256, true, &[99]).unwrap();
+        assert_eq!(ext_out[0].name, "ExtSig");
+        assert_eq!(ext_out[0].raw, 99);
+        // Passing the raw 0x8000_0000 flag bit to decode_message also decodes the extended frame.
+        let ext_flag = decode_message(&doc, 0x8000_0100, &[77]).unwrap();
+        assert_eq!(ext_flag[0].name, "ExtSig");
+        assert_eq!(ext_flag[0].raw, 77);
     }
 }

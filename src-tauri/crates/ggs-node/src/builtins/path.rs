@@ -117,6 +117,8 @@ fn normalize_lexical(path: &str) -> String {
     let joined = stack.join(&sep.to_string());
     if rooted && !has_drive {
         format!("{sep}{joined}")
+    } else if joined.is_empty() {
+        ".".to_owned()
     } else {
         joined
     }
@@ -151,12 +153,27 @@ fn path_normalize(_this: &JsValue, args: &[JsValue], context: &mut Context) -> J
 fn path_dirname(_this: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
     let path = string_arg(args, 0, context);
     let trimmed = path.trim_end_matches(['/', '\\']);
+    if trimmed.is_empty() {
+        return Ok(text(
+            if path.starts_with('/') {
+                "/".to_owned()
+            } else if path.starts_with('\\') {
+                "\\".to_owned()
+            } else {
+                ".".to_owned()
+            },
+        ));
+    }
     match trimmed.rfind(['/', '\\']) {
         Some(0) => Ok(text(trimmed[..1].to_owned())),
         Some(at) => Ok(text(trimmed[..at].to_owned())),
         None => Ok(text(
-            if trimmed == path && is_absolute_path(path.trim_end_matches(['/', '\\'])) {
-                path.trim_end_matches(['/', '\\']).to_owned()
+            if is_absolute_path(trimmed) {
+                if path.len() > trimmed.len() {
+                    path[..trimmed.len() + 1].to_owned()
+                } else {
+                    trimmed.to_owned()
+                }
             } else {
                 ".".to_owned()
             },
@@ -189,8 +206,8 @@ fn path_extname(_this: &JsValue, args: &[JsValue], context: &mut Context) -> JsR
 }
 
 fn path_relative(_this: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
-    let from = string_arg(args, 0, context);
-    let to = string_arg(args, 1, context);
+    let from = normalize_lexical(&string_arg(args, 0, context));
+    let to = normalize_lexical(&string_arg(args, 1, context));
     let from_parts: Vec<&str> = from
         .split(['/', '\\'])
         .filter(|s| !s.is_empty() && *s != ".")
@@ -200,9 +217,16 @@ fn path_relative(_this: &JsValue, args: &[JsValue], context: &mut Context) -> Js
         .filter(|s| !s.is_empty() && *s != ".")
         .collect();
     let mut common = 0;
+    let seg_eq = |a: &str, b: &str| {
+        if cfg!(target_os = "windows") {
+            a.eq_ignore_ascii_case(b)
+        } else {
+            a == b
+        }
+    };
     while common < from_parts.len()
         && common < to_parts.len()
-        && from_parts[common].eq_ignore_ascii_case(to_parts[common])
+        && seg_eq(from_parts[common], to_parts[common])
     {
         common += 1;
     }

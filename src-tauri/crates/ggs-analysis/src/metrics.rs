@@ -69,7 +69,7 @@ pub fn rows_for_file(
                 params: symbol.params as usize,
                 complexity,
                 nesting: u32::from(symbol.nesting),
-                hotspot: complexity * refs.max(1) as u32,
+                hotspot: complexity.saturating_mul(refs.max(1) as u32),
                 refs,
                 cognitive: None,
                 halstead: None,

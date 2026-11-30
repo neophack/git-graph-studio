@@ -15,7 +15,7 @@ use ggs_can::{
     ProgressReporter,
 };
 use ggs_csv::{count_of, open_doc as open_csv_doc, rows_of, series_of, sniff, CsvValue};
-use ggs_dbc::{decode_message, open_doc as open_dbc_doc};
+use ggs_dbc::{decode_message_ext, open_doc as open_dbc_doc};
 use ggs_dmp::Dump;
 use ggs_dts::{open_doc as open_dts_doc, DtsNode, DtsValue};
 use ggs_elf::{open_doc as open_elf_doc, symbols_of};
@@ -354,7 +354,7 @@ impl McpServer {
         let mut stats: BTreeMap<String, SigAcc> = BTreeMap::new();
         for frame in &matching {
             let bytes = decode_hex_bytes(&frame.data_hex);
-            let Some(decoded) = decode_message(&dbc, frame.id, &bytes) else {
+            let Some(decoded) = decode_message_ext(&dbc, frame.id, frame.extended, &bytes) else {
                 continue;
             };
             for sig in decoded {

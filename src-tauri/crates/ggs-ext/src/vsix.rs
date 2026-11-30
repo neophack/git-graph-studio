@@ -620,8 +620,16 @@ fn parse_version(v: &str) -> (u64, u64, u64) {
 
 /// Reject archive entries that escape the install directory.
 pub fn safe_join(base: &Path, rel: &str) -> Result<PathBuf, String> {
+    use std::path::Component;
     let rel_path = Path::new(rel);
-    if rel_path.is_absolute() || rel_path.components().any(|c| c.as_os_str() == "..") {
+    if rel_path.is_absolute()
+        || rel_path.components().any(|c| {
+            matches!(
+                c,
+                Component::ParentDir | Component::RootDir | Component::Prefix(_)
+            )
+        })
+    {
         return Err(format!("unsafe entry in VSIX: {rel}"));
     }
     Ok(base.join(rel_path))

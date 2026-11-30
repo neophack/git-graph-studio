@@ -196,8 +196,8 @@ fn parse_dtb(bytes: &[u8], total_bytes: u64) -> Result<DtsDocument, String> {
                     return Err(".dtb node name runs off the file".to_string());
                 };
                 let name = String::from_utf8_lossy(&bytes[p..p + end]).into_owned();
-                p += end + 1;
-                p = (p + 3) & !3; // the name aligns to four bytes
+                p = p.saturating_add(end + 1);
+                p = p.checked_add(3).map(|v| v & !3).unwrap_or(bytes.len()); // the name aligns to four bytes
                 let (label, unit_address) = split_label_unit(&name);
                 stack.push(DtsNode {
                     name: strip_label(&name),
@@ -248,7 +248,7 @@ fn parse_dtb(bytes: &[u8], total_bytes: u64) -> Result<DtsDocument, String> {
                     });
                 }
                 p = p.saturating_add(len);
-                p = (p + 3) & !3;
+                p = p.checked_add(3).map(|v| v & !3).unwrap_or(bytes.len());
             }
             FDT_END => break,
             other => {
@@ -258,7 +258,7 @@ fn parse_dtb(bytes: &[u8], total_bytes: u64) -> Result<DtsDocument, String> {
                 return Err(format!(".dtb structure block carries unknown token {other}"));
             }
         }
-        if p > bytes.len() + 4 {
+        if p > bytes.len().saturating_add(4) {
             if nodes > 0 {
                 break;
             }
@@ -763,6 +763,15 @@ fn parse_node_body(toks: &[Tok], i: &mut usize, node: &mut DtsNode) -> Result<()
                     }
                 }
             }
+            Tok::Word(w) if w.starts_with('#') && !matches!(toks.get(*i + 1), Some(Tok::Punct('=')) | Some(Tok::Punct(';'))) => {
+                *i += 1;
+                while *i < n && toks[*i] != Tok::Eol {
+                    *i += 1;
+                }
+                if *i < n {
+                    *i += 1;
+                }
+            }
             Tok::Word(_) => {
                 if starts_node(toks, *i) {
                     let (mut child, next) = parse_node_header(toks, *i)?;
@@ -1178,5 +1187,22 @@ mod tests {
         let doc = open_doc(&src).unwrap();
         assert_eq!(doc.format, "dts");
         assert_eq!(doc.root.properties[0].values, vec![DtsValue::Cell { text: "0x00000001".into() }]);
+    }
+
+    #[test]
+    fn skips_preprocessor_directives_inside_node_bodies() {
+        let src = r#"
+/ {
+#ifdef CONFIG_FOO
+    uart0: serial@1000 {
+        status = "okay";
+    };
+#endif
+};
+"#;
+        let doc = parse_dts(src, src.len() as u64).unwrap();
+        assert_eq!(doc.root.children.len(), 1);
+        assert_eq!(doc.root.children[0].name, "serial@1000");
+        assert!(doc.root.properties.is_empty());
     }
 }

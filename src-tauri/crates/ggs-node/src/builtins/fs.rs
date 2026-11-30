@@ -152,6 +152,7 @@ fn decode(bytes: Vec<u8>, encoding: &str) -> String {
     match encoding {
         "base64" => base64_encode(&bytes),
         "hex" => ggs_codec::hash::to_hex(&bytes),
+        "latin1" | "binary" => bytes.into_iter().map(|b| b as char).collect(),
         _ => String::from_utf8_lossy(&bytes).into_owned(),
     }
 }
@@ -276,13 +277,17 @@ fn fs_append_file_sync(
     context: &mut Context,
 ) -> JsResult<JsValue> {
     let path = string_arg(args, 0, context);
-    let data = string_arg(args, 1, context);
+    let data = args.get_or_undefined(1).clone();
+    let payload = match bytes_arg(&data, context) {
+        Some(bytes) => bytes,
+        None => string_arg(args, 1, context).into_bytes(),
+    };
     let mut file = std::fs::OpenOptions::new()
         .create(true)
         .append(true)
         .open(&path)
         .map_err(|e| io_error(&path, &e))?;
-    file.write_all(data.as_bytes())
+    file.write_all(&payload)
         .map_err(|e| io_error(&path, &e))?;
     Ok(JsValue::undefined())
 }
@@ -422,18 +427,24 @@ fn fs_rm_sync(_this: &JsValue, args: &[JsValue], _context: &mut Context) -> JsRe
     let recursive = args.get_or_undefined(1).to_boolean();
     let force = args.get_or_undefined(2).to_boolean();
     let target = std::path::Path::new(&path);
-    let result = if target.is_dir() && recursive {
+    let meta = match std::fs::symlink_metadata(target) {
+        Ok(meta) => meta,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            if force {
+                return Ok(JsValue::undefined());
+            }
+            return Err(error(format!(
+                "ENOENT: no such file or directory, rm '{path}'"
+            )));
+        }
+        Err(e) => return Err(io_error(&path, &e)),
+    };
+    let result = if meta.file_type().is_dir() && recursive {
         std::fs::remove_dir_all(target)
-    } else if target.is_dir() {
+    } else if meta.file_type().is_dir() {
         std::fs::remove_dir(target)
-    } else if target.exists() {
-        std::fs::remove_file(target)
-    } else if force {
-        return Ok(JsValue::undefined());
     } else {
-        return Err(error(format!(
-            "ENOENT: no such file or directory, rm '{path}'"
-        )));
+        std::fs::remove_file(target)
     };
     result.map_err(|e| io_error(&path, &e))?;
     Ok(JsValue::undefined())

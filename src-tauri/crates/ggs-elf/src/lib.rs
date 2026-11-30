@@ -172,8 +172,10 @@ pub fn parse(bytes: &[u8], total_bytes: u64) -> Result<ElfDocument, String> {
     let phsize = if wide { 56 } else { 32 };
     if phoff > 0 && phnum > 0 && phentsize >= phsize {
         for i in 0..phnum {
-            let base = phoff as usize + i * phentsize;
-            if base + phsize > bytes.len() {
+            let Some(base) = (phoff as usize).checked_add(i.saturating_mul(phentsize)) else {
+                break;
+            };
+            if base.checked_add(phsize).is_none_or(|end| end > bytes.len()) {
                 break;
             }
             let Some(kind) = at_u32(base) else { break };
@@ -266,8 +268,31 @@ pub fn parse(bytes: &[u8], total_bytes: u64) -> Result<ElfDocument, String> {
                 }
             }
         }
-        for (i, h) in headers.iter().enumerate().skip(1) {
-            let name = sym_string(bytes, h.link, i, &headers, h.name_off, &names);
+        let shstr_range = headers
+            .get(effective_shstrndx)
+            .filter(|sh| sh.kind == 3)
+            .map(|sh| {
+                let from = sh.offset as usize;
+                let to = sh.offset.saturating_add(sh.size).min(bytes.len() as u64) as usize;
+                (from, to)
+            })
+            .filter(|(from, to)| from <= to && *to <= bytes.len());
+        for h in headers.iter().skip(1) {
+            let name = if let Some((from, to)) = shstr_range {
+                let at = from.saturating_add(h.name_off as usize);
+                if at < to {
+                    let end = bytes[at..to]
+                        .iter()
+                        .position(|&b| b == 0)
+                        .map(|p| at + p)
+                        .unwrap_or(to);
+                    String::from_utf8_lossy(&bytes[at..end]).into_owned()
+                } else {
+                    names.get(&(h.name_off as u64)).cloned().unwrap_or_default()
+                }
+            } else {
+                names.get(&(h.name_off as u64)).cloned().unwrap_or_default()
+            };
             sections.push(ElfSection {
                 name,
                 kind: section_kind_name(h.kind),
@@ -296,8 +321,10 @@ pub fn parse(bytes: &[u8], total_bytes: u64) -> Result<ElfDocument, String> {
         let from = sec.offset as usize;
         let count = (sec.size as usize) / entsize;
         for k in 0..count {
-            let base = from + k * entsize;
-            if base + entsize > bytes.len() {
+            let Some(base) = from.checked_add(k.saturating_mul(entsize)) else {
+                break;
+            };
+            if base.checked_add(entsize).is_none_or(|end| end > bytes.len()) {
                 break;
             }
             let (name_off, value, size, info) = if wide {
@@ -352,9 +379,9 @@ pub fn parse(bytes: &[u8], total_bytes: u64) -> Result<ElfDocument, String> {
             continue;
         }
         if s.write {
-            ram_bytes += s.size;
+            ram_bytes = ram_bytes.saturating_add(s.size);
         } else {
-            rom_bytes += s.size;
+            rom_bytes = rom_bytes.saturating_add(s.size);
         }
     }
 
@@ -425,8 +452,10 @@ fn dynamic_needed(bytes: &[u8], wide: bool, little: bool, sections: &[ElfSection
     };
     let mut out = Vec::new();
     for k in 0..count {
-        let base = from + k * entsize;
-        if base + entsize > bytes.len() {
+        let Some(base) = from.checked_add(k.saturating_mul(entsize)) else {
+            break;
+        };
+        if base.checked_add(entsize).is_none_or(|end| end > bytes.len()) {
             break;
         }
         let tag = if wide {
@@ -873,5 +902,27 @@ mod tests {
         let text = dir.path().join("note.txt");
         std::fs::write(&text, b"hello").unwrap();
         assert!(open_doc(&text).is_err());
+    }
+
+    #[test]
+    fn section_names_always_read_shstrtab_even_when_sh_link_points_to_strtab() {
+        let mut img = elf64_image();
+        // Patch .dynamic's sh_link (section header #10) to point to .dynstr (#9),
+        // matching real GCC/Clang ELF binaries, and grow .dynstr isn't even needed
+        // because sh_name_off of .dynamic falls inside .shstrtab, not .dynstr.
+        let shoff = u64::from_le_bytes(img[40..48].try_into().unwrap()) as usize;
+        let dyn_sh = shoff + 10 * 64;
+        img[dyn_sh + 40..dyn_sh + 44].copy_from_slice(&9u32.to_le_bytes());
+        let doc = parse(&img, img.len() as u64).unwrap();
+        assert!(doc.sections.iter().any(|s| s.name == ".dynamic"));
+        assert_eq!(doc.needed, vec!["libc.so.6".to_string()]);
+    }
+
+    #[test]
+    fn huge_phoff_does_not_overflow_panic() {
+        let mut img = elf64_image();
+        img[32..40].copy_from_slice(&(u64::MAX - 8).to_le_bytes());
+        let doc = parse(&img, img.len() as u64).unwrap();
+        assert!(doc.segments.is_empty());
     }
 }

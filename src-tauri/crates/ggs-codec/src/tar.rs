@@ -32,7 +32,7 @@ pub fn tar_parse(data: &[u8]) -> Result<Vec<(String, Vec<u8>)>, String> {
     let mut entries = Vec::new();
     let mut at = 0usize;
     loop {
-        if at + 512 > data.len() {
+        if at.checked_add(512).is_none_or(|end| end > data.len()) {
             break;
         }
         let header = &data[at..at + 512];
@@ -41,14 +41,18 @@ pub fn tar_parse(data: &[u8]) -> Result<Vec<(String, Vec<u8>)>, String> {
         }
         let name = trim_field(&header[..100]);
         let size_text = trim_field(&header[124..136]);
-        let size =
-            usize::from_str_radix(&size_text, 8).map_err(|_| format!("bad size for {name}"))?;
+        let size = usize::from_str_radix(size_text.trim(), 8)
+            .map_err(|_| format!("bad size for {name}"))?;
         at += 512;
-        if at + size > data.len() {
+        let Some(end) = at.checked_add(size) else {
+            return Err(format!("truncated entry {name}"));
+        };
+        if end > data.len() {
             return Err(format!("truncated entry {name}"));
         }
-        entries.push((name, data[at..at + size].to_vec()));
-        at += size + ((512 - size % 512) % 512);
+        entries.push((name, data[at..end].to_vec()));
+        let pad = (512 - size % 512) % 512;
+        at = end.saturating_add(pad);
     }
     Ok(entries)
 }

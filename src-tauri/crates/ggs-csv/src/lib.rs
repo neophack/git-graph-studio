@@ -577,13 +577,78 @@ fn walk_into_doc(path: &Path, doc: &Arc<CsvDoc>) -> Result<(), String> {
     let mut chunk = vec![0u8; WALK_CHUNK];
     let mut staging: Vec<Vec<CsvCell>> = Vec::new();
     let mut skipped_header = false;
+    let mut first_chunk = true;
+    let mut utf16_mode: Option<bool> = None; // Some(true) = LE, Some(false) = BE
+    let mut utf16_odd: Option<u8> = None;
+    let mut decoded_buf: Vec<u8> = Vec::new();
     loop {
         let read = reader.read(&mut chunk).map_err(|e| e.to_string())?;
         if read == 0 {
             break;
         }
+        let mut slice = &chunk[..read];
+        if first_chunk {
+            first_chunk = false;
+            if slice.starts_with(&[0xEF, 0xBB, 0xBF]) {
+                slice = &slice[3..];
+            } else if slice.starts_with(&[0xFF, 0xFE]) {
+                utf16_mode = Some(true);
+                slice = &slice[2..];
+            } else if slice.starts_with(&[0xFE, 0xFF]) {
+                utf16_mode = Some(false);
+                slice = &slice[2..];
+            }
+        }
+        let feed_slice: &[u8] = if let Some(is_le) = utf16_mode {
+            decoded_buf.clear();
+            let mut raw = Vec::with_capacity(slice.len() + 1);
+            if let Some(prev) = utf16_odd.take() {
+                raw.push(prev);
+            }
+            raw.extend_from_slice(slice);
+            if raw.len() % 2 == 1 {
+                utf16_odd = raw.pop();
+            }
+            let u16s: Vec<u16> = raw
+                .chunks_exact(2)
+                .map(|c| {
+                    if is_le {
+                        u16::from_le_bytes([c[0], c[1]])
+                    } else {
+                        u16::from_be_bytes([c[0], c[1]])
+                    }
+                })
+                .collect();
+            decoded_buf.extend_from_slice(String::from_utf16_lossy(&u16s).as_bytes());
+            &decoded_buf
+        } else {
+            slice
+        };
+        // Mirror sniff(): strip Excel's `sep=X` first-line directive before splitting records.
+        let feed_slice = if !skipped_header && doc.parsed.load(Ordering::Relaxed) == 0 && staging.is_empty() {
+            if let Some(nl) = feed_slice.iter().position(|&b| b == b'\n') {
+                let first_line = String::from_utf8_lossy(&feed_slice[..nl]);
+                let trimmed = first_line.trim();
+                if let Some(rest) = trimmed
+                    .strip_prefix("sep=")
+                    .or_else(|| trimmed.strip_prefix("SEP="))
+                {
+                    if rest.len() == 1 || rest == "\\t" {
+                        &feed_slice[nl + 1..]
+                    } else {
+                        feed_slice
+                    }
+                } else {
+                    feed_slice
+                }
+            } else {
+                feed_slice
+            }
+        } else {
+            feed_slice
+        };
         let mut records = Vec::new();
-        splitter.feed(&chunk[..read], &mut records);
+        splitter.feed(feed_slice, &mut records);
         if records.is_empty() {
             doc.bytes.fetch_add(read as u64, Ordering::Relaxed);
             continue;
@@ -709,7 +774,8 @@ pub fn rows_of(doc: &Arc<CsvDoc>, start: usize, end: usize, sort: Option<&CsvSor
             let cache = doc.sort.lock().unwrap();
             let cache = cache.as_ref().unwrap();
             let order = &cache.order;
-            let (a, b) = (start.min(order.len()), end.min(order.len()));
+            let a = start.min(order.len());
+            let b = end.min(order.len()).max(a);
             order[a..b].iter().map(|i| *i as usize).collect()
         }
     };
@@ -813,7 +879,7 @@ pub fn series_of(
     for (index, row) in rows.iter().enumerate() {
         let xv = match x_col {
             None => index as f64,
-            Some(c) => match row.get(c).and_then(CsvCell::num) {
+            Some(c) => match row.get(c).and_then(CsvCell::num).filter(|v| v.is_finite()) {
                 Some(v) => v,
                 None => continue,
             },
@@ -853,8 +919,8 @@ pub fn series_of(
         });
     }
     if !x_vals.is_empty() {
-        // Row-index axis: the x range is the row span, not the sampled cells'.
-        if x_col.is_none() {
+        // Row-index axis: the x range is the row span when unzoomed, not the sampled cells'.
+        if x_col.is_none() && range.is_none() {
             result.x_min = 0.0;
             result.x_max = (rows.len().saturating_sub(1)) as f64;
         }
@@ -1172,5 +1238,19 @@ mod tests {
         assert!(state.get(id).is_some());
         state.release(id);
         assert!(state.get(id).is_none());
+    }
+
+    #[test]
+    fn handles_bom_excel_sep_and_inverted_sort_window_without_panic() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("excel.csv");
+        std::fs::write(&path, "\u{FEFF}sep=;\na;b\n1;2\n3;4\n").unwrap();
+        let doc = walk(&path);
+        let rows = rows_of(&doc, 0, 10, None);
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].cells, vec![CsvValue::Num(1.0), CsvValue::Num(2.0)]);
+        // Inverted range on a sorted view returns empty instead of panicking.
+        let empty = rows_of(&doc, 5, 2, Some(&CsvSort { column: 0, descending: false }));
+        assert!(empty.is_empty());
     }
 }

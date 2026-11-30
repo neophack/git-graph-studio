@@ -247,7 +247,6 @@
         "src-tauri/crates/ggs-can/",
         "src-tauri/src/can_commands.rs",
         "src-tauri/crates/ggs-dbc/",
-        "src-tauri/crates/ggs-dbc/",
         "src-tauri/src/cmd_dbc.rs"
       ],
       "tests": [

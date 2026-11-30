@@ -75,7 +75,7 @@ function annotateSourceLines(renderer: MarkdownIt): MarkdownIt {
  *  heading (the slugs are assigned here - markdown-it generates none), a relative file link
  *  opens through `links.openRelative` when the caller can serve one (the workbench preview)
  *  and is inert otherwise, and a scheme'd non-http link (mailto:) is inert either way. */
-export function sanitizeMarkdown(article: HTMLElement, links: { openRelative?: (href: string) => void } = {}): void {
+export function sanitizeMarkdown(article: ParentNode, links: { openRelative?: (href: string) => void } = {}): void {
 	// A <link>, <base> or <meta http-equiv="refresh"> pasted through raw HTML would load a
 	// stylesheet, retarget every relative link of the page, or navigate the webview to an
 	// arbitrary URL - none has a place in a rendered document.
@@ -84,7 +84,14 @@ export function sanitizeMarkdown(article: HTMLElement, links: { openRelative?: (
 	}
 	for (const element of article.querySelectorAll('*')) {
 		for (const attribute of Array.from(element.attributes)) {
-			if (attribute.name.toLowerCase().startsWith('on')) element.removeAttribute(attribute.name);
+			const attrName = attribute.name.toLowerCase();
+			if (attrName.startsWith('on') || attrName === 'srcdoc') {
+				element.removeAttribute(attribute.name);
+			} else if (attrName === 'href' || attrName === 'xlink:href' || attrName === 'action' || attrName === 'formaction') {
+				if (/^\s*(javascript|vbscript|data):/i.test(attribute.value)) {
+					element.removeAttribute(attribute.name);
+				}
+			}
 		}
 	}
 	assignHeadingIds(article);
@@ -135,7 +142,7 @@ export function sanitizeMarkdown(article: HTMLElement, links: { openRelative?: (
  *  links have a target: markdown-it generates none and the vendored bundle carries no
  *  anchor plugin. Duplicate slugs number `-1`, `-2`, the way GitHub spells them; ids raw
  *  HTML brought along are kept and counted. */
-function assignHeadingIds(article: HTMLElement): void {
+function assignHeadingIds(article: ParentNode): void {
 	const used = new Set<string>();
 	for (const element of Array.from(article.querySelectorAll('[id]'))) used.add(element.id);
 	for (const heading of Array.from(article.querySelectorAll('h1, h2, h3, h4, h5, h6'))) {
@@ -158,8 +165,10 @@ function assignHeadingIds(article: HTMLElement): void {
 export async function renderMarkdown(text: string, article: HTMLElement, resolveImage?: (relative: string) => Promise<string | null>, links: { openRelative?: (href: string) => void } = {}): Promise<boolean> {
 	const renderer = await loadMarkdownIt();
 	if (!renderer) return false;
-	article.innerHTML = renderer.render(text);
-	sanitizeMarkdown(article, links);
+	const template = document.createElement('template');
+	template.innerHTML = renderer.render(text);
+	sanitizeMarkdown(template.content, links);
+	article.replaceChildren(template.content);
 	if (resolveImage) {
 		for (const image of Array.from(article.querySelectorAll('img'))) {
 			const src = image.getAttribute('src') ?? '';

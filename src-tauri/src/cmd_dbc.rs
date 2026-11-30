@@ -50,8 +50,7 @@ pub async fn dbc_decode(
     } else {
         (false, id as u32)
     };
-    let _ = extended;
-    ggs_dbc::decode_message(&doc, id, &data).ok_or_else(|| {
+    ggs_dbc::decode_message_ext(&doc, id, extended, &data).ok_or_else(|| {
         format!("no frame with id 0x{id:x} in this database, or no signal fits the bytes")
     })
 }
@@ -68,6 +67,9 @@ fn decode_hex(hex: &str) -> Result<Vec<u8>, String> {
     let cleaned: String = hex.chars().filter(|c| !c.is_whitespace()).collect();
     if cleaned.is_empty() {
         return Ok(Vec::new());
+    }
+    if let Some(bad) = cleaned.chars().find(|c| !c.is_ascii_hexdigit()) {
+        return Err(format!("'{bad}' is not hex"));
     }
     if !cleaned.len().is_multiple_of(2) {
         return Err("the payload needs whole byte pairs of hex digits".to_string());
