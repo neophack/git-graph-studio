@@ -168,6 +168,7 @@ pub mod boot_splash {
         _context: Option<softbuffer::Context<tauri::Window>>,
         window: tauri::Window,
         icon: Option<RgbaImage>,
+        last_painted: Option<(u32, u32, u64)>,
     }
 
     thread_local! {
@@ -615,6 +616,10 @@ pub mod boot_splash {
         };
         let w = raw_w.clamp(1, 4096);
         let h = raw_h.clamp(1, 4096);
+        let key = (w, h, scale.to_bits());
+        if state.last_painted == Some(key) {
+            return true;
+        }
         let (Some(nz_w), Some(nz_h)) = (NonZeroU32::new(w), NonZeroU32::new(h)) else {
             return false;
         };
@@ -638,6 +643,7 @@ pub mod boot_splash {
             eprintln!("[boot] softbuffer present failed: {err}");
             return false;
         }
+        state.last_painted = Some(key);
         true
     }
 
@@ -681,6 +687,7 @@ pub mod boot_splash {
             _context: None,
             window: splash.clone(),
             icon: decode_png(ICON_PNG),
+            last_painted: None,
         };
 
         // Paint frame 0 before revealing so macOS & Windows show the rendered PNG immediately
@@ -981,14 +988,37 @@ pub fn revalidate_assets(
     request: tauri::http::Request<Vec<u8>>,
     response: &mut tauri::http::Response<std::borrow::Cow<'static, [u8]>>,
 ) {
+    use std::borrow::Cow;
+    use std::collections::HashMap;
     use std::hash::{Hash, Hasher};
+    use std::sync::{Mutex, OnceLock};
     use tauri::http::{header, StatusCode};
     if response.status() != StatusCode::OK {
         return;
     }
-    let mut hasher = std::collections::hash_map::DefaultHasher::new();
-    response.body().hash(&mut hasher);
-    let etag = format!("\"{:016x}\"", hasher.finish());
+    let etag = match response.body() {
+        Cow::Borrowed(bytes) => {
+            static CACHE: OnceLock<Mutex<HashMap<(usize, usize), String>>> = OnceLock::new();
+            let key = (bytes.as_ptr() as usize, bytes.len());
+            let mut cache = CACHE
+                .get_or_init(|| Mutex::new(HashMap::new()))
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            cache
+                .entry(key)
+                .or_insert_with(|| {
+                    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+                    bytes.hash(&mut hasher);
+                    format!("\"{:016x}\"", hasher.finish())
+                })
+                .clone()
+        }
+        Cow::Owned(bytes) => {
+            let mut hasher = std::collections::hash_map::DefaultHasher::new();
+            bytes.as_slice().hash(&mut hasher);
+            format!("\"{:016x}\"", hasher.finish())
+        }
+    };
     let unchanged = request
         .headers()
         .get(header::IF_NONE_MATCH)

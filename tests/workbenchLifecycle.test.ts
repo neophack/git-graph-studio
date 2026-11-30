@@ -130,6 +130,22 @@ describe('the boot sequence', () => {
 		}
 	});
 
+	it('dismisses the native startup splash via boot_ready without waiting for requestAnimationFrame', () => {
+		// The main window starts hidden (`visible: false`) while the native softbuffer
+		// splash is up; WKWebView / Chromium suspend rAF on hidden/occluded windows, so
+		// gating `boot_ready` on rAF stalled startup until the 10 s watchdog fired.
+		const originalRaf = window.requestAnimationFrame;
+		window.requestAnimationFrame = () => 0;
+		try {
+			workbench.dispose();
+			backend.calls.length = 0;
+			workbench = new Workbench();
+			expect(backend.callsTo('boot_ready').length).toBe(1);
+		} finally {
+			window.requestAnimationFrame = originalRaf;
+		}
+	});
+
 	it('applies the folder the launch already opened, without a second round trip', async () => {
 		const openCallsBefore = backend.callsTo('open_folder').length;
 		workbench.dispose();

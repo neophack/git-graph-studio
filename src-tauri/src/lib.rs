@@ -393,6 +393,40 @@ mod desktop {
                     let _ = handle.emit("studio://git-output", line);
                 });
                 stamp("setup entered");
+                // Create the splash and main WebView FIRST so the window and page load
+                // start immediately without waiting on dock-menu injection or competing
+                // with background extension/PATH threads for CPU and disk I/O.
+                //
+                // The main window is declared in tauri.conf.json but built here (`create: false`)
+                // rather than by Tauri's own setup: this is where the response hook that lets the
+                // webview cache the app's assets is attached, and where the window's creation -
+                // the WebView2 environment and its browser processes, most of the time between
+                // process start and the first frame - gets its own boot stamp. A
+                // `--remote-host` launch (an instance the Remote Access daemon opened for a
+                // remote session, docs/ggs-remote-plan.md §8.2) builds its desktop window
+                // hidden: the whole workbench runs on this PC, the remote browsers show its
+                // live copy (the replica, §22), and the daemon's Show reveals it.
+                let remote_host_only = args_have_remote_host();
+                if remote_host_only {
+                    #[cfg(target_os = "macos")]
+                    app.set_activation_policy(tauri::ActivationPolicy::Accessory);
+                    build_main_window(app.handle(), false)?;
+                    stamp("remote host mode: hidden desktop window");
+                } else if cfg!(debug_assertions) && std::env::var_os("GGS_DEV_HARNESS").is_some() {
+                    #[cfg_attr(not(all(debug_assertions, target_os = "macos")), allow(unused_variables))]
+                    let window = build_main_window(app.handle(), true)?;
+                    // The automated harness run needs its timers firing: keep this window awake.
+                    #[cfg(all(debug_assertions, target_os = "macos"))]
+                    crate::window::keep_awake_for_probe_runs(&window);
+                    stamp("window + webview created (dev harness)");
+                } else {
+                    // Show the cross-platform pure-Rust `softbuffer` splash window BEFORE
+                    // creating the WebView so the static splash appears immediately on click
+                    // across macOS, Windows, and Linux with zero blank screen.
+                    crate::window::boot_splash::show_early(app.handle());
+                    let _window = build_main_window(app.handle(), false)?;
+                    stamp("window + webview created (softbuffer splash)");
+                }
                 // The indexes load on first use; this sweeper hands their memory (and
                 // the stale walked file lists') back once they sit idle.
                 {
@@ -489,36 +523,6 @@ mod desktop {
                         ext_process::host().notify_workspace(&folders);
                         cmd_providers::apply_claude_integration(&folders);
                     });
-                }
-                // The main window is declared in tauri.conf.json but built here (`create: false`)
-                // rather than by Tauri's own setup: this is where the response hook that lets the
-                // webview cache the app's assets is attached, and where the window's creation -
-                // the WebView2 environment and its browser processes, most of the time between
-                // process start and the first frame - gets its own boot stamp. A
-                // `--remote-host` launch (an instance the Remote Access daemon opened for a
-                // remote session, docs/ggs-remote-plan.md §8.2) builds its desktop window
-                // hidden: the whole workbench runs on this PC, the remote browsers show its
-                // live copy (the replica, §22), and the daemon's Show reveals it.
-                let remote_host_only = args_have_remote_host();
-                if remote_host_only {
-                    #[cfg(target_os = "macos")]
-                    app.set_activation_policy(tauri::ActivationPolicy::Accessory);
-                    build_main_window(app.handle(), false)?;
-                    stamp("remote host mode: hidden desktop window");
-                } else if cfg!(debug_assertions) && std::env::var_os("GGS_DEV_HARNESS").is_some() {
-                    #[cfg_attr(not(all(debug_assertions, target_os = "macos")), allow(unused_variables))]
-                    let window = build_main_window(app.handle(), true)?;
-                    // The automated harness run needs its timers firing: keep this window awake.
-                    #[cfg(all(debug_assertions, target_os = "macos"))]
-                    crate::window::keep_awake_for_probe_runs(&window);
-                    stamp("window + webview created (dev harness)");
-                } else {
-                    // Show the cross-platform pure-Rust `softbuffer` splash window BEFORE
-                    // creating the WebView so the static splash appears immediately on click
-                    // across macOS, Windows, and Linux with zero blank screen.
-                    crate::window::boot_splash::show_early(app.handle());
-                    let _window = build_main_window(app.handle(), false)?;
-                    stamp("window + webview created (softbuffer splash)");
                 }
                 // Remote Access (module 19): register with a local daemon when one runs.
                 remote_host::start(app.handle(), remote_host_only);

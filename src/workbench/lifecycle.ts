@@ -246,12 +246,12 @@ export const lifecycleMethods: ThisType<Workbench> = {
 		// this window, the liveness reload of a minimized one). scheduleRefresh's own idiom
 		// applies: hidden runs the start on the microtask queue — nothing is painting to
 		// compete with.
-		if (document.hidden) {
-			queueMicrotask(() => void postFirstPaint().catch(() => undefined));
-		} else {
-			requestAnimationFrame(() => void postFirstPaint().catch(() => undefined));
-		}
-		requestAnimationFrame(() => {
+		const afterFirstPaint = (work: () => void) => {
+			if (document.hidden) queueMicrotask(work);
+			else requestAnimationFrame(work);
+		};
+		afterFirstPaint(() => void postFirstPaint().catch(() => undefined));
+		afterFirstPaint(() => {
 			if (anyRepo) void this.scm.refresh();
 		});
 		if (state.layout.sidebarVisible) this.showView(this.activeView);

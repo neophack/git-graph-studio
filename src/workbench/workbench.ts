@@ -389,13 +389,14 @@ export class Workbench {
 		// PC keeps the desktop UI) as one tiny message, and theirs land here. Silent until
 		// boot() is through: the boot's own wiring is housekeeping, not a user operation.
 		this.workbenchSync = hook('workbenchSync')(this);
-		// The shell is up: remove any remote-page HTML splash, and once the first frame
-		// has painted on the desktop, dismiss the native startup splash overlay.
+		// The shell is up: remove any remote-page HTML splash and dismiss the native
+		// startup splash overlay immediately. Do NOT gate `bootReady()` on
+		// `requestAnimationFrame`: the main window starts hidden (`visible: false`)
+		// while the native splash is up, and WKWebView / Chromium suspend rAF on
+		// hidden/occluded windows, which stalled startup until the 10 s watchdog.
 		document.getElementById('boot-splash')?.remove();
 		if (commands.activeProfile() !== 'remote') {
-			requestAnimationFrame(() => {
-				void bootReady().catch(() => undefined);
-			});
+			void bootReady().catch(() => undefined);
 		}
 		// The title bar and menus are on screen: boot timing's last stamp.
 		void bootStage('title bar + menus', performance.now()).catch(() => undefined);
