@@ -1282,12 +1282,15 @@ mod tests {
             ]
         );
         // With the setting's shell, the caller's arguments replace the per-shell
-        // defaults rather than appending to them.
+        // defaults rather than appending to them. argv[0] is the program itself —
+        // the machine's located bash — and no --login / -i stands behind it.
         if cfg!(windows) {
-            let (command, _) =
+            let (command, name) =
                 super::build_shell_command(Some("gitBash"), None, Some(&["-x".to_owned()])).unwrap();
             let argv = command.get_argv();
-            assert_eq!(argv, &[std::ffi::OsString::from("-x")], "defaults replaced: {argv:?}");
+            assert_eq!(argv.len(), 2, "defaults replaced: {argv:?}");
+            assert_eq!(argv[1], std::ffi::OsString::from("-x"), "defaults replaced: {argv:?}");
+            assert!(name == "git-bash" || name == "ggs-bash", "the setting's bash spawns: {name}");
         }
     }
 }
