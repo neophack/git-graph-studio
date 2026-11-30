@@ -169,6 +169,7 @@ boa_parser = { path = "vendor/boa-parser" }
 boa_ast = { path = "vendor/boa-ast" }
 boa_engine = { path = "vendor/boa-engine" }
 boa_gc = { path = "vendor/boa-gc" }
+boa_string = { path = "vendor/boa-string" }
 
 [lib]
 name = "git_graph_studio_lib"

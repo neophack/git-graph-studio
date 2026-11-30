@@ -330,6 +330,16 @@ impl String {
         args: &[JsValue],
         context: &mut Context,
     ) -> JsResult<JsValue> {
+        // GGS-patch: zero-allocation Latin1 fast path for single-argument ASCII/Latin1
+        // code points (e.g. byte-by-byte UTF-8 decoders like Kimi's `decodeUtf8Ignore`).
+        if args.len() == 1 {
+            if let Some(n) = args[0].as_i32() {
+                if (0..=255).contains(&n) {
+                    return Ok(JsString::from_latin1_byte(n as u8).into());
+                }
+            }
+        }
+
         // 1. Let result be the empty String.
         let mut result = Vec::with_capacity(args.len());
 
@@ -458,6 +468,15 @@ impl String {
         args: &[JsValue],
         context: &mut Context,
     ) -> JsResult<JsValue> {
+        // GGS-patch: zero-allocation Latin1 fast path for single-argument byte char codes.
+        if args.len() == 1 {
+            if let Some(n) = args[0].as_i32() {
+                if (0..=255).contains(&n) {
+                    return Ok(JsString::from_latin1_byte(n as u8).into());
+                }
+            }
+        }
+
         // 1. Let result be the empty String.
         let mut result = Vec::new();
 

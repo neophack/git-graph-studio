@@ -1,14 +1,18 @@
 //! `fs` over `std::fs`: the sync surface the prelude decorates into the public module.
 
+use std::collections::HashMap;
 use std::io::Write as _;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Condvar, Mutex, OnceLock};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use boa_engine::object::builtins::JsArrayBuffer;
 use boa_engine::{Context, JsArgs, JsObject, JsResult, JsValue, NativeFunction};
 use serde_json::{json, Value};
 
 use super::support::*;
-use crate::{key, native_callable, text};
+use crate::{key, native_callable, text, with_state, Job, Pump};
 
 /// An fs failure in Node's message shape, `CODE: subject: OS message`. The code comes from
 /// the error kind, never the message text — OS messages are localized — and the prelude
@@ -95,6 +99,16 @@ pub(super) fn fs_module(context: &mut Context) -> JsResult<JsObject> {
             "realpathSync",
             1,
             NativeFunction::from_fn_ptr(fs_realpath_sync),
+        ),
+        (
+            "watchStart",
+            2,
+            NativeFunction::from_fn_ptr(fs_watch_start),
+        ),
+        (
+            "watchStop",
+            1,
+            NativeFunction::from_fn_ptr(fs_watch_stop),
         ),
     ];
     for (name, _length, function) in natives {
@@ -510,4 +524,233 @@ fn fs_readlink_sync(_this: &JsValue, args: &[JsValue], context: &mut Context) ->
     }
     let target = std::fs::read_link(&path).map_err(|e| io_error(&path, &e))?;
     Ok(text(target.display().to_string()))
+}
+
+/* ---------- off-thread fs.watch (keeps Boa's single JS thread completely idle) ---------- */
+
+static NEXT_FS_WATCH_ID: AtomicU64 = AtomicU64::new(500_000);
+
+#[derive(Clone, PartialEq, Eq)]
+enum WatchSnapshot {
+    File(u128, u64),
+    Dir(HashMap<String, (u128, u64)>),
+}
+
+struct WatchEntry {
+    target: PathBuf,
+    base_name: String,
+    interval: Duration,
+    next_poll: Instant,
+    prev: Option<WatchSnapshot>,
+    pump: Pump,
+}
+
+struct WatchHub {
+    entries: Mutex<HashMap<u64, WatchEntry>>,
+    wake: Condvar,
+}
+
+fn watch_hub() -> &'static WatchHub {
+    static HUB: OnceLock<WatchHub> = OnceLock::new();
+    HUB.get_or_init(|| {
+        std::thread::Builder::new()
+            .name("ggs-fs-watch".to_owned())
+            .spawn(watch_loop)
+            .expect("spawn ggs-fs-watch thread");
+        WatchHub {
+            entries: Mutex::new(HashMap::new()),
+            wake: Condvar::new(),
+        }
+    })
+}
+
+fn meta_sig(meta: &std::fs::Metadata) -> (u128, u64) {
+    let mtime = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    (mtime, meta.len())
+}
+
+fn take_watch_snapshot(target: &Path) -> Option<WatchSnapshot> {
+    let meta = std::fs::metadata(target).ok()?;
+    if meta.is_dir() {
+        let mut map = HashMap::new();
+        if let Ok(rd) = std::fs::read_dir(target) {
+            for entry in rd.flatten() {
+                let name = entry.file_name().to_string_lossy().into_owned();
+                if let Ok(m) = entry.metadata() {
+                    map.insert(name, meta_sig(&m));
+                }
+            }
+        }
+        Some(WatchSnapshot::Dir(map))
+    } else {
+        Some(WatchSnapshot::File(meta_sig(&meta).0, meta_sig(&meta).1))
+    }
+}
+
+fn watch_loop() {
+    let hub = watch_hub();
+    loop {
+        let due: Vec<(u64, PathBuf, String, Option<WatchSnapshot>, Pump)> = {
+            let mut guard = hub.entries.lock().unwrap_or_else(|p| p.into_inner());
+            while guard.is_empty() {
+                guard = hub.wake.wait(guard).unwrap_or_else(|p| p.into_inner());
+            }
+            let now = Instant::now();
+            let next_due = guard.values().map(|e| e.next_poll).min();
+            if let Some(at) = next_due {
+                if at > now {
+                    let wait = at.saturating_duration_since(now);
+                    let _ = hub.wake.wait_timeout(guard, wait);
+                    continue;
+                }
+            }
+            let mut batch = Vec::new();
+            for (&id, entry) in guard.iter_mut() {
+                if entry.next_poll <= now {
+                    entry.next_poll = now + entry.interval;
+                    batch.push((
+                        id,
+                        entry.target.clone(),
+                        entry.base_name.clone(),
+                        entry.prev.clone(),
+                        entry.pump.clone(),
+                    ));
+                }
+            }
+            batch
+        };
+        if due.is_empty() {
+            continue;
+        }
+        let mut updated: Vec<(u64, Option<WatchSnapshot>)> = Vec::with_capacity(due.len());
+        for (id, target, base_name, prev, pump) in due {
+            let next = take_watch_snapshot(&target);
+            if prev != next {
+                match (&prev, &next) {
+                    (None, Some(_)) | (Some(_), None) => {
+                        pump.send_job(Job::Native {
+                            id,
+                            event: "fs_change",
+                            data: json!({ "eventType": "rename", "filename": base_name }),
+                            bytes: None,
+                        });
+                    }
+                    (Some(WatchSnapshot::File(m1, s1)), Some(WatchSnapshot::File(m2, s2))) => {
+                        if m1 != m2 || s1 != s2 {
+                            pump.send_job(Job::Native {
+                                id,
+                                event: "fs_change",
+                                data: json!({ "eventType": "change", "filename": base_name }),
+                                bytes: None,
+                            });
+                        }
+                    }
+                    (Some(WatchSnapshot::Dir(old_map)), Some(WatchSnapshot::Dir(new_map))) => {
+                        for (name, sig) in new_map {
+                            match old_map.get(name) {
+                                None => pump.send_job(Job::Native {
+                                    id,
+                                    event: "fs_change",
+                                    data: json!({ "eventType": "rename", "filename": name }),
+                                    bytes: None,
+                                }),
+                                Some(old_sig) if old_sig != sig => pump.send_job(Job::Native {
+                                    id,
+                                    event: "fs_change",
+                                    data: json!({ "eventType": "change", "filename": name }),
+                                    bytes: None,
+                                }),
+                                _ => {}
+                            }
+                        }
+                        for name in old_map.keys() {
+                            if !new_map.contains_key(name) {
+                                pump.send_job(Job::Native {
+                                    id,
+                                    event: "fs_change",
+                                    data: json!({ "eventType": "rename", "filename": name }),
+                                    bytes: None,
+                                });
+                            }
+                        }
+                    }
+                    _ => {
+                        pump.send_job(Job::Native {
+                            id,
+                            event: "fs_change",
+                            data: json!({ "eventType": "rename", "filename": base_name }),
+                            bytes: None,
+                        });
+                    }
+                }
+            }
+            updated.push((id, next));
+        }
+        let mut guard = hub.entries.lock().unwrap_or_else(|p| p.into_inner());
+        for (id, snap) in updated {
+            if let Some(entry) = guard.get_mut(&id) {
+                entry.prev = snap;
+            }
+        }
+    }
+}
+
+fn fs_watch_start(
+    _this: &JsValue,
+    args: &[JsValue],
+    context: &mut Context,
+) -> JsResult<JsValue> {
+    let target_str = string_arg(args, 0, context);
+    let interval_ms = args
+        .get_or_undefined(1)
+        .to_number(context)
+        .ok()
+        .filter(|v| v.is_finite())
+        .map(|v| (v as u64).clamp(100, 60_000))
+        .unwrap_or(1000);
+    let target = PathBuf::from(&target_str);
+    let base_name = target
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or(target_str);
+    let id = NEXT_FS_WATCH_ID.fetch_add(1, Ordering::Relaxed);
+    let interval = Duration::from_millis(interval_ms);
+    let prev = take_watch_snapshot(&target);
+    let pump = with_state(|state| state.pump());
+    let hub = watch_hub();
+    {
+        let mut guard = hub.entries.lock().unwrap_or_else(|p| p.into_inner());
+        guard.insert(
+            id,
+            WatchEntry {
+                target,
+                base_name,
+                interval,
+                next_poll: Instant::now() + interval,
+                prev,
+                pump,
+            },
+        );
+    }
+    hub.wake.notify_all();
+    Ok(JsValue::from(id as f64))
+}
+
+fn fs_watch_stop(
+    _this: &JsValue,
+    args: &[JsValue],
+    context: &mut Context,
+) -> JsResult<JsValue> {
+    let id = args.get_or_undefined(0).to_number(context).unwrap_or(0.0) as u64;
+    let hub = watch_hub();
+    hub.entries
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .remove(&id);
+    Ok(JsValue::undefined())
 }

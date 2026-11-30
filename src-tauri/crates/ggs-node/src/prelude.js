@@ -87,11 +87,36 @@ for (const name of ['dispose', 'asyncDispose']) {
 		segment(value) {
 			const text = String(value);
 			const word = this.granularity === 'word';
-			const pieces = word ? text.split(/(\s+|[^\p{L}\p{N}_\s]+)/u).filter((part) => part !== '') : Array.from(text);
+			if (!word) {
+				// Lazy code-point iterator: avoids materializing O(N) segment objects when
+				// callers break early (e.g. Kimi's `truncate(text, max)`).
+				return {
+					*[Symbol.iterator]() {
+						let index = 0;
+						for (const segment of text) {
+							yield { segment, index, input: text };
+							index += segment.length;
+						}
+					},
+					containing(at = 0) {
+						const pos = Math.trunc(Number(at)) || 0;
+						if (pos < 0 || pos >= text.length) return undefined;
+						let index = 0;
+						for (const segment of text) {
+							if (pos >= index && pos < index + segment.length) {
+								return { segment, index, input: text };
+							}
+							index += segment.length;
+						}
+						return undefined;
+					}
+				};
+			}
+			const pieces = text.split(/(\s+|[^\p{L}\p{N}_\s]+)/u).filter((part) => part !== '');
 			let index = 0;
 			const parts = pieces.map((segment) => {
 				const part = { segment, index, input: text };
-				if (word) part.isWordLike = /[\p{L}\p{N}_]/u.test(segment);
+				part.isWordLike = /[\p{L}\p{N}_]/u.test(segment);
 				index += segment.length;
 				return part;
 			});
@@ -1963,6 +1988,8 @@ for (const name of ['dispose', 'asyncDispose']) {
 		return fs.StatWatcher ? new fs.StatWatcher() : {};
 	};
 	fs.unwatchFile = (filename, listener) => undefined;
+	const fsWatchers = new Map();
+	globalThis.__ggsFsWatchers = fsWatchers;
 	fs.watch = (filename, options, listener) => {
 		if (typeof options === 'function') { listener = options; options = {}; }
 		options = typeof options === 'string' ? { encoding: options } : (options ?? {});
@@ -1970,55 +1997,21 @@ for (const name of ['dispose', 'asyncDispose']) {
 		const watcher = new globalThis.EventEmitter();
 		if (typeof listener === 'function') watcher.on('change', listener);
 		let closed = false;
-		const snapshot = () => {
-			try {
-				const st = raw.stat(target, false);
-				if (st.kind === 'dir') {
-					const map = new Map();
-					for (const name of raw.readdir(target)) {
-						try {
-							const s = raw.stat(target + '/' + name, true);
-							map.set(name, s.mtimeMs + ':' + s.size);
-						} catch {}
-					}
-					return { kind: 'dir', map };
-				}
-				return { kind: 'file', sig: st.mtimeMs + ':' + st.size };
-			} catch {
-				return null;
-			}
-		};
-		let prev = snapshot();
-		const interval = Math.max(50, Number(options.interval) || 500);
-		const baseName = target.split(/[\\/]/).pop() || target;
-		const timer = setInterval(() => {
-			if (closed) return;
-			const next = snapshot();
-			if (!prev && next) { prev = next; watcher.emit('change', 'rename', baseName); return; }
-			if (prev && !next) { prev = null; watcher.emit('change', 'rename', baseName); return; }
-			if (!prev || !next) return;
-			if (next.kind === 'file') {
-				if (prev.sig !== next.sig) { prev = next; watcher.emit('change', 'change', baseName); }
-			} else if (next.kind === 'dir' && prev.kind === 'dir') {
-				for (const [name, sig] of next.map) {
-					if (!prev.map.has(name)) watcher.emit('change', 'rename', name);
-					else if (prev.map.get(name) !== sig) watcher.emit('change', 'change', name);
-				}
-				for (const name of prev.map.keys()) {
-					if (!next.map.has(name)) watcher.emit('change', 'rename', name);
-				}
-				prev = next;
-			}
-		}, interval);
-		if (options.persistent === false && timer.unref) timer.unref();
+		const interval = Math.max(100, Number(options.interval) || 1000);
+		const id = raw.watchStart(target, interval);
+		fsWatchers.set(id, (event, data) => {
+			if (closed || event !== 'fs_change' || !data) return;
+			watcher.emit('change', data.eventType, data.filename);
+		});
 		watcher.close = () => {
 			if (closed) return;
 			closed = true;
-			clearInterval(timer);
+			fsWatchers.delete(id);
+			raw.watchStop(id);
 			watcher.emit('close');
 		};
-		watcher.ref = () => { if (timer.ref) timer.ref(); return watcher; };
-		watcher.unref = () => { if (timer.unref) timer.unref(); return watcher; };
+		watcher.ref = () => watcher;
+		watcher.unref = () => watcher;
 		return watcher;
 	};
 	globalThis.fs = fs;
@@ -4239,7 +4232,7 @@ for (const name of ['dispose', 'asyncDispose']) {
 	 * the system proxy included, the body streamed as it arrives. */
 	const nativeRoutes = new Map();
 	globalThis.__ggsNativeEvent = (id, event, data, bytes) => {
-		const route = nativeRoutes.get(id);
+		const route = nativeRoutes.get(id) ?? globalThis.__ggsFsWatchers?.get(id);
 		if (route) route(event, data, bytes);
 	};
 	const netError = (info) => Object.assign(new Error(info?.message ?? 'socket error'), { code: info?.code ?? 'EIO', syscall: info?.syscall, errno: -1 });
