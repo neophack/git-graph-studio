@@ -2381,7 +2381,7 @@ dependencies = [
 
 [[package]]
 name = "git-graph-studio"
-version = "0.1.22"
+version = "0.1.23"
 dependencies = [
  "base64 0.23.1",
  "ggs-analysis",
