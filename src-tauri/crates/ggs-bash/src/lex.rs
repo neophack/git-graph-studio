@@ -13,6 +13,8 @@ pub enum Op {
     And,
     Or,
     Pipe,
+    /// `|&` — pipe stdout and stderr
+    PipeBoth,
     /// `<(`
     ProcIn,
     /// `>(`
@@ -24,6 +26,8 @@ pub enum Op {
     RParen,
     Lt,
     Gt,
+    /// `>|` — force overwrite even under noclobber
+    Clobber,
     Append,
     /// `<<` — `id` indexes [`LexOut::heredocs`]; `dedent` is `<<-`.
     Heredoc {
@@ -37,6 +41,8 @@ pub enum Op {
     DupIn,
     /// `&>`
     Both,
+    /// `&>>`
+    AppendBoth,
 }
 
 impl Op {
@@ -45,6 +51,7 @@ impl Op {
             Op::And => "&&",
             Op::Or => "||",
             Op::Pipe => "|",
+            Op::PipeBoth => "|&",
             Op::ProcIn => "<(",
             Op::ProcOut => ">(",
             Op::Amp => "&",
@@ -54,12 +61,14 @@ impl Op {
             Op::RParen => ")",
             Op::Lt => "<",
             Op::Gt => ">",
+            Op::Clobber => ">|",
             Op::Append => ">>",
             Op::Heredoc { .. } => "<<",
             Op::Herestring => "<<<",
             Op::DupOut => ">&",
             Op::DupIn => "<&",
             Op::Both => "&>",
+            Op::AppendBoth => "&>>",
         }
     }
 }
@@ -176,7 +185,10 @@ impl Lexer {
                         Some(op) => op,
                         None => continue, // a `<<` whose tag consumed nothing token-wise
                     };
-                    if matches!(op, Op::Lt | Op::Gt | Op::Append | Op::DupOut | Op::DupIn) {
+                    if matches!(
+                        op,
+                        Op::Lt | Op::Gt | Op::Clobber | Op::Append | Op::DupOut | Op::DupIn
+                    ) {
                         self.out.tokens.push(Tok::Op(op, pending_fd.take()));
                     } else {
                         pending_fd = None;
@@ -211,7 +223,10 @@ impl Lexer {
     fn at_command_start(&self) -> bool {
         match self.out.tokens.last() {
             None | Some(Tok::Newline) => true,
-            Some(Tok::Op(op, _)) => matches!(op, Op::Semi | Op::And | Op::Or | Op::Pipe | Op::Amp),
+            Some(Tok::Op(op, _)) => matches!(
+                op,
+                Op::Semi | Op::And | Op::Or | Op::Pipe | Op::PipeBoth | Op::Amp
+            ),
             Some(Tok::Word(word)) => matches!(
                 word.as_literal().as_deref(),
                 Some(
@@ -232,7 +247,12 @@ impl Lexer {
                 }
                 Some('>') => {
                     self.at += 1;
-                    Op::Both
+                    if self.peek() == Some('>') {
+                        self.at += 1;
+                        Op::AppendBoth
+                    } else {
+                        Op::Both
+                    }
                 }
                 _ => Op::Amp,
             },
@@ -240,6 +260,10 @@ impl Lexer {
                 Some('|') => {
                     self.at += 1;
                     Op::Or
+                }
+                Some('&') => {
+                    self.at += 1;
+                    Op::PipeBoth
                 }
                 _ => Op::Pipe,
             },
@@ -291,7 +315,7 @@ impl Lexer {
                 }
                 Some('|') => {
                     self.at += 1;
-                    Op::Gt
+                    Op::Clobber
                 }
                 _ => Op::Gt,
             },
@@ -585,6 +609,7 @@ impl Lexer {
         self.at += 1; // the `$`
         match self.peek() {
             None | Some(' ') | Some('\t') | Some('\n') | Some('\r') => Ok(None),
+            Some('\'') => self.read_ansi_c_quote().map(Some),
             Some('(') => {
                 if self.peek_at(1) == Some('(') {
                     // `$(( … ))` — arithmetic when a balanced `))` lands; a command
@@ -660,6 +685,106 @@ impl Lexer {
                 }))
             }
             Some(_) => Ok(None),
+        }
+    }
+
+    /// `$'...'` — Bash ANSI-C quoting: interprets C-style backslash escapes and
+    /// yields a single-quoted literal part (no splitting or globbing).
+    fn read_ansi_c_quote(&mut self) -> Result<Part, LexError> {
+        self.at += 1; // opening `'`
+        let mut out = String::new();
+        loop {
+            let Some(c) = self.peek() else {
+                return Err(LexError::Incomplete("$'...' never closed".into()));
+            };
+            if c == '\'' {
+                self.at += 1;
+                return Ok(Part::Quoted(out));
+            }
+            if c != '\\' {
+                self.at += 1;
+                out.push(c);
+                continue;
+            }
+            self.at += 1;
+            let Some(esc) = self.peek() else {
+                return Err(LexError::Incomplete("$'...' trailing backslash".into()));
+            };
+            self.at += 1;
+            match esc {
+                'a' => out.push('\x07'),
+                'b' => out.push('\x08'),
+                'e' | 'E' => out.push('\x1b'),
+                'f' => out.push('\x0c'),
+                'n' => out.push('\n'),
+                'r' => out.push('\r'),
+                't' => out.push('\t'),
+                'v' => out.push('\x0b'),
+                '\\' => out.push('\\'),
+                '\'' => out.push('\''),
+                '"' => out.push('"'),
+                '?' => out.push('?'),
+                'x' => {
+                    let mut hex = String::new();
+                    for _ in 0..2 {
+                        if let Some(d) = self.peek().filter(|d| d.is_ascii_hexdigit()) {
+                            hex.push(d);
+                            self.at += 1;
+                        } else {
+                            break;
+                        }
+                    }
+                    if let Ok(byte) = u8::from_str_radix(&hex, 16) {
+                        out.push(byte as char);
+                    } else {
+                        out.push_str("\\x");
+                    }
+                }
+                'u' | 'U' => {
+                    let max_digits = if esc == 'u' { 4 } else { 8 };
+                    let mut hex = String::new();
+                    for _ in 0..max_digits {
+                        if let Some(d) = self.peek().filter(|d| d.is_ascii_hexdigit()) {
+                            hex.push(d);
+                            self.at += 1;
+                        } else {
+                            break;
+                        }
+                    }
+                    if let Some(ch) = u32::from_str_radix(&hex, 16).ok().and_then(char::from_u32) {
+                        out.push(ch);
+                    } else {
+                        out.push('\\');
+                        out.push(esc);
+                        out.push_str(&hex);
+                    }
+                }
+                'c' => {
+                    if let Some(ctrl) = self.peek() {
+                        self.at += 1;
+                        let byte = (ctrl.to_ascii_uppercase() as u8) ^ 0x40;
+                        out.push(byte as char);
+                    }
+                }
+                d if ('0'..='7').contains(&d) => {
+                    let mut oct = String::from(d);
+                    for _ in 0..2 {
+                        if let Some(next) = self.peek().filter(|c| ('0'..='7').contains(c)) {
+                            oct.push(next);
+                            self.at += 1;
+                        } else {
+                            break;
+                        }
+                    }
+                    if let Ok(byte) = u8::from_str_radix(&oct, 8) {
+                        out.push(byte as char);
+                    }
+                }
+                other => {
+                    out.push('\\');
+                    out.push(other);
+                }
+            }
         }
     }
 
@@ -848,6 +973,19 @@ fn parse_param(inner: &str) -> Result<Part, LexError> {
             word: None,
         });
     }
+    // `${!prefix*}` / `${!prefix@}`: variable names starting with `prefix`.
+    if chars.first() == Some(&'!')
+        && chars.len() >= 2
+        && matches!(chars.last(), Some('*') | Some('@'))
+    {
+        let prefix: String = chars[1..chars.len() - 1].iter().collect();
+        let at = chars.last() == Some(&'@');
+        return Ok(Part::Var {
+            name: prefix,
+            op: ParamOp::PrefixNames { at },
+            word: None,
+        });
+    }
     if chars.first() == Some(&'#') && chars.len() > 1 && !matches!(chars[1], '$' | '{') {
         let name: String = chars[1..].iter().collect();
         return Ok(Part::Var {
@@ -928,8 +1066,12 @@ fn parse_param(inner: &str) -> Result<Part, LexError> {
     } else if let Some(t) = rest.strip_prefix('+') {
         (ParamOp::Alternate { colon: false }, t)
     } else if let Some(t) = rest.strip_prefix(":?") {
-        // `:?` (error when unset) degrades to a default carrying the message.
-        (ParamOp::Default { colon: true }, t)
+        (ParamOp::Error { colon: true }, t)
+    } else if let Some(t) = rest.strip_prefix('?') {
+        (ParamOp::Error { colon: false }, t)
+    } else if let Some(t) = rest.strip_prefix('@') {
+        let kind = t.chars().next().unwrap_or('Q');
+        return simple(ParamOp::Transform(kind), "");
     } else if let Some(t) = rest.strip_prefix("##") {
         return simple(ParamOp::TrimPrefix { longest: true }, t);
     } else if let Some(t) = rest.strip_prefix('#') {

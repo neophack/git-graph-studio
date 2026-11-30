@@ -258,6 +258,7 @@ struct Interp<'a> {
     fields: Vec<String>,
     rules: &'a [Rule],
     exiting: Option<i32>,
+    rand_state: u64,
 }
 
 pub fn run_awk(shell: &mut Shell, io: &Io, args: &[String]) -> ExecResult {
@@ -282,6 +283,29 @@ pub fn run_awk(shell: &mut Shell, io: &Io, args: &[String]) -> ExecResult {
             index += 1;
             if let Some(next) = args.get(index) {
                 separator = unescape_common(next);
+            }
+        } else if let Some(body) = arg.strip_prefix("-f") {
+            let prog_file = if body.is_empty() {
+                index += 1;
+                args.get(index).cloned()
+            } else {
+                Some(body.to_owned())
+            };
+            if let Some(pf) = prog_file {
+                let resolved = shell.resolve_working_path(&pf);
+                match std::fs::read_to_string(&resolved) {
+                    Ok(text) => {
+                        let existing = program.get_or_insert_with(String::new);
+                        if !existing.is_empty() {
+                            existing.push('\n');
+                        }
+                        existing.push_str(&text);
+                    }
+                    Err(error) => {
+                        io.err_str(&format!("awk: {pf}: {error}\n"));
+                        return Ok(2);
+                    }
+                }
             }
         } else if let Some(body) = arg.strip_prefix("-v") {
             // `-v var=val` rides one argument; bare `-v` takes the next one.
@@ -321,6 +345,7 @@ pub fn run_awk(shell: &mut Shell, io: &Io, args: &[String]) -> ExecResult {
         fields: vec![String::new()],
         rules: &rules,
         exiting: None,
+        rand_state: 0x9e37_79b9_7f4a_7c15,
     };
     interp.vars.insert("FS".to_owned(), Val::str(&separator));
     interp.vars.insert("OFS".to_owned(), Val::str(" "));
@@ -365,6 +390,7 @@ pub fn run_awk(shell: &mut Shell, io: &Io, args: &[String]) -> ExecResult {
                         continue;
                     }
                 };
+                interp.vars.insert("FNR".to_owned(), Val::num(0.0));
                 for line in lines(&text) {
                     if let Flow::Exit(code) = interp.record(line, file) {
                         status = code;
@@ -436,8 +462,9 @@ impl<'a> Interp<'a> {
     fn record(&mut self, line: &str, name: &str) -> Flow {
         self.set_record(line);
         let nr = self.vars.get("NR").map(|v| v.to_num()).unwrap_or(0.0) + 1.0;
+        let fnr = self.vars.get("FNR").map(|v| v.to_num()).unwrap_or(0.0) + 1.0;
         self.vars.insert("NR".to_owned(), Val::num(nr));
-        self.vars.insert("FNR".to_owned(), Val::num(nr));
+        self.vars.insert("FNR".to_owned(), Val::num(fnr));
         self.vars.insert("FILENAME".to_owned(), Val::str(name));
         self.run_rules()
     }
@@ -989,6 +1016,25 @@ impl<'a> Interp<'a> {
             "toupper" => Ok(Val::str(&value(self, 0)?.to_str().to_uppercase())),
             "int" => Ok(Val::num(value(self, 0)?.to_num().trunc())),
             "sqrt" => Ok(Val::num(value(self, 0)?.to_num().sqrt())),
+            "sin" => Ok(Val::num(value(self, 0)?.to_num().sin())),
+            "cos" => Ok(Val::num(value(self, 0)?.to_num().cos())),
+            "atan2" => Ok(Val::num(value(self, 0)?.to_num().atan2(value(self, 1)?.to_num()))),
+            "exp" => Ok(Val::num(value(self, 0)?.to_num().exp())),
+            "log" => Ok(Val::num(value(self, 0)?.to_num().ln())),
+            "rand" => {
+                let n = super::applets::next_random(&mut self.rand_state);
+                Ok(Val::num((n as f64) / (u64::MAX as f64)))
+            }
+            "srand" => {
+                let prev = self.rand_state as f64;
+                let seed = if args.is_empty() {
+                    super::localtime::now_unix() as u64
+                } else {
+                    value(self, 0)?.to_num() as u64
+                };
+                self.rand_state = seed.max(1);
+                Ok(Val::num(prev))
+            }
             "match" => {
                 let text = value(self, 0)?.to_str();
                 let pattern = match args.get(1) {

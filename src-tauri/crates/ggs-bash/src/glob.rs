@@ -4,16 +4,39 @@
 //! `*` does not match a leading dot, and the match is per path component (the caller
 //! splits on `/`), never across a separator.
 
+/// Options controlling pathname expansion (`shopt -s dotglob|nocaseglob|globstar`).
+#[derive(Debug, Clone, Copy, Default)]
+pub struct GlobOpts {
+    pub dotglob: bool,
+    pub nocaseglob: bool,
+    pub globstar: bool,
+}
+
 /// Does `name` match `pattern`? A leading-dot name only matches a pattern that starts
 /// with a literal dot — the caller keeps bash's "hidden files stay hidden" rule by
 /// testing it first (`*` alone reaching here is fine: the dot check lives below).
 pub fn glob_match(pattern: &str, name: &str) -> bool {
-    if name.starts_with('.') && !pattern.starts_with('.') {
+    glob_match_opts(pattern, name, false, false)
+}
+
+/// [`glob_match`] with explicit `dotglob` and `nocase` flags.
+pub fn glob_match_opts(pattern: &str, name: &str, dotglob: bool, nocase: bool) -> bool {
+    if name == "." || name == ".." {
+        if !pattern.starts_with('.') {
+            return false;
+        }
+    } else if !dotglob && name.starts_with('.') && !pattern.starts_with('.') {
         return false;
     }
-    let p: Vec<char> = pattern.chars().collect();
-    let n: Vec<char> = name.chars().collect();
-    match_here(&p, 0, &n, 0)
+    if nocase {
+        let p: Vec<char> = pattern.to_lowercase().chars().collect();
+        let n: Vec<char> = name.to_lowercase().chars().collect();
+        match_here(&p, 0, &n, 0)
+    } else {
+        let p: Vec<char> = pattern.chars().collect();
+        let n: Vec<char> = name.chars().collect();
+        match_here(&p, 0, &n, 0)
+    }
 }
 
 /// [`glob_match`] without the leading-dot rule: the `${x#pat}` / `${x/pat/rep}` family
@@ -24,12 +47,30 @@ pub fn glob_match_raw(pattern: &str, text: &str) -> bool {
     match_here(&p, 0, &n, 0)
 }
 
+/// [`glob_match_raw`] with optional case-insensitive matching (`shopt -s nocasematch`).
+pub fn glob_match_raw_icase(pattern: &str, text: &str, nocase: bool) -> bool {
+    if nocase {
+        glob_match_raw(&pattern.to_lowercase(), &text.to_lowercase())
+    } else {
+        glob_match_raw(pattern, text)
+    }
+}
+
 /// Pathname expansion: expand one glob pattern against the filesystem, `cwd`-relative.
 /// Returns the sorted matches (POSIX order: byte-wise), or `None` when nothing matches —
 /// bash's rule that an unmatched pattern stays literal, never vanishes. A relative
 /// pattern answers in its own terms (`echo *.rs` prints `only.rs`, never the
 /// cwd-joined path); an absolute one answers in the MSYS print dialect.
 pub fn glob_expand(pattern: &str, cwd: &std::path::Path) -> Option<Vec<String>> {
+    glob_expand_opts(pattern, cwd, GlobOpts::default())
+}
+
+/// [`glob_expand`] honouring `shopt` options (`dotglob`, `nocaseglob`, `globstar`).
+pub fn glob_expand_opts(
+    pattern: &str,
+    cwd: &std::path::Path,
+    opts: GlobOpts,
+) -> Option<Vec<String>> {
     let has_meta = pattern.chars().any(|c| matches!(c, '*' | '?' | '['));
     if !has_meta {
         return None;
@@ -44,6 +85,7 @@ pub fn glob_expand(pattern: &str, cwd: &std::path::Path) -> Option<Vec<String>> 
     };
     let absolute = pattern.starts_with('/')
         || (cfg!(windows) && pattern.len() > 1 && pattern.as_bytes()[1] == b':');
+    let trailing_slash = pattern.ends_with('/');
     let components: Vec<&str> = pattern.split('/').filter(|part| !part.is_empty()).collect();
     if components.is_empty() {
         return None;
@@ -72,10 +114,25 @@ pub fn glob_expand(pattern: &str, cwd: &std::path::Path) -> Option<Vec<String>> 
                 .collect::<Vec<_>>();
             continue;
         }
+        if opts.globstar && *component == "**" {
+            let mut next = Vec::new();
+            for (dir, shown) in &current {
+                collect_globstar(dir, shown, opts.dotglob, &mut next);
+            }
+            current = next;
+            continue;
+        }
         if !component.chars().any(|c| matches!(c, '*' | '?' | '[')) {
             current = current
                 .into_iter()
-                .map(|(dir, shown)| (dir.join(component), join_shown(&shown, component)))
+                .filter_map(|(dir, shown)| {
+                    let candidate = dir.join(component);
+                    if candidate.exists() {
+                        Some((candidate, join_shown(&shown, component)))
+                    } else {
+                        None
+                    }
+                })
                 .collect::<Vec<_>>();
             continue;
         }
@@ -87,12 +144,15 @@ pub fn glob_expand(pattern: &str, cwd: &std::path::Path) -> Option<Vec<String>> 
             };
             for entry in entries.flatten() {
                 let file_name = entry.file_name().to_string_lossy().into_owned();
-                if glob_match(component, &file_name) {
+                if glob_match_opts(component, &file_name, opts.dotglob, opts.nocaseglob) {
                     next.push((dir.join(&file_name), join_shown(shown, &file_name)));
                 }
             }
         }
         current = next;
+    }
+    if trailing_slash {
+        current.retain(|(path, _)| path.is_dir());
     }
     if current.is_empty() {
         return None;
@@ -100,15 +160,43 @@ pub fn glob_expand(pattern: &str, cwd: &std::path::Path) -> Option<Vec<String>> 
     let mut names: Vec<String> = current
         .into_iter()
         .map(|(path, shown)| {
-            if absolute {
+            let mut s = if absolute {
                 super::msys::to_msys(&path)
             } else {
                 shown
+            };
+            if trailing_slash && !s.ends_with('/') {
+                s.push('/');
             }
+            s
         })
         .collect();
     names.sort();
+    names.dedup();
     Some(names)
+}
+
+fn collect_globstar(
+    dir: &std::path::Path,
+    shown: &str,
+    dotglob: bool,
+    out: &mut Vec<(std::path::PathBuf, String)>,
+) {
+    out.push((dir.to_path_buf(), shown.to_owned()));
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let file_name = entry.file_name().to_string_lossy().into_owned();
+        if !dotglob && file_name.starts_with('.') {
+            continue;
+        }
+        let next_shown = join_shown(shown, &file_name);
+        if path.is_dir() {
+            collect_globstar(&path, &next_shown, dotglob, out);
+        }
+    }
 }
 
 fn join_shown(shown: &str, part: &str) -> String {

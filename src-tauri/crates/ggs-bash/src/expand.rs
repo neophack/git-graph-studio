@@ -386,11 +386,27 @@ fn expand_one_word(shell: &mut Shell, word: &Word, io: &Io) -> Result<Vec<String
     }
     // Pathname expansion, unless `set -f`.
     let mut expanded = Vec::new();
+    let glob_opts = super::glob::GlobOpts {
+        dotglob: shell.shopt_dotglob,
+        nocaseglob: shell.shopt_nocaseglob,
+        globstar: shell.shopt_globstar,
+    };
     for (field, globbable) in fields {
         if globbable && !shell.noglob {
-            if let Some(matches) = super::glob::glob_expand(&field, &shell.cwd) {
-                expanded.extend(matches);
-                continue;
+            match super::glob::glob_expand_opts(&field, &shell.cwd, glob_opts) {
+                Some(matches) => {
+                    expanded.extend(matches);
+                    continue;
+                }
+                None => {
+                    if shell.shopt_failglob {
+                        io.err_str(&format!("ggs-bash: no match: {field}\n"));
+                        return Err(ExecError::Exit(1));
+                    }
+                    if shell.shopt_nullglob {
+                        continue;
+                    }
+                }
             }
         }
         expanded.push(field);
@@ -448,6 +464,17 @@ fn fragments(shell: &mut Shell, word: &Word, io: &Io) -> Result<Vec<Frag>, ExecE
                             }
                         }
                         DPart::Var { name, op, word } => {
+                            if let ParamOp::PrefixNames { at: true } = op {
+                                for var_name in prefix_var_names(shell, name) {
+                                    frags.push(Frag {
+                                        text: var_name,
+                                        quoted: true,
+                                        boundary: true,
+                                        split: false,
+                                    });
+                                }
+                                continue;
+                            }
                             // "${arr[@]}" and "${@:2}" splice fields like "$@".
                             if name.ends_with("[@]") || (name == "@" && *op == ParamOp::Substring) {
                                 if let Some(items) =
@@ -892,6 +919,51 @@ fn text_op(
     }
 }
 
+fn prefix_var_names(shell: &Shell, prefix: &str) -> Vec<String> {
+    let mut names = std::collections::BTreeSet::new();
+    for key in shell.vars.keys() {
+        if key.starts_with(prefix) {
+            names.insert(key.clone());
+        }
+    }
+    for key in shell.arrays.keys() {
+        if key.starts_with(prefix) {
+            names.insert(key.clone());
+        }
+    }
+    for key in shell.assoc.keys() {
+        if key.starts_with(prefix) {
+            names.insert(key.clone());
+        }
+    }
+    for frame in &shell.locals {
+        for key in frame.keys() {
+            if key.starts_with(prefix) {
+                names.insert(key.clone());
+            }
+        }
+    }
+    names.into_iter().collect()
+}
+
+/// Shell-quote a string the way bash's `${var@Q}` and `printf %q` do.
+pub fn shell_quote_single(value: &str) -> String {
+    let mut out = String::from("'");
+    for c in value.chars() {
+        if c == '\'' {
+            out.push_str("'\\''");
+        } else {
+            out.push(c);
+        }
+    }
+    out.push('\'');
+    out
+}
+
+fn is_special_param(name: &str) -> bool {
+    matches!(name, "?" | "#" | "$" | "!" | "0" | "@" | "*" | "-" | "_")
+}
+
 fn param_value(
     shell: &mut Shell,
     name: &str,
@@ -900,6 +972,10 @@ fn param_value(
     io: &Io,
     _quoted: bool,
 ) -> Result<String, ExecError> {
+    if let ParamOp::PrefixNames { .. } = op {
+        let names = prefix_var_names(shell, name);
+        return Ok(names.join(" "));
+    }
     // `${!name}` — one extra hop: the value of $name is the variable to fetch.
     if let Some(indirect) = name.strip_prefix('!') {
         if !indirect.is_empty() {
@@ -971,16 +1047,96 @@ fn param_value(
         None => shell.get_var(name),
     };
     let is_set = current.is_some();
+    // `set -u` (`nounset`): reading an unset variable fails with status 1 unless the
+    // operator explicitly handles unsetness (`:-`, `-`, `:=`, `=`, `:+`, `+`, `:?`, `?`).
+    if shell.nounset
+        && !is_set
+        && !is_special_param(name)
+        && !matches!(
+            op,
+            ParamOp::Default { .. }
+                | ParamOp::Assign { .. }
+                | ParamOp::Alternate { .. }
+                | ParamOp::Error { .. }
+                | ParamOp::Keys
+                | ParamOp::PrefixNames { .. }
+        )
+    {
+        io.err_str(&format!("ggs-bash: {name}: unbound variable\n"));
+        return Err(ExecError::Exit(1));
+    }
     let value = current.unwrap_or_default();
     match op {
         ParamOp::Plain => Ok(value),
         ParamOp::Length => Ok(value.chars().count().to_string()),
-        ParamOp::Keys => Ok(String::new()),
+        ParamOp::Keys | ParamOp::PrefixNames { .. } => Ok(String::new()),
+        ParamOp::Transform(kind) => match kind {
+            'Q' => Ok(shell_quote_single(&value)),
+            'U' => Ok(value.to_uppercase()),
+            'u' => {
+                let mut chars = value.chars();
+                Ok(match chars.next() {
+                    Some(first) => first.to_uppercase().collect::<String>() + chars.as_str(),
+                    None => String::new(),
+                })
+            }
+            'L' => Ok(value.to_lowercase()),
+            'A' => {
+                if !is_set {
+                    Ok(String::new())
+                } else {
+                    Ok(format!("{name}={}", shell_quote_single(&value)))
+                }
+            }
+            'a' => {
+                let mut flags = String::new();
+                if shell.arrays.contains_key(name) {
+                    flags.push('a');
+                }
+                if shell.assoc.contains_key(name) {
+                    flags.push('A');
+                }
+                if shell.int_vars.contains(name) {
+                    flags.push('i');
+                }
+                if shell.lower_vars.contains(name) {
+                    flags.push('l');
+                }
+                if shell.upper_vars.contains(name) {
+                    flags.push('u');
+                }
+                if shell.readonly_vars.contains(name) {
+                    flags.push('r');
+                }
+                if shell.vars.get(name).is_some_and(|v| v.exported) {
+                    flags.push('x');
+                }
+                Ok(flags)
+            }
+            _ => Ok(value),
+        },
         ParamOp::TrimPrefix { .. }
         | ParamOp::TrimSuffix { .. }
         | ParamOp::Replace { .. }
         | ParamOp::Substring
         | ParamOp::Case { .. } => text_op(shell, op, &value, word, io),
+        ParamOp::Error { colon } => {
+            let fail = if colon {
+                !is_set || value.is_empty()
+            } else {
+                !is_set
+            };
+            if fail {
+                let msg = word
+                    .map(|w| expand_single(shell, w, io))
+                    .transpose()?
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or_else(|| "parameter null or not set".to_owned());
+                io.err_str(&format!("ggs-bash: {name}: {msg}\n"));
+                return Err(ExecError::Exit(1));
+            }
+            Ok(value)
+        }
         ParamOp::Default { colon } => {
             // The colon forms test unset-or-empty; the bare forms test unset only
             // (`${x-d}` leaves a set-but-empty x alone).

@@ -51,7 +51,9 @@ fn tokenize(text: &str) -> Result<Vec<Tok>, ExecError> {
             }
         } else if c.is_ascii_digit() {
             let start = at;
-            while at < chars.len() && (chars[at].is_ascii_alphanumeric()) {
+            while at < chars.len()
+                && (chars[at].is_ascii_alphanumeric() || chars[at] == '#' || chars[at] == '_')
+            {
                 at += 1;
             }
             let word: String = chars[start..at].iter().collect();

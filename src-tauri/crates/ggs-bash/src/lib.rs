@@ -94,21 +94,21 @@ pub fn run_main() -> i32 {
             string,
             arg0,
             args,
-            interactive,
+            opts,
         } => {
             let mut shell = Shell::new(arg0.as_deref().unwrap_or("ggs-bash"));
             shell.args = args;
-            shell.interactive = interactive;
+            opts.apply(&mut shell);
             run_string_owning(shell, &string, &Io::default())
         }
         MainRequest::Script {
             path,
             args,
-            interactive,
+            opts,
         } => {
             let mut shell = Shell::new(&path);
             shell.args = args;
-            shell.interactive = interactive;
+            opts.apply(&mut shell);
             let io = Io::default();
             match std::fs::read_to_string(&path) {
                 Ok(text) => run_string_owning(shell, &text, &io),
@@ -118,12 +118,13 @@ pub fn run_main() -> i32 {
                 }
             }
         }
-        MainRequest::Stdin { interactive } => {
+        MainRequest::Stdin { opts } => {
             let mut shell = Shell::new("ggs-bash");
-            shell.interactive = interactive || is_stdin_tty();
+            opts.apply(&mut shell);
+            shell.interactive = opts.interactive || is_stdin_tty();
             let io = Io::default();
             if shell.interactive {
-                repl(shell, &io)
+                repl(shell, &io, &opts)
             } else {
                 // A script on stdin (the `curl … | bash` shape and the harness pipe).
                 let mut text = String::new();
@@ -131,6 +132,49 @@ pub fn run_main() -> i32 {
                 let _ = std::io::stdin().read_to_string(&mut text);
                 run_string_owning(shell, &text, &io)
             }
+        }
+    }
+}
+
+#[derive(Default, Clone)]
+struct LaunchOpts {
+    interactive: bool,
+    login: bool,
+    norc: bool,
+    noprofile: bool,
+    rcfile: Option<String>,
+    errexit: bool,
+    nounset: bool,
+    xtrace: bool,
+    noglob: bool,
+    noexec: bool,
+    pipefail: bool,
+    noclobber: bool,
+}
+
+impl LaunchOpts {
+    fn apply(&self, shell: &mut Shell) {
+        shell.interactive = self.interactive;
+        if self.errexit {
+            shell.errexit = true;
+        }
+        if self.nounset {
+            shell.nounset = true;
+        }
+        if self.xtrace {
+            shell.xtrace = true;
+        }
+        if self.noglob {
+            shell.noglob = true;
+        }
+        if self.noexec {
+            shell.noexec = true;
+        }
+        if self.pipefail {
+            shell.pipefail = true;
+        }
+        if self.noclobber {
+            shell.noclobber = true;
         }
     }
 }
@@ -145,16 +189,16 @@ enum MainRequest {
         string: String,
         arg0: Option<String>,
         args: Vec<String>,
-        interactive: bool,
+        opts: LaunchOpts,
     },
     Script {
         path: String,
         args: Vec<String>,
-        interactive: bool,
+        opts: LaunchOpts,
     },
     /// No command and no script: the REPL on a terminal, a piped script otherwise.
     Stdin {
-        interactive: bool,
+        opts: LaunchOpts,
     },
     Version,
     Help,
@@ -162,7 +206,7 @@ enum MainRequest {
 }
 
 fn parse_main_args(args: &[String]) -> MainRequest {
-    let mut interactive = false;
+    let mut opts = LaunchOpts::default();
     let mut want_command = false;
     let mut command: Option<String> = None;
     let mut trailing: Vec<String> = Vec::new();
@@ -178,25 +222,60 @@ fn parse_main_args(args: &[String]) -> MainRequest {
         } else if options_open && arg.len() > 1 && arg.starts_with('-') {
             if let Some(long) = arg.strip_prefix("--") {
                 match long {
-                    // Accepted like bash's; the REPL sources ~/.bashrc either way.
-                    "login" => {}
+                    "login" => opts.login = true,
+                    "norc" => opts.norc = true,
+                    "noprofile" => opts.noprofile = true,
+                    "posix" => {}
+                    "rcfile" | "init-file" => {
+                        index += 1;
+                        opts.rcfile = args.get(index).cloned();
+                    }
                     "help" => return MainRequest::Help,
                     "version" => return MainRequest::Version,
                     other => return MainRequest::Error(format!("--{other}: unsupported option")),
                 }
             } else {
-                for c in arg[1..].chars() {
-                    match c {
+                let chars: Vec<char> = arg[1..].chars().collect();
+                let mut ci = 0;
+                while ci < chars.len() {
+                    match chars[ci] {
                         'c' => want_command = true,
-                        'i' => interactive = true,
-                        'l' | 's' => {} // login/stdin flags: accepted, no effect
-                        'e' | 'E' | 'u' | 'm' | 'b' => {}
+                        'i' => opts.interactive = true,
+                        'l' => opts.login = true,
+                        's' => {} // stdin flag: accepted
+                        'e' => opts.errexit = true,
+                        'u' => opts.nounset = true,
+                        'x' => opts.xtrace = true,
+                        'f' => opts.noglob = true,
+                        'n' => opts.noexec = true,
+                        'C' => opts.noclobber = true,
+                        'o' => {
+                            let opt_name = if ci + 1 < chars.len() {
+                                chars[ci + 1..].iter().collect()
+                            } else {
+                                index += 1;
+                                args.get(index).cloned().unwrap_or_default()
+                            };
+                            match opt_name.as_str() {
+                                "errexit" => opts.errexit = true,
+                                "nounset" => opts.nounset = true,
+                                "xtrace" => opts.xtrace = true,
+                                "noglob" => opts.noglob = true,
+                                "noexec" => opts.noexec = true,
+                                "pipefail" => opts.pipefail = true,
+                                "noclobber" => opts.noclobber = true,
+                                _ => {}
+                            }
+                            break;
+                        }
+                        'E' | 'm' | 'b' => {}
                         'v' => return MainRequest::Version,
                         'h' => return MainRequest::Help,
                         other => {
                             return MainRequest::Error(format!("-{other}: unsupported option"))
                         }
                     }
+                    ci += 1;
                 }
             }
         } else if want_command {
@@ -206,7 +285,7 @@ fn parse_main_args(args: &[String]) -> MainRequest {
             return MainRequest::Script {
                 path: arg.clone(),
                 args: args[index + 1..].to_vec(),
-                interactive,
+                opts,
             };
         }
         index += 1;
@@ -220,13 +299,13 @@ fn parse_main_args(args: &[String]) -> MainRequest {
             string,
             arg0,
             args,
-            interactive,
+            opts,
         };
     }
     if want_command {
         return MainRequest::Error("-c: a command string is required".to_owned());
     }
-    MainRequest::Stdin { interactive }
+    MainRequest::Stdin { opts }
 }
 
 fn run_string_owning(mut shell: Shell, text: &str, io: &Io) -> i32 {
@@ -295,17 +374,19 @@ pub(crate) fn run_nested(parent: &Shell, io: &Io, name: &str, args: &[String]) -
             2
         }
         MainRequest::Command {
-            string, arg0, args, ..
+            string, arg0, args, opts
         } => {
             if let Some(zero) = arg0 {
                 child.arg0 = zero;
             }
             child.args = args;
+            opts.apply(&mut child);
             run_string_owning(child, &string, io)
         }
-        MainRequest::Script { path, args, .. } => {
+        MainRequest::Script { path, args, opts } => {
             child.arg0 = path.clone();
             child.args = args;
+            opts.apply(&mut child);
             match std::fs::read_to_string(child.resolve_working_path(&path)) {
                 Ok(text) => run_string_owning(child, &text, io),
                 Err(error) => {
@@ -317,10 +398,11 @@ pub(crate) fn run_nested(parent: &Shell, io: &Io, name: &str, args: &[String]) -
                 }
             }
         }
-        MainRequest::Stdin { interactive } => {
-            if interactive && matches!(io.stdin, exec::Source::Inherit) && is_stdin_tty() {
+        MainRequest::Stdin { opts } => {
+            opts.apply(&mut child);
+            if opts.interactive && matches!(io.stdin, exec::Source::Inherit) && is_stdin_tty() {
                 child.interactive = true;
-                return repl(child, io);
+                return repl(child, io, &opts);
             }
             let text = io.clone().read_all_stdin();
             run_string_owning(child, &text, io)
@@ -328,21 +410,39 @@ pub(crate) fn run_nested(parent: &Shell, io: &Io, name: &str, args: &[String]) -
     }
 }
 
+fn source_if_exists(shell: &mut Shell, path: &std::path::Path, io: &Io) {
+    if path.is_file() {
+        if let Ok(text) = std::fs::read_to_string(path) {
+            if let Ok(script) = parse::parse_script(&text) {
+                let _ = shell.exec_script(&script, io);
+            }
+        }
+    }
+}
+
 /// The interactive loop: a prompt per logical line, continuation while the input is
 /// syntactically incomplete (an open quote, `if` without `fi`, a pending heredoc).
 /// ConPTY provides the line discipline and the echo; the shell reads whole lines.
-/// Git Bash's startup contract holds: `~/.bashrc` runs first, and the default prompt
-/// is Git Bash's shape — green `user@host`, yellow `~`-shortened path — without the
-/// `MINGW64` segment.
-fn repl(mut shell: Shell, io: &Io) -> i32 {
+/// Git Bash's startup contract holds: `~/.bash_profile` / `~/.bashrc` run first, and
+/// the default prompt is Git Bash's shape — green `user@host`, yellow `~`-shortened
+/// path — without the `MINGW64` segment.
+fn repl(mut shell: Shell, io: &Io, opts: &LaunchOpts) -> i32 {
     if let Some(home) = shell.get_var("HOME") {
-        let bashrc = shell.resolve_working_path(&format!("{home}/.bashrc"));
-        if bashrc.is_file() {
-            if let Ok(text) = std::fs::read_to_string(&bashrc) {
-                if let Ok(script) = parse::parse_script(&text) {
-                    let _ = shell.exec_script(&script, io);
-                }
+        if opts.login && !opts.noprofile {
+            let profile = ["/.bash_profile", "/.bash_login", "/.profile"]
+                .iter()
+                .map(|rel| shell.resolve_working_path(&format!("{home}{rel}")))
+                .find(|p| p.is_file());
+            if let Some(profile) = profile {
+                source_if_exists(&mut shell, &profile, io);
             }
+        }
+        if !opts.norc {
+            let rc = match &opts.rcfile {
+                Some(custom) => shell.resolve_working_path(custom),
+                None => shell.resolve_working_path(&format!("{home}/.bashrc")),
+            };
+            source_if_exists(&mut shell, &rc, io);
         }
     }
     // The session's history starts where the last session's file left off (module
@@ -359,10 +459,19 @@ fn repl_loop(shell: &mut Shell, io: &Io) -> i32 {
     let mut pending = String::new();
     loop {
         shell.report_finished_jobs(io);
+        if pending.is_empty() {
+            if let Some(prompt_cmd) = shell.get_var("PROMPT_COMMAND") {
+                if !prompt_cmd.trim().is_empty() {
+                    let saved = shell.status;
+                    let _ = run_with_status(shell, &prompt_cmd, io);
+                    shell.status = saved;
+                }
+            }
+        }
         let prompt = if pending.is_empty() {
             prompt(shell)
         } else {
-            "> ".to_owned()
+            shell.get_var("PS2").unwrap_or_else(|| "> ".to_owned())
         };
         // The line editor (history, kill keys, Tab completion) on a raw-capable
         // terminal, plain buffered reads otherwise.
@@ -423,29 +532,100 @@ fn repl_loop(shell: &mut Shell, io: &Io) -> i32 {
 /// The default prompt: Git Bash's shape without its `MINGW64` segment (the owner's
 /// direction, 2026-10-10 — the shell is GGS Bash, not an MSYS2 environment; `uname` and
 /// `MSYSTEM` still answer MINGW64 for scripts that probe the dialect): `user@host
-/// ~/path`, then `$ ` on the next line. A hand-set `PS1` wins, with the usual
-/// `\u \h \w \$` escapes honoured.
+/// ~/path`, then `$ ` on the next line. A hand-set `PS1` wins, with the standard Bash
+/// prompt escapes (`\u \h \H \w \W \$ \n \r \t \T \@ \A \s \v \V \e \033 \[ \] \\`).
 fn prompt(shell: &Shell) -> String {
     if let Some(custom) = shell.get_var("PS1") {
-        return custom
-            .replace("\\u", &shell.get_var("USERNAME").unwrap_or_default())
-            .replace("\\h", &shell.get_var("COMPUTERNAME").unwrap_or_default())
-            .replace(
-                "\\w",
-                &msys::display_cwd(&shell.cwd, shell.get_var("HOME").as_deref()),
-            )
-            .replace("\\$", "$");
+        return expand_ps1(shell, &custom);
     }
     let user = shell
         .get_var("USERNAME")
+        .or_else(|| shell.get_var("USER"))
         .unwrap_or_else(|| "user".to_owned())
         .to_lowercase();
     let host = shell
         .get_var("COMPUTERNAME")
+        .or_else(|| shell.get_var("HOSTNAME"))
         .unwrap_or_else(|| "localhost".to_owned())
         .to_lowercase();
     let path = msys::display_cwd(&shell.cwd, shell.get_var("HOME").as_deref());
     format!("\x1b[32m{user}@{host}\x1b[0m \x1b[33m{path}\x1b[0m\n$ ")
+}
+
+fn expand_ps1(shell: &Shell, spec: &str) -> String {
+    let user = shell
+        .get_var("USERNAME")
+        .or_else(|| shell.get_var("USER"))
+        .unwrap_or_default();
+    let full_host = shell
+        .get_var("COMPUTERNAME")
+        .or_else(|| shell.get_var("HOSTNAME"))
+        .unwrap_or_default();
+    let short_host = full_host.split('.').next().unwrap_or(&full_host);
+    let cwd_display = msys::display_cwd(&shell.cwd, shell.get_var("HOME").as_deref());
+    let cwd_base = if cwd_display == "~" || cwd_display == "/" {
+        cwd_display.clone()
+    } else {
+        cwd_display
+            .rsplit('/')
+            .next()
+            .unwrap_or(&cwd_display)
+            .to_owned()
+    };
+    let now = localtime::local_now();
+    let mut out = String::with_capacity(spec.len());
+    let mut chars = spec.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c != '\\' {
+            out.push(c);
+            continue;
+        }
+        match chars.next() {
+            Some('u') => out.push_str(&user),
+            Some('h') => out.push_str(short_host),
+            Some('H') => out.push_str(&full_host),
+            Some('w') => out.push_str(&cwd_display),
+            Some('W') => out.push_str(&cwd_base),
+            Some('$') => out.push('$'),
+            Some('n') => out.push('\n'),
+            Some('r') => out.push('\r'),
+            Some('e') => out.push('\x1b'),
+            Some('[') | Some(']') => {} // non-printing delimiters
+            Some('\\') => out.push('\\'),
+            Some('s') => out.push_str("ggs-bash"),
+            Some('v') => out.push_str("5.2"),
+            Some('V') => out.push_str("5.2.26"),
+            Some('t') => out.push_str(&format!("{:02}:{:02}:{:02}", now.hour, now.minute, now.second)),
+            Some('T') => {
+                let h = if now.hour.is_multiple_of(12) { 12 } else { now.hour % 12 };
+                out.push_str(&format!("{h:02}:{:02}:{:02}", now.minute, now.second));
+            }
+            Some('A') => out.push_str(&format!("{:02}:{:02}", now.hour, now.minute)),
+            Some('@') => {
+                let h = if now.hour.is_multiple_of(12) { 12 } else { now.hour % 12 };
+                let ampm = if now.hour < 12 { "AM" } else { "PM" };
+                out.push_str(&format!("{h:02}:{:02} {ampm}", now.minute));
+            }
+            Some('0') => {
+                let mut oct = String::from("0");
+                for _ in 0..2 {
+                    if let Some(d) = chars.peek().copied().filter(|d| ('0'..='7').contains(d)) {
+                        oct.push(d);
+                        chars.next();
+                    }
+                }
+                if let Ok(byte) = u8::from_str_radix(&oct, 8) {
+                    out.push(byte as char);
+                }
+            }
+            Some(other) => {
+                out.push('\\');
+                out.push(other);
+            }
+            None => out.push('\\'),
+        }
+    }
+    out
 }
 
 fn run_with_status(shell: &mut Shell, line: &str, io: &Io) -> i32 {
@@ -959,11 +1139,15 @@ mod tests {
         // Bare invocation reads stdin; -i forces the interactive REPL.
         assert!(matches!(
             parse_main_args(&[]),
-            MainRequest::Stdin { interactive: false }
+            MainRequest::Stdin {
+                opts: LaunchOpts { interactive: false, .. }
+            }
         ));
         assert!(matches!(
             parse_main_args(&as_strings(&["-i"])),
-            MainRequest::Stdin { interactive: true }
+            MainRequest::Stdin {
+                opts: LaunchOpts { interactive: true, .. }
+            }
         ));
         assert!(matches!(
             parse_main_args(&as_strings(&["-v"])),
@@ -2649,5 +2833,242 @@ y z w
         let (_, err, status) = run_in(dir.path(), "chown user src.txt");
         assert_eq!(status, 1);
         assert_eq!(err, "chown: invalid user: ‘user’\n");
+    }
+
+    #[test]
+    fn bash_language_syntax_and_expansion_parity() {
+        let dir = tempfile::TempDir::new().unwrap();
+        // $'...' ANSI-C quoting
+        let (out, _, status) = run_in(dir.path(), r"printf '%s' $'a\tb\x41\u0042\'c'");
+        assert_eq!((out.as_str(), status), ("a\tbAB'c", 0));
+        // base#num arithmetic
+        let (out, _, _) = run_in(dir.path(), "echo $((16#ff + 2#1010 + 8#10))");
+        assert_eq!(out, "273\n");
+        // |&, &>>, >| with noclobber, 2>&-
+        let (out, _, _) = run_in(dir.path(), "(echo out; echo err >&2) |& grep -c e");
+        assert_eq!(out.trim(), "1");
+        let (out, _, _) = run_in(
+            dir.path(),
+            "echo first > nc.txt; set -C; echo second > nc.txt 2>/dev/null; echo rc=$?; echo over >| nc.txt; cat nc.txt",
+        );
+        assert_eq!(out, "rc=1\nover\n");
+        let (out, _, _) = run_in(
+            dir.path(),
+            "echo a > both.txt; (echo b; echo c >&2) &>> both.txt; cat both.txt",
+        );
+        assert_eq!(out, "a\nb\nc\n");
+        // set -o pipefail & PIPESTATUS
+        let (out, _, status) = run_in(dir.path(), "set -o pipefail; false | true");
+        assert_eq!((out.as_str(), status), ("", 1));
+        let (out, _, _) = run_in(
+            dir.path(),
+            "(exit 3) | true | (exit 7); echo ${PIPESTATUS[0]} ${PIPESTATUS[1]} ${PIPESTATUS[2]}",
+        );
+        assert_eq!(out, "3 0 7\n");
+        // set -u (nounset) & ${var:?msg}
+        let (_, err, status) = run_in(dir.path(), "set -u; echo $UNSET_VAR_XYZ");
+        assert_ne!(status, 0);
+        assert!(err.contains("unbound variable"), "{err}");
+        let (_, err, status) = run_in(dir.path(), "echo ${MISSING_XYZ:?custom error}");
+        assert_ne!(status, 0);
+        assert!(err.contains("custom error"), "{err}");
+        // ${!prefix*} / ${!prefix@} and ${var@Q/U/u/L/A/a}
+        let (out, _, _) = run_in(
+            dir.path(),
+            "GGS_P1=1; GGS_P2=2; echo ${!GGS_P*}; s='hi world'; echo \"${s@U}|${s@u}|${s@L}|${s@Q}\"",
+        );
+        assert_eq!(out, "GGS_P1 GGS_P2\nHI WORLD|Hi world|hi world|'hi world'\n");
+        // function name { ... } without () & implicit for x; do over "$@"
+        let (out, _, _) = run_in(
+            dir.path(),
+            "function collect { for x; do echo \"[$x]\"; done; }; collect 'a b' c",
+        );
+        assert_eq!(out, "[a b]\n[c]\n");
+        // [[ =~ ]] + BASH_REMATCH, [[ -v var ]], nocasematch
+        let (out, _, _) = run_in(
+            dir.path(),
+            r"if [[ 'ver-12.34' =~ ver-([0-9]+)\.([0-9]+) ]]; then echo ${BASH_REMATCH[0]}:${BASH_REMATCH[1]}:${BASH_REMATCH[2]}; fi",
+        );
+        assert_eq!(out, "ver-12.34:12:34\n");
+        let (out, _, _) = run_in(
+            dir.path(),
+            "shopt -s nocasematch; [[ HELLO == hel* ]] && echo yes; case FOO in foo) echo c;; esac",
+        );
+        assert_eq!(out, "yes\nc\n");
+        let (out, _, _) = run_in(
+            dir.path(),
+            "set_var=; [[ -v set_var ]] && echo set; [[ -v no_such_xyz ]] || echo unset",
+        );
+        assert_eq!(out, "set\nunset\n");
+        // shopt -s globstar nullglob dotglob
+        std::fs::create_dir_all(dir.path().join("g/sub")).unwrap();
+        std::fs::write(dir.path().join("g/a.rs"), "").unwrap();
+        std::fs::write(dir.path().join("g/sub/b.rs"), "").unwrap();
+        let (out, _, _) = run_in(dir.path(), "shopt -s globstar; echo g/**/*.rs");
+        assert_eq!(out, "g/a.rs g/sub/b.rs\n");
+        let (out, _, _) = run_in(dir.path(), "shopt -s nullglob; echo *.nonexistent_xyz");
+        assert_eq!(out, "\n");
+        // ERR trap & special variables
+        let (out, _, _) = run_in(
+            dir.path(),
+            "trap 'echo trapped' ERR; false; echo ${BASH_VERSINFO[0]} ${#RANDOM} $SECONDS",
+        );
+        assert!(out.starts_with("trapped\n5 "), "{out}");
+    }
+
+    #[test]
+    fn bash_builtins_and_ps1_parity() {
+        let dir = tempfile::TempDir::new().unwrap();
+        std::fs::create_dir(dir.path().join("sub")).unwrap();
+        // pushd / popd / dirs
+        let (out, _, status) = run_in(dir.path(), "pushd sub >/dev/null; basename $(pwd); popd >/dev/null; dirs -c");
+        assert_eq!((out.as_str(), status), ("sub\n", 0));
+        // getopts
+        let (out, _, _) = run_in(
+            dir.path(),
+            "f() { OPTIND=1; while getopts ':ab:' opt; do echo \"$opt:$OPTARG\"; done; }; f -a -b val",
+        );
+        assert_eq!(out, "a:\nb:val\n");
+        // readonly & declare -i/-l/-u/-p
+        let (out, err, _) = run_in(
+            dir.path(),
+            "readonly RO=1; RO=2; declare -i n=2+3; declare -l lo=AbC; declare -u hi=AbC; echo $RO $n $lo $hi",
+        );
+        assert_eq!(out, "1 5 abc ABC\n");
+        assert!(err.contains("readonly variable"), "{err}");
+        // printf -v, %q, * width; echo -ne; type -t
+        let (out, _, _) = run_in(
+            dir.path(),
+            "printf -v pv '%*s|%q' 5 hi 'a b'; echo -ne \"$pv\\n\"; type -t cd grep if",
+        );
+        assert_eq!(out, "   hi|'a b'\nbuiltin\nfile\nkeyword\n");
+        // source with positional args & read -n/-d
+        std::fs::write(dir.path().join("sargs.sh"), "echo sourced:$1:$2\n").unwrap();
+        let (out, _, _) = run_in(dir.path(), "source sargs.sh x y");
+        assert_eq!(out, "sourced:x:y\n");
+        let (out, _, _) = run_in(dir.path(), "printf 'abcdef' | { read -n 3 v; echo $v; }");
+        assert_eq!(out, "abc\n");
+        // umask, builtin, exec redirect
+        let (out, _, _) = run_in(dir.path(), "umask 027; umask; umask -S");
+        assert_eq!(out, "0027\nu=rwx,g=rx,o=\n");
+        let (out, _, _) = run_in(dir.path(), "echo() { :; }; builtin echo real");
+        assert_eq!(out, "real\n");
+        let (_, _, status) = run_in(dir.path(), "exec > redirected.txt; echo persisted");
+        assert_eq!(status, 0);
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("redirected.txt")).unwrap(),
+            "persisted\n"
+        );
+        // PS1 expansion escapes
+        let mut shell = shell_in(dir.path());
+        shell.set_var("USERNAME", "dev");
+        shell.set_var("COMPUTERNAME", "host.local");
+        shell.set_var("PS1", r"\u@\h(\H) \W \s \v \$ ");
+        let rendered = prompt(&shell);
+        assert!(rendered.starts_with("dev@host(host.local) "), "{rendered}");
+        assert!(rendered.ends_with(" ggs-bash 5.2 $ "), "{rendered}");
+    }
+
+    #[test]
+    fn coreutils_and_awk_parity_upgrades() {
+        let dir = tempfile::TempDir::new().unwrap();
+        // rev & strings
+        let (out, _, _) = run_in(dir.path(), "printf 'abc\n123\n' | rev");
+        assert_eq!(out, "cba\n321\n");
+        std::fs::write(dir.path().join("bin.dat"), b"\x00hi\x00hello\x00\x01world!\x00").unwrap();
+        let (out, _, _) = run_in(dir.path(), "strings -n 5 bin.dat");
+        assert_eq!(out, "hello\nworld!\n");
+        // tr -c and POSIX classes
+        let (out, _, _) = run_in(dir.path(), "printf 'Hello 123!' | tr '[:lower:]' '[:upper:]'");
+        assert_eq!(out, "HELLO 123!");
+        let (out, _, _) = run_in(dir.path(), "printf 'a1b2c3' | tr -cd '[:digit:]'");
+        assert_eq!(out, "123");
+        // grep -e (multiple), -m, -L, -x, --exclude-dir
+        let (out, _, _) = run_in(dir.path(), "printf 'a\nb\nc\n' | grep -e a -e c");
+        assert_eq!(out, "a\nc\n");
+        let (out, _, _) = run_in(dir.path(), "printf 'x\nx\nx\n' | grep -m 2 x");
+        assert_eq!(out, "x\nx\n");
+        let (out, _, _) = run_in(dir.path(), "printf 'ab\nabc\n' | grep -x ab");
+        assert_eq!(out, "ab\n");
+        std::fs::write(dir.path().join("m1.txt"), "hit\n").unwrap();
+        std::fs::write(dir.path().join("m2.txt"), "miss\n").unwrap();
+        let (out, _, _) = run_in(dir.path(), "grep -L hit m1.txt m2.txt");
+        assert_eq!(out, "m2.txt\n");
+        // find -iname, -empty, -size, -prune, -print0
+        std::fs::create_dir_all(dir.path().join("skip")).unwrap();
+        std::fs::write(dir.path().join("skip/s.txt"), "x").unwrap();
+        std::fs::write(dir.path().join("BIG.TXT"), "x".repeat(20)).unwrap();
+        std::fs::write(dir.path().join("empty.txt"), "").unwrap();
+        let (out, _, _) = run_in(dir.path(), "find . -iname 'big.txt'");
+        assert_eq!(out, "./BIG.TXT\n");
+        let (out, _, _) = run_in(dir.path(), "find . -type f -empty");
+        assert_eq!(out, "./empty.txt\n");
+        let (out, _, _) = run_in(dir.path(), "find . -type f -size +10c -name 'BIG*'");
+        assert_eq!(out, "./BIG.TXT\n");
+        let (out, _, _) = run_in(dir.path(), "find . -name skip -prune -o -name 's.txt' -print");
+        assert_eq!(out, "./skip\n");
+        // ls -S, -p, -R, --color=never
+        let (out, _, _) = run_in(dir.path(), "ls -p --color=never skip");
+        assert_eq!(out, "s.txt\n");
+        let (out, _, _) = run_in(dir.path(), "ls -S BIG.TXT empty.txt");
+        assert_eq!(out, "BIG.TXT\nempty.txt\n");
+        // diff -i, -w, -B, -r
+        std::fs::write(dir.path().join("d1.txt"), "Hello  World\n\n").unwrap();
+        std::fs::write(dir.path().join("d2.txt"), "hello world\n").unwrap();
+        let (_, _, status) = run_in(dir.path(), "diff -iwB d1.txt d2.txt");
+        assert_eq!(status, 0);
+        // uniq -i, -D
+        let (out, _, _) = run_in(dir.path(), "printf 'a\nA\nb\n' | uniq -i");
+        assert_eq!(out, "a\nb\n");
+        let (out, _, _) = run_in(dir.path(), "printf 'a\na\nb\n' | uniq -D");
+        assert_eq!(out, "a\na\n");
+        // sort -V, -h, -c
+        let (out, _, _) = run_in(dir.path(), "printf 'v10\nv2\nv1\n' | sort -V");
+        assert_eq!(out, "v1\nv2\nv10\n");
+        let (out, _, _) = run_in(dir.path(), "printf '2K\n500\n1M\n' | sort -h");
+        assert_eq!(out, "500\n2K\n1M\n");
+        let (_, _, status) = run_in(dir.path(), "printf '1\n2\n3\n' | sort -nc");
+        assert_eq!(status, 0);
+        let (_, _, status) = run_in(dir.path(), "printf '2\n1\n' | sort -nc");
+        assert_eq!(status, 1);
+        // sed =, !, s///2, h/g/x, a\
+        let (out, _, _) = run_in(dir.path(), "printf 'a a a\n' | sed 's/a/X/2'");
+        assert_eq!(out, "a X a\n");
+        let (out, _, _) = run_in(dir.path(), "printf 'x\ny\n' | sed -n '1!p'");
+        assert_eq!(out, "y\n");
+        let (out, _, _) = run_in(dir.path(), "printf 'one\ntwo\n' | sed -n '1h;2{x;p;x;p}'");
+        assert_eq!(out, "one\ntwo\n");
+        let (out, _, _) = run_in(dir.path(), "printf 'a\nb\n' | sed '1a\\\nmid'");
+        assert_eq!(out, "a\nmid\nb\n");
+        // date -u -d, head -n -1, wc -L/-m, cut --output-delimiter, env -i, basename -a -s, cygpath -p, ln hard link
+        let (out, _, status) = run_in(dir.path(), "date -u -d '2025-01-15T00:00:00Z' +%F");
+        assert_eq!((out.as_str(), status), ("2025-01-15\n", 0));
+        let (out, _, _) = run_in(dir.path(), "printf '1\n2\n3\n' | head -n -1");
+        assert_eq!(out, "1\n2\n");
+        let (out, _, _) = run_in(dir.path(), "printf 'hi\nhello\n' | wc -L");
+        assert_eq!(out.trim(), "5");
+        let (out, _, _) = run_in(dir.path(), "printf 'a:b:c\n' | cut -d: -f1,3 --output-delimiter='|'");
+        assert_eq!(out, "a|c\n");
+        let (out, _, _) = run_in(dir.path(), "env -i ONLY=1");
+        assert_eq!(out, "ONLY=1\n");
+        let (out, _, _) = run_in(dir.path(), "basename -a -s .rs a/x.rs b/y.rs");
+        assert_eq!(out, "x\ny\n");
+        let (out, _, _) = run_in(dir.path(), "cygpath -wp /c/a:/d/b");
+        assert_eq!(out, "C:\\a;D:\\b\n");
+        let (_, _, status) = run_in(dir.path(), "ln BIG.TXT hardlink.txt");
+        assert_eq!(status, 0);
+        assert!(dir.path().join("hardlink.txt").exists());
+        let (out, _, status) = run_in(dir.path(), "sleep 0s && timeout 5s echo ok");
+        assert_eq!((out.as_str(), status), ("ok\n", 0));
+        // awk independent FNR across files + math builtins
+        std::fs::write(dir.path().join("f1.awk"), "a\nb\n").unwrap();
+        std::fs::write(dir.path().join("f2.awk"), "c\n").unwrap();
+        let (out, _, _) = run_in(
+            dir.path(),
+            "awk '{ print NR, FNR, $1 }' f1.awk f2.awk",
+        );
+        assert_eq!(out, "1 1 a\n2 2 b\n3 1 c\n");
+        let (out, _, _) = run_in(dir.path(), "awk 'BEGIN { print int(exp(0)), int(cos(0)) }'");
+        assert_eq!(out, "1 1\n");
     }
 }

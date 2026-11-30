@@ -176,7 +176,12 @@ impl Parser {
             negated = true;
         }
         let mut stages = vec![self.parse_stage()?];
-        while matches!(self.peek_op(), Some((Op::Pipe, _))) {
+        while let Some((op @ (Op::Pipe | Op::PipeBoth), _)) = self.peek_op() {
+            if op == Op::PipeBoth {
+                if let Some(last) = stages.last_mut() {
+                    last.pipe_stderr = true;
+                }
+            }
             self.at += 1;
             self.skip_newlines();
             stages.push(self.parse_stage()?);
@@ -186,7 +191,11 @@ impl Parser {
 
     fn parse_stage(&mut self) -> Result<Stage, ParseError> {
         let (command, redirects) = self.parse_command()?;
-        Ok(Stage { redirects, command })
+        Ok(Stage {
+            redirects,
+            command,
+            pipe_stderr: false,
+        })
     }
 
     fn parse_command(&mut self) -> Result<(Command, Vec<Redir>), ParseError> {
@@ -237,7 +246,7 @@ impl Parser {
             }
             "function" => {
                 self.at += 1;
-                self.parse_function()
+                self.parse_function(true)
             }
             "[[" => self.parse_condition(),
             "then" | "elif" | "else" | "fi" | "do" | "done" | "esac" | "in" | "}" | "]]" => {
@@ -301,15 +310,23 @@ impl Parser {
                 "the `for` variable must be a plain name".into(),
             ));
         };
-        let mut words = Vec::new();
-        if self.peek_keyword().as_deref() == Some("in") {
+        self.skip_newlines();
+        let words = if self.peek_keyword().as_deref() == Some("in") {
             self.at += 1;
+            let mut list = Vec::new();
             loop {
                 match self.peek() {
-                    Some(Tok::Word(word)) => words.push(word.clone()),
+                    Some(Tok::Word(word)) => list.push(word.clone()),
                     Some(Tok::Op(Op::Semi, _)) | Some(Tok::Newline) => break,
                     Some(Tok::Op(
-                        Op::Lt | Op::Gt | Op::Append | Op::DupOut | Op::DupIn | Op::Both,
+                        Op::Lt
+                        | Op::Gt
+                        | Op::Clobber
+                        | Op::Append
+                        | Op::DupOut
+                        | Op::DupIn
+                        | Op::Both
+                        | Op::AppendBoth,
                         _,
                     )) => {
                         // A redirect on the for itself (`for i in *; do ...; done > f`).
@@ -320,7 +337,10 @@ impl Parser {
                 }
                 self.at += 1;
             }
-        }
+            Some(list)
+        } else {
+            None
+        };
         // The `;` (or newlines) before `do`.
         if matches!(self.peek_op(), Some((Op::Semi, _))) {
             self.at += 1;
@@ -442,7 +462,7 @@ impl Parser {
         ))
     }
 
-    fn parse_function(&mut self) -> Result<(Command, Vec<Redir>), ParseError> {
+    fn parse_function(&mut self, optional_parens: bool) -> Result<(Command, Vec<Redir>), ParseError> {
         let Some(Tok::Word(name_word)) = self.next() else {
             return Err(ParseError::Fatal("expected a function name".into()));
         };
@@ -451,8 +471,10 @@ impl Parser {
                 "the function name must be a plain word".into(),
             ));
         };
-        self.expect_op(Op::LParen, "`(` after the function name")?;
-        self.expect_op(Op::RParen, "`)` after the function name")?;
+        if !optional_parens || matches!(self.peek_op(), Some((Op::LParen, _))) {
+            self.expect_op(Op::LParen, "`(` after the function name")?;
+            self.expect_op(Op::RParen, "`)` after the function name")?;
+        }
         self.skip_newlines();
         let (command, redirects) = self.parse_command()?;
         let body = match command {
@@ -467,10 +489,48 @@ impl Parser {
     }
 
     /// `[[ … ]]`: words and operators both stay tokens of the condition.
+    /// After `=~`, unquoted regex metacharacters (`(`, `)`, `|`) are glued into a
+    /// single pattern word until `]]`, `&&`, `||`, or an unmatched `)`.
     fn parse_condition(&mut self) -> Result<(Command, Vec<Redir>), ParseError> {
         self.at += 1; // `[[`
         let mut tokens = Vec::new();
         loop {
+            let after_regex_op = matches!(
+                tokens.last(),
+                Some(CondTok::Word(w)) if w.as_literal().as_deref() == Some("=~")
+            );
+            if after_regex_op {
+                let mut regex_parts: Vec<Part> = Vec::new();
+                let mut paren_depth = 0usize;
+                loop {
+                    match self.peek().cloned() {
+                        Some(Tok::Word(word)) if word.as_literal().as_deref() == Some("]]") => {
+                            break;
+                        }
+                        Some(Tok::Op(Op::And | Op::Or, _)) if paren_depth == 0 => break,
+                        Some(Tok::Op(Op::RParen, _)) if paren_depth == 0 => break,
+                        Some(Tok::Newline) | None => {
+                            return Err(ParseError::Incomplete("expected ]]".into()))
+                        }
+                        Some(Tok::Word(word)) => {
+                            self.at += 1;
+                            regex_parts.extend(word.0);
+                        }
+                        Some(Tok::Op(op, _)) => {
+                            self.at += 1;
+                            if op == Op::LParen {
+                                paren_depth += 1;
+                            } else if op == Op::RParen {
+                                paren_depth = paren_depth.saturating_sub(1);
+                            }
+                            regex_parts.push(Part::Lit(op.as_str().to_owned()));
+                        }
+                    }
+                }
+                if !regex_parts.is_empty() {
+                    tokens.push(CondTok::Word(Word(regex_parts)));
+                }
+            }
             match self.next() {
                 Some(Tok::Word(word)) => {
                     if word.as_literal().as_deref() == Some("]]") {
@@ -502,7 +562,7 @@ impl Parser {
                         && assigns.is_empty()
                         && matches!(self.toks.get(self.at + 1), Some(Tok::Op(Op::LParen, _)))
                     {
-                        return self.parse_function();
+                        return self.parse_function(false);
                     }
                     self.at += 1;
                     // A `NAME=value` prefix (only before the command word).
@@ -577,9 +637,17 @@ impl Parser {
                 })
             }
             Op::DupOut | Op::DupIn => {
-                // `>&2` (a digit) or `>&name`.
+                // `>&2` (a digit), `>&-` (close), or `>&name`.
                 if let Some(Tok::Word(word)) = self.peek().cloned() {
                     if let [Part::Lit(text)] = word.0.as_slice() {
+                        if text == "-" {
+                            self.at += 1;
+                            return Ok(Redir {
+                                fd: fd.or(Some(if op == Op::DupIn { 0 } else { 1 })),
+                                op: RedirOp::Dup,
+                                target: RedirTarget::Close,
+                            });
+                        }
                         if let Ok(to) = text.parse::<u32>() {
                             self.at += 1;
                             return Ok(Redir {
@@ -602,11 +670,11 @@ impl Parser {
                 op: RedirOp::Input,
                 target: RedirTarget::Word(self.redirect_target_word("a file after <")?),
             }),
-            Op::Gt | Op::Append => {
-                let op = if matches!(op, Op::Append) {
-                    RedirOp::Append
-                } else {
-                    RedirOp::Output
+            Op::Gt | Op::Clobber | Op::Append => {
+                let op = match op {
+                    Op::Append => RedirOp::Append,
+                    Op::Clobber => RedirOp::Clobber,
+                    _ => RedirOp::Output,
                 };
                 Ok(Redir {
                     fd,
@@ -614,9 +682,13 @@ impl Parser {
                     target: RedirTarget::Word(self.redirect_target_word("a file after >")?),
                 })
             }
-            Op::Both => Ok(Redir {
+            Op::Both | Op::AppendBoth => Ok(Redir {
                 fd: None,
-                op: RedirOp::Both,
+                op: if op == Op::AppendBoth {
+                    RedirOp::AppendBoth
+                } else {
+                    RedirOp::Both
+                },
                 target: RedirTarget::Word(self.redirect_target_word("a file after &>")?),
             }),
             other => Err(ParseError::Fatal(format!(
@@ -715,10 +787,12 @@ fn is_redirect(op: &Op) -> bool {
         op,
         Op::Lt
             | Op::Gt
+            | Op::Clobber
             | Op::Append
             | Op::DupOut
             | Op::DupIn
             | Op::Both
+            | Op::AppendBoth
             | Op::Heredoc { .. }
             | Op::Herestring
     )
@@ -913,7 +987,7 @@ mod tests {
             panic!("not a for");
         };
         assert_eq!(variable, "f");
-        assert_eq!(words.len(), 3);
+        assert_eq!(words.as_ref().map(Vec::len), Some(3));
         assert_eq!(body.0.len(), 1);
 
         let Command::Compound(Compound::While { until, .. }) =

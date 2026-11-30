@@ -137,6 +137,8 @@ pub const APPLET_NAMES: &[&str] = &[
     "tset",
     "dir",
     "vdir",
+    "rev",
+    "strings",
 ];
 
 pub fn is_applet(name: &str) -> bool {
@@ -340,6 +342,8 @@ pub fn run_applet(shell: &mut Shell, io: &Io, name: &str, args: &[String]) -> Op
         "stdbuf" => stdbuf(shell, io, args),
         "tput" => tput(io, args),
         "stty" => stty(io, args),
+        "rev" => rev(shell, io, args),
+        "strings" => strings_applet(shell, io, args),
         _ => return None,
     };
     Some(result)
@@ -440,8 +444,9 @@ struct LsEntry {
 }
 
 fn ls(shell: &mut Shell, io: &Io, args: &[String]) -> ExecResult {
-    // `-w N` / `--width=N` sets the -C line width ahead of the flag letters.
+    // `-w N` / `--width=N` and `--color[=when]` ahead of the flag letters.
     let mut width_override: Option<usize> = None;
+    let mut color_mode: Option<String> = None;
     let mut rest: Vec<String> = Vec::new();
     let mut iter = args.iter();
     while let Some(arg) = iter.next() {
@@ -459,6 +464,30 @@ fn ls(shell: &mut Shell, io: &Io, args: &[String]) -> ExecResult {
             width_override = value.parse().ok();
             continue;
         }
+        if arg == "--color" {
+            color_mode = Some("always".to_owned());
+            continue;
+        }
+        if let Some(val) = arg.strip_prefix("--color=") {
+            color_mode = Some(val.to_owned());
+            continue;
+        }
+        if arg == "--human-readable" {
+            rest.push("-h".to_owned());
+            continue;
+        }
+        if arg == "--recursive" {
+            rest.push("-R".to_owned());
+            continue;
+        }
+        if arg == "--all" {
+            rest.push("-a".to_owned());
+            continue;
+        }
+        if arg == "--almost-all" {
+            rest.push("-A".to_owned());
+            continue;
+        }
         rest.push(arg.clone());
     }
     let args: &[String] = &rest;
@@ -466,13 +495,22 @@ fn ls(shell: &mut Shell, io: &Io, args: &[String]) -> ExecResult {
     let all = flags.contains('a');
     let almost_all = flags.contains('A');
     let long = flags.contains('l');
+    let human = flags.contains('h');
     let by_time = flags.contains('t');
+    let by_size = flags.contains('S');
     let reverse = flags.contains('r');
+    let recursive = flags.contains('R');
     let directory_itself = flags.contains('d');
     let classify = flags.contains('F');
+    let slash_dirs = flags.contains('p');
     let force_columns = flags.contains('C');
     let force_single = flags.contains('1');
-    let tty = matches!(io.stdout, super::exec::Sink::Inherit) && stdout_is_console();
+    let is_tty = matches!(io.stdout, super::exec::Sink::Inherit) && stdout_is_console();
+    let use_color = match color_mode.as_deref() {
+        Some("always") | Some("yes") | Some("force") => true,
+        Some("never") | Some("no") | Some("none") => false,
+        _ => is_tty,
+    };
     let targets: Vec<String> = if paths.is_empty() {
         vec![".".to_owned()]
     } else {
@@ -503,7 +541,9 @@ fn ls(shell: &mut Shell, io: &Io, args: &[String]) -> ExecResult {
     }
     let operand_order = |entries: &mut Vec<(String, std::fs::Metadata)>| {
         entries.sort_by(|a, b| a.0.cmp(&b.0));
-        if by_time {
+        if by_size {
+            entries.sort_by_key(|b| std::cmp::Reverse(b.1.len()));
+        } else if by_time {
             entries.sort_by_key(|b| std::cmp::Reverse(mtime_of(&b.1)));
         }
         if reverse {
@@ -513,18 +553,20 @@ fn ls(shell: &mut Shell, io: &Io, args: &[String]) -> ExecResult {
     operand_order(&mut file_ops);
     let mut dir_order: Vec<usize> = (0..dir_ops.len()).collect();
     dir_order.sort_by(|&a, &b| dir_ops[a].0.cmp(&dir_ops[b].0));
-    if by_time {
+    if by_size {
+        dir_order.sort_by(|&a, &b| dir_ops[b].2.len().cmp(&dir_ops[a].2.len()));
+    } else if by_time {
         dir_order.sort_by(|&a, &b| mtime_of(&dir_ops[b].2).cmp(&mtime_of(&dir_ops[a].2)));
     }
     if reverse {
         dir_order.reverse();
     }
-    let dir_ops: Vec<(String, PathBuf)> = dir_order
+    let mut queue: Vec<(String, PathBuf)> = dir_order
         .into_iter()
         .map(|index| (dir_ops[index].0.clone(), dir_ops[index].1.clone()))
         .collect();
 
-    let columns = force_columns || (tty && !force_single && !long);
+    let columns = force_columns || (is_tty && !force_single && !long);
     let had_file_ops = !file_ops.is_empty();
     if had_file_ops {
         let entries: Vec<LsEntry> = file_ops
@@ -532,23 +574,28 @@ fn ls(shell: &mut Shell, io: &Io, args: &[String]) -> ExecResult {
             .map(|(name, metadata)| LsEntry { name, metadata })
             .collect();
         if long {
-            print_ls_rows(io, &entries, classify, tty);
-        } else if columns && dir_ops.is_empty() {
-            print_ls_columns(io, &entries, classify, tty, width_override);
+            print_ls_rows(io, &entries, classify, slash_dirs, human, use_color);
+        } else if columns && queue.is_empty() {
+            print_ls_columns(io, &entries, classify || slash_dirs, use_color, width_override);
         } else {
-            print_ls_lines(io, &entries, classify, tty);
+            print_ls_lines(io, &entries, classify, slash_dirs, use_color);
         }
     }
 
-    let multiple = targets.len() > 1;
-    for (index, (operand, path)) in dir_ops.iter().enumerate() {
-        if multiple && (index > 0 || had_file_ops) {
+    let show_header = targets.len() > 1 || recursive;
+    let mut printed_any = had_file_ops;
+    let mut q_idx = 0;
+    while q_idx < queue.len() {
+        let (operand, path) = queue[q_idx].clone();
+        q_idx += 1;
+        if show_header && printed_any {
             io.out_str("\n");
         }
-        if multiple {
+        if show_header {
             io.out_str(&format!("{operand}:\n"));
         }
-        let mut names: Vec<String> = match std::fs::read_dir(path) {
+        printed_any = true;
+        let mut names: Vec<String> = match std::fs::read_dir(&path) {
             Ok(entries) => entries
                 .flatten()
                 .map(|entry| entry.file_name().to_string_lossy().into_owned())
@@ -567,11 +614,16 @@ fn ls(shell: &mut Shell, io: &Io, args: &[String]) -> ExecResult {
             names.push("..".to_owned());
             names.push(".".to_owned());
         }
-        // Git Bash's C-locale order: byte-wise — a case fold would put `a.txt`
-        // before `B.txt`, which a bash listing never does.
         names.sort();
-        if by_time {
-            // Newest first; the stable sort keeps the name order for equal times.
+        if by_size {
+            names.sort_by_key(|b| {
+                std::cmp::Reverse(
+                    std::fs::symlink_metadata(path.join(b))
+                        .map(|m| if m.is_dir() { 0 } else { m.len() })
+                        .unwrap_or(0),
+                )
+            });
+        } else if by_time {
             names.sort_by_key(|b| std::cmp::Reverse(mtime_secs(&path.join(b))));
         }
         if reverse {
@@ -591,19 +643,66 @@ fn ls(shell: &mut Shell, io: &Io, args: &[String]) -> ExecResult {
         if long {
             let total: u64 = entries.iter().map(|entry| ls_blocks(&entry.metadata)).sum();
             io.out_str(&format!("total {total}\n"));
-            print_ls_rows(io, &entries, classify, tty);
+            print_ls_rows(io, &entries, classify, slash_dirs, human, use_color);
         } else if columns {
-            print_ls_columns(io, &entries, classify, tty, width_override);
+            print_ls_columns(io, &entries, classify || slash_dirs, use_color, width_override);
         } else {
-            print_ls_lines(io, &entries, classify, tty);
+            print_ls_lines(io, &entries, classify, slash_dirs, use_color);
+        }
+        if recursive {
+            let base = operand.trim_end_matches('/');
+            let mut subdirs = Vec::new();
+            for entry in &entries {
+                if entry.metadata.is_dir() && entry.name != "." && entry.name != ".." {
+                    let child_label = if base.is_empty() {
+                        format!("/{}", entry.name)
+                    } else {
+                        format!("{base}/{}", entry.name)
+                    };
+                    subdirs.push((child_label, path.join(&entry.name)));
+                }
+            }
+            for (offset, sub) in subdirs.into_iter().enumerate() {
+                queue.insert(q_idx + offset, sub);
+            }
         }
     }
     Ok(status)
 }
 
-fn print_ls_lines(io: &Io, entries: &[LsEntry], classify: bool, tty: bool) {
+fn ls_format_size(bytes: u64, human: bool) -> String {
+    if !human {
+        return bytes.to_string();
+    }
+    const UNITS: [&str; 5] = ["", "K", "M", "G", "T"];
+    let mut val = bytes as f64;
+    let mut u = 0usize;
+    while val >= 1024.0 && u + 1 < UNITS.len() {
+        val /= 1024.0;
+        u += 1;
+    }
+    if u == 0 {
+        format!("{bytes}")
+    } else if val < 10.0 {
+        format!("{val:.1}{}", UNITS[u])
+    } else {
+        format!("{val:.0}{}", UNITS[u])
+    }
+}
+
+fn ls_display_name(entry: &LsEntry, classify: bool, slash_dirs: bool) -> String {
+    if classify {
+        return ls_plain_name(entry, true);
+    }
+    if slash_dirs && entry.metadata.is_dir() {
+        return format!("{}/", entry.name);
+    }
+    entry.name.clone()
+}
+
+fn print_ls_lines(io: &Io, entries: &[LsEntry], classify: bool, slash_dirs: bool, tty: bool) {
     for entry in entries {
-        let plain = ls_plain_name(entry, classify);
+        let plain = ls_display_name(entry, classify, slash_dirs);
         let shown = if tty { ls_color(&plain, entry) } else { plain };
         io.out_str(&format!("{shown}\n"));
     }
@@ -612,26 +711,33 @@ fn print_ls_lines(io: &Io, entries: &[LsEntry], classify: bool, tty: bool) {
 /// The `-l` row: `mode nlink user group size date name` with the middle columns
 /// padded to this listing's own maxima — owner and group left-aligned, the size
 /// right-aligned — exactly the shape GNU coreutils prints.
-fn print_ls_rows(io: &Io, entries: &[LsEntry], classify: bool, tty: bool) {
+fn print_ls_rows(
+    io: &Io,
+    entries: &[LsEntry],
+    classify: bool,
+    slash_dirs: bool,
+    human: bool,
+    tty: bool,
+) {
     if entries.is_empty() {
         return;
     }
     let user = ls_user_name();
     let group = MSYS_GID.to_string();
-    let size_width = entries
+    let sizes: Vec<String> = entries
         .iter()
-        .map(|entry| ls_size(entry).to_string().len())
-        .max()
-        .unwrap_or(1);
-    for entry in entries {
-        let plain = ls_plain_name(entry, classify);
+        .map(|entry| ls_format_size(ls_size(entry), human))
+        .collect();
+    let size_width = sizes.iter().map(|s| s.len()).max().unwrap_or(1);
+    for (entry, size_str) in entries.iter().zip(&sizes) {
+        let plain = ls_display_name(entry, classify, slash_dirs);
         let shown = if tty { ls_color(&plain, entry) } else { plain };
         io.out_str(&format!(
             "{} 1 {:<uw$} {:<gw$} {:>sw$} {} {}\n",
             ls_mode(entry),
             user,
             group,
-            ls_size(entry),
+            size_str,
             ls_time(&entry.metadata),
             shown,
             uw = user.len(),
@@ -1044,22 +1150,24 @@ fn pager(shell: &mut Shell, io: &Io, args: &[String]) -> ExecResult {
 /* ---------- grep ---------- */
 
 fn grep(shell: &mut Shell, io: &Io, args: &[String]) -> ExecResult {
-    let mut pattern: Option<String> = None;
+    let mut patterns: Vec<String> = Vec::new();
     let mut files: Vec<String> = Vec::new();
     let mut flags = String::new();
     let mut recursive = false;
-    // -A/-B/-C context windows, and the -r walk's filename filters.
+    let mut max_count: Option<usize> = None;
+    // -A/-B/-C context windows, and the -r walk's filename/dir filters.
     let mut after = 0usize;
     let mut before = 0usize;
-    let mut include: Option<String> = None;
-    let mut exclude: Option<String> = None;
+    let mut includes: Vec<String> = Vec::new();
+    let mut excludes: Vec<String> = Vec::new();
+    let mut exclude_dirs: Vec<String> = Vec::new();
     let mut index = 0;
     let mut only_args = false;
     while index < args.len() {
         let arg = &args[index];
         if only_args || !arg.starts_with('-') || arg == "-" {
-            if pattern.is_none() && !only_args {
-                pattern = Some(arg.clone());
+            if patterns.is_empty() && !only_args {
+                patterns.push(arg.clone());
             } else {
                 files.push(arg.clone());
             }
@@ -1071,25 +1179,104 @@ fn grep(shell: &mut Shell, io: &Io, args: &[String]) -> ExecResult {
             index += 1;
             continue;
         }
-        // Long options first: --include=... / --exclude=... / --include ....
         if let Some(value) = arg.strip_prefix("--include=") {
-            include = Some(value.to_owned());
+            includes.push(value.to_owned());
             index += 1;
             continue;
         }
         if let Some(value) = arg.strip_prefix("--exclude=") {
-            exclude = Some(value.to_owned());
+            excludes.push(value.to_owned());
             index += 1;
             continue;
         }
-        if arg == "--include" || arg == "--exclude" {
-            let value = args.get(index + 1).cloned();
-            if arg == "--include" {
-                include = value;
-            } else {
-                exclude = value;
+        if let Some(value) = arg.strip_prefix("--exclude-dir=") {
+            exclude_dirs.push(value.to_owned());
+            index += 1;
+            continue;
+        }
+        if arg == "--include" || arg == "--exclude" || arg == "--exclude-dir" {
+            if let Some(value) = args.get(index + 1).cloned() {
+                match arg.as_str() {
+                    "--include" => includes.push(value),
+                    "--exclude" => excludes.push(value),
+                    _ => exclude_dirs.push(value),
+                }
             }
             index += 2;
+            continue;
+        }
+        if arg == "--color" || arg.starts_with("--color=") || arg == "--colour" || arg.starts_with("--colour=") {
+            index += 1;
+            continue;
+        }
+        if let Some(value) = arg.strip_prefix("--max-count=") {
+            max_count = value.parse().ok();
+            index += 1;
+            continue;
+        }
+        if arg == "--files-without-match" {
+            flags.push('L');
+            index += 1;
+            continue;
+        }
+        if arg == "--line-regexp" {
+            flags.push('x');
+            index += 1;
+            continue;
+        }
+        if arg == "--fixed-strings" {
+            flags.push('F');
+            index += 1;
+            continue;
+        }
+        if arg == "--extended-regexp" {
+            flags.push('E');
+            index += 1;
+            continue;
+        }
+        if arg == "--ignore-case" {
+            flags.push('i');
+            index += 1;
+            continue;
+        }
+        if arg == "--invert-match" {
+            flags.push('v');
+            index += 1;
+            continue;
+        }
+        if arg == "--line-number" {
+            flags.push('n');
+            index += 1;
+            continue;
+        }
+        if arg == "--count" {
+            flags.push('c');
+            index += 1;
+            continue;
+        }
+        if arg == "--files-with-matches" {
+            flags.push('l');
+            index += 1;
+            continue;
+        }
+        if arg == "--quiet" || arg == "--silent" {
+            flags.push('q');
+            index += 1;
+            continue;
+        }
+        if arg == "--only-matching" {
+            flags.push('o');
+            index += 1;
+            continue;
+        }
+        if arg == "--word-regexp" {
+            flags.push('w');
+            index += 1;
+            continue;
+        }
+        if arg == "--recursive" {
+            recursive = true;
+            index += 1;
             continue;
         }
         let body = arg.trim_start_matches('-');
@@ -1097,15 +1284,33 @@ fn grep(shell: &mut Shell, io: &Io, args: &[String]) -> ExecResult {
             "e" => {
                 index += 1;
                 if let Some(value) = args.get(index) {
-                    pattern = Some(value.clone());
+                    patterns.push(value.clone());
                 }
             }
-            // The context windows: `-A 3`, `-A3`, `-C2` — letter optionally glued to
-            // its count.
+            other if other.starts_with('e') && other.len() > 1 => {
+                patterns.push(other[1..].to_owned());
+            }
+            "f" => {
+                index += 1;
+                if let Some(pfile) = args.get(index) {
+                    let resolved = shell.resolve_working_path(pfile);
+                    match std::fs::read_to_string(&resolved) {
+                        Ok(text) => {
+                            for line in lines_of(&text) {
+                                patterns.push(line.to_owned());
+                            }
+                        }
+                        Err(error) => {
+                            io.err_str(&format!("grep: {pfile}: {}\n", io_error_text(&error)));
+                            return Ok(2);
+                        }
+                    }
+                }
+            }
             other
                 if matches!(
                     other.as_bytes().first(),
-                    Some(b'A') | Some(b'B') | Some(b'C')
+                    Some(b'A') | Some(b'B') | Some(b'C') | Some(b'm')
                 ) && (other.len() == 1 || other[1..].chars().all(|c| c.is_ascii_digit())) =>
             {
                 let value = if other.len() > 1 {
@@ -1118,6 +1323,7 @@ fn grep(shell: &mut Shell, io: &Io, args: &[String]) -> ExecResult {
                 match other.as_bytes()[0] {
                     b'A' => after = parsed,
                     b'B' => before = parsed,
+                    b'm' => max_count = Some(parsed),
                     _ => {
                         after = parsed;
                         before = parsed;
@@ -1127,9 +1333,9 @@ fn grep(shell: &mut Shell, io: &Io, args: &[String]) -> ExecResult {
             _ => {
                 for c in body.chars() {
                     match c {
-                        'i' | 'v' | 'n' | 'c' | 'l' | 'q' | 'E' | 'F' | 'o' | 'w' | 'H' | 'h' => {
-                            flags.push(c)
-                        }
+                        'i' | 'v' | 'n' | 'c' | 'l' | 'L' | 'q' | 'E' | 'F' | 'o' | 'w' | 'x'
+                        | 'H' | 'h' => flags.push(c),
+                        'a' | 'I' | 's' => {} // binary/error-suppress flags accepted
                         'r' | 'R' => recursive = true,
                         other => io.err_str(&format!("grep: -{other}: unsupported\n")),
                     }
@@ -1138,30 +1344,41 @@ fn grep(shell: &mut Shell, io: &Io, args: &[String]) -> ExecResult {
         }
         index += 1;
     }
-    let Some(pattern) = pattern else {
+    if patterns.is_empty() {
         io.err_str("grep: a pattern is required\n");
         return Ok(2);
-    };
+    }
     let icase = flags.contains('i');
-    let matcher = if flags.contains('F') {
-        None
-    } else {
-        match Regex::compile(&pattern, flags.contains('E'), icase) {
-            Ok(regex) => Some(regex),
-            Err(error) => {
-                io.err_str(&format!("grep: {error}\n"));
-                return Ok(2);
+    let fixed = flags.contains('F');
+    let line_regexp = flags.contains('x');
+    let mut matchers: Vec<Option<Regex>> = Vec::with_capacity(patterns.len());
+    for pat in &patterns {
+        if fixed {
+            matchers.push(None);
+        } else {
+            match Regex::compile(pat, flags.contains('E'), icase) {
+                Ok(regex) => matchers.push(Some(regex)),
+                Err(error) => {
+                    io.err_str(&format!("grep: {error}\n"));
+                    return Ok(2);
+                }
             }
         }
-    };
+    }
     let mut read_failed = false;
-    // Expand directories into their files when -r.
     let mut sources: Vec<String> = Vec::new();
     for file in &files {
         let path = resolve_paths(shell, std::slice::from_ref(file)).remove(0);
         if path.is_dir() {
             if recursive {
-                collect_files_labeled(&path, file, &mut sources, &include, &exclude);
+                collect_files_labeled(
+                    &path,
+                    file,
+                    &mut sources,
+                    &includes,
+                    &excludes,
+                    &exclude_dirs,
+                );
             } else {
                 io.err_str(&format!("grep: {file}: is a directory\n"));
                 return Ok(2);
@@ -1170,7 +1387,6 @@ fn grep(shell: &mut Shell, io: &Io, args: &[String]) -> ExecResult {
             sources.push(file.clone());
         }
     }
-    // `-H` forces the file prefix on, `-h` off; otherwise several files or -r label.
     let labelled = if flags.contains('H') {
         true
     } else if flags.contains('h') {
@@ -1188,10 +1404,7 @@ fn grep(shell: &mut Shell, io: &Io, args: &[String]) -> ExecResult {
             match std::fs::read_to_string(&path) {
                 Ok(text) => inputs.push((source.clone(), text)),
                 Err(error) => {
-                    io.err_str(&format!(
-                        "grep: {source}: {}\n",
-                        io_error_text(&error)
-                    ));
+                    io.err_str(&format!("grep: {source}: {}\n", io_error_text(&error)));
                     read_failed = true;
                 }
             }
@@ -1199,50 +1412,55 @@ fn grep(shell: &mut Shell, io: &Io, args: &[String]) -> ExecResult {
     }
     let mut matches = 0usize;
     let quiet = flags.contains('q');
+    let list_without_match = flags.contains('L');
     let mut status = if read_failed { 2 } else { 1 };
     for (name, text) in &inputs {
         let mut count = 0usize;
-        let printed_file = false;
         let all_lines = lines_of(text);
-        // Every match on a line as a byte span — the regex's, or the fixed string's
-        // (case-folded under -i) — keeping under `-w` only the spans flanked by
-        // non-word characters (or the edges). `-w` and `-o` both read these.
         let spans_of = |line: &str| -> Vec<(usize, usize)> {
-            let spans: Vec<(usize, usize)> = match &matcher {
-                Some(regex) => regex
-                    .find_iter(line)
-                    .iter()
-                    .map(|found| (found.start, found.end))
-                    .collect(),
-                None => fixed_spans(line, &pattern, icase),
-            };
-            if flags.contains('w') {
-                spans
-                    .into_iter()
-                    .filter(|(start, end)| word_bounded(line, *start, *end))
-                    .collect()
-            } else {
-                spans
+            let mut all_spans: Vec<(usize, usize)> = Vec::new();
+            for (pat, matcher) in patterns.iter().zip(&matchers) {
+                let spans: Vec<(usize, usize)> = match matcher {
+                    Some(regex) => regex
+                        .find_iter(line)
+                        .iter()
+                        .map(|found| (found.start, found.end))
+                        .collect(),
+                    None => fixed_spans(line, pat, icase),
+                };
+                for (s, e) in spans {
+                    if line_regexp && (s != 0 || e != line.len()) {
+                        continue;
+                    }
+                    if flags.contains('w') && !word_bounded(line, s, e) {
+                        continue;
+                    }
+                    all_spans.push((s, e));
+                }
             }
+            all_spans.sort_by_key(|&(s, e)| (s, e));
+            all_spans.dedup();
+            all_spans
         };
         let is_hit = |line: &str| -> bool {
-            let hit = if flags.contains('w') {
+            let raw_hit = if flags.contains('w') || line_regexp {
                 !spans_of(line).is_empty()
             } else {
-                match &matcher {
+                patterns.iter().zip(&matchers).any(|(pat, matcher)| match matcher {
                     Some(regex) => regex.is_match(line),
-                    None => contains_fold(line, &pattern, icase),
-                }
+                    None => contains_fold(line, pat, icase),
+                })
             };
-            hit != flags.contains('v')
+            raw_hit != flags.contains('v')
         };
-        // The -A/-B/-C context windows: every hit pulls its surrounding lines into
-        // one print set; overlapping windows merge, and a gap between printed runs
-        // separates groups with `--` (GNU's exact shape).
-        let hits: Vec<bool> = all_lines.iter().map(|line| is_hit(line)).collect();
         let mut print = vec![false; all_lines.len()];
-        for (at, hit) in hits.iter().enumerate() {
-            if !*hit {
+        for (at, line) in all_lines.iter().enumerate() {
+            if let Some(limit) = max_count {
+                if count >= limit {
+                    break;
+                }
+            }
+            if !is_hit(line) {
                 continue;
             }
             matches += 1;
@@ -1254,6 +1472,12 @@ fn grep(shell: &mut Shell, io: &Io, args: &[String]) -> ExecResult {
                 *slot = true;
             }
         }
+        if list_without_match {
+            if count == 0 && !quiet {
+                io.out_str(&format!("{name}\n"));
+            }
+            continue;
+        }
         let prefix = if labelled {
             format!("{name}:")
         } else {
@@ -1261,16 +1485,11 @@ fn grep(shell: &mut Shell, io: &Io, args: &[String]) -> ExecResult {
         };
         let mut previous_printed: Option<usize> = None;
         for (at, line) in all_lines.iter().enumerate() {
-            if !print[at] {
-                continue;
-            }
-            if quiet {
+            if !print[at] || quiet {
                 continue;
             }
             if flags.contains('l') {
-                if !printed_file {
-                    io.out_str(&format!("{name}\n"));
-                }
+                io.out_str(&format!("{name}\n"));
                 break;
             }
             if flags.contains('c') {
@@ -1281,7 +1500,6 @@ fn grep(shell: &mut Shell, io: &Io, args: &[String]) -> ExecResult {
             } else {
                 String::new()
             };
-            // A jump in the printed run is a group boundary.
             if let Some(previous) = previous_printed {
                 if at > previous + 1 && (before > 0 || after > 0) {
                     io.out_str(&format!("{prefix}--\n"));
@@ -1289,7 +1507,6 @@ fn grep(shell: &mut Shell, io: &Io, args: &[String]) -> ExecResult {
             }
             previous_printed = Some(at);
             if flags.contains('o') {
-                // Only the matched parts, one per line.
                 let parts: Vec<String> = spans_of(line)
                     .into_iter()
                     .filter(|(start, end)| start != end)
@@ -1368,15 +1585,14 @@ fn word_bounded(text: &str, start: usize, end: usize) -> bool {
     before_ok && after_ok
 }
 
-/// The -r walk, honouring `--include`/`--exclude` filename globs.
-/// [`collect_files_filtered`] with GNU's labelling: entries print as the
-/// operand-relative path (`grep -r x sub` says `sub/deep/i.txt:`).
+/// The -r walk, honouring `--include`/`--exclude`/`--exclude-dir` globs.
 fn collect_files_labeled(
     dir: &Path,
     label: &str,
     out: &mut Vec<String>,
-    include: &Option<String>,
-    exclude: &Option<String>,
+    includes: &[String],
+    excludes: &[String],
+    exclude_dirs: &[String],
 ) {
     let mut entries: Vec<PathBuf> = match std::fs::read_dir(dir) {
         Ok(entries) => entries.flatten().map(|e| e.path()).collect(),
@@ -1385,31 +1601,87 @@ fn collect_files_labeled(
     entries.sort();
     let base = label.trim_end_matches('/');
     for entry in entries {
-        let child = format!(
-            "{}/{}",
-            base,
-            entry.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default()
-        );
-        if entry.is_dir() {
-            collect_files_labeled(&entry, &child, out, include, exclude);
-            continue;
-        }
         let file_name = entry
             .file_name()
             .map(|n| n.to_string_lossy().into_owned())
             .unwrap_or_default();
-        if let Some(pattern) = include {
-            if !glob::glob_match(pattern, &file_name) {
+        let child = format!("{base}/{file_name}");
+        if entry.is_dir() {
+            if exclude_dirs.iter().any(|p| glob::glob_match(p, &file_name)) {
                 continue;
             }
+            collect_files_labeled(&entry, &child, out, includes, excludes, exclude_dirs);
+            continue;
         }
-        if let Some(pattern) = exclude {
-            if glob::glob_match(pattern, &file_name) {
-                continue;
-            }
+        if !includes.is_empty() && !includes.iter().any(|p| glob::glob_match(p, &file_name)) {
+            continue;
+        }
+        if excludes.iter().any(|p| glob::glob_match(p, &file_name)) {
+            continue;
         }
         out.push(child);
     }
+}
+
+fn rev(shell: &mut Shell, io: &Io, args: &[String]) -> ExecResult {
+    let (_, paths) = parse_flags(args);
+    let mut io_mut = io.clone();
+    let inputs = match read_input(shell, &mut io_mut, &paths) {
+        Ok(inputs) => inputs,
+        Err(error) => {
+            io.err_str(&format!("rev: {error}\n"));
+            return Ok(1);
+        }
+    };
+    for (_, text) in inputs {
+        for line in lines_of(&text) {
+            let reversed: String = line.chars().rev().collect();
+            io.out_str(&format!("{reversed}\n"));
+        }
+    }
+    Ok(0)
+}
+
+fn strings_applet(shell: &mut Shell, io: &Io, args: &[String]) -> ExecResult {
+    let mut min_len = 4usize;
+    let mut files: Vec<String> = Vec::new();
+    let mut idx = 0;
+    while idx < args.len() {
+        let arg = &args[idx];
+        if arg == "-n" {
+            idx += 1;
+            if let Some(v) = args.get(idx).and_then(|s| s.parse::<usize>().ok()) {
+                min_len = v.max(1);
+            }
+        } else if let Some(rest) = arg.strip_prefix("-n") {
+            if let Ok(v) = rest.parse::<usize>() {
+                min_len = v.max(1);
+            }
+        } else if arg == "-a" || arg == "--all" {
+            // default scans whole file
+        } else if !arg.starts_with('-') || arg == "-" {
+            files.push(arg.clone());
+        }
+        idx += 1;
+    }
+    let (inputs, status) = read_byte_inputs(shell, io, &files, "strings");
+    for (_, data) in inputs {
+        let mut run = String::new();
+        for &b in &data {
+            if (0x20..=0x7e).contains(&b) || b == b'\t' {
+                run.push(b as char);
+            } else {
+                if run.len() >= min_len {
+                    io.out_str(&format!("{run}\n"));
+                }
+                run.clear();
+            }
+        }
+        if run.len() >= min_len {
+            io.out_str(&format!("{run}\n"));
+        }
+    }
+    Ok(status)
 }
 
 
@@ -1461,8 +1733,6 @@ fn find(shell: &mut Shell, io: &Io, args: &[String]) -> ExecResult {
     let mut status = 0;
     for root in &roots {
         let resolved = shell.resolve_working_path(root);
-        // GNU find echoes the root as typed (`find .` answers `./x`, not an absolute
-        // path); the walk itself resolves it.
         let display_root = root.trim_end_matches('/').to_owned();
         if !resolved.exists() {
             io.err_str(&format!("find: \u{2018}{root}\u{2019}: No such file or directory\n"));
@@ -1475,31 +1745,20 @@ fn find(shell: &mut Shell, io: &Io, args: &[String]) -> ExecResult {
             min_depth: parser.min_depth,
         };
         let mut found: Vec<(String, bool)> = Vec::new();
-        // The root is visited first — `find _t` answers `_t` before its contents, and
-        // `find . -maxdepth 0` answers `.` and nothing else; `-mindepth 1` leaves it out.
+        let mut root_pruned = false;
         if parser.min_depth > 0 {
-            // The root is depth 0: below the floor, walked but not a candidate.
+            // Root is below mindepth; still descend unless pruned.
         } else if let Ok(metadata) = std::fs::symlink_metadata(&resolved) {
-            let is_dir = metadata.is_dir();
-            let is_file = metadata.is_file();
-            let mtime_secs = metadata
-                .modified()
-                .ok()
-                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-                .map(|d| d.as_secs() as i64)
-                .unwrap_or(0);
-            let name = display_root
-                .rsplit('/')
-                .next()
-                .unwrap_or(&display_root)
-                .to_owned();
-            if test_matches(&tree, &name, &display_root, is_dir, is_file, mtime_secs) {
-                found.push((display_root.clone(), is_dir));
+            let entry = FindEntry::from_meta(&resolved, &display_root, &metadata);
+            let mut pruned = false;
+            if test_matches(&tree, &entry, &mut pruned) {
+                found.push((display_root.clone(), entry.is_dir));
             }
+            root_pruned = pruned;
         }
-        walker.visit(&resolved, &display_root, &tree, &mut found);
-        // `-exec … {} +` batches every match into one invocation — run once, not once
-        // per match (GNU aggregates; no matches means no run at all).
+        if !root_pruned {
+            walker.visit(&resolved, &display_root, &tree, &mut found);
+        }
         for action in &actions {
             if let FindAction::Exec {
                 command,
@@ -1523,8 +1782,6 @@ fn find(shell: &mut Shell, io: &Io, args: &[String]) -> ExecResult {
                 }
             }
         }
-        // GNU walks pre-order (a directory before its contents); only -delete needs the
-        // deepest-first pass (a directory empties before it goes).
         let deepest_first = actions.iter().any(|a| matches!(a, FindAction::Delete));
         let order: Vec<&(String, bool)> = if deepest_first {
             found.iter().rev().collect()
@@ -1534,8 +1791,6 @@ fn find(shell: &mut Shell, io: &Io, args: &[String]) -> ExecResult {
         for (display, is_dir) in order {
             for action in &actions {
                 match action {
-                    // GNU never removes `.` itself (`find . -delete` empties the
-                    // directory and stays quiet about its own root).
                     FindAction::Delete if display == "." => {}
                     FindAction::Delete => {
                         let native = shell.resolve_working_path(display);
@@ -1566,9 +1821,12 @@ fn find(shell: &mut Shell, io: &Io, args: &[String]) -> ExecResult {
                             status = 1;
                         }
                     }
-                    // `+` already ran once over the whole batch above.
                     FindAction::Exec { .. } => {}
                     FindAction::Print => io.out_str(&format!("{display}\n")),
+                    FindAction::Print0 => {
+                        io.out_str(display);
+                        io.write_out(b"\0");
+                    }
                 }
             }
         }
@@ -1578,20 +1836,61 @@ fn find(shell: &mut Shell, io: &Io, args: &[String]) -> ExecResult {
 
 /* ---------- find's expression language ---------- */
 
+struct FindEntry<'a> {
+    path: &'a Path,
+    name: String,
+    display_path: &'a str,
+    is_dir: bool,
+    is_file: bool,
+    is_symlink: bool,
+    size_bytes: u64,
+    mtime_secs: i64,
+}
+
+impl<'a> FindEntry<'a> {
+    fn from_meta(path: &'a Path, display_path: &'a str, metadata: &std::fs::Metadata) -> Self {
+        let name = display_path
+            .rsplit('/')
+            .next()
+            .unwrap_or(display_path)
+            .to_owned();
+        let mtime_secs = metadata
+            .modified()
+            .ok()
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+            .map(|d| d.as_secs() as i64)
+            .unwrap_or(0);
+        FindEntry {
+            path,
+            name,
+            display_path,
+            is_dir: metadata.is_dir(),
+            is_file: metadata.is_file(),
+            is_symlink: metadata.file_type().is_symlink(),
+            size_bytes: metadata.len(),
+            mtime_secs,
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 enum FindTest {
     Always,
-    Name(String),
+    Name(String, bool),
     Path(String, bool),
     Type(char),
     MTime(i64, FindAge),
+    MMin(i64, FindAge),
+    Size(u64, u64, FindAge), // (target_units, unit_bytes, cmp)
+    Empty,
+    Prune,
     Not(Box<FindTest>),
     Any(Vec<FindTest>),
     All(Vec<FindTest>),
     MaxDepth,
 }
 
-/// `-mtime`'s three comparisons: `+n` older than n whole days, `-n` newer, `n` exact.
+/// `-mtime`/`-mmin`/`-size` comparisons: `+n` greater, `-n` less, `n` exact.
 #[derive(Debug, Clone, Copy, PartialEq)]
 enum FindAge {
     Exact,
@@ -1602,6 +1901,7 @@ enum FindAge {
 #[derive(Debug, Clone)]
 enum FindAction {
     Print,
+    Print0,
     Delete,
     Exec {
         command: Vec<String>,
@@ -1612,8 +1912,6 @@ enum FindAction {
 struct FindParser<'a> {
     tokens: &'a [String],
     at: usize,
-    /// `-mindepth N`: entries shallower than N (the root is depth 0) are walked but
-    /// never tested — `find dir -mindepth 1 -delete` empties `dir` and keeps it.
     min_depth: usize,
 }
 
@@ -1664,6 +1962,7 @@ impl<'a> FindParser<'a> {
     ) -> Result<FindTest, String> {
         let mut branches = vec![self.parse_unary(max_depth, actions, saw_action)?];
         loop {
+            let _ = self.eat("-a") || self.eat("-and");
             match self.peek().map(String::as_str) {
                 None | Some(")") | Some("-o") | Some("-or") => break,
                 _ => branches.push(self.parse_unary(max_depth, actions, saw_action)?),
@@ -1682,12 +1981,7 @@ impl<'a> FindParser<'a> {
         actions: &mut Vec<FindAction>,
         saw_action: &mut bool,
     ) -> Result<FindTest, String> {
-        if self.eat("-not") {
-            return Ok(FindTest::Not(Box::new(
-                self.parse_unary(max_depth, actions, saw_action)?,
-            )));
-        }
-        if self.eat("!") {
+        if self.eat("-not") || self.eat("!") {
             return Ok(FindTest::Not(Box::new(
                 self.parse_unary(max_depth, actions, saw_action)?,
             )));
@@ -1702,7 +1996,11 @@ impl<'a> FindParser<'a> {
         match self.peek().cloned().as_deref() {
             Some("-name") => {
                 self.at += 1;
-                Ok(FindTest::Name(self.value("-name")?))
+                Ok(FindTest::Name(self.value("-name")?, false))
+            }
+            Some("-iname") => {
+                self.at += 1;
+                Ok(FindTest::Name(self.value("-iname")?, true))
             }
             Some("-path") | Some("-ipath") => {
                 let insensitive = self.peek().map(String::as_str) == Some("-ipath");
@@ -1714,9 +2012,40 @@ impl<'a> FindParser<'a> {
                 let kind = self.value("-type")?;
                 Ok(FindTest::Type(kind.chars().next().unwrap_or('f')))
             }
-            Some("-mtime") => {
+            Some("-empty") => {
                 self.at += 1;
-                let raw = self.value("-mtime")?;
+                Ok(FindTest::Empty)
+            }
+            Some("-prune") => {
+                self.at += 1;
+                Ok(FindTest::Prune)
+            }
+            Some("-size") => {
+                self.at += 1;
+                let raw = self.value("-size")?;
+                let (mode, body) = match raw.strip_prefix('+') {
+                    Some(rest) => (FindAge::Older, rest),
+                    None => match raw.strip_prefix('-') {
+                        Some(rest) => (FindAge::Newer, rest),
+                        None => (FindAge::Exact, raw.as_str()),
+                    },
+                };
+                let (num_str, unit_bytes): (&str, u64) = match body.chars().last() {
+                    Some('c') => (&body[..body.len() - 1], 1),
+                    Some('w') => (&body[..body.len() - 1], 2),
+                    Some('b') => (&body[..body.len() - 1], 512),
+                    Some('k') => (&body[..body.len() - 1], 1024),
+                    Some('M') => (&body[..body.len() - 1], 1024 * 1024),
+                    Some('G') => (&body[..body.len() - 1], 1024 * 1024 * 1024),
+                    _ => (body, 512),
+                };
+                let count: u64 = num_str.parse().map_err(|_| "bad -size")?;
+                Ok(FindTest::Size(count, unit_bytes, mode))
+            }
+            Some("-mtime") | Some("-mmin") => {
+                let is_min = self.peek().map(String::as_str) == Some("-mmin");
+                self.at += 1;
+                let raw = self.value(if is_min { "-mmin" } else { "-mtime" })?;
                 let (mode, raw) = match raw.strip_prefix('+') {
                     Some(rest) => (FindAge::Older, rest.to_owned()),
                     None => match raw.strip_prefix('-') {
@@ -1724,8 +2053,12 @@ impl<'a> FindParser<'a> {
                         None => (FindAge::Exact, raw),
                     },
                 };
-                let days: i64 = raw.parse().map_err(|_| "bad -mtime")?;
-                Ok(FindTest::MTime(days, mode))
+                let n: i64 = raw.parse().map_err(|_| "bad time value")?;
+                if is_min {
+                    Ok(FindTest::MMin(n, mode))
+                } else {
+                    Ok(FindTest::MTime(n, mode))
+                }
             }
             Some("-maxdepth") => {
                 self.at += 1;
@@ -1748,9 +2081,19 @@ impl<'a> FindParser<'a> {
                 self.at += 1;
                 Ok(FindTest::Always)
             }
+            Some("-false") => {
+                self.at += 1;
+                Ok(FindTest::Not(Box::new(FindTest::Always)))
+            }
             Some("-print") => {
                 self.at += 1;
                 actions.push(FindAction::Print);
+                *saw_action = true;
+                Ok(FindTest::Always)
+            }
+            Some("-print0") => {
+                self.at += 1;
+                actions.push(FindAction::Print0);
                 *saw_action = true;
                 Ok(FindTest::Always)
             }
@@ -1791,48 +2134,65 @@ impl<'a> FindParser<'a> {
     }
 }
 
-fn test_matches(
-    test: &FindTest,
-    name: &str,
-    display_path: &str,
-    is_dir: bool,
-    is_file: bool,
-    mtime_secs: i64,
-) -> bool {
+fn test_matches(test: &FindTest, entry: &FindEntry<'_>, pruned: &mut bool) -> bool {
     match test {
         FindTest::Always | FindTest::MaxDepth => true,
-        // find matches hidden names like any other — no pathname-expansion dot rule.
-        FindTest::Name(pattern) => glob::glob_match_raw(pattern, name),
+        FindTest::Prune => {
+            *pruned = true;
+            true
+        }
+        FindTest::Name(pattern, insensitive) => {
+            glob::glob_match_raw_icase(pattern, &entry.name, *insensitive)
+        }
         FindTest::Path(pattern, insensitive) => {
-            if *insensitive {
-                glob::glob_match_raw(&pattern.to_lowercase(), &display_path.to_lowercase())
+            glob::glob_match_raw_icase(pattern, entry.display_path, *insensitive)
+        }
+        FindTest::Empty => {
+            if entry.is_dir {
+                std::fs::read_dir(entry.path)
+                    .map(|mut rd| rd.next().is_none())
+                    .unwrap_or(false)
             } else {
-                glob::glob_match_raw(pattern, display_path)
+                entry.is_file && entry.size_bytes == 0
+            }
+        }
+        FindTest::Size(target, unit, mode) => {
+            let units = if *unit == 1 {
+                entry.size_bytes
+            } else {
+                entry.size_bytes.div_ceil(*unit)
+            };
+            match mode {
+                FindAge::Exact => units == *target,
+                FindAge::Older => units > *target,
+                FindAge::Newer => units < *target,
             }
         }
         FindTest::MTime(days, mode) => {
-            // GNU counts the file's age in whole days down from now.
-            let age_days = (super::localtime::now_unix() - mtime_secs) / 86_400;
+            let age_days = (super::localtime::now_unix() - entry.mtime_secs) / 86_400;
             match mode {
                 FindAge::Exact => age_days == *days,
                 FindAge::Older => age_days > *days,
                 FindAge::Newer => age_days < *days,
             }
         }
+        FindTest::MMin(mins, mode) => {
+            let age_mins = (super::localtime::now_unix() - entry.mtime_secs) / 60;
+            match mode {
+                FindAge::Exact => age_mins == *mins,
+                FindAge::Older => age_mins > *mins,
+                FindAge::Newer => age_mins < *mins,
+            }
+        }
         FindTest::Type(kind) => match kind {
-            'd' => is_dir,
-            'f' => is_file,
+            'd' => entry.is_dir,
+            'f' => entry.is_file,
+            'l' => entry.is_symlink,
             _ => true,
         },
-        FindTest::Not(inner) => {
-            !test_matches(inner, name, display_path, is_dir, is_file, mtime_secs)
-        }
-        FindTest::Any(branches) => branches
-            .iter()
-            .any(|branch| test_matches(branch, name, display_path, is_dir, is_file, mtime_secs)),
-        FindTest::All(branches) => branches
-            .iter()
-            .all(|branch| test_matches(branch, name, display_path, is_dir, is_file, mtime_secs)),
+        FindTest::Not(inner) => !test_matches(inner, entry, pruned),
+        FindTest::Any(branches) => branches.iter().any(|b| test_matches(b, entry, pruned)),
+        FindTest::All(branches) => branches.iter().all(|b| test_matches(b, entry, pruned)),
     }
 }
 
@@ -1844,8 +2204,6 @@ struct Walker {
 
 impl Walker {
     fn visit(&mut self, dir: &Path, display: &str, test: &FindTest, out: &mut Vec<(String, bool)>) {
-        // A visit at depth d yields children at find-depth d+1 (the root is 0), so
-        // -maxdepth N stops the descent one level early.
         if let Some(max) = self.max_depth {
             if self.depth >= max {
                 return;
@@ -1859,27 +2217,21 @@ impl Walker {
             entries.flatten().map(|entry| entry.path()).collect();
         paths.sort();
         for path in paths {
-            let metadata = std::fs::symlink_metadata(&path).ok();
-            let is_dir = metadata.as_ref().map(|m| m.is_dir()).unwrap_or(false);
-            let is_file = metadata.as_ref().map(|m| m.is_file()).unwrap_or(false);
+            let Ok(metadata) = std::fs::symlink_metadata(&path) else {
+                continue;
+            };
             let file_name = path
                 .file_name()
                 .map(|n| n.to_string_lossy().into_owned())
                 .unwrap_or_default();
             let display_path = format!("{}/{}", display.trim_end_matches('/'), file_name);
-            let mtime_secs = metadata
-                .as_ref()
-                .and_then(|m| m.modified().ok())
-                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-                .map(|d| d.as_secs() as i64)
-                .unwrap_or(0);
-            // A child of a depth-d visit sits at find-depth d+1.
-            if self.depth + 1 >= self.min_depth
-                && test_matches(test, &file_name, &display_path, is_dir, is_file, mtime_secs)
-            {
-                out.push((display_path.clone(), is_dir));
+            let entry = FindEntry::from_meta(&path, &display_path, &metadata);
+            let mut pruned = false;
+            let matched = test_matches(test, &entry, &mut pruned);
+            if self.depth + 1 >= self.min_depth && matched {
+                out.push((display_path.clone(), entry.is_dir));
             }
-            if is_dir {
+            if entry.is_dir && !pruned {
                 self.depth += 1;
                 self.visit(&path, &display_path, test, out);
                 self.depth -= 1;
@@ -1890,25 +2242,37 @@ impl Walker {
 
 /* ---------- head / tail ---------- */
 
+fn parse_byte_count(raw: &str) -> Option<usize> {
+    let (num, mul): (&str, usize) = if let Some(s) = raw.strip_suffix('K').or_else(|| raw.strip_suffix('k')) {
+        (s, 1024)
+    } else if let Some(s) = raw.strip_suffix('M') {
+        (s, 1024 * 1024)
+    } else if let Some(s) = raw.strip_suffix('G') {
+        (s, 1024 * 1024 * 1024)
+    } else if let Some(s) = raw.strip_suffix('b') {
+        (s, 512)
+    } else {
+        (raw, 1)
+    };
+    num.parse::<usize>().ok().map(|n| n.saturating_mul(mul))
+}
+
 fn head(shell: &mut Shell, io: &Io, args: &[String]) -> ExecResult {
-    // `-c N` counts bytes instead of lines.
+    // `-c N` counts bytes instead of lines; `-n -K` prints all but last K lines.
     let mut bytes: Option<usize> = None;
     let mut scanned: Vec<String> = Vec::new();
     let mut index = 0;
     while index < args.len() {
         let arg = &args[index];
-        if let Some(value) = arg.strip_prefix("-c") {
-            if let Ok(parsed) = value.parse::<usize>() {
+        if let Some(value) = arg.strip_prefix("-c").filter(|v| !v.is_empty()) {
+            if let Some(parsed) = parse_byte_count(value) {
                 bytes = Some(parsed);
                 index += 1;
                 continue;
             }
         }
         if arg == "-c" {
-            if let Some(parsed) = args
-                .get(index + 1)
-                .and_then(|value| value.parse::<usize>().ok())
-            {
+            if let Some(parsed) = args.get(index + 1).and_then(|v| parse_byte_count(v)) {
                 bytes = Some(parsed);
                 index += 2;
                 continue;
@@ -1918,13 +2282,51 @@ fn head(shell: &mut Shell, io: &Io, args: &[String]) -> ExecResult {
         index += 1;
     }
     let (count, _from_start, rest) = split_count_args(&scanned, 10);
-    let (_flags, paths) = parse_flags(&rest);
-    // stdin is streamed line by line: head must be able to stop BEFORE the writer
-    // ends — `while :; do echo; done | head -1` only terminates because head closes
-    // its end of the pipe after the first line (the writer's SIGPIPE). The lines pass
-    // through byte-exact: a CRLF stays CRLF, and a last line without a newline gets none.
+    let (flags, paths) = parse_flags(&rest);
+    let quiet = flags.contains('q');
+    let verbose = flags.contains('v');
+    let emit_head_bytes = |data: &[u8]| {
+        if let Some(bytes) = bytes {
+            io.write_out(&data[..bytes.min(data.len())]);
+            return;
+        }
+        if count < 0 {
+            let drop = count.unsigned_abs() as usize;
+            let mut line_ends: Vec<usize> = Vec::new();
+            let mut at = 0usize;
+            while at < data.len() {
+                let end = match data[at..].iter().position(|b| *b == b'\n') {
+                    Some(off) => at + off + 1,
+                    None => data.len(),
+                };
+                line_ends.push(end);
+                at = end;
+            }
+            let keep = line_ends.len().saturating_sub(drop);
+            if keep > 0 {
+                io.write_out(&data[..line_ends[keep - 1]]);
+            }
+            return;
+        }
+        let mut printed = 0i64;
+        let mut at = 0usize;
+        while at < data.len() && printed < count {
+            let end = match data[at..].iter().position(|b| *b == b'\n') {
+                Some(off) => at + off + 1,
+                None => data.len(),
+            };
+            io.write_out(&data[at..end]);
+            at = end;
+            printed += 1;
+        }
+    };
     if paths.is_empty() {
         let mut stdin = io.clone();
+        if count < 0 {
+            let data = stdin.read_all_stdin_bytes();
+            emit_head_bytes(&data);
+            return Ok(0);
+        }
         if let Some(bytes) = bytes {
             let mut got: Vec<u8> = Vec::new();
             while got.len() < bytes {
@@ -1948,9 +2350,7 @@ fn head(shell: &mut Shell, io: &Io, args: &[String]) -> ExecResult {
         }
         return Ok(0);
     }
-    // One entry per operand — a missing file reports and does not end the walk
-    // (GNU's shape for every multi-file reader).
-    let multiple = paths.len() > 1;
+    let show_header = !quiet && (verbose || paths.len() > 1);
     let mut status = 0;
     for (position, operand) in paths.iter().enumerate() {
         let resolved = shell.resolve_working_path(operand);
@@ -1965,27 +2365,13 @@ fn head(shell: &mut Shell, io: &Io, args: &[String]) -> ExecResult {
                 continue;
             }
         };
-        if multiple {
+        if show_header {
             if position > 0 {
                 io.out_str("\n");
             }
             io.out_str(&format!("==> {operand} <==\n"));
         }
-        if let Some(bytes) = bytes {
-            io.write_out(&bytes_content[..bytes.min(bytes_content.len())]);
-            continue;
-        }
-        let mut printed = 0i64;
-        let mut at = 0usize;
-        while at < bytes_content.len() && printed < count {
-            let end = match bytes_content[at..].iter().position(|b| *b == b'\n') {
-                Some(off) => at + off + 1,
-                None => bytes_content.len(),
-            };
-            io.write_out(&bytes_content[at..end]);
-            at = end;
-            printed += 1;
-        }
+        emit_head_bytes(&bytes_content);
     }
     Ok(status)
 }
@@ -2048,24 +2434,20 @@ fn split_count_args(args: &[String], default: i64) -> (i64, bool, Vec<String>) {
 }
 
 fn tail(shell: &mut Shell, io: &Io, args: &[String]) -> ExecResult {
-    // `-c N` (attached or separate) counts bytes; `-n N`/`-n +K` the lines.
     let mut bytes: Option<usize> = None;
     let mut scanned: Vec<String> = Vec::new();
     let mut index = 0;
     while index < args.len() {
         let arg = &args[index];
-        if let Some(value) = arg.strip_prefix("-c") {
-            if let Ok(parsed) = value.parse::<usize>() {
+        if let Some(value) = arg.strip_prefix("-c").filter(|v| !v.is_empty()) {
+            if let Some(parsed) = parse_byte_count(value) {
                 bytes = Some(parsed);
                 index += 1;
                 continue;
             }
         }
         if arg == "-c" {
-            if let Some(parsed) = args
-                .get(index + 1)
-                .and_then(|value| value.parse::<usize>().ok())
-            {
+            if let Some(parsed) = args.get(index + 1).and_then(|v| parse_byte_count(v)) {
                 bytes = Some(parsed);
                 index += 2;
                 continue;
@@ -2076,14 +2458,16 @@ fn tail(shell: &mut Shell, io: &Io, args: &[String]) -> ExecResult {
     }
     let (count, from_start, rest) = split_count_args(&scanned, 10);
     let from_line: Option<usize> = from_start.then_some(count.max(1) as usize);
-    let (_flags, paths) = parse_flags(&rest);
+    let (flags, paths) = parse_flags(&rest);
+    let quiet = flags.contains('q');
+    let verbose = flags.contains('v');
     if paths.is_empty() {
         let mut io_mut = io.clone();
         let data = io_mut.read_all_stdin_bytes();
         emit_tail(io, &data, bytes, from_line, count);
         return Ok(0);
     }
-    let multiple = paths.len() > 1;
+    let show_header = !quiet && (verbose || paths.len() > 1);
     let mut status = 0;
     for (position, operand) in paths.iter().enumerate() {
         let resolved = shell.resolve_working_path(operand);
@@ -2098,7 +2482,7 @@ fn tail(shell: &mut Shell, io: &Io, args: &[String]) -> ExecResult {
                 continue;
             }
         };
-        if multiple {
+        if show_header {
             if position > 0 {
                 io.out_str("\n");
             }
@@ -2161,44 +2545,42 @@ fn wc(shell: &mut Shell, io: &Io, args: &[String]) -> ExecResult {
     let (flags, paths) = parse_flags(args);
     let want_lines = flags.contains('l');
     let want_words = flags.contains('w');
-    let want_chars = flags.contains('c') || flags.contains('m');
-    let everything = !want_lines && !want_words && !want_chars;
+    let want_chars = flags.contains('m');
+    let want_bytes = flags.contains('c');
+    let want_max_len = flags.contains('L');
+    let everything = !want_lines && !want_words && !want_chars && !want_bytes && !want_max_len;
     let columns = [
-        (want_lines || everything),
-        (want_words || everything),
-        (want_chars || everything),
+        want_lines || everything,
+        want_words || everything,
+        want_chars,
+        want_bytes || everything,
+        want_max_len,
     ];
-    // One entry per operand — a missing file reports and continues.
-    let mut rows: Vec<(String, (usize, usize, usize))> = Vec::new();
+    let measure = |text: &str| -> [usize; 5] {
+        let lines = text.matches('\n').count();
+        let words = text.split_whitespace().count();
+        let chars = text.chars().count();
+        let bytes = text.len();
+        let max_len = text
+            .split('\n')
+            .map(|l| l.trim_end_matches('\r').chars().count())
+            .max()
+            .unwrap_or(0);
+        [lines, words, chars, bytes, max_len]
+    };
+    let mut rows: Vec<(String, [usize; 5])> = Vec::new();
     let mut status = 0;
     if paths.is_empty() {
         let mut io_mut = io.clone();
         let text = io_mut.read_all_stdin();
-        rows.push((
-            String::new(),
-            (
-                text.matches('\n').count(),
-                text.split_whitespace().count(),
-                text.len(),
-            ),
-        ));
+        rows.push((String::new(), measure(&text)));
     } else {
         for operand in &paths {
             let resolved = shell.resolve_working_path(operand);
             match std::fs::read_to_string(&resolved) {
-                Ok(text) => rows.push((
-                    operand.clone(),
-                    (
-                        text.matches('\n').count(),
-                        text.split_whitespace().count(),
-                        text.len(),
-                    ),
-                )),
+                Ok(text) => rows.push((operand.clone(), measure(&text))),
                 Err(error) => {
-                    io.err_str(&format!(
-                        "wc: {operand}: {}\n",
-                        io_error_text(&error)
-                    ));
+                    io.err_str(&format!("wc: {operand}: {}\n", io_error_text(&error)));
                     status = 1;
                 }
             }
@@ -2207,37 +2589,32 @@ fn wc(shell: &mut Shell, io: &Io, args: &[String]) -> ExecResult {
             return Ok(status);
         }
     }
-    let mut totals = (0usize, 0usize, 0usize);
-    for (_, counts) in &rows {
-        totals.0 += counts.0;
-        totals.1 += counts.1;
-        totals.2 += counts.2;
+    let mut totals = [0usize; 5];
+    for (_, c) in &rows {
+        totals[0] += c[0];
+        totals[1] += c[1];
+        totals[2] += c[2];
+        totals[3] += c[3];
+        totals[4] = totals[4].max(c[4]);
     }
-    // GNU's layout: the number width is the digit count of the LARGEST of all
-    // three counters (the unshown columns included) over every row and the
-    // total. One column reads bare ("2 file"); a single row whose width is 1
-    // reads compact ("2 2 file"); everything else pads every field with its own
-    // leading space and joins with one more (" 2  2  6 file").
+    let row_max = |c: &[usize; 5]| c[0].max(c[1]).max(c[3]).max(if want_chars { c[2] } else { 0 }).max(if want_max_len { c[4] } else { 0 });
     let number_width = rows
         .iter()
-        .map(|(_, c)| c.0.max(c.1).max(c.2))
-        .chain([totals.0.max(totals.1).max(totals.2)])
+        .map(|(_, c)| row_max(c))
+        .chain([row_max(&totals)])
         .map(|v| v.to_string().len())
         .max()
         .unwrap_or(1);
     let multiple = paths.len() > 1;
     let single_column = columns.iter().filter(|show| **show).count() == 1;
     let single_row = rows.len() == 1;
-    let render = |counts: (usize, usize, usize), name: &str| -> String {
-        let values: Vec<usize> = [counts.0, counts.1, counts.2]
+    let render = |counts: &[usize; 5], name: &str| -> String {
+        let values: Vec<usize> = counts
             .iter()
             .zip(&columns)
             .filter(|(_, show)| **show)
             .map(|(value, _)| *value)
             .collect();
-        // One count reads bare; a lone row of single-digit counts reads
-        // compact; everything else right-aligns every count to at least two
-        // columns and joins with single spaces (GNU's own layout).
         let mut line = if single_column || (single_row && !multiple && number_width == 1) {
             values
                 .iter()
@@ -2258,10 +2635,10 @@ fn wc(shell: &mut Shell, io: &Io, args: &[String]) -> ExecResult {
         line
     };
     for (name, counts) in &rows {
-        io.out_str(&format!("{}\n", render(*counts, name)));
+        io.out_str(&format!("{}\n", render(counts, name)));
     }
     if multiple {
-        io.out_str(&format!("{}\n", render(totals, "total")));
+        io.out_str(&format!("{}\n", render(&totals, "total")));
     }
     Ok(status)
 }
@@ -2455,22 +2832,141 @@ fn touch(shell: &mut Shell, io: &Io, args: &[String]) -> ExecResult {
 
 /* ---------- Text applets ---------- */
 
+#[derive(Clone, Copy)]
+struct SortKey {
+    start: usize,
+    end: usize,
+    numeric: bool,
+    human: bool,
+    version: bool,
+    reverse: bool,
+    fold: bool,
+    ignore_blanks: bool,
+}
+
+fn parse_sort_key(raw: &str) -> SortKey {
+    let mut numeric = false;
+    let mut human = false;
+    let mut version = false;
+    let mut reverse = false;
+    let mut fold = false;
+    let mut ignore_blanks = false;
+    let mut strip_mods = |s: &str| -> String {
+        let mut out = String::new();
+        for c in s.chars() {
+            match c {
+                'n' | 'g' => numeric = true,
+                'h' => human = true,
+                'V' => version = true,
+                'r' => reverse = true,
+                'f' => fold = true,
+                'b' => ignore_blanks = true,
+                _ => out.push(c),
+            }
+        }
+        out
+    };
+    let (start, end) = match raw.split_once(',') {
+        Some((from, to)) => (
+            field_number(&strip_mods(from)),
+            field_number(&strip_mods(to)),
+        ),
+        None => (field_number(&strip_mods(raw)), usize::MAX),
+    };
+    SortKey {
+        start,
+        end,
+        numeric,
+        human,
+        version,
+        reverse,
+        fold,
+        ignore_blanks,
+    }
+}
+
+fn human_numeric_of(text: &str) -> f64 {
+    let trimmed = text.trim_start();
+    let base = numeric_prefix_of(trimmed);
+    let mut idx = 0;
+    let bytes = trimmed.as_bytes();
+    if idx < bytes.len() && (bytes[idx] == b'+' || bytes[idx] == b'-') {
+        idx += 1;
+    }
+    while idx < bytes.len() && (bytes[idx].is_ascii_digit() || bytes[idx] == b'.') {
+        idx += 1;
+    }
+    let mul = match bytes.get(idx).copied() {
+        Some(b'K') | Some(b'k') => 1024.0,
+        Some(b'M') => 1024.0 * 1024.0,
+        Some(b'G') => 1024.0 * 1024.0 * 1024.0,
+        Some(b'T') => 1024.0_f64.powi(4),
+        Some(b'P') => 1024.0_f64.powi(5),
+        _ => 1.0,
+    };
+    base * mul
+}
+
+fn version_cmp(a: &str, b: &str) -> std::cmp::Ordering {
+    let ab = a.as_bytes();
+    let bb = b.as_bytes();
+    let (mut i, mut j) = (0usize, 0usize);
+    while i < ab.len() && j < bb.len() {
+        if ab[i].is_ascii_digit() && bb[j].is_ascii_digit() {
+            let si = i;
+            while i < ab.len() && ab[i].is_ascii_digit() {
+                i += 1;
+            }
+            let sj = j;
+            while j < bb.len() && bb[j].is_ascii_digit() {
+                j += 1;
+            }
+            let na = std::str::from_utf8(&ab[si..i]).unwrap_or("0").trim_start_matches('0');
+            let nb = std::str::from_utf8(&bb[sj..j]).unwrap_or("0").trim_start_matches('0');
+            let ord = na.len().cmp(&nb.len()).then_with(|| na.cmp(nb));
+            if ord != std::cmp::Ordering::Equal {
+                return ord;
+            }
+        } else {
+            let ord = ab[i].cmp(&bb[j]);
+            if ord != std::cmp::Ordering::Equal {
+                return ord;
+            }
+            i += 1;
+            j += 1;
+        }
+    }
+    ab.len().cmp(&bb.len())
+}
+
 fn sort(shell: &mut Shell, io: &Io, args: &[String]) -> ExecResult {
     let mut reverse = false;
     let mut numeric = false;
+    let mut human = false;
+    let mut version = false;
     let mut unique = false;
     let mut fold = false;
-    // `None` until -t: the default field separator is a RUN of blanks with the
-    // leading ones skipped (so `-k2` sees "a  b" as field 2 = "b"), not a tab.
+    let mut ignore_blanks = false;
+    let mut check_only = false;
     let mut delim: Option<char> = None;
-    let mut keys: Vec<(usize, usize, bool)> = Vec::new(); // (field, end_field, numeric)
+    let mut keys: Vec<SortKey> = Vec::new();
     let mut output: Option<String> = None;
     let mut paths: Vec<String> = Vec::new();
     let mut index = 0;
+    let mut only_pos = false;
     while index < args.len() {
         let arg = &args[index];
+        if only_pos || !arg.starts_with('-') || arg == "-" {
+            paths.push(arg.clone());
+            index += 1;
+            continue;
+        }
+        if arg == "--" {
+            only_pos = true;
+            index += 1;
+            continue;
+        }
         if arg == "-t" {
-            // The spaced form first: "-t" alone must not match the glued strip below.
             index += 1;
             if let Some(value) = args.get(index) {
                 delim = value.chars().next();
@@ -2478,27 +2974,13 @@ fn sort(shell: &mut Shell, io: &Io, args: &[String]) -> ExecResult {
         } else if let Some(value) = arg.strip_prefix("-t") {
             delim = unescape(value).chars().next();
         } else if let Some(value) = arg.strip_prefix("-k") {
-            // -k 2, -k2, -k 2.1, -k2,3, -k 2n, -k2r — the common shapes.
             let key = if value.is_empty() {
                 index += 1;
                 args.get(index).cloned().unwrap_or_default()
             } else {
                 value.to_owned()
             };
-            let (body, key_numeric) = if let Some(stripped) = key.strip_suffix('n') {
-                (stripped.to_owned(), true)
-            } else {
-                (key.clone(), false)
-            };
-            let (start_field, end_field) = match body.split_once(',') {
-                Some((from, to)) => (field_number(from), field_number(to)),
-                None => {
-                    // A bare `-k N` runs to the end of the line, not just field N.
-                    let at = field_number(&body);
-                    (at, usize::MAX)
-                }
-            };
-            keys.push((start_field, end_field, key_numeric));
+            keys.push(parse_sort_key(&key));
         } else if let Some(value) = arg.strip_prefix("-o") {
             output = Some(if value.is_empty() {
                 index += 1;
@@ -2506,22 +2988,21 @@ fn sort(shell: &mut Shell, io: &Io, args: &[String]) -> ExecResult {
             } else {
                 value.to_owned()
             });
-        } else if arg == "-o" {
-            index += 1;
-            output = args.get(index).cloned();
         } else if let Some(flags) = arg.strip_prefix('-') {
             for c in flags.chars() {
                 match c {
                     'r' => reverse = true,
-                    'n' => numeric = true,
+                    'n' | 'g' => numeric = true,
+                    'h' => human = true,
+                    'V' => version = true,
                     'u' => unique = true,
                     'f' => fold = true,
-                    'b' | 'g' | 's' | 'h' => {}
+                    'b' => ignore_blanks = true,
+                    'c' | 'C' => check_only = true,
+                    's' => {}
                     other => io.err_str(&format!("sort: -{other}: unsupported\n")),
                 }
             }
-        } else {
-            paths.push(arg.clone());
         }
         index += 1;
     }
@@ -2542,60 +3023,96 @@ fn sort(shell: &mut Shell, io: &Io, args: &[String]) -> ExecResult {
                 .collect::<Vec<_>>()
         })
         .collect();
-    // The fields of one line under the separator in force: an explicit -t splits on
-    // each single delimiter (empties kept); the default splits on blank runs and
-    // never sees the leading blanks as a field.
     fn fields_of(line: &str, delim: Option<char>) -> Vec<&str> {
         match delim {
             Some(d) => line.split(d).collect(),
             None => line.split_whitespace().collect(),
         }
     }
-    // One -k range's text: fields start..=end (end clamped by the line).
-    let key_text = |line: &str, start: &usize, end: &usize| -> String {
+    let key_text = |line: &str, start: usize, end: usize| -> String {
         let fields = fields_of(line, delim);
         let from = start.saturating_sub(1);
-        let to = (*end).min(fields.len());
+        let to = end.min(fields.len());
         fields[from..to.max(from)].join(" ")
     };
-    let lex = |a: &str, b: &str| -> std::cmp::Ordering {
-        if fold {
-            a.to_lowercase().cmp(&b.to_lowercase())
+    let cmp_slice = |a: &str, b: &str, k_num: bool, k_hum: bool, k_ver: bool, k_fold: bool, k_blanks: bool| -> std::cmp::Ordering {
+        let a = if k_blanks { a.trim_start() } else { a };
+        let b = if k_blanks { b.trim_start() } else { b };
+        let lex = |x: &str, y: &str| {
+            if k_fold {
+                x.to_lowercase().cmp(&y.to_lowercase())
+            } else {
+                x.cmp(y)
+            }
+        };
+        if k_hum {
+            human_numeric_of(a)
+                .partial_cmp(&human_numeric_of(b))
+                .unwrap_or(std::cmp::Ordering::Equal)
+                .then_with(|| lex(a, b))
+        } else if k_num {
+            numeric_prefix_of(a)
+                .partial_cmp(&numeric_prefix_of(b))
+                .unwrap_or(std::cmp::Ordering::Equal)
+                .then_with(|| lex(a, b))
+        } else if k_ver {
+            version_cmp(a, b)
         } else {
-            a.cmp(b)
+            lex(a, b)
         }
     };
-    lines.sort_by(|a, b| {
-        if keys.is_empty() {
-            return if numeric {
-                numeric_prefix_of(a)
-                    .partial_cmp(&numeric_prefix_of(b))
-                    .unwrap_or(std::cmp::Ordering::Equal)
-                    .then_with(|| lex(a, b))
+    let compare_lines = |a: &String, b: &String| -> std::cmp::Ordering {
+        let ord = if keys.is_empty() {
+            cmp_slice(a, b, numeric, human, version, fold, ignore_blanks)
+        } else {
+            let mut decided = std::cmp::Ordering::Equal;
+            for k in &keys {
+                let ka = key_text(a, k.start, k.end);
+                let kb = key_text(b, k.start, k.end);
+                let mut o = cmp_slice(
+                    &ka,
+                    &kb,
+                    k.numeric || numeric,
+                    k.human || human,
+                    k.version || version,
+                    k.fold || fold,
+                    k.ignore_blanks || ignore_blanks,
+                );
+                if k.reverse {
+                    o = o.reverse();
+                }
+                if o != std::cmp::Ordering::Equal {
+                    decided = o;
+                    break;
+                }
+            }
+            if decided == std::cmp::Ordering::Equal {
+                cmp_slice(a, b, false, false, false, fold, false)
             } else {
-                lex(a, b)
-            };
+                decided
+            }
+        };
+        if reverse && (keys.is_empty() || !keys.iter().any(|k| k.reverse)) {
+            ord.reverse()
+        } else {
+            ord
         }
-        // Each key compares on its own: numeric where the key (or a global -n)
-        // says so, lexically otherwise; the first difference decides.
-        for (start, end, key_numeric) in &keys {
-            let ka = key_text(a, start, end);
-            let kb = key_text(b, start, end);
-            let ord = if *key_numeric || numeric {
-                numeric_prefix_of(&ka)
-                    .partial_cmp(&numeric_prefix_of(&kb))
-                    .unwrap_or(std::cmp::Ordering::Equal)
-                    .then_with(|| lex(&ka, &kb))
+    };
+    if check_only {
+        for pair in lines.windows(2) {
+            let ord = compare_lines(&pair[0], &pair[1]);
+            let bad = if unique {
+                ord != std::cmp::Ordering::Less
             } else {
-                lex(&ka, &kb)
+                ord == std::cmp::Ordering::Greater
             };
-            if ord != std::cmp::Ordering::Equal {
-                return ord;
+            if bad {
+                return Ok(1);
             }
         }
-        // Every key equal: the whole line decides, lexically (GNU's last resort).
-        lex(a, b)
-    });
+        return Ok(0);
+    }
+    lines.sort_by(compare_lines);
     if unique {
         lines.dedup_by(|a, b| {
             if fold {
@@ -2604,9 +3121,6 @@ fn sort(shell: &mut Shell, io: &Io, args: &[String]) -> ExecResult {
                 a == b
             }
         });
-    }
-    if reverse {
-        lines.reverse();
     }
     let mut text = String::new();
     for line in &lines {
@@ -2662,11 +3176,11 @@ fn numeric_prefix_of(text: &str) -> f64 {
 }
 
 fn uniq(shell: &mut Shell, io: &Io, args: &[String]) -> ExecResult {
-    // GNU's shape: -c counts, -d only dups, -u only uniques, -f N skips N fields,
-    // -s N skips N chars, -w N compares N chars — attached or separated values.
     let mut count = false;
     let mut only_dups = false;
+    let mut all_dups = false;
     let mut only_uniques = false;
+    let mut ignore_case = false;
     let mut skip_fields = 0usize;
     let mut skip_chars = 0usize;
     let mut compare_chars = usize::MAX;
@@ -2681,7 +3195,9 @@ fn uniq(shell: &mut Shell, io: &Io, args: &[String]) -> ExecResult {
                     match chars[at] {
                         'c' => count = true,
                         'd' => only_dups = true,
+                        'D' => all_dups = true,
                         'u' => only_uniques = true,
+                        'i' => ignore_case = true,
                         'f' | 's' | 'w' => {
                             let rest: String = chars[at + 1..].iter().collect();
                             let value: usize = if rest.is_empty() {
@@ -2697,7 +3213,6 @@ fn uniq(shell: &mut Shell, io: &Io, args: &[String]) -> ExecResult {
                             at = chars.len();
                             continue;
                         }
-                        'i' => {}
                         _ => {}
                     }
                     at += 1;
@@ -2734,7 +3249,6 @@ fn uniq(shell: &mut Shell, io: &Io, args: &[String]) -> ExecResult {
             }
         }
     };
-    // The comparison key: the line past -f fields and -s chars, cut to -w chars.
     let key_of = |line: &str| -> String {
         let mut rest = line;
         for _ in 0..skip_fields {
@@ -2747,13 +3261,26 @@ fn uniq(shell: &mut Shell, io: &Io, args: &[String]) -> ExecResult {
                 }
             }
         }
-        let rest = rest.chars().skip(skip_chars).collect::<String>();
-        rest.chars().take(compare_chars).collect()
+        let rest: String = rest.chars().skip(skip_chars).take(compare_chars).collect();
+        if ignore_case {
+            rest.to_lowercase()
+        } else {
+            rest
+        }
     };
     let mut out = String::new();
-    let mut run: Option<(String, String, usize)> = None; // (key, line, times)
-    let flush = |run: &mut Option<(String, String, usize)>, out: &mut String| {
-        if let Some((_, line, times)) = run.take() {
+    let mut run: Option<(String, Vec<String>)> = None;
+    let flush = |run: &mut Option<(String, Vec<String>)>, out: &mut String| {
+        if let Some((_, members)) = run.take() {
+            let times = members.len();
+            if all_dups {
+                if times > 1 {
+                    for line in members {
+                        out.push_str(&format!("{line}\n"));
+                    }
+                }
+                return;
+            }
             let keep = if only_dups {
                 times > 1
             } else if only_uniques {
@@ -2762,6 +3289,7 @@ fn uniq(shell: &mut Shell, io: &Io, args: &[String]) -> ExecResult {
                 true
             };
             if keep {
+                let line = &members[0];
                 if count {
                     out.push_str(&format!("{:>7} {line}\n", times));
                 } else {
@@ -2773,13 +3301,12 @@ fn uniq(shell: &mut Shell, io: &Io, args: &[String]) -> ExecResult {
     for line in lines_of(&text) {
         let key = key_of(line);
         match &mut run {
-            Some((run_key, run_line, times)) if *run_key == key => {
-                *times += 1;
-                let _ = run_line;
+            Some((run_key, members)) if *run_key == key => {
+                members.push(line.to_owned());
             }
             _ => {
                 flush(&mut run, &mut out);
-                run = Some((key, line.to_owned(), 1));
+                run = Some((key, vec![line.to_owned()]));
             }
         }
     }
@@ -2801,15 +3328,22 @@ fn uniq(shell: &mut Shell, io: &Io, args: &[String]) -> ExecResult {
 
 fn cut(shell: &mut Shell, io: &Io, args: &[String]) -> ExecResult {
     let mut delimiter = '\t';
+    let mut output_delimiter: Option<String> = None;
     let mut fields: Option<String> = None;
     let mut chars: Option<String> = None;
+    let mut bytes_spec: Option<String> = None;
     let mut only_delimited = false;
     let mut complement = false;
     let mut paths: Vec<String> = Vec::new();
     let mut index = 0;
     while index < args.len() {
         let arg = &args[index];
-        if let Some(value) = arg.strip_prefix("-d") {
+        if let Some(val) = arg.strip_prefix("--output-delimiter=") {
+            output_delimiter = Some(val.to_owned());
+        } else if arg == "--output-delimiter" {
+            index += 1;
+            output_delimiter = args.get(index).cloned();
+        } else if let Some(value) = arg.strip_prefix("-d") {
             if value.is_empty() {
                 index += 1;
                 if let Some(next) = args.get(index) {
@@ -2818,18 +3352,20 @@ fn cut(shell: &mut Shell, io: &Io, args: &[String]) -> ExecResult {
             } else {
                 delimiter = unescape(value).chars().next().unwrap_or('\t');
             }
-        } else if arg == "-f" || arg == "-c" {
+        } else if arg == "-f" || arg == "-c" || arg == "-b" {
             index += 1;
             let list = args.get(index).cloned().unwrap_or_default();
-            if arg == "-f" {
-                fields = Some(list);
-            } else {
-                chars = Some(list);
+            match arg.as_str() {
+                "-f" => fields = Some(list),
+                "-c" => chars = Some(list),
+                _ => bytes_spec = Some(list),
             }
         } else if let Some(value) = arg.strip_prefix("-f") {
             fields = Some(value.to_owned());
         } else if let Some(value) = arg.strip_prefix("-c") {
             chars = Some(value.to_owned());
+        } else if let Some(value) = arg.strip_prefix("-b") {
+            bytes_spec = Some(value.to_owned());
         } else if arg == "-s" || arg == "--only-delimited" {
             only_delimited = true;
         } else if arg == "--complement" {
@@ -2838,15 +3374,18 @@ fn cut(shell: &mut Shell, io: &Io, args: &[String]) -> ExecResult {
             // everything after is positional
         } else if arg.starts_with('-') && arg.len() > 1 {
             for c in arg[1..].chars() {
-                if c == 's' { only_delimited = true }
+                if c == 's' {
+                    only_delimited = true;
+                }
             }
         } else {
             paths.push(arg.clone());
         }
         index += 1;
     }
+    let by_bytes = bytes_spec.is_some();
     let by_chars = chars.is_some();
-    let list = fields.or(chars).unwrap_or_default();
+    let list = fields.or(chars).or(bytes_spec).unwrap_or_default();
     let ranges = match parse_ranges(&list) {
         Ok(ranges) => ranges,
         Err(error) => {
@@ -2866,20 +3405,29 @@ fn cut(shell: &mut Shell, io: &Io, args: &[String]) -> ExecResult {
             return Ok(1);
         }
     };
+    let out_delim = output_delimiter.unwrap_or_else(|| delimiter.to_string());
     for (_, text) in inputs {
         for line in lines_of(&text) {
+            if by_bytes {
+                let mut picked = Vec::new();
+                for (position, &b) in line.as_bytes().iter().enumerate() {
+                    let pos = position + 1;
+                    let inside = ranges.iter().any(|r| pos >= r.start && pos <= r.end);
+                    if inside != complement {
+                        picked.push(b);
+                    }
+                }
+                io.write_out(&picked);
+                io.out_str("\n");
+                continue;
+            }
             if by_chars {
                 let chars: Vec<char> = line.chars().collect();
-                let selected = |position: usize| -> bool {
-                    // position is 1-based, like the user's list.
-                    let inside = ranges
-                        .iter()
-                        .any(|range| position >= range.start && position <= range.end);
-                    inside != complement
-                };
                 let mut picked = String::new();
                 for (position, c) in chars.iter().enumerate() {
-                    if selected(position + 1) {
+                    let pos = position + 1;
+                    let inside = ranges.iter().any(|r| pos >= r.start && pos <= r.end);
+                    if inside != complement {
                         picked.push(*c);
                     }
                 }
@@ -2887,29 +3435,22 @@ fn cut(shell: &mut Shell, io: &Io, args: &[String]) -> ExecResult {
                 continue;
             }
             let pieces: Vec<&str> = line.split(delimiter).collect();
-            // A line without the delimiter passes whole (or is skipped under -s) —
-            // GNU's own rule for field mode.
-            if !pieces.iter().skip(1).any(|_piece| true)
-                && !line.contains(delimiter) {
-                    if only_delimited {
-                        continue;
-                    }
-                    io.out_str(&format!("{line}\n"));
+            if pieces.len() == 1 && !line.contains(delimiter) {
+                if only_delimited {
                     continue;
                 }
-            let selected = |position: usize| -> bool {
-                let inside = ranges
-                    .iter()
-                    .any(|range| position >= range.start && position <= range.end);
-                inside != complement
-            };
+                io.out_str(&format!("{line}\n"));
+                continue;
+            }
             let mut picked: Vec<&str> = Vec::new();
             for (position, piece) in pieces.iter().enumerate() {
-                if selected(position + 1) {
+                let pos = position + 1;
+                let inside = ranges.iter().any(|r| pos >= r.start && pos <= r.end);
+                if inside != complement {
                     picked.push(piece);
                 }
             }
-            io.out_str(&format!("{}\n", picked.join(&delimiter.to_string())));
+            io.out_str(&format!("{}\n", picked.join(&out_delim)));
         }
     }
     Ok(0)
@@ -2954,7 +3495,6 @@ fn parse_ranges(list: &str) -> Result<Vec<Range>, String> {
 }
 
 fn tr(shell: &mut Shell, io: &Io, args: &[String]) -> ExecResult {
-    // The long spellings normalize to their letters before the flag walk.
     let normalized: Vec<String> = args
         .iter()
         .map(|arg| match arg.as_str() {
@@ -2967,6 +3507,7 @@ fn tr(shell: &mut Shell, io: &Io, args: &[String]) -> ExecResult {
     let (flags, rest) = parse_flags(&normalized);
     let delete = flags.contains('d');
     let squeeze = flags.contains('s');
+    let complement = flags.contains('c') || flags.contains('C');
     let Some(set1) = rest.first().map(|s| expand_set(s)) else {
         io.err_str("tr: a set is required\n");
         return Ok(1);
@@ -2980,19 +3521,34 @@ fn tr(shell: &mut Shell, io: &Io, args: &[String]) -> ExecResult {
             return Ok(1);
         }
     };
-    // The last character of SET2 covers every SET1 member beyond its length (`tr ab 1`).
     let set2_last = set2.as_ref().and_then(|s| s.last().copied());
-    // `-s` squeezes repeats of the LAST set's characters: SET2 when translating (or
-    // when deleting with a squeeze set), SET1 for a lone `tr -s set`.
-    let squeeze_set: &[char] = set2.as_deref().unwrap_or(&set1);
+    let in_set1 = |c: char| -> bool {
+        let hit = set1.contains(&c);
+        if complement {
+            !hit
+        } else {
+            hit
+        }
+    };
+    let in_squeeze_set = |c: char| -> bool {
+        match &set2 {
+            Some(s2) => s2.contains(&c),
+            None => in_set1(c),
+        }
+    };
     for (_, text) in inputs {
         let mut out = String::new();
         let mut previous: Option<char> = None;
         for c in text.chars() {
             let mapped = if delete {
-                // Only SET1's members go; everything else crosses untouched.
-                if set1.contains(&c) {
+                if in_set1(c) {
                     None
+                } else {
+                    Some(c)
+                }
+            } else if complement {
+                if in_set1(c) {
+                    Some(set2_last.unwrap_or(c))
                 } else {
                     Some(c)
                 }
@@ -3008,7 +3564,7 @@ fn tr(shell: &mut Shell, io: &Io, args: &[String]) -> ExecResult {
                 }
             };
             let Some(mapped) = mapped else { continue };
-            if squeeze && squeeze_set.contains(&mapped) && previous == Some(mapped) {
+            if squeeze && in_squeeze_set(mapped) && previous == Some(mapped) {
                 continue;
             }
             out.push(mapped);
@@ -3019,12 +3575,65 @@ fn tr(shell: &mut Shell, io: &Io, args: &[String]) -> ExecResult {
     Ok(0)
 }
 
+fn expand_posix_class(name: &str) -> Option<Vec<char>> {
+    let range = |a: char, b: char| -> Vec<char> { (a..=b).collect() };
+    Some(match name {
+        "lower" => range('a', 'z'),
+        "upper" => range('A', 'Z'),
+        "digit" => range('0', '9'),
+        "alpha" => {
+            let mut v = range('A', 'Z');
+            v.extend(range('a', 'z'));
+            v
+        }
+        "alnum" => {
+            let mut v = range('0', '9');
+            v.extend(range('A', 'Z'));
+            v.extend(range('a', 'z'));
+            v
+        }
+        "xdigit" => {
+            let mut v = range('0', '9');
+            v.extend(range('A', 'F'));
+            v.extend(range('a', 'f'));
+            v
+        }
+        "blank" => vec![' ', '\t'],
+        "space" => vec![' ', '\t', '\n', '\r', '\x0b', '\x0c'],
+        "punct" => (0x21u8..=0x7e)
+            .filter(|b| b.is_ascii_punctuation())
+            .map(|b| b as char)
+            .collect(),
+        "print" => (0x20u8..=0x7e).map(|b| b as char).collect(),
+        "graph" => (0x21u8..=0x7e).map(|b| b as char).collect(),
+        "cntrl" => {
+            let mut v: Vec<char> = (0u8..=0x1f).map(|b| b as char).collect();
+            v.push('\x7f');
+            v
+        }
+        _ => return None,
+    })
+}
+
 fn expand_set(text: &str) -> Vec<char> {
     let unescaped = unescape(text);
     let mut out = Vec::new();
     let chars: Vec<char> = unescaped.chars().collect();
     let mut index = 0;
     while index < chars.len() {
+        if index + 4 < chars.len() && chars[index] == '[' && chars[index + 1] == ':' {
+            if let Some(end_off) = chars[index + 2..]
+                .windows(2)
+                .position(|w| w == [':', ']'])
+            {
+                let class_name: String = chars[index + 2..index + 2 + end_off].iter().collect();
+                if let Some(expanded) = expand_posix_class(&class_name) {
+                    out.extend(expanded);
+                    index += 4 + end_off;
+                    continue;
+                }
+            }
+        }
         if index + 2 < chars.len() && chars[index + 1] == '-' {
             for code in (chars[index] as u32)..=(chars[index + 2] as u32) {
                 if let Some(c) = char::from_u32(code) {
@@ -3053,19 +3662,33 @@ enum SedCmd {
         regex: Regex,
         replacement: String,
         global: bool,
+        occurrence: Option<usize>,
+        print_on_sub: bool,
     },
     Transliterate {
         from: Vec<char>,
         to: Vec<char>,
     },
     Print,
+    LineNumber,
     Delete,
     Quit,
+    Append(String),
+    Insert(String),
+    Change(String),
+    NextAppend,
+    HoldCopy,
+    HoldAppend,
+    GetCopy,
+    GetAppend,
+    Exchange,
+    Block(Vec<SedRule>),
 }
 
 struct SedRule {
     from: Option<SedAddr>,
     to: Option<SedAddr>,
+    negated: bool,
     cmd: SedCmd,
 }
 
@@ -3073,13 +3696,19 @@ fn sed(shell: &mut Shell, io: &Io, args: &[String]) -> ExecResult {
     let mut quiet = false;
     let mut ere = false;
     let mut inplace = false;
-    // Every `-e` rides along; a bare script argument is a single expression.
     let mut scripts: Vec<String> = Vec::new();
     let mut paths: Vec<String> = Vec::new();
     let mut index = 0;
+    let mut only_pos = false;
     while index < args.len() {
         let arg = &args[index];
-        if let Some(body) = arg.strip_prefix('-') {
+        if !only_pos && arg == "--" {
+            only_pos = true;
+            index += 1;
+            continue;
+        }
+        if !only_pos && arg.starts_with('-') && arg.len() > 1 {
+            let body = &arg[1..];
             match body {
                 "n" => quiet = true,
                 "E" | "r" => ere = true,
@@ -3088,6 +3717,33 @@ fn sed(shell: &mut Shell, io: &Io, args: &[String]) -> ExecResult {
                     index += 1;
                     if let Some(value) = args.get(index) {
                         scripts.push(value.clone());
+                    }
+                }
+                "f" => {
+                    index += 1;
+                    if let Some(sf) = args.get(index) {
+                        let resolved = shell.resolve_working_path(sf);
+                        match std::fs::read_to_string(&resolved) {
+                            Ok(text) => scripts.push(text),
+                            Err(error) => {
+                                io.err_str(&format!("sed: {sf}: {}\n", io_error_text(&error)));
+                                return Ok(1);
+                            }
+                        }
+                    }
+                }
+                other if other.starts_with('i') => {
+                    // -i.bak or -i'' accepted (in-place)
+                    inplace = true;
+                }
+                other if other.chars().all(|c| matches!(c, 'n' | 'E' | 'r' | 'i')) => {
+                    for c in other.chars() {
+                        match c {
+                            'n' => quiet = true,
+                            'E' | 'r' => ere = true,
+                            'i' => inplace = true,
+                            _ => {}
+                        }
                     }
                 }
                 _ => {}
@@ -3099,13 +3755,12 @@ fn sed(shell: &mut Shell, io: &Io, args: &[String]) -> ExecResult {
         }
         index += 1;
     }
-    let joined = scripts.join(";");
+    let joined = scripts.join("\n");
     if joined.is_empty() {
         io.err_str("sed: a script is required\n");
         return Ok(1);
     }
-    let script = joined;
-    let rules = match parse_sed(&script, ere) {
+    let rules = match parse_sed(&joined, ere) {
         Ok(rules) => rules,
         Err(error) => {
             io.err_str(&format!("sed: {error}\n"));
@@ -3120,41 +3775,35 @@ fn sed(shell: &mut Shell, io: &Io, args: &[String]) -> ExecResult {
             return Ok(1);
         }
     };
-    // `-i` collects each file's answer instead of printing it, then writes it back.
     for (name, text) in inputs {
         let lines: Vec<&str> = lines_of(&text);
         let total = lines.len();
         let mut file_out = String::new();
-        // A two-address range is a state, not a per-line AND: `/a/,/b/` opens at the
-        // first `a` and stays open (inclusive) through the first `b` after it. Each
-        // rule owns its own open flag; a new input file starts every range closed.
         let mut range_open = vec![false; rules.len()];
-        for (at, line) in lines.iter().enumerate() {
-            let line_number = at + 1;
-            let mut current: String = line.to_string();
+        let mut hold_space = String::new();
+        let mut at = 0usize;
+        while at < lines.len() {
+            let mut line_number = at + 1;
+            let mut current: String = lines[at].to_string();
             let mut deleted = false;
             let mut quit = false;
-            let addr_hit = |addr: &SedAddr, current: &str| match addr {
-                SedAddr::Line(n) => *n == line_number,
-                SedAddr::Last => line_number == total,
+            let mut pending_appends: Vec<String> = Vec::new();
+            let addr_hit = |addr: &SedAddr, current: &str, ln: usize| match addr {
+                SedAddr::Line(n) => *n == ln,
+                SedAddr::Last => ln == total,
                 SedAddr::Regex(re) => re.is_match(current),
             };
             for (rule_at, rule) in rules.iter().enumerate() {
-                let in_range = match (&rule.from, &rule.to) {
+                let raw_in_range = match (&rule.from, &rule.to) {
                     (None, _) => true,
-                    (Some(_), None) => addr_hit(rule.from.as_ref().unwrap(), &current),
-                    (Some(_), Some(_)) => {
-                        let (from, to) = (rule.from.as_ref().unwrap(), rule.to.as_ref().unwrap());
+                    (Some(from), None) => addr_hit(from, &current, line_number),
+                    (Some(from), Some(to)) => {
                         if range_open[rule_at] {
-                            if addr_hit(to, &current) {
+                            if addr_hit(to, &current, line_number) {
                                 range_open[rule_at] = false;
                             }
                             true
-                        } else if addr_hit(from, &current) {
-                            // The opening line is in the range. POSIX tries a regex
-                            // end address from the NEXT line on (`/^---$/,/^---$/`
-                            // spans the front matter); a line-number end at or before
-                            // this line makes the range exactly this one line.
+                        } else if addr_hit(from, &current, line_number) {
                             let closes_here = match to {
                                 SedAddr::Line(n) => *n <= line_number,
                                 SedAddr::Last => line_number == total,
@@ -3169,6 +3818,11 @@ fn sed(shell: &mut Shell, io: &Io, args: &[String]) -> ExecResult {
                         }
                     }
                 };
+                let in_range = if rule.negated {
+                    !raw_in_range
+                } else {
+                    raw_in_range
+                };
                 if !in_range {
                     continue;
                 }
@@ -3177,14 +3831,21 @@ fn sed(shell: &mut Shell, io: &Io, args: &[String]) -> ExecResult {
                         regex,
                         replacement,
                         global,
+                        occurrence,
+                        print_on_sub,
                     } => {
-                        current = substitute(regex, &current, replacement, *global);
+                        let (next, changed) =
+                            substitute_sed(regex, &current, replacement, *global, *occurrence);
+                        current = next;
+                        if changed && *print_on_sub {
+                            file_out.push_str(&format!("{current}\n"));
+                        }
                     }
                     SedCmd::Transliterate { from, to } => {
                         current = current
                             .chars()
                             .map(|c| match from.iter().position(|f| *f == c) {
-                                Some(at) => to.get(at).copied().unwrap_or(c),
+                                Some(pos) => to.get(pos).copied().unwrap_or(c),
                                 None => c,
                             })
                             .collect();
@@ -3192,26 +3853,153 @@ fn sed(shell: &mut Shell, io: &Io, args: &[String]) -> ExecResult {
                     SedCmd::Print => {
                         file_out.push_str(&format!("{current}\n"));
                     }
+                    SedCmd::LineNumber => {
+                        file_out.push_str(&format!("{line_number}\n"));
+                    }
                     SedCmd::Delete => {
                         deleted = true;
+                        break;
                     }
                     SedCmd::Quit => {
                         quit = true;
+                        break;
                     }
-                }
-                if quit {
-                    break;
+                    SedCmd::Append(text) => {
+                        pending_appends.push(text.clone());
+                    }
+                    SedCmd::Insert(text) => {
+                        file_out.push_str(text);
+                        file_out.push('\n');
+                    }
+                    SedCmd::Change(text) => {
+                        file_out.push_str(text);
+                        file_out.push('\n');
+                        deleted = true;
+                        break;
+                    }
+                    SedCmd::NextAppend => {
+                        if at + 1 < lines.len() {
+                            at += 1;
+                            line_number = at + 1;
+                            current.push('\n');
+                            current.push_str(lines[at]);
+                        } else {
+                            quit = true;
+                            break;
+                        }
+                    }
+                    SedCmd::HoldCopy => hold_space = current.clone(),
+                    SedCmd::HoldAppend => {
+                        hold_space.push('\n');
+                        hold_space.push_str(&current);
+                    }
+                    SedCmd::GetCopy => current = hold_space.clone(),
+                    SedCmd::GetAppend => {
+                        current.push('\n');
+                        current.push_str(&hold_space);
+                    }
+                    SedCmd::Exchange => std::mem::swap(&mut current, &mut hold_space),
+                    SedCmd::Block(inner_rules) => {
+                        let mut inner_open = vec![false; inner_rules.len()];
+                        for (i_at, inner) in inner_rules.iter().enumerate() {
+                            let raw_hit = match (&inner.from, &inner.to) {
+                                (None, _) => true,
+                                (Some(f), None) => addr_hit(f, &current, line_number),
+                                (Some(f), Some(t)) => {
+                                    if inner_open[i_at] {
+                                        if addr_hit(t, &current, line_number) {
+                                            inner_open[i_at] = false;
+                                        }
+                                        true
+                                    } else if addr_hit(f, &current, line_number) {
+                                        inner_open[i_at] = true;
+                                        true
+                                    } else {
+                                        false
+                                    }
+                                }
+                            };
+                            let hit = if inner.negated { !raw_hit } else { raw_hit };
+                            if !hit {
+                                continue;
+                            }
+                            match &inner.cmd {
+                                SedCmd::Substitute {
+                                    regex,
+                                    replacement,
+                                    global,
+                                    occurrence,
+                                    print_on_sub,
+                                } => {
+                                    let (next, changed) = substitute_sed(
+                                        regex,
+                                        &current,
+                                        replacement,
+                                        *global,
+                                        *occurrence,
+                                    );
+                                    current = next;
+                                    if changed && *print_on_sub {
+                                        file_out.push_str(&format!("{current}\n"));
+                                    }
+                                }
+                                SedCmd::Print => file_out.push_str(&format!("{current}\n")),
+                                SedCmd::LineNumber => file_out.push_str(&format!("{line_number}\n")),
+                                SedCmd::Delete => {
+                                    deleted = true;
+                                    break;
+                                }
+                                SedCmd::Quit => {
+                                    quit = true;
+                                    break;
+                                }
+                                SedCmd::Append(text) => pending_appends.push(text.clone()),
+                                SedCmd::Insert(text) => {
+                                    file_out.push_str(text);
+                                    file_out.push('\n');
+                                }
+                                SedCmd::Change(text) => {
+                                    file_out.push_str(text);
+                                    file_out.push('\n');
+                                    deleted = true;
+                                    break;
+                                }
+                                SedCmd::HoldCopy => hold_space = current.clone(),
+                                SedCmd::HoldAppend => {
+                                    hold_space.push('\n');
+                                    hold_space.push_str(&current);
+                                }
+                                SedCmd::GetCopy => current = hold_space.clone(),
+                                SedCmd::GetAppend => {
+                                    current.push('\n');
+                                    current.push_str(&hold_space);
+                                }
+                                SedCmd::Exchange => std::mem::swap(&mut current, &mut hold_space),
+                                _ => {}
+                            }
+                        }
+                        if deleted || quit {
+                            break;
+                        }
+                    }
                 }
             }
             if quit {
                 if !quiet && !deleted {
                     file_out.push_str(&format!("{current}\n"));
                 }
+                for app in pending_appends {
+                    file_out.push_str(&format!("{app}\n"));
+                }
                 break;
             }
             if !deleted && !quiet {
                 file_out.push_str(&format!("{current}\n"));
             }
+            for app in pending_appends {
+                file_out.push_str(&format!("{app}\n"));
+            }
+            at += 1;
         }
         if inplace && !paths.is_empty() {
             let path = shell.resolve_working_path(&name);
@@ -3226,29 +4014,41 @@ fn sed(shell: &mut Shell, io: &Io, args: &[String]) -> ExecResult {
     Ok(0)
 }
 
-fn substitute(regex: &Regex, line: &str, replacement: &str, global: bool) -> String {
-    // The matches are laid over the whole line in byte offsets: `^` anchors once at the
-    // line start (rescanning a tail would re-anchor it at every step), and the spans
-    // slice `line` directly whatever multibyte text sits in front of them.
+fn substitute_sed(
+    regex: &Regex,
+    line: &str,
+    replacement: &str,
+    global: bool,
+    occurrence: Option<usize>,
+) -> (String, bool) {
     let mut out = String::new();
     let mut at = 0usize;
     let mut last_end: Option<usize> = None;
+    let mut seen = 0usize;
+    let mut changed = false;
     for found in regex.find_iter(line) {
-        // An empty match right where the previous match ended is no match — GNU's
-        // rule (`s/x*/-/g` over `xab` is `-a-b-`).
         if found.start == found.end && last_end == Some(found.start) {
+            continue;
+        }
+        seen += 1;
+        last_end = Some(found.end);
+        let should_replace = match occurrence {
+            Some(n) => seen == n,
+            None => true,
+        };
+        if !should_replace {
             continue;
         }
         out.push_str(&line[at..found.start]);
         out.push_str(&expand_replacement(replacement, line, &found));
         at = found.end;
-        last_end = Some(found.end);
+        changed = true;
         if !global {
             break;
         }
     }
     out.push_str(&line[at..]);
-    out
+    (out, changed)
 }
 
 fn expand_replacement(replacement: &str, text: &str, found: &super::regexlite::Match) -> String {
@@ -3281,23 +4081,36 @@ fn parse_sed(script: &str, ere: bool) -> Result<Vec<SedRule>, String> {
     let mut rest: String = script.trim().to_owned();
     while !rest.is_empty() {
         if rest.starts_with('#') {
-            // A comment runs to the end of the script.
+            if let Some(nl) = rest.find('\n') {
+                rest = rest[nl + 1..].trim_start().to_owned();
+                continue;
+            }
             break;
         }
-        // Up to two addresses, then the command.
         let (from, after_from) = take_addr(&rest, ere)?;
-        rest = after_from;
+        rest = after_from.trim_start_matches([' ', '\t']).to_owned();
         let mut to = None;
         if rest.starts_with(',') {
-            let (second, after_to) = take_addr(&rest[1..], ere)?;
+            let (second, after_to) = take_addr(rest[1..].trim_start_matches([' ', '\t']), ere)?;
             to = second;
-            rest = after_to;
+            rest = after_to.trim_start_matches([' ', '\t']).to_owned();
         }
+        let negated = if let Some(after_bang) = rest.strip_prefix('!') {
+            rest = after_bang.trim_start_matches([' ', '\t']).to_owned();
+            true
+        } else {
+            false
+        };
         let (cmd, after_cmd) = take_cmd(&rest, ere)?;
-        rules.push(SedRule { from, to, cmd });
+        rules.push(SedRule {
+            from,
+            to,
+            negated,
+            cmd,
+        });
         rest = after_cmd
             .trim_start()
-            .trim_start_matches(';')
+            .trim_start_matches([';', '\n'])
             .trim_start()
             .to_owned();
     }
@@ -3335,6 +4148,18 @@ fn take_addr(script: &str, ere: bool) -> Result<(Option<SedAddr>, String), Strin
     Ok((Some(SedAddr::Line(line)), script[digits.len()..].to_owned()))
 }
 
+fn take_sed_text_arg(after_cmd: &str) -> (String, String) {
+    let trimmed = after_cmd
+        .strip_prefix('\\')
+        .unwrap_or(after_cmd)
+        .trim_start_matches([' ', '\t']);
+    let trimmed = trimmed.strip_prefix('\n').unwrap_or(trimmed);
+    match trimmed.find('\n') {
+        Some(nl) => (trimmed[..nl].to_owned(), trimmed[nl + 1..].to_owned()),
+        None => (trimmed.to_owned(), String::new()),
+    }
+}
+
 fn take_cmd(script: &str, ere: bool) -> Result<(SedCmd, String), String> {
     let mut chars = script.chars();
     let Some(cmd) = chars.next() else {
@@ -3345,7 +4170,6 @@ fn take_cmd(script: &str, ere: bool) -> Result<(SedCmd, String), String> {
             let Some(delim) = chars.next() else {
                 return Err("s needs a delimiter".into());
             };
-            // Split s/pat/rep/flags on the unescaped delimiter.
             let body: Vec<char> = script.chars().skip(2).collect();
             let mut parts: Vec<String> = Vec::new();
             let mut current = String::new();
@@ -3364,8 +4188,7 @@ fn take_cmd(script: &str, ere: bool) -> Result<(SedCmd, String), String> {
                         index += 1;
                         break;
                     }
-                } else if c == ';' && parts.len() >= 2 {
-                    // The flags end where the next command begins (`s/a/b/g;2d`).
+                } else if (c == ';' || c == '\n') && parts.len() >= 2 {
                     break;
                 } else {
                     current.push(c);
@@ -3382,19 +4205,24 @@ fn take_cmd(script: &str, ere: bool) -> Result<(SedCmd, String), String> {
             let pattern = parts[0].replace(&delim_text, &delim.to_string());
             let replacement = parts[1].replace(&delim_text, &delim.to_string());
             let flags = parts.get(2).cloned().unwrap_or_default();
-            let regex = Regex::compile(&pattern, ere, flags.contains('i'))?;
+            let icase = flags.contains('i') || flags.contains('I');
+            let regex = Regex::compile(&pattern, ere, icase)?;
             let global = flags.contains('g');
+            let print_on_sub = flags.contains('p');
+            let num_str: String = flags.chars().filter(|c| c.is_ascii_digit()).collect();
+            let occurrence = num_str.parse::<usize>().ok().filter(|&n| n > 0);
             let rest: String = body[index.min(body.len())..].iter().collect();
             Ok((
                 SedCmd::Substitute {
                     regex,
                     replacement,
                     global,
+                    occurrence,
+                    print_on_sub,
                 },
                 rest,
             ))
         }
-        // y/from/to/: per-character transliteration, both sets same length.
         'y' => {
             let Some(delim) = chars.next() else {
                 return Err("y needs a delimiter".into());
@@ -3433,8 +4261,49 @@ fn take_cmd(script: &str, ere: bool) -> Result<(SedCmd, String), String> {
             Ok((SedCmd::Transliterate { from, to }, rest))
         }
         'p' => Ok((SedCmd::Print, script[1..].to_owned())),
+        '=' => Ok((SedCmd::LineNumber, script[1..].to_owned())),
         'd' => Ok((SedCmd::Delete, script[1..].to_owned())),
         'q' => Ok((SedCmd::Quit, script[1..].to_owned())),
+        'N' => Ok((SedCmd::NextAppend, script[1..].to_owned())),
+        'h' => Ok((SedCmd::HoldCopy, script[1..].to_owned())),
+        'H' => Ok((SedCmd::HoldAppend, script[1..].to_owned())),
+        'g' => Ok((SedCmd::GetCopy, script[1..].to_owned())),
+        'G' => Ok((SedCmd::GetAppend, script[1..].to_owned())),
+        'x' => Ok((SedCmd::Exchange, script[1..].to_owned())),
+        '{' => {
+            let mut depth = 1usize;
+            let mut end_idx = None;
+            for (byte_i, ch) in script[1..].char_indices() {
+                match ch {
+                    '{' => depth += 1,
+                    '}' => {
+                        depth -= 1;
+                        if depth == 0 {
+                            end_idx = Some(byte_i + 1);
+                            break;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            let Some(close_at) = end_idx else {
+                return Err("unterminated { block".into());
+            };
+            let inner_rules = parse_sed(&script[1..close_at], ere)?;
+            Ok((SedCmd::Block(inner_rules), script[close_at + 1..].to_owned()))
+        }
+        'a' => {
+            let (text, rest) = take_sed_text_arg(&script[1..]);
+            Ok((SedCmd::Append(text), rest))
+        }
+        'i' => {
+            let (text, rest) = take_sed_text_arg(&script[1..]);
+            Ok((SedCmd::Insert(text), rest))
+        }
+        'c' => {
+            let (text, rest) = take_sed_text_arg(&script[1..]);
+            Ok((SedCmd::Change(text), rest))
+        }
         other => Err(format!("sed: {other}: unsupported command")),
     }
 }
@@ -3446,14 +4315,27 @@ fn env(shell: &mut Shell, io: &Io, args: &[String]) -> ExecResult {
     let mut extra: Vec<(String, String)> = Vec::new();
     let mut unset: Vec<String> = Vec::new();
     let mut ignore_env = false;
+    let mut chdir: Option<String> = None;
     while index < args.len() {
         let arg = args[index].as_str();
         if arg == "--" {
             index += 1;
             break;
         }
-        if arg == "-i" || arg == "--ignore-environment" {
+        if arg == "-i" || arg == "--ignore-environment" || arg == "-" {
             ignore_env = true;
+            index += 1;
+            continue;
+        }
+        if arg == "-C" || arg == "--chdir" {
+            if let Some(dir) = args.get(index + 1) {
+                chdir = Some(dir.clone());
+            }
+            index += 2;
+            continue;
+        }
+        if let Some(dir) = arg.strip_prefix("--chdir=") {
+            chdir = Some(dir.to_owned());
             index += 1;
             continue;
         }
@@ -3482,17 +4364,25 @@ fn env(shell: &mut Shell, io: &Io, args: &[String]) -> ExecResult {
         }
         break;
     }
-    let _ = ignore_env;
-    // A command looked up without PATH fails the way execvp does.
-    let path_gone = unset.iter().any(|name| name == "PATH");
+    let path_gone = unset.iter().any(|name| name == "PATH")
+        || (ignore_env && !extra.iter().any(|(k, _)| k == "PATH"));
     if index >= args.len() {
-        for (key, value) in shell.child_env(&extra) {
+        let pairs: Vec<(String, String)> = if ignore_env {
+            extra.clone()
+        } else {
+            shell
+                .child_env(&extra)
+                .into_iter()
+                .filter(|(k, _)| !unset.iter().any(|u| u == k))
+                .collect()
+        };
+        for (key, value) in pairs {
             io.out_str(&format!("{key}={value}\n"));
         }
         return Ok(0);
     }
     let name = args[index].clone();
-    if path_gone && !super::builtins::is_builtin(&name) {
+    if path_gone && !super::builtins::is_builtin(&name) && !is_applet(&name) {
         io.err_str(&format!(
             "env: \u{2018}{name}\u{2019}: No such file or directory\n"
         ));
@@ -3507,16 +4397,25 @@ fn env(shell: &mut Shell, io: &Io, args: &[String]) -> ExecResult {
         ));
         return Ok(127);
     }
-    // The pairs ride the command's environment: externals through the
-    // spawn env, applets and builtins through the shell's own variables
-    // for the call's lifetime.
-    if super::builtins::is_builtin(&name) || is_applet(&name) {
+    let saved_cwd = if let Some(ref dir) = chdir {
+        let target = shell.resolve_working_path(dir);
+        if !target.is_dir() {
+            io.err_str(&format!("env: cannot change directory to '{dir}': No such file or directory\n"));
+            return Ok(125);
+        }
+        Some(std::mem::replace(&mut shell.cwd, target))
+    } else {
+        None
+    };
+    let result = if super::builtins::is_builtin(&name) || is_applet(&name) {
+        let saved_vars = if ignore_env {
+            Some(std::mem::take(&mut shell.vars))
+        } else {
+            None
+        };
         let unset_saved: Vec<(String, Option<String>)> = unset
             .iter()
-            .map(|key| {
-                let had = shell.get_var(key).map(|value| value.to_owned());
-                (key.clone(), had)
-            })
+            .map(|key| (key.clone(), shell.get_var(key)))
             .collect();
         for key in &unset {
             shell.vars.remove(key);
@@ -3524,7 +4423,7 @@ fn env(shell: &mut Shell, io: &Io, args: &[String]) -> ExecResult {
         let saved: Vec<(String, Option<String>)> = extra
             .iter()
             .map(|(key, value)| {
-                let had = shell.get_var(key).map(|value| value.to_owned());
+                let had = shell.get_var(key);
                 shell.set_var(key, value);
                 shell.export_var(key, None);
                 (key.clone(), had)
@@ -3532,39 +4431,62 @@ fn env(shell: &mut Shell, io: &Io, args: &[String]) -> ExecResult {
             .collect();
         let mut argv: Vec<String> = vec![name.clone()];
         argv.extend_from_slice(&args[index + 1..]);
-        let result = shell.run_argv(&argv, io);
-        for (key, had) in unset_saved {
-            match had {
-                Some(value) => shell.set_var(&key, &value),
-                None => {
-                    shell.vars.remove(&key);
+        let res = shell.run_argv(&argv, io);
+        if let Some(prev_vars) = saved_vars {
+            shell.vars = prev_vars;
+        } else {
+            for (key, had) in unset_saved {
+                match had {
+                    Some(value) => shell.set_var(&key, &value),
+                    None => {
+                        shell.vars.remove(&key);
+                    }
+                }
+            }
+            for (key, had) in saved {
+                match had {
+                    Some(value) => shell.set_var(&key, &value),
+                    None => {
+                        shell.vars.remove(&key);
+                    }
                 }
             }
         }
-        for (key, had) in saved {
-            match had {
-                Some(value) => shell.set_var(&key, &value),
-                None => {
-                    shell.vars.remove(&key);
-                }
-            }
-        }
-        return result;
+        res
+    } else {
+        shell.spawn_external(&name, &args[index + 1..], &extra, io)
+    };
+    if let Some(prev) = saved_cwd {
+        shell.cwd = prev;
     }
-    shell.spawn_external(&name, &args[index + 1..], &extra, io)
+    result
 }
 
 fn which(shell: &mut Shell, io: &Io, args: &[String]) -> ExecResult {
+    let mut all = false;
+    let mut names: Vec<&String> = Vec::new();
+    for arg in args {
+        if arg == "-a" {
+            all = true;
+        } else if !arg.starts_with('-') {
+            names.push(arg);
+        }
+    }
     let mut status = 0;
     let self_exe = std::env::current_exe()
         .ok()
         .map(|p| p.display().to_string());
-    for name in args {
+    for name in names {
+        let mut found = false;
         if super::builtins::is_builtin(name) || is_applet(name) {
             io.out_str(&format!("{}\n", self_exe.as_deref().unwrap_or("ggs-bash")));
-        } else if let Some(path) = resolve_on_path(name, &shell.path_var()) {
-            // The PATH hit prints in the MSYS dialect; a Git Bash `usr/bin` hit
-            // answers exactly what Git Bash's own `which` says.
+            found = true;
+            if !all {
+                continue;
+            }
+        }
+        if let Some(path) = resolve_on_path(name, &shell.path_var()) {
+            found = true;
             if let Some(usr_bin) = super::exec::git_usr_bin_from(&shell.path_var()) {
                 if path.starts_with(&usr_bin) {
                     io.out_str(&format!("/usr/bin/{name}\n"));
@@ -3572,7 +4494,8 @@ fn which(shell: &mut Shell, io: &Io, args: &[String]) -> ExecResult {
                 }
             }
             io.out_str(&format!("{}\n", super::msys::to_msys(&path)));
-        } else {
+        }
+        if !found {
             io.err_str(&format!(
                 "which: no {name} in ({})\n",
                 shell.path_var()
@@ -3584,47 +4507,87 @@ fn which(shell: &mut Shell, io: &Io, args: &[String]) -> ExecResult {
 }
 
 fn basename(shell: &mut Shell, io: &Io, args: &[String]) -> ExecResult {
-    let (_, rest) = parse_flags(args);
-    let Some(path) = rest.first() else {
+    let mut multiple = false;
+    let mut suffix: Option<String> = None;
+    let mut rest: Vec<String> = Vec::new();
+    let mut idx = 0;
+    while idx < args.len() {
+        match args[idx].as_str() {
+            "-a" | "--multiple" => multiple = true,
+            "-s" | "--suffix" => {
+                multiple = true;
+                idx += 1;
+                suffix = args.get(idx).cloned();
+            }
+            other if other.starts_with("--suffix=") => {
+                multiple = true;
+                suffix = Some(other["--suffix=".len()..].to_owned());
+            }
+            "--" => {
+                rest.extend(args[idx + 1..].iter().cloned());
+                break;
+            }
+            other if !other.starts_with('-') => rest.push(other.to_owned()),
+            _ => {}
+        }
+        idx += 1;
+    }
+    if rest.is_empty() {
         io.err_str("basename: a path is required\n");
         return Ok(1);
-    };
-    let trimmed = path.trim_end_matches(['/', '\\']);
-    let mut name = trimmed.rsplit(['/', '\\']).next().unwrap_or(trimmed);
-    if let Some(suffix) = rest.get(1) {
-        if let Some(stripped) = name.strip_suffix(suffix.as_str()) {
-            name = stripped;
-        }
     }
     let _ = shell;
-    io.out_str(&format!("{name}\n"));
+    let emit_one = |path: &str, suf: Option<&str>| {
+        let trimmed = path.trim_end_matches(['/', '\\']);
+        let mut name = if trimmed.is_empty() && !path.is_empty() {
+            "/"
+        } else {
+            trimmed.rsplit(['/', '\\']).next().unwrap_or(trimmed)
+        };
+        if let Some(s) = suf {
+            if let Some(stripped) = name.strip_suffix(s) {
+                if !stripped.is_empty() {
+                    name = stripped;
+                }
+            }
+        }
+        io.out_str(&format!("{name}\n"));
+    };
+    if multiple {
+        for path in &rest {
+            emit_one(path, suffix.as_deref());
+        }
+    } else {
+        emit_one(&rest[0], rest.get(1).map(String::as_str));
+    }
     Ok(0)
 }
 
 fn dirname(shell: &mut Shell, io: &Io, args: &[String]) -> ExecResult {
     let (_, rest) = parse_flags(args);
-    let Some(path) = rest.first() else {
+    if rest.is_empty() {
         io.err_str("dirname: a path is required\n");
         return Ok(1);
-    };
-    // GNU strips the trailing slashes first: `dirname /a/` is `/`, not `/a`.
-    let normalized = path.replace('\\', "/");
-    let trimmed = normalized.trim_end_matches('/');
-    let body = if trimmed.is_empty() && normalized.contains('/') {
-        "/"
-    } else {
-        trimmed
-    };
-    let mut name = match body.rfind('/') {
-        Some(0) => "/".to_owned(),
-        Some(at) => body[..at].trim_end_matches('/').to_owned(),
-        None => ".".to_owned(),
-    };
-    if name.is_empty() {
-        name = "/".to_owned();
     }
     let _ = shell;
-    io.out_str(&format!("{name}\n"));
+    for path in &rest {
+        let normalized = path.replace('\\', "/");
+        let trimmed = normalized.trim_end_matches('/');
+        let body = if trimmed.is_empty() && normalized.contains('/') {
+            "/"
+        } else {
+            trimmed
+        };
+        let mut name = match body.rfind('/') {
+            Some(0) => "/".to_owned(),
+            Some(at) => body[..at].trim_end_matches('/').to_owned(),
+            None => ".".to_owned(),
+        };
+        if name.is_empty() {
+            name = "/".to_owned();
+        }
+        io.out_str(&format!("{name}\n"));
+    }
     Ok(0)
 }
 
@@ -3643,64 +4606,161 @@ fn realpath(shell: &mut Shell, io: &Io, args: &[String]) -> ExecResult {
     Ok(status)
 }
 
+fn parse_date_string(value: &str) -> Option<i64> {
+    let trimmed = value.trim();
+    if let Some(epoch) = trimmed.strip_prefix('@').and_then(|n| n.parse::<i64>().ok()) {
+        return Some(epoch);
+    }
+    let now = super::localtime::now_unix();
+    match trimmed.to_ascii_lowercase().as_str() {
+        "now" | "today" => return Some(now),
+        "yesterday" => return Some(now - 86_400),
+        "tomorrow" => return Some(now + 86_400),
+        _ => {}
+    }
+    // YYYY-MM-DD[ T]HH:MM[:SS]
+    let (date_part, time_part) = trimmed
+        .split_once('T')
+        .or_else(|| trimmed.split_once(' '))
+        .unwrap_or((trimmed, ""));
+    let mut dparts = date_part.split('-');
+    let year: i64 = dparts.next()?.parse().ok()?;
+    let month: u32 = dparts.next()?.parse().ok()?;
+    let day: u32 = dparts.next()?.parse().ok()?;
+    if dparts.next().is_some() || !(1..=12).contains(&month) || !(1..=31).contains(&day) {
+        return None;
+    }
+    let days = super::localtime::days_from_civil(year, month, day);
+    let time_clean = time_part.trim_end_matches('Z');
+    let (hour, min, sec): (i64, i64, i64) = if time_clean.is_empty() {
+        (0, 0, 0)
+    } else {
+        let mut tparts = time_clean.split(':');
+        let h: i64 = tparts.next()?.parse().ok()?;
+        let m: i64 = tparts.next().and_then(|s| s.parse().ok()).unwrap_or(0);
+        let s: i64 = tparts.next().and_then(|s| s.parse().ok()).unwrap_or(0);
+        (h, m, s)
+    };
+    let utc = days * 86_400 + hour * 3600 + min * 60 + sec;
+    if time_part.ends_with('Z') {
+        Some(utc)
+    } else {
+        Some(utc - super::localtime::local_offset_seconds())
+    }
+}
+
+fn unix_to_utc(unix: i64) -> Civil {
+    let days = unix.div_euclid(86_400);
+    let rem = unix.rem_euclid(86_400);
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe as i64 + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = y + i64::from(m <= 2);
+    Civil {
+        year,
+        month: m as u32,
+        day: d as u32,
+        hour: (rem / 3600) as u32,
+        minute: ((rem % 3600) / 60) as u32,
+        second: (rem % 60) as u32,
+    }
+}
+
 fn date(shell: &mut Shell, io: &Io, args: &[String]) -> ExecResult {
-    let format = args
-        .iter()
-        .find(|a| a.starts_with('+'))
-        .map(|a| a[1..].to_owned())
-        .unwrap_or_else(|| "%a %b %e %H:%M:%S %Z %Y".to_owned());
-    // `-d @N` names a moment; `-r FILE` a file's mtime; neither means now.
-    let mut moment: Option<Civil> = None;
+    let mut utc = false;
+    let mut iso_mode = false;
+    let mut rfc_mode = false;
+    let mut custom_format: Option<String> = None;
     let mut moment_unix: Option<i64> = None;
     let mut index = 0usize;
     while index < args.len() {
-        match args[index].as_str() {
-            "-d" | "--date" => {
-                if let Some(value) = args.get(index + 1) {
-                    if let Some(epoch) = value.strip_prefix('@').and_then(|n| n.parse::<i64>().ok()) {
-                        moment_unix = Some(epoch);
-                        moment = Some(unix_to_local(epoch));
+        let arg = args[index].as_str();
+        if let Some(fmt) = arg.strip_prefix('+') {
+            custom_format = Some(fmt.to_owned());
+        } else if arg == "-u" || arg == "--utc" || arg == "--universal" {
+            utc = true;
+        } else if arg == "-I" || arg == "--iso-8601" || arg.starts_with("--iso-8601=") {
+            iso_mode = true;
+        } else if arg == "-R" || arg == "--rfc-email" || arg == "--rfc-2822" {
+            rfc_mode = true;
+        } else if arg == "-d" || arg == "--date" {
+            if let Some(value) = args.get(index + 1) {
+                match parse_date_string(value) {
+                    Some(ts) => moment_unix = Some(ts),
+                    None => {
+                        io.err_str(&format!("date: invalid date '{value}'\n"));
+                        return Ok(1);
                     }
-                    index += 1;
+                }
+                index += 1;
+            }
+        } else if let Some(value) = arg.strip_prefix("--date=") {
+            match parse_date_string(value) {
+                Some(ts) => moment_unix = Some(ts),
+                None => {
+                    io.err_str(&format!("date: invalid date '{value}'\n"));
+                    return Ok(1);
                 }
             }
-            "-r" | "--reference" => {
-                if let Some(file) = args.get(index + 1) {
-                    let resolved = shell.resolve_working_path(file);
-                    match std::fs::metadata(&resolved).and_then(|m| m.modified()) {
-                        Ok(stamp) => {
-                            let secs = stamp
-                                .duration_since(std::time::UNIX_EPOCH)
-                                .map(|span| span.as_secs() as i64)
-                                .unwrap_or(0);
-                            moment_unix = Some(secs);
-                            moment = Some(unix_to_local(secs));
-                        }
-                        Err(error) => {
-                            io.err_str(&format!(
-                                "date: {file}: {}\n",
-                                io_error_text(&error)
-                            ));
-                            return Ok(1);
-                        }
+        } else if arg == "-r" || arg == "--reference" {
+            if let Some(file) = args.get(index + 1) {
+                let resolved = shell.resolve_working_path(file);
+                match std::fs::metadata(&resolved).and_then(|m| m.modified()) {
+                    Ok(stamp) => {
+                        let secs = stamp
+                            .duration_since(std::time::UNIX_EPOCH)
+                            .map(|span| span.as_secs() as i64)
+                            .unwrap_or(0);
+                        moment_unix = Some(secs);
                     }
-                    index += 1;
+                    Err(error) => {
+                        io.err_str(&format!("date: {file}: {}\n", io_error_text(&error)));
+                        return Ok(1);
+                    }
                 }
+                index += 1;
             }
-            _ => {}
         }
         index += 1;
     }
-    let now = moment.unwrap_or_else(local_now);
+    let format = custom_format.unwrap_or_else(|| {
+        if iso_mode {
+            "%Y-%m-%d".to_owned()
+        } else if rfc_mode {
+            "%a, %d %b %Y %H:%M:%S %z".to_owned()
+        } else {
+            "%a %b %e %H:%M:%S %Z %Y".to_owned()
+        }
+    });
     let unix_now = moment_unix.unwrap_or_else(super::localtime::now_unix);
-    io.out_str(&format_date_at(&format, &now, unix_now));
+    let now = if utc {
+        unix_to_utc(unix_now)
+    } else if moment_unix.is_some() {
+        unix_to_local(unix_now)
+    } else {
+        local_now()
+    };
+    io.out_str(&format_date_at(&format, &now, unix_now, utc));
     io.out_str("\n");
     Ok(0)
 }
 
-
-fn format_date_at(format: &str, now: &Civil, unix_now: i64) -> String {
-    let offset = super::localtime::local_offset_seconds();
+fn format_date_at(format: &str, now: &Civil, unix_now: i64, utc: bool) -> String {
+    let offset = if utc {
+        0
+    } else {
+        super::localtime::local_offset_seconds()
+    };
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.subsec_nanos())
+        .unwrap_or(0);
     let mut out = String::new();
     let mut chars = format.chars();
     const DAYS: [&str; 7] = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
@@ -3721,6 +4781,7 @@ fn format_date_at(format: &str, now: &Civil, unix_now: i64) -> String {
             Some('H') => out.push_str(&format!("{:02}", now.hour)),
             Some('M') => out.push_str(&format!("{:02}", now.minute)),
             Some('S') => out.push_str(&format!("{:02}", now.second)),
+            Some('N') => out.push_str(&format!("{nanos:09}")),
             Some('F') => out.push_str(&format!("{}-{:02}-{:02}", now.year, now.month, now.day)),
             Some('T') => out.push_str(&format!(
                 "{:02}:{:02}:{:02}",
@@ -3732,7 +4793,7 @@ fn format_date_at(format: &str, now: &Civil, unix_now: i64) -> String {
                 let minutes = offset.abs() / 60;
                 out.push_str(&format!("{sign}{:02}{:02}", minutes / 60, minutes % 60));
             }
-            Some('Z') => out.push_str(""),
+            Some('Z') => out.push_str(if utc { "UTC" } else { "" }),
             Some('a') => out.push_str(DAYS[now.weekday() as usize]),
             Some('A') => out.push_str(
                 ["Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"]
@@ -3759,7 +4820,6 @@ fn format_date_at(format: &str, now: &Civil, unix_now: i64) -> String {
                 out.push_str(&format!("{twelve:02}"));
             }
             Some('j') => {
-                // The day of the year, 001-based.
                 let start = super::localtime::days_from_civil(now.year, 1, 1);
                 let today = super::localtime::days_from_civil(now.year, now.month, now.day);
                 out.push_str(&format!("{:03}", today - start + 1));
@@ -3782,7 +4842,6 @@ fn format_date_at(format: &str, now: &Civil, unix_now: i64) -> String {
                 other => other.to_string(),
             }),
             Some('V') => {
-                // ISO week number: the week of the first Thursday's year.
                 let start = super::localtime::days_from_civil(now.year, 1, 1);
                 let today = super::localtime::days_from_civil(now.year, now.month, now.day);
                 let iso = today - start + 1 + 3;
@@ -3824,19 +4883,43 @@ fn format_date_at(format: &str, now: &Civil, unix_now: i64) -> String {
     out
 }
 
-fn sleep(_shell: &mut Shell, _io: &Io, args: &[String]) -> ExecResult {
-    let total: Result<f64, _> = args
-        .iter()
-        .filter(|a| !a.starts_with('-'))
-        .map(|a| a.parse::<f64>())
-        .sum();
-    match total {
-        Ok(seconds) if seconds >= 0.0 => {
-            std::thread::sleep(std::time::Duration::from_millis((seconds * 1000.0) as u64));
-            Ok(0)
-        }
-        _ => Ok(1),
+fn parse_duration_secs(raw: &str) -> Result<f64, ()> {
+    let (num_str, mul) = if let Some(s) = raw.strip_suffix('s') {
+        (s, 1.0)
+    } else if let Some(s) = raw.strip_suffix('m') {
+        (s, 60.0)
+    } else if let Some(s) = raw.strip_suffix('h') {
+        (s, 3600.0)
+    } else if let Some(s) = raw.strip_suffix('d') {
+        (s, 86_400.0)
+    } else {
+        (raw, 1.0)
+    };
+    let val = num_str.parse::<f64>().map_err(|_| ())?;
+    if val < 0.0 || !val.is_finite() {
+        return Err(());
     }
+    Ok(val * mul)
+}
+
+fn sleep(_shell: &mut Shell, _io: &Io, args: &[String]) -> ExecResult {
+    let mut total = 0.0f64;
+    let mut saw_any = false;
+    for arg in args {
+        if arg.starts_with('-') {
+            continue;
+        }
+        saw_any = true;
+        match parse_duration_secs(arg) {
+            Ok(secs) => total += secs,
+            Err(()) => return Ok(1),
+        }
+    }
+    if !saw_any {
+        return Ok(1);
+    }
+    std::thread::sleep(std::time::Duration::from_millis((total * 1000.0) as u64));
+    Ok(0)
 }
 
 fn seq(shell: &mut Shell, io: &Io, args: &[String]) -> ExecResult {
@@ -4000,53 +5083,222 @@ enum DiffEdit {
 
 /// `diff a b` — unified output, exit 0 identical / 1 different (the AI-facing shape;
 /// `-u` is accepted and identical). Recursive directory compare is not supported.
+#[derive(Clone, Copy)]
+struct DiffOpts {
+    unified: bool,
+    context: usize,
+    brief: bool,
+    ignore_case: bool,
+    ignore_all_space: bool,
+    ignore_space_change: bool,
+    ignore_blank_lines: bool,
+    recursive: bool,
+    new_file: bool,
+}
+
+fn diff_normalize_line(line: &str, opts: DiffOpts) -> String {
+    let mut s = if opts.ignore_all_space {
+        line.chars().filter(|c| !c.is_whitespace()).collect()
+    } else if opts.ignore_space_change {
+        line.split_whitespace().collect::<Vec<_>>().join(" ")
+    } else {
+        line.to_owned()
+    };
+    if opts.ignore_case {
+        s = s.to_lowercase();
+    }
+    s
+}
+
 fn diff(shell: &mut Shell, io: &Io, args: &[String]) -> ExecResult {
-    // GNU's three shapes: the normal ed-style report (default), `-u`'s unified
-    // hunks with three context lines, and `-q`'s one-liner.
-    let mut unified = false;
-    let mut brief = false;
+    let mut opts = DiffOpts {
+        unified: false,
+        context: 3,
+        brief: false,
+        ignore_case: false,
+        ignore_all_space: false,
+        ignore_space_change: false,
+        ignore_blank_lines: false,
+        recursive: false,
+        new_file: false,
+    };
     let mut operands: Vec<String> = Vec::new();
-    for arg in args {
-        match arg.as_str() {
-            "-u" | "--unified" => unified = true,
-            "-q" | "--brief" => brief = true,
-            "-i" | "-w" | "-b" | "-B" | "--ignore-case" | "--ignore-all-space"
-            | "--ignore-blank-lines" | "--text" | "-a" | "--" => {}
-            other if other.starts_with('-') && other.len() > 1 => {
-                for c in other[1..].chars() {
-                    match c {
-                        'u' => unified = true,
-                        'q' => brief = true,
-                        _ => {}
+    let mut idx = 0;
+    let mut only_pos = false;
+    while idx < args.len() {
+        let arg = args[idx].as_str();
+        if !only_pos && arg == "--" {
+            only_pos = true;
+            idx += 1;
+            continue;
+        }
+        if !only_pos && arg.starts_with('-') && arg.len() > 1 {
+            match arg {
+                "-u" | "--unified" => opts.unified = true,
+                "-U" => {
+                    opts.unified = true;
+                    idx += 1;
+                    if let Some(n) = args.get(idx).and_then(|s| s.parse::<usize>().ok()) {
+                        opts.context = n;
+                    }
+                }
+                "-q" | "--brief" => opts.brief = true,
+                "-i" | "--ignore-case" => opts.ignore_case = true,
+                "-w" | "--ignore-all-space" => opts.ignore_all_space = true,
+                "-b" | "--ignore-space-change" => opts.ignore_space_change = true,
+                "-B" | "--ignore-blank-lines" => opts.ignore_blank_lines = true,
+                "-r" | "--recursive" => opts.recursive = true,
+                "-N" | "--new-file" => opts.new_file = true,
+                "--text" | "-a" => {}
+                other if other.starts_with("-U") => {
+                    opts.unified = true;
+                    if let Ok(n) = other[2..].parse::<usize>() {
+                        opts.context = n;
+                    }
+                }
+                other if other.starts_with("--unified=") => {
+                    opts.unified = true;
+                    if let Ok(n) = other["--unified=".len()..].parse::<usize>() {
+                        opts.context = n;
+                    }
+                }
+                other => {
+                    for c in other[1..].chars() {
+                        match c {
+                            'u' => opts.unified = true,
+                            'q' => opts.brief = true,
+                            'i' => opts.ignore_case = true,
+                            'w' => opts.ignore_all_space = true,
+                            'b' => opts.ignore_space_change = true,
+                            'B' => opts.ignore_blank_lines = true,
+                            'r' => opts.recursive = true,
+                            'N' => opts.new_file = true,
+                            _ => {}
+                        }
                     }
                 }
             }
-            other => operands.push(other.to_owned()),
+        } else {
+            operands.push(arg.to_owned());
         }
+        idx += 1;
     }
     if operands.len() != 2 {
         io.err_str("diff: two files are required\n");
         return Ok(2);
     }
     let resolved = resolve_paths(shell, &operands);
-    let (left_name, right_name) = (operands[0].clone(), operands[1].clone());
-    let left = match std::fs::read_to_string(&resolved[0]) {
+    if resolved[0].is_dir() && resolved[1].is_dir() {
+        return diff_dirs(
+            shell,
+            io,
+            &resolved[0],
+            &resolved[1],
+            &operands[0],
+            &operands[1],
+            opts,
+        );
+    }
+    diff_files(
+        shell,
+        io,
+        &resolved[0],
+        &resolved[1],
+        &operands[0],
+        &operands[1],
+        opts,
+    )
+}
+
+fn diff_dirs(
+    shell: &Shell,
+    io: &Io,
+    left_dir: &Path,
+    right_dir: &Path,
+    left_label: &str,
+    right_label: &str,
+    opts: DiffOpts,
+) -> ExecResult {
+    let mut names: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+    for dir in [left_dir, right_dir] {
+        if let Ok(rd) = std::fs::read_dir(dir) {
+            for e in rd.flatten() {
+                names.insert(e.file_name().to_string_lossy().into_owned());
+            }
+        }
+    }
+    let mut status = 0;
+    let lb = left_label.trim_end_matches('/');
+    let rb = right_label.trim_end_matches('/');
+    for name in names {
+        let lp = left_dir.join(&name);
+        let rp = right_dir.join(&name);
+        let ll = format!("{lb}/{name}");
+        let rl = format!("{rb}/{name}");
+        match (lp.exists(), rp.exists()) {
+            (true, false) => {
+                if opts.new_file && lp.is_file() {
+                    let rc = diff_files(shell, io, &lp, &rp, &ll, &rl, opts)?;
+                    if rc != 0 {
+                        status = status.max(rc);
+                    }
+                } else {
+                    io.out_str(&format!("Only in {lb}: {name}\n"));
+                    status = status.max(1);
+                }
+            }
+            (false, true) => {
+                if opts.new_file && rp.is_file() {
+                    let rc = diff_files(shell, io, &lp, &rp, &ll, &rl, opts)?;
+                    if rc != 0 {
+                        status = status.max(rc);
+                    }
+                } else {
+                    io.out_str(&format!("Only in {rb}: {name}\n"));
+                    status = status.max(1);
+                }
+            }
+            (true, true) => {
+                if lp.is_dir() && rp.is_dir() {
+                    if opts.recursive {
+                        let rc = diff_dirs(shell, io, &lp, &rp, &ll, &rl, opts)?;
+                        status = status.max(rc);
+                    } else {
+                        io.out_str(&format!("Common subdirectories: {ll} and {rl}\n"));
+                    }
+                } else {
+                    let rc = diff_files(shell, io, &lp, &rp, &ll, &rl, opts)?;
+                    status = status.max(rc);
+                }
+            }
+            (false, false) => {}
+        }
+    }
+    Ok(status)
+}
+
+fn diff_files(
+    shell: &Shell,
+    io: &Io,
+    left_path: &Path,
+    right_path: &Path,
+    left_name: &str,
+    right_name: &str,
+    opts: DiffOpts,
+) -> ExecResult {
+    let left = match std::fs::read_to_string(left_path) {
         Ok(text) => text,
+        Err(_) if opts.new_file => String::new(),
         Err(error) => {
-            io.err_str(&format!(
-                "diff: {left_name}: {}\n",
-                io_error_text(&error)
-            ));
+            io.err_str(&format!("diff: {left_name}: {}\n", io_error_text(&error)));
             return Ok(2);
         }
     };
-    let right = match std::fs::read_to_string(&resolved[1]) {
+    let right = match std::fs::read_to_string(right_path) {
         Ok(text) => text,
+        Err(_) if opts.new_file => String::new(),
         Err(error) => {
-            io.err_str(&format!(
-                "diff: {right_name}: {}\n",
-                io_error_text(&error)
-            ));
+            io.err_str(&format!("diff: {right_name}: {}\n", io_error_text(&error)));
             return Ok(2);
         }
     };
@@ -4058,17 +5310,21 @@ fn diff(shell: &mut Shell, io: &Io, args: &[String]) -> ExecResult {
         .split_inclusive('\n')
         .map(|l| l.trim_end_matches('\n'))
         .collect();
-    let edits = myers(&a, &b);
-    if edits.iter().all(|(edit, _)| matches!(edit, DiffEdit::Keep)) && a.len() == b.len() {
+    let a_norm: Vec<String> = a.iter().map(|l| diff_normalize_line(l, opts)).collect();
+    let b_norm: Vec<String> = b.iter().map(|l| diff_normalize_line(l, opts)).collect();
+    let edits = myers_with_keys(&a, &b, &a_norm, &b_norm);
+    let all_trivial = edits.iter().all(|(edit, line)| {
+        matches!(edit, DiffEdit::Keep)
+            || (opts.ignore_blank_lines && line.trim().is_empty())
+    });
+    if all_trivial {
         return Ok(0);
     }
-    if brief {
+    if opts.brief {
         io.out_str(&format!("Files {left_name} and {right_name} differ\n"));
         return Ok(1);
     }
-    if !unified {
-        // The normal format: one `Ra,rbXd` command per change block, `<`/`>` lines
-        // and a `---` separator between the sides.
+    if !opts.unified {
         let mut a_line = 0usize;
         let mut b_line = 0usize;
         let mut index = 0usize;
@@ -4094,7 +5350,6 @@ fn diff(shell: &mut Shell, io: &Io, args: &[String]) -> ExecResult {
                 .count();
             let a_start = a_line + 1;
             let b_start = b_line + 1;
-            // GNU's ranges: `start,end` multi-line, a bare number single-line.
             let range = |start: usize, count: usize| -> String {
                 if count <= 1 {
                     format!("{start}")
@@ -4110,7 +5365,6 @@ fn diff(shell: &mut Shell, io: &Io, args: &[String]) -> ExecResult {
                 ('a', format!("{a_line}"), range(b_start, added))
             };
             io.out_str(&format!("{left_range}{command}{right_range}\n"));
-            // GNU prints the whole left block, `---`, then the whole right block.
             for (edit, line) in &edits[start..end] {
                 if matches!(edit, DiffEdit::Remove) {
                     io.out_str(&format!("< {line}\n"));
@@ -4130,21 +5384,16 @@ fn diff(shell: &mut Shell, io: &Io, args: &[String]) -> ExecResult {
         }
         return Ok(1);
     }
-    // GNU stamps each header with the file's mtime (a tab between).
-    let stamp = |operand: &str| -> String {
-        match std::fs::metadata(shell.resolve_working_path(operand)).and_then(|m| m.modified()) {
-            Ok(moment) => moment
-                .duration_since(std::time::UNIX_EPOCH)
-                .ok()
-                .map(|_span| stat_time(Ok(moment)) )
-                .unwrap_or_default(),
+    let _ = shell;
+    let stamp = |path: &Path| -> String {
+        match std::fs::metadata(path).and_then(|m| m.modified()) {
+            Ok(moment) => stat_time(Ok(moment)),
             Err(_) => String::new(),
         }
     };
-    io.out_str(&format!("--- {left_name}\t{}\n", stamp(&left_name)));
-    io.out_str(&format!("+++ {right_name}\t{}\n", stamp(&right_name)));
-    // Hunks with three context lines around every changed span.
-    let context = 3usize;
+    io.out_str(&format!("--- {left_name}\t{}\n", stamp(left_path)));
+    io.out_str(&format!("+++ {right_name}\t{}\n", stamp(right_path)));
+    let context = opts.context;
     let mut index = 0usize;
     while index < edits.len() {
         if matches!(edits[index].0, DiffEdit::Keep) {
@@ -4200,6 +5449,79 @@ fn diff(shell: &mut Shell, io: &Io, args: &[String]) -> ExecResult {
     Ok(1)
 }
 
+fn myers_with_keys<'a>(
+    a: &[&'a str],
+    b: &[&'a str],
+    ak: &[String],
+    bk: &[String],
+) -> Vec<(DiffEdit, &'a str)> {
+    let n = a.len() as i64;
+    let m = b.len() as i64;
+    if n == 0 && m == 0 {
+        return Vec::new();
+    }
+    let max = (n + m + 1) as usize;
+    let offset = max as i64;
+    let mut v = vec![0i64; 2 * max + 1];
+    let mut trace: Vec<Vec<i64>> = Vec::new();
+    let mut d_final = 0i64;
+    'd: for d in 0..=max as i64 {
+        trace.push(v.clone());
+        let mut k = -d;
+        while k <= d {
+            let index = (k + offset) as usize;
+            let mut x = if k == -d || (k != d && v[index - 1] < v[index + 1]) {
+                v[index + 1]
+            } else {
+                v[index - 1] + 1
+            };
+            let mut y = x - k;
+            while x < n && y < m && ak[x as usize] == bk[y as usize] {
+                x += 1;
+                y += 1;
+            }
+            v[index] = x;
+            if x >= n && y >= m {
+                d_final = d;
+                break 'd;
+            }
+            k += 2;
+        }
+    }
+    let mut edits: Vec<(DiffEdit, &str)> = Vec::new();
+    let mut x = n;
+    let mut y = m;
+    for d in (0..=d_final).rev() {
+        let v = &trace[d as usize];
+        let k = x - y;
+        let index = (k + offset) as usize;
+        let prev_k = if k == -d || (k != d && v[index - 1] < v[index + 1]) {
+            k + 1
+        } else {
+            k - 1
+        };
+        let prev_x = v[(prev_k + offset) as usize];
+        let prev_y = prev_x - prev_k;
+        while x > prev_x && y > prev_y {
+            x -= 1;
+            y -= 1;
+            edits.push((DiffEdit::Keep, a[x as usize]));
+        }
+        if d > 0 {
+            if x > prev_x {
+                x -= 1;
+                edits.push((DiffEdit::Remove, a[x as usize]));
+            } else {
+                y -= 1;
+                edits.push((DiffEdit::Add, b[y as usize]));
+            }
+        }
+    }
+    edits.reverse();
+    edits
+}
+
+#[cfg(test)]
 fn myers<'a>(a: &[&'a str], b: &[&'a str]) -> Vec<(DiffEdit, &'a str)> {
     let n = a.len() as i64;
     let m = b.len() as i64;
@@ -4460,40 +5782,55 @@ fn uname(io: &Io, args: &[String]) -> ExecResult {
 /// `cygpath` — translate between the dialects: default `-u` (MSYS), `-w` Windows,
 /// `-m` mixed (drive + forward slashes).
 fn cygpath(shell: &mut Shell, io: &Io, args: &[String]) -> ExecResult {
-    let to_windows = args.iter().any(|arg| arg == "-w");
-    let to_mixed = args.iter().any(|arg| arg == "-m");
-    let paths: Vec<String> = args
-        .iter()
-        .filter(|arg| !arg.starts_with('-'))
-        .cloned()
-        .collect();
+    let (flags, paths) = parse_flags(args);
+    let to_windows = flags.contains('w');
+    let to_mixed = flags.contains('m');
+    let force_abs = flags.contains('a');
+    let path_list = flags.contains('p');
     if paths.is_empty() {
         io.err_str("cygpath: a path is required\n");
         return Ok(1);
     }
-    for path in &paths {
-        // Absolute in its own dialect translates as text — `/c/...` becomes `C:/...`
-        // whose absolute-ness a POSIX `Path` cannot see; only a relative operand
-        // anchors to the shell's cwd.
+    let convert_one = |path: &str| -> String {
         let absolute = path.starts_with('/')
             || (path.len() > 1
                 && path.as_bytes()[1] == b':'
                 && path.as_bytes()[0].is_ascii_alphabetic());
         let native = super::msys::from_msys(path);
-        let native = if absolute {
+        let native = if absolute && !force_abs {
             std::path::PathBuf::from(native)
         } else {
-            shell.resolve_working_path(&native)
+            let resolved = shell.resolve_working_path(&native);
+            if force_abs {
+                std::fs::canonicalize(&resolved).unwrap_or(resolved)
+            } else {
+                resolved
+            }
         };
-        let answer = if to_windows {
-            // -w speaks with backslashes (Git Bash's own output shape).
+        if to_windows {
             native.display().to_string().replace('/', "\\")
         } else if to_mixed {
             native.display().to_string().replace('\\', "/")
         } else {
             super::msys::to_msys(&native)
-        };
-        io.out_str(&format!("{answer}\n"));
+        }
+    };
+    for path in &paths {
+        if path_list {
+            let (in_sep, out_sep) = if to_windows || to_mixed {
+                (':', ";")
+            } else {
+                (';', ":")
+            };
+            let converted: Vec<String> = path
+                .split(in_sep)
+                .filter(|p| !p.is_empty())
+                .map(&convert_one)
+                .collect();
+            io.out_str(&format!("{}\n", converted.join(out_sep)));
+        } else {
+            io.out_str(&format!("{}\n", convert_one(path)));
+        }
     }
     Ok(0)
 }
@@ -4759,60 +6096,130 @@ fn base64_decode(text: &str) -> Result<Vec<u8>, String> {
 
 /// `du -sh path…` — the recursive size, `-s` summary only, `-h` human units.
 fn du(shell: &mut Shell, io: &Io, args: &[String]) -> ExecResult {
-    let human = args
-        .iter()
-        .any(|arg| arg.starts_with('-') && !arg.starts_with("--") && arg[1..].contains('h'));
-    let summary = args
-        .iter()
-        .any(|arg| arg.starts_with('-') && !arg.starts_with("--") && arg[1..].contains('s'));
-    let paths: Vec<String> = args
-        .iter()
-        .filter(|arg| !arg.starts_with('-'))
-        .cloned()
-        .collect();
+    let mut human = false;
+    let mut summary = false;
+    let mut all_files = false;
+    let mut grand_total = false;
+    let mut bytes_mode = false;
+    let mut max_depth: Option<usize> = None;
+    let mut paths: Vec<String> = Vec::new();
+    let mut idx = 0;
+    while idx < args.len() {
+        let arg = args[idx].as_str();
+        if arg == "-d" || arg == "--max-depth" {
+            idx += 1;
+            max_depth = args.get(idx).and_then(|s| s.parse().ok());
+        } else if let Some(v) = arg.strip_prefix("--max-depth=") {
+            max_depth = v.parse().ok();
+        } else if let Some(v) = arg.strip_prefix("-d").filter(|v| !v.is_empty()) {
+            max_depth = v.parse().ok();
+        } else if arg.starts_with('-') && !arg.starts_with("--") && arg.len() > 1 {
+            for c in arg[1..].chars() {
+                match c {
+                    'h' => human = true,
+                    's' => summary = true,
+                    'a' => all_files = true,
+                    'c' => grand_total = true,
+                    'b' => bytes_mode = true,
+                    _ => {}
+                }
+            }
+        } else if arg == "--summarize" {
+            summary = true;
+        } else if arg == "--human-readable" {
+            human = true;
+        } else if arg == "--total" {
+            grand_total = true;
+        } else if arg == "--bytes" {
+            bytes_mode = true;
+        } else if !arg.starts_with('-') {
+            paths.push(arg.to_owned());
+        }
+        idx += 1;
+    }
+    if summary {
+        max_depth = Some(0);
+    }
     let targets: Vec<String> = if paths.is_empty() {
         vec![".".to_owned()]
     } else {
         paths
     };
+    let fmt_size = |val: u64| -> String {
+        if bytes_mode {
+            if human {
+                ls_format_size(val, true)
+            } else {
+                val.to_string()
+            }
+        } else {
+            human_size(val, human)
+        }
+    };
+    let mut total = 0u64;
     for target in &targets {
         let resolved = shell.resolve_working_path(&super::msys::from_msys(target));
+        let size = dir_size(&resolved, bytes_mode);
+        total += size;
         if summary {
-            io.out_str(&format!(
-                "{}\t{}\n",
-                human_size(dir_blocks(&resolved), human),
-                target
-            ));
+            io.out_str(&format!("{}\t{target}\n", fmt_size(size)));
         } else {
-            walk_du(io, &resolved, human, target);
+            walk_du(io, &resolved, target, 0, max_depth, all_files, bytes_mode, human);
         }
+    }
+    if grand_total {
+        io.out_str(&format!("{}\ttotal\n", fmt_size(total)));
     }
     Ok(0)
 }
 
-/// GNU's du accounting: each FILE claims ceil(size / 1024) KiB (an empty file
-/// 0), directories nothing of their own — the numbers `du -s` prints for a Git
-/// Bash tree of small files.
-fn dir_blocks(path: &std::path::Path) -> u64 {
+fn dir_size(path: &std::path::Path, bytes_mode: bool) -> u64 {
     if path.is_file() {
         return std::fs::metadata(path)
-            .map(|m| m.len().div_ceil(1024))
+            .map(|m| if bytes_mode { m.len() } else { m.len().div_ceil(1024) })
             .unwrap_or(0);
     }
     let Ok(entries) = std::fs::read_dir(path) else {
         return 0;
     };
-    entries.flatten().map(|entry| dir_blocks(&entry.path())).sum()
+    entries
+        .flatten()
+        .map(|entry| dir_size(&entry.path(), bytes_mode))
+        .sum()
 }
 
-fn walk_du(io: &Io, current: &std::path::Path, human: bool, label: &str) {
-    io.out_str(&format!(
-        "{}\t{}\n",
-        human_size(dir_blocks(current), human),
-        label
-    ));
+#[allow(clippy::too_many_arguments)]
+fn walk_du(
+    io: &Io,
+    current: &std::path::Path,
+    label: &str,
+    depth: usize,
+    max_depth: Option<usize>,
+    all_files: bool,
+    bytes_mode: bool,
+    human: bool,
+) {
+    let within_depth = max_depth.map(|m| depth <= m).unwrap_or(true);
+    if within_depth && (current.is_dir() || all_files || depth == 0) {
+        let size = dir_size(current, bytes_mode);
+        let text = if bytes_mode {
+            if human {
+                ls_format_size(size, true)
+            } else {
+                size.to_string()
+            }
+        } else {
+            human_size(size, human)
+        };
+        io.out_str(&format!("{text}\t{label}\n"));
+    }
     if !current.is_dir() {
         return;
+    }
+    if let Some(m) = max_depth {
+        if depth >= m {
+            return;
+        }
     }
     let Ok(entries) = std::fs::read_dir(current) else {
         return;
@@ -4825,7 +6232,16 @@ fn walk_du(io: &Io, current: &std::path::Path, human: bool, label: &str) {
             label.trim_end_matches('/'),
             entry.file_name().to_string_lossy()
         );
-        walk_du(io, &entry.path(), human, &child);
+        walk_du(
+            io,
+            &entry.path(),
+            &child,
+            depth + 1,
+            max_depth,
+            all_files,
+            bytes_mode,
+            human,
+        );
     }
 }
 
@@ -4850,21 +6266,33 @@ fn human_size(kib: u64, human: bool) -> String {
     }
 }
 
-/// `ln -s target link` — a real symlink when the OS grants it.
+/// `ln [-sf] target link` — symlinks with `-s`, hard links without `-s`, `-f` replaces existing.
 fn ln(shell: &Shell, io: &Io, args: &[String]) -> ExecResult {
-    let symbolic = args.iter().any(|arg| arg == "-s");
-    let paths: Vec<String> = args
-        .iter()
-        .filter(|arg| !arg.starts_with('-'))
-        .cloned()
-        .collect();
-    if !symbolic || paths.len() != 2 {
-        io.err_str("ln: -s target link is the supported form\n");
+    let (flags, paths) = parse_flags(args);
+    let symbolic = flags.contains('s');
+    let force = flags.contains('f');
+    if paths.len() != 2 {
+        io.err_str("ln: target and link name are required\n");
         return Ok(1);
     }
-    // Both operands live in the shell's cwd, not the process's.
     let target = shell.resolve_working_path(&paths[0]);
     let link = shell.resolve_working_path(&paths[1]);
+    if force && (link.exists() || link.symlink_metadata().is_ok()) {
+        if link.is_dir() && !link.symlink_metadata().map(|m| m.file_type().is_symlink()).unwrap_or(false) {
+            let _ = std::fs::remove_dir_all(&link);
+        } else {
+            let _ = std::fs::remove_file(&link);
+        }
+    }
+    if !symbolic {
+        return match std::fs::hard_link(&target, &link) {
+            Ok(()) => Ok(0),
+            Err(error) => {
+                io.err_str(&format!("ln: failed to create hard link '{}': {}\n", paths[1], io_error_text(&error)));
+                Ok(1)
+            }
+        };
+    }
     #[cfg(unix)]
     let result = std::os::unix::fs::symlink(&target, &link);
     #[cfg(windows)]
@@ -4876,8 +6304,6 @@ fn ln(shell: &Shell, io: &Io, args: &[String]) -> ExecResult {
     match result {
         Ok(()) => Ok(0),
         Err(error) => {
-            // Git Bash's own default (winsymlinks unset): a symlink the process
-            // may not create becomes a COPY of the target.
             match std::fs::metadata(&target) {
                 Ok(metadata) if metadata.is_dir() => {
                     if copy_dir_recursive(&target, &link).is_ok() {
@@ -4940,7 +6366,7 @@ fn timeout(shell: &mut Shell, io: &Io, args: &[String]) -> ExecResult {
         io.err_str("timeout: a duration is required\n");
         return Ok(2);
     };
-    let Ok(secs) = duration.parse::<f64>() else {
+    let Ok(secs) = parse_duration_secs(&duration) else {
         io.err_str("timeout: bad duration\n");
         return Ok(2);
     };
@@ -4948,8 +6374,13 @@ fn timeout(shell: &mut Shell, io: &Io, args: &[String]) -> ExecResult {
         io.err_str("timeout: a command is required\n");
         return Ok(2);
     }
-    let resolved =
-        resolve_on_path(&rest[0], &shell.path_var()).unwrap_or_else(|| PathBuf::from(&rest[0]));
+    let resolved_opt = resolve_on_path(&rest[0], &shell.path_var());
+    if resolved_opt.is_none()
+        && (super::builtins::is_builtin(&rest[0]) || is_applet(&rest[0]))
+    {
+        return shell.run_argv(&rest, io);
+    }
+    let resolved = resolved_opt.unwrap_or_else(|| PathBuf::from(&rest[0]));
     let program = anchor_program(&resolved, &shell.cwd);
     let mut spawned =
         match spawn_with_io(&program, &rest[1..], &shell.cwd, &shell.child_env(&[]), io) {
@@ -4967,9 +6398,6 @@ fn timeout(shell: &mut Shell, io: &Io, args: &[String]) -> ExecResult {
             Ok(None) => {
                 if std::time::Instant::now() >= deadline {
                     let _ = spawned.child.kill();
-                    // Drain the pumps even on the kill — a pipe writer waiting on them
-                    // would otherwise hang past the child's death — but at most 2 s:
-                    // a grandchild holding the pipes must not outlive the deadline.
                     let _ = spawned.finish_within(std::time::Duration::from_secs(2));
                     return Ok(124);
                 }

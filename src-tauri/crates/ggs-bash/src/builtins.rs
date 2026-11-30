@@ -19,9 +19,14 @@ pub const BUILTIN_NAMES: &[&str] = &[
     "printf",
     "cd",
     "pwd",
+    "pushd",
+    "popd",
+    "dirs",
     "export",
+    "readonly",
     "unset",
     "set",
+    "shopt",
     "shift",
     "exit",
     "return",
@@ -32,14 +37,22 @@ pub const BUILTIN_NAMES: &[&str] = &[
     "unalias",
     "local",
     "read",
+    "getopts",
     "source",
     ".",
     "eval",
+    "exec",
+    "builtin",
     "test",
     "[",
     "command",
     "wait",
     "history",
+    "hash",
+    "umask",
+    "ulimit",
+    "times",
+    "help",
     "bash",
     "sh",
     "trap",
@@ -69,24 +82,16 @@ pub fn run_builtin(shell: &mut Shell, io: &Io, name: &str, args: &[String]) -> O
         "echo" => echo(shell, io, args),
         "printf" => printf(shell, io, args),
         "cd" => cd(shell, io, args),
-        "pwd" => {
-            // Git Bash prints `/c/Users/...`; `pwd -W` answers the Windows form.
-            if args.iter().any(|arg| arg == "-W") {
-                io.out_str(&format!("{}\n", shell.cwd.display()));
-            } else {
-                io.out_str(&format!("{}\n", super::msys::to_msys(&shell.cwd)));
-            }
-            Ok(0)
-        }
-        "history" => {
-            for (index, line) in shell.history.iter().enumerate() {
-                io.out_str(&format!("{:>5}  {line}\n", index + 1));
-            }
-            Ok(0)
-        }
+        "pwd" => pwd_command(shell, io, args),
+        "pushd" => pushd(shell, io, args),
+        "popd" => popd(shell, io, args),
+        "dirs" => dirs_command(shell, io, args),
+        "history" => history_command(shell, io, args),
         "export" => export(shell, io, args),
-        "unset" => unset(shell, args),
+        "readonly" => readonly_command(shell, io, args),
+        "unset" => unset(shell, io, args),
         "set" => set(shell, io, args),
+        "shopt" => shopt_command(shell, io, args),
         "shift" => shift(shell, args),
         "exit" => Err(ExecError::Exit(
             args.first()
@@ -118,8 +123,11 @@ pub fn run_builtin(shell: &mut Shell, io: &Io, name: &str, args: &[String]) -> O
         "unalias" => unalias(shell, args),
         "local" => local(shell, io, args),
         "read" => read(shell, io, args),
+        "getopts" => getopts_command(shell, io, args),
         "source" | "." => source(shell, io, args),
         "eval" => eval(shell, io, args),
+        "exec" => exec_builtin(shell, io, args),
+        "builtin" => builtin_command(shell, io, args),
         "test" => test_command(shell, io, args, false),
         "[" => {
             let mut words = args.to_vec();
@@ -130,6 +138,19 @@ pub fn run_builtin(shell: &mut Shell, io: &Io, name: &str, args: &[String]) -> O
         }
         "command" => command(shell, io, args),
         "wait" => wait_command(shell, io, args),
+        "hash" => hash_command(shell, io, args),
+        "umask" => umask_command(shell, io, args),
+        "ulimit" => ulimit_command(io, args),
+        "times" => {
+            io.out_str("0m0.000s 0m0.000s\n0m0.000s 0m0.000s\n");
+            Ok(0)
+        }
+        "help" => {
+            let mut names: Vec<&str> = BUILTIN_NAMES.to_vec();
+            names.sort();
+            io.out_str(&format!("ggs-bash builtins: {}\n", names.join(" ")));
+            Ok(0)
+        }
         "bash" | "sh" => Ok(super::run_nested(shell, io, name, args)),
         _ => return None,
     };
@@ -138,21 +159,43 @@ pub fn run_builtin(shell: &mut Shell, io: &Io, name: &str, args: &[String]) -> O
 
 /* ---------- Output builtins ---------- */
 
-/// `declare` / `typeset`: `-a` arrays, `-x` export, `name=value`, `name=(a b)`; the
-/// integer / readonly / case flags are accepted and ignored, `-A` (associative) is not
-/// supported and says so.
-fn declare(shell: &mut Shell, _io: &Io, args: &[String]) -> ExecResult {
+/// `declare` / `typeset`: `-a` arrays, `-A` associative, `-x` export, `-r` readonly,
+/// `-i` integer, `-l` lowercase, `-u` uppercase, `-p` print, `-f`/`-F` functions.
+fn declare(shell: &mut Shell, io: &Io, args: &[String]) -> ExecResult {
     let mut array = false;
     let mut assoc = false;
     let mut export = false;
+    let mut readonly = false;
+    let mut integer = false;
+    let mut lower = false;
+    let mut upper = false;
+    let mut print_mode = false;
+    let mut func_names_only = false;
+    let mut func_mode = false;
     let mut names: Vec<&String> = Vec::new();
     for arg in args {
+        if arg == "--" {
+            continue;
+        }
         if let Some(flags) = arg.strip_prefix('-').filter(|f| !f.is_empty()) {
             for flag in flags.chars() {
                 match flag {
                     'a' => array = true,
-                    'x' => export = true,
                     'A' => assoc = true,
+                    'x' => export = true,
+                    'r' => readonly = true,
+                    'i' => integer = true,
+                    'l' => {
+                        lower = true;
+                        upper = false;
+                    }
+                    'u' => {
+                        upper = true;
+                        lower = false;
+                    }
+                    'p' => print_mode = true,
+                    'f' => func_mode = true,
+                    'F' => func_names_only = true,
                     _ => {}
                 }
             }
@@ -160,11 +203,122 @@ fn declare(shell: &mut Shell, _io: &Io, args: &[String]) -> ExecResult {
             names.push(arg);
         }
     }
+    if func_names_only || func_mode {
+        let mut fn_names: Vec<&String> = shell.funcs.keys().collect();
+        fn_names.sort();
+        if names.is_empty() {
+            for name in fn_names {
+                if func_names_only {
+                    io.out_str(&format!("declare -f {name}\n"));
+                } else {
+                    io.out_str(&format!("{name} () \n{{ \n    ...\n}}\n"));
+                }
+            }
+            return Ok(0);
+        }
+        let mut status = 0;
+        for wanted in names {
+            if shell.funcs.contains_key(wanted) {
+                io.out_str(&format!("declare -f {wanted}\n"));
+            } else {
+                status = 1;
+            }
+        }
+        return Ok(status);
+    }
+    if print_mode {
+        let print_one = |shell: &Shell, name: &str| -> Option<String> {
+            if let Some(items) = shell.arrays.get(name) {
+                let body: Vec<String> = items
+                    .iter()
+                    .enumerate()
+                    .map(|(i, v)| format!("[{i}]=\"{v}\""))
+                    .collect();
+                return Some(format!("declare -a {name}=({})\n", body.join(" ")));
+            }
+            if let Some(entries) = shell.assoc.get(name) {
+                let body: Vec<String> = entries
+                    .iter()
+                    .map(|(k, v)| format!("[{k}]=\"{v}\""))
+                    .collect();
+                return Some(format!("declare -A {name}=({})\n", body.join(" ")));
+            }
+            let var = shell.vars.get(name)?;
+            let mut attrs = String::new();
+            if shell.int_vars.contains(name) {
+                attrs.push('i');
+            }
+            if shell.lower_vars.contains(name) {
+                attrs.push('l');
+            }
+            if shell.upper_vars.contains(name) {
+                attrs.push('u');
+            }
+            if shell.readonly_vars.contains(name) {
+                attrs.push('r');
+            }
+            if var.exported {
+                attrs.push('x');
+            }
+            let flag_str = if attrs.is_empty() {
+                "--".to_owned()
+            } else {
+                format!("-{attrs}")
+            };
+            Some(format!("declare {flag_str} {name}=\"{}\"\n", var.value))
+        };
+        if names.is_empty() {
+            for name in shell.vars.keys() {
+                if let Some(line) = print_one(shell, name) {
+                    io.out_str(&line);
+                }
+            }
+            for name in shell.arrays.keys() {
+                if let Some(line) = print_one(shell, name) {
+                    io.out_str(&line);
+                }
+            }
+            for name in shell.assoc.keys() {
+                if let Some(line) = print_one(shell, name) {
+                    io.out_str(&line);
+                }
+            }
+            return Ok(0);
+        }
+        let mut status = 0;
+        for name in names {
+            match print_one(shell, name) {
+                Some(line) => io.out_str(&line),
+                None => {
+                    io.err_str(&format!("ggs-bash: declare: {name}: not found\n"));
+                    status = 1;
+                }
+            }
+        }
+        return Ok(status);
+    }
+    let mut status = 0;
     for arg in names {
         let (name, value) = match arg.split_once('=') {
             Some((name, value)) => (name, Some(value)),
             None => (arg.as_str(), None),
         };
+        if value.is_some() && shell.readonly_vars.contains(name) {
+            io.err_str(&format!("ggs-bash: {name}: readonly variable\n"));
+            status = 1;
+            continue;
+        }
+        if integer {
+            shell.int_vars.insert(name.to_owned());
+        }
+        if lower {
+            shell.lower_vars.insert(name.to_owned());
+            shell.upper_vars.remove(name);
+        }
+        if upper {
+            shell.upper_vars.insert(name.to_owned());
+            shell.lower_vars.remove(name);
+        }
         match value {
             Some(list) if assoc && list.starts_with('(') && list.ends_with(')') => {
                 shell.vars.remove(name);
@@ -195,7 +349,16 @@ fn declare(shell: &mut Shell, _io: &Io, args: &[String]) -> ExecResult {
                 shell.vars.remove(name);
                 shell.arrays.insert(name.to_owned(), vec![text.to_owned()]);
             }
-            Some(text) => shell.set_var(name, text),
+            Some(text) => {
+                let val = if integer || shell.int_vars.contains(name) {
+                    super::expand::eval_arith(shell, text, io)
+                        .unwrap_or(0)
+                        .to_string()
+                } else {
+                    text.to_owned()
+                };
+                shell.set_var(name, &val);
+            }
             None if array => {
                 shell.arrays.entry(name.to_owned()).or_default();
             }
@@ -204,10 +367,15 @@ fn declare(shell: &mut Shell, _io: &Io, args: &[String]) -> ExecResult {
         if export {
             if let Some(text) = shell.get_var(name) {
                 shell.export_var(name, Some(&text));
+            } else {
+                shell.export_var(name, Some(""));
             }
         }
+        if readonly {
+            shell.readonly_vars.insert(name.to_owned());
+        }
     }
-    Ok(0)
+    Ok(status)
 }
 
 /// `mapfile [-t] [name]` / `readarray`: stdin's lines into an array (`MAPFILE` by default).
@@ -468,13 +636,21 @@ fn echo(shell: &mut Shell, io: &Io, args: &[String]) -> ExecResult {
     let mut interpret = false;
     let mut rest = args;
     while let Some(first) = rest.first() {
-        match first.as_str() {
-            "-n" => newline = false,
-            "-e" => interpret = true,
-            "-E" => interpret = false,
-            _ => break,
+        if let Some(flags) = first.strip_prefix('-') {
+            if !flags.is_empty() && flags.chars().all(|c| matches!(c, 'n' | 'e' | 'E')) {
+                for c in flags.chars() {
+                    match c {
+                        'n' => newline = false,
+                        'e' => interpret = true,
+                        'E' => interpret = false,
+                        _ => {}
+                    }
+                }
+                rest = &rest[1..];
+                continue;
+            }
         }
-        rest = &rest[1..];
+        break;
     }
     let _ = shell;
     let mut text = rest.join(" ");
@@ -489,29 +665,40 @@ fn echo(shell: &mut Shell, io: &Io, args: &[String]) -> ExecResult {
 }
 
 fn printf(shell: &mut Shell, io: &Io, args: &[String]) -> ExecResult {
-    let _ = shell;
-    let Some(format) = args.first() else {
+    let mut target_var: Option<String> = None;
+    let mut rest = args;
+    if rest.first().map(String::as_str) == Some("-v") && rest.len() >= 2 {
+        target_var = Some(rest[1].clone());
+        rest = &rest[2..];
+    }
+    if rest.first().map(String::as_str) == Some("--") {
+        rest = &rest[1..];
+    }
+    let Some(format) = rest.first() else {
         return Ok(1);
     };
     let mut out: Vec<u8> = Vec::new();
     let mut arg_at = 1usize;
-    // A bad numeric argument reports, formats as 0 and turns the status to 1 — bash
-    // keeps going; only an unsupported conversion stops the format.
     let mut status = 0;
-    // The format reuses while arguments remain (`printf '%s\n' a b c` prints three
-    // lines); a pass that consumed none (no conversions) must not loop forever.
     loop {
         let before = arg_at;
-        if let Err(code) = printf_pass(format, args, &mut arg_at, &mut out, &mut status, io) {
-            // What formatted before the failure still prints, as in bash.
-            io.write_out(&out);
+        if let Err(code) = printf_pass(format, rest, &mut arg_at, &mut out, &mut status, io) {
+            if let Some(var) = target_var {
+                shell.set_var(&var, &String::from_utf8_lossy(&out));
+            } else {
+                io.write_out(&out);
+            }
             return Ok(code);
         }
-        if arg_at >= args.len() || arg_at == before {
+        if arg_at >= rest.len() || arg_at == before {
             break;
         }
     }
-    io.write_out(&out);
+    if let Some(var) = target_var {
+        shell.set_var(&var, &String::from_utf8_lossy(&out));
+    } else {
+        io.write_out(&out);
+    }
     Ok(status)
 }
 
@@ -549,8 +736,6 @@ fn printf_pass(
     while let Some(c) = chars.next() {
         if c != '%' {
             if c == '\\' {
-                // \n and friends inside the format — the probe collects the
-                // escape's own digits too (\xHH, \NNN).
                 let mut probe = String::from("\\");
                 if let Some(next) = chars.next() {
                     probe.push(next);
@@ -577,10 +762,8 @@ fn printf_pass(
             }
             continue;
         }
-        // The conversion: flags, width, precision, then the verb.
         let mut left = false;
         let mut zero = false;
-        // The sign flags: '+' always, ' ' when unsigned, '#' the 0x/0 prefix.
         let mut plus = false;
         let mut space = false;
         let mut alt = false;
@@ -595,6 +778,23 @@ fn printf_pass(
                 Some('+') if width == 0 && !in_precision => plus = true,
                 Some(' ') if width == 0 && !in_precision => space = true,
                 Some('#') if width == 0 && !in_precision => alt = true,
+                Some('*') => {
+                    let dyn_arg = args.get(*arg_at).cloned().unwrap_or_default();
+                    if *arg_at < args.len() {
+                        *arg_at += 1;
+                    }
+                    let val = printf_number(&dyn_arg, status, io).trunc() as i64;
+                    if in_precision {
+                        if val >= 0 {
+                            precision = Some(val as usize);
+                        }
+                    } else if val < 0 {
+                        left = true;
+                        width = val.unsigned_abs() as usize;
+                    } else {
+                        width = val as usize;
+                    }
+                }
                 Some(d) if d.is_ascii_digit() => {
                     if in_precision {
                         precision =
@@ -626,8 +826,11 @@ fn printf_pass(
                 text = pad(&text, width, left, false);
                 text
             }
+            'q' => {
+                let quoted = super::expand::shell_quote_single(&arg);
+                pad(&quoted, width, left, false)
+            }
             'b' => {
-                // The argument escapes like echo -e (`\n`, `\t`, `\0NNN`).
                 let mut text = unescape(&arg);
                 if let Some(precision) = precision {
                     text = text.chars().take(precision).collect();
@@ -676,9 +879,24 @@ fn printf_pass(
                 };
                 pad_number(&body, width, left, zero)
             }
-            'f' => {
+            'f' | 'F' => {
                 let value = printf_number(&arg, status, io);
                 let text = format!("{value:.prec$}", prec = precision.unwrap_or(6));
+                pad_number(&text, width, left, zero)
+            }
+            'e' | 'E' => {
+                let value = printf_number(&arg, status, io);
+                let text = if verb == 'E' {
+                    format!("{value:.prec$E}", prec = precision.unwrap_or(6))
+                } else {
+                    format!("{value:.prec$e}", prec = precision.unwrap_or(6))
+                };
+                pad_number(&text, width, left, zero)
+            }
+            'g' | 'G' => {
+                let value = printf_number(&arg, status, io);
+                let text = format!("{value}");
+                let text = if verb == 'G' { text.to_uppercase() } else { text };
                 pad_number(&text, width, left, zero)
             }
             'c' => arg.chars().next().map(String::from).unwrap_or_default(),
@@ -809,9 +1027,124 @@ pub fn unescape_bytes(text: &str) -> Vec<u8> {
 
 /* ---------- State builtins ---------- */
 
+fn pwd_command(shell: &Shell, io: &Io, args: &[String]) -> ExecResult {
+    let mut windows_form = false;
+    let mut physical = false;
+    for arg in args {
+        match arg.as_str() {
+            "-W" => windows_form = true,
+            "-P" => physical = true,
+            "-L" => physical = false,
+            _ => {}
+        }
+    }
+    let path = if physical {
+        std::fs::canonicalize(&shell.cwd).unwrap_or_else(|_| shell.cwd.clone())
+    } else {
+        shell.cwd.clone()
+    };
+    if windows_form {
+        io.out_str(&format!("{}\n", path.display()));
+    } else {
+        io.out_str(&format!("{}\n", super::msys::to_msys(&path)));
+    }
+    Ok(0)
+}
+
+fn history_command(shell: &mut Shell, io: &Io, args: &[String]) -> ExecResult {
+    if let Some(first) = args.first().map(String::as_str) {
+        match first {
+            "-c" => {
+                shell.history.clear();
+                return Ok(0);
+            }
+            "-d" => {
+                if let Some(idx) = args.get(1).and_then(|s| s.parse::<usize>().ok()) {
+                    if idx >= 1 && idx <= shell.history.len() {
+                        shell.history.remove(idx - 1);
+                        return Ok(0);
+                    }
+                }
+                io.err_str("history: position out of range\n");
+                return Ok(1);
+            }
+            "-a" | "-w" => {
+                super::history::save(shell, 0);
+                return Ok(0);
+            }
+            "-r" | "-n" => {
+                let _ = super::history::load(shell);
+                return Ok(0);
+            }
+            num if num.chars().all(|c| c.is_ascii_digit()) => {
+                if let Ok(n) = num.parse::<usize>() {
+                    let start = shell.history.len().saturating_sub(n);
+                    for (offset, line) in shell.history[start..].iter().enumerate() {
+                        io.out_str(&format!("{:>5}  {line}\n", start + offset + 1));
+                    }
+                    return Ok(0);
+                }
+            }
+            _ => {}
+        }
+    }
+    for (index, line) in shell.history.iter().enumerate() {
+        io.out_str(&format!("{:>5}  {line}\n", index + 1));
+    }
+    Ok(0)
+}
+
+fn cd_to(shell: &mut Shell, io: &Io, target: &str, physical: bool) -> ExecResult {
+    let mut next = shell.resolve_working_path(target);
+    if physical {
+        next = std::fs::canonicalize(&next).unwrap_or(next);
+    } else {
+        let mut folded: Vec<String> = Vec::new();
+        for component in next.iter() {
+            match component.to_str() {
+                Some(".") => {}
+                Some("..") => {
+                    folded.pop();
+                }
+                other => folded.push(other.unwrap_or_default().to_owned()),
+            }
+        }
+        next = folded.iter().collect();
+    }
+    if !next.is_dir() {
+        io.err_str(&format!("cd: {target}: no such directory\n"));
+        return Ok(1);
+    }
+    let old = super::msys::to_msys(&shell.cwd);
+    shell.set_var("OLDPWD", &old);
+    shell.set_var("PWD", &super::msys::to_msys(&next));
+    shell.cwd = next;
+    Ok(0)
+}
+
 fn cd(shell: &mut Shell, io: &Io, args: &[String]) -> ExecResult {
-    let target = match args.iter().find(|a| !a.starts_with('-')) {
-        Some(dir) => dir.clone(),
+    let mut physical = false;
+    let mut positional: Option<String> = None;
+    let mut only_pos = false;
+    for arg in args {
+        if !only_pos && arg == "--" {
+            only_pos = true;
+            continue;
+        }
+        if !only_pos && arg == "-P" {
+            physical = true;
+            continue;
+        }
+        if !only_pos && arg == "-L" {
+            physical = false;
+            continue;
+        }
+        if positional.is_none() {
+            positional = Some(arg.clone());
+        }
+    }
+    let target = match positional {
+        Some(dir) => dir,
         None => match shell
             .get_var("HOME")
             .or_else(|| shell.get_var("USERPROFILE"))
@@ -826,7 +1159,7 @@ fn cd(shell: &mut Shell, io: &Io, args: &[String]) -> ExecResult {
     let target = if target == "-" {
         match shell.get_var("OLDPWD") {
             Some(previous) => {
-                io.out_str(&format!("{}\n", previous));
+                io.out_str(&format!("{previous}\n"));
                 previous
             }
             None => {
@@ -837,32 +1170,117 @@ fn cd(shell: &mut Shell, io: &Io, args: &[String]) -> ExecResult {
     } else {
         target
     };
-    let mut next = shell.resolve_working_path(&target);
-    // A logical path: fold `.` and `..` textually, like bash's default cd -L.
-    let mut folded: Vec<String> = Vec::new();
-    for component in next.iter() {
-        match component.to_str() {
-            Some(".") => {}
-            Some("..") => {
-                folded.pop();
+    cd_to(shell, io, &target, physical)
+}
+
+fn print_dir_stack(shell: &Shell, io: &Io, long: bool, per_line: bool, numbered: bool) {
+    let home = shell.get_var("HOME");
+    let fmt = |p: &Path| -> String {
+        if long {
+            super::msys::to_msys(p)
+        } else {
+            super::msys::display_cwd(p, home.as_deref())
+        }
+    };
+    let mut entries = vec![fmt(&shell.cwd)];
+    for p in shell.dir_stack.iter().rev() {
+        entries.push(fmt(p));
+    }
+    if numbered {
+        for (i, e) in entries.iter().enumerate() {
+            io.out_str(&format!(" {i}  {e}\n"));
+        }
+    } else if per_line {
+        for e in entries {
+            io.out_str(&format!("{e}\n"));
+        }
+    } else {
+        io.out_str(&format!("{}\n", entries.join(" ")));
+    }
+}
+
+fn pushd(shell: &mut Shell, io: &Io, args: &[String]) -> ExecResult {
+    let no_cd = args.iter().any(|a| a == "-n");
+    let target = args.iter().find(|a| !a.starts_with('-')).cloned();
+    match target {
+        Some(dir) => {
+            if no_cd {
+                let resolved = shell.resolve_working_path(&dir);
+                shell.dir_stack.push(resolved);
+            } else {
+                let prev = shell.cwd.clone();
+                let rc = cd_to(shell, io, &dir, false)?;
+                if rc != 0 {
+                    return Ok(rc);
+                }
+                shell.dir_stack.push(prev);
             }
-            other => folded.push(other.unwrap_or_default().to_owned()),
+            print_dir_stack(shell, io, false, false, false);
+            Ok(0)
+        }
+        None => {
+            let Some(top) = shell.dir_stack.pop() else {
+                io.err_str("pushd: no other directory\n");
+                return Ok(1);
+            };
+            let prev = shell.cwd.clone();
+            let top_str = super::msys::to_msys(&top);
+            let rc = cd_to(shell, io, &top_str, false)?;
+            if rc != 0 {
+                shell.dir_stack.push(top);
+                return Ok(rc);
+            }
+            shell.dir_stack.push(prev);
+            print_dir_stack(shell, io, false, false, false);
+            Ok(0)
         }
     }
-    next = folded.iter().collect();
-    if !next.is_dir() {
-        io.err_str(&format!("cd: {target}: no such directory\n"));
+}
+
+fn popd(shell: &mut Shell, io: &Io, args: &[String]) -> ExecResult {
+    let no_cd = args.iter().any(|a| a == "-n");
+    let Some(top) = shell.dir_stack.pop() else {
+        io.err_str("popd: directory stack empty\n");
         return Ok(1);
+    };
+    if !no_cd {
+        let top_str = super::msys::to_msys(&top);
+        let rc = cd_to(shell, io, &top_str, false)?;
+        if rc != 0 {
+            return Ok(rc);
+        }
     }
-    let old = shell.cwd.display().to_string();
-    shell.set_var("OLDPWD", &old);
-    shell.set_var("PWD", &next.display().to_string());
-    shell.cwd = next;
+    print_dir_stack(shell, io, false, false, false);
+    Ok(0)
+}
+
+fn dirs_command(shell: &mut Shell, io: &Io, args: &[String]) -> ExecResult {
+    let mut long = false;
+    let mut per_line = false;
+    let mut numbered = false;
+    for arg in args {
+        if let Some(flags) = arg.strip_prefix('-') {
+            for c in flags.chars() {
+                match c {
+                    'c' => {
+                        shell.dir_stack.clear();
+                        return Ok(0);
+                    }
+                    'l' => long = true,
+                    'p' => per_line = true,
+                    'v' => numbered = true,
+                    _ => {}
+                }
+            }
+        }
+    }
+    print_dir_stack(shell, io, long, per_line, numbered);
     Ok(0)
 }
 
 fn export(shell: &mut Shell, io: &Io, args: &[String]) -> ExecResult {
-    if args.is_empty() {
+    let print_only = args.is_empty() || (args.len() == 1 && args[0] == "-p");
+    if print_only {
         for (name, var) in &shell.vars {
             if var.exported {
                 io.out_str(&format!("declare -x {name}=\"{}\"\n", var.value));
@@ -882,6 +1300,11 @@ fn export(shell: &mut Shell, io: &Io, args: &[String]) -> ExecResult {
         }
         match arg.split_once('=') {
             Some((name, value)) => {
+                if shell.readonly_vars.contains(name) {
+                    io.err_str(&format!("ggs-bash: {name}: readonly variable\n"));
+                    status = 1;
+                    continue;
+                }
                 shell.export_var(name, Some(value));
             }
             None => {
@@ -889,11 +1312,10 @@ fn export(shell: &mut Shell, io: &Io, args: &[String]) -> ExecResult {
                     if let Some(var) = shell.vars.get_mut(arg) {
                         var.exported = false;
                     }
-                } else if shell.vars.contains_key(arg) {
+                } else if shell.vars.keys().any(|k| k.eq_ignore_ascii_case(arg)) {
                     shell.export_var(arg, None);
                 } else {
-                    io.err_str(&format!("export: {arg}: not a variable\n"));
-                    status = 1;
+                    shell.export_var(arg, Some(""));
                 }
             }
         }
@@ -901,12 +1323,71 @@ fn export(shell: &mut Shell, io: &Io, args: &[String]) -> ExecResult {
     Ok(status)
 }
 
-fn unset(shell: &mut Shell, args: &[String]) -> ExecResult {
+fn readonly_command(shell: &mut Shell, io: &Io, args: &[String]) -> ExecResult {
+    let print_only = args.is_empty() || (args.len() == 1 && args[0] == "-p");
+    if print_only {
+        let mut names: Vec<&String> = shell.readonly_vars.iter().collect();
+        names.sort();
+        for name in names {
+            if let Some(val) = shell.get_var(name) {
+                io.out_str(&format!("declare -r {name}=\"{val}\"\n"));
+            } else {
+                io.out_str(&format!("declare -r {name}\n"));
+            }
+        }
+        return Ok(0);
+    }
+    let mut status = 0;
     for arg in args {
         if arg.starts_with('-') {
             continue;
         }
+        match arg.split_once('=') {
+            Some((name, value)) => {
+                if shell.readonly_vars.contains(name) {
+                    io.err_str(&format!("ggs-bash: {name}: readonly variable\n"));
+                    status = 1;
+                    continue;
+                }
+                shell.set_var(name, value);
+                shell.readonly_vars.insert(name.to_owned());
+            }
+            None => {
+                shell.readonly_vars.insert(arg.clone());
+            }
+        }
+    }
+    Ok(status)
+}
+
+fn unset(shell: &mut Shell, io: &Io, args: &[String]) -> ExecResult {
+    let mut func_only = false;
+    let mut var_only = false;
+    let mut status = 0;
+    for arg in args {
+        if arg == "-f" {
+            func_only = true;
+            continue;
+        }
+        if arg == "-v" {
+            var_only = true;
+            continue;
+        }
+        if arg == "--" || arg.starts_with('-') {
+            continue;
+        }
+        if func_only {
+            shell.funcs.remove(arg);
+            continue;
+        }
         if let Some((base, index)) = super::expand::split_subscript(arg) {
+            if shell.readonly_vars.contains(base) {
+                io.err_str(&format!(
+                    "ggs-bash: unset: {base}: cannot unset: readonly variable\n"
+                ));
+                status = 1;
+                continue;
+            }
             if let Some(entries) = shell.assoc.get_mut(base) {
                 let key = index.trim_matches(|c| c == '"' || c == '\'');
                 entries.retain(|(k, _)| k != key);
@@ -919,14 +1400,41 @@ fn unset(shell: &mut Shell, args: &[String]) -> ExecResult {
             }
             continue;
         }
-        shell.vars.remove(arg);
-        shell.arrays.remove(arg);
-        shell.assoc.remove(arg);
+        if shell.readonly_vars.contains(arg) {
+            io.err_str(&format!(
+                "ggs-bash: unset: {arg}: cannot unset: readonly variable\n"
+            ));
+            status = 1;
+            continue;
+        }
+        let removed_var = shell.vars.remove(arg).is_some()
+            | shell.arrays.remove(arg).is_some()
+            | shell.assoc.remove(arg).is_some();
         for frame in shell.locals.iter_mut() {
             frame.remove(arg);
         }
+        if !removed_var && !var_only {
+            shell.funcs.remove(arg);
+        }
     }
-    Ok(0)
+    Ok(status)
+}
+
+fn set_named_option(shell: &mut Shell, name: &str, on: bool) -> bool {
+    match name {
+        "errexit" => shell.errexit = on,
+        "xtrace" => shell.xtrace = on,
+        "noglob" => shell.noglob = on,
+        "nounset" => shell.nounset = on,
+        "pipefail" => shell.pipefail = on,
+        "noclobber" => shell.noclobber = on,
+        "noexec" => shell.noexec = on,
+        "allexport" | "braceexpand" | "emacs" | "hashall" | "histexpand" | "history"
+        | "ignoreeof" | "interactive-comments" | "monitor" | "notify" | "posix" | "vi"
+        | "verbose" | "errtrace" | "functrace" => {}
+        _ => return false,
+    }
+    true
 }
 
 fn set(shell: &mut Shell, io: &Io, args: &[String]) -> ExecResult {
@@ -939,7 +1447,6 @@ fn set(shell: &mut Shell, io: &Io, args: &[String]) -> ExecResult {
     let mut index = 0;
     while index < args.len() {
         let arg = &args[index];
-        // `set -- a b c` / `set a b c`: replace the positional parameters.
         if arg == "--" {
             shell.args = args[index + 1..].to_vec();
             return Ok(0);
@@ -949,24 +1456,197 @@ fn set(shell: &mut Shell, io: &Io, args: &[String]) -> ExecResult {
             return Ok(0);
         }
         let turn_on = !arg.starts_with('+');
-        let flag = arg.trim_start_matches(['-', '+']);
-        match flag {
-            "e" => shell.errexit = turn_on,
-            "x" => shell.xtrace = turn_on,
-            "f" => shell.noglob = turn_on,
-            "o" | "u" | "pipefail" | "" => {
-                // Accepted, no effect (`-u` stays forgiving: an unset variable reads
-                // empty rather than killing an AI-generated script mid-run).
+        let flag = &arg[1..];
+        if flag.is_empty() || flag == "-" {
+            break;
+        }
+        if flag == "o" {
+            if let Some(opt_name) = args.get(index + 1) {
+                if !set_named_option(shell, opt_name, turn_on) {
+                    io.err_str(&format!("set: {opt_name}: invalid option name\n"));
+                    return Ok(2);
+                }
+                index += 2;
+                continue;
             }
-            "-" => break,
-            other => {
-                io.err_str(&format!("set: -{other}: unsupported\n"));
-                return Ok(2);
+            let opts = [
+                ("errexit", shell.errexit),
+                ("noclobber", shell.noclobber),
+                ("noexec", shell.noexec),
+                ("noglob", shell.noglob),
+                ("nounset", shell.nounset),
+                ("pipefail", shell.pipefail),
+                ("xtrace", shell.xtrace),
+            ];
+            for (name, val) in opts {
+                if turn_on {
+                    io.out_str(&format!("{name:<16}\t{}\n", if val { "on" } else { "off" }));
+                } else {
+                    io.out_str(&format!("set {}o {name}\n", if val { "-" } else { "+" }));
+                }
             }
+            index += 1;
+            continue;
+        }
+        let chars: Vec<char> = flag.chars().collect();
+        let mut ci = 0;
+        while ci < chars.len() {
+            match chars[ci] {
+                'e' => shell.errexit = turn_on,
+                'x' => shell.xtrace = turn_on,
+                'f' => shell.noglob = turn_on,
+                'u' => shell.nounset = turn_on,
+                'C' => shell.noclobber = turn_on,
+                'n' => shell.noexec = turn_on,
+                'o' => {
+                    let rest: String = chars[ci + 1..].iter().collect();
+                    let opt_name = if !rest.is_empty() {
+                        rest
+                    } else if let Some(next) = args.get(index + 1) {
+                        index += 1;
+                        next.clone()
+                    } else {
+                        break;
+                    };
+                    if !set_named_option(shell, &opt_name, turn_on) {
+                        io.err_str(&format!("set: {opt_name}: invalid option name\n"));
+                        return Ok(2);
+                    }
+                    break;
+                }
+                'a' | 'b' | 'B' | 'E' | 'h' | 'H' | 'm' | 'T' | 'v' => {}
+                other => {
+                    io.err_str(&format!("set: -{other}: unsupported\n"));
+                    return Ok(2);
+                }
+            }
+            ci += 1;
         }
         index += 1;
     }
     Ok(0)
+}
+
+fn shopt_command(shell: &mut Shell, io: &Io, args: &[String]) -> ExecResult {
+    let mut set_flag = false;
+    let mut unset_flag = false;
+    let mut quiet = false;
+    let mut print_reusable = false;
+    let mut names: Vec<&String> = Vec::new();
+    for arg in args {
+        if let Some(flags) = arg.strip_prefix('-').filter(|f| !f.is_empty()) {
+            for c in flags.chars() {
+                match c {
+                    's' => set_flag = true,
+                    'u' => unset_flag = true,
+                    'q' => quiet = true,
+                    'p' => print_reusable = true,
+                    'o' => {}
+                    _ => {}
+                }
+            }
+        } else {
+            names.push(arg);
+        }
+    }
+    let get_opt = |shell: &Shell, name: &str| -> Option<bool> {
+        Some(match name {
+            "nullglob" => shell.shopt_nullglob,
+            "dotglob" => shell.shopt_dotglob,
+            "failglob" => shell.shopt_failglob,
+            "globstar" => shell.shopt_globstar,
+            "nocasematch" => shell.shopt_nocasematch,
+            "nocaseglob" => shell.shopt_nocaseglob,
+            "expand_aliases" | "extglob" | "cmdhist" | "histappend" | "checkwinsize"
+            | "progcomp" | "sourcepath" => true,
+            _ => return None,
+        })
+    };
+    let set_opt = |shell: &mut Shell, name: &str, val: bool| -> bool {
+        match name {
+            "nullglob" => shell.shopt_nullglob = val,
+            "dotglob" => shell.shopt_dotglob = val,
+            "failglob" => shell.shopt_failglob = val,
+            "globstar" => shell.shopt_globstar = val,
+            "nocasematch" => shell.shopt_nocasematch = val,
+            "nocaseglob" => shell.shopt_nocaseglob = val,
+            "expand_aliases" | "extglob" | "cmdhist" | "histappend" | "checkwinsize"
+            | "progcomp" | "sourcepath" => {}
+            _ => return false,
+        }
+        true
+    };
+    if set_flag || unset_flag {
+        let val = set_flag;
+        if names.is_empty() {
+            let all = [
+                "dotglob",
+                "failglob",
+                "globstar",
+                "nocaseglob",
+                "nocasematch",
+                "nullglob",
+            ];
+            for name in all {
+                if get_opt(shell, name) == Some(val) && !quiet {
+                    if print_reusable {
+                        io.out_str(&format!("shopt {} {name}\n", if val { "-s" } else { "-u" }));
+                    } else {
+                        io.out_str(&format!("{name:<16}\t{}\n", if val { "on" } else { "off" }));
+                    }
+                }
+            }
+            return Ok(0);
+        }
+        let mut status = 0;
+        for name in names {
+            if !set_opt(shell, name, val) {
+                io.err_str(&format!(
+                    "ggs-bash: shopt: {name}: invalid shell option name\n"
+                ));
+                status = 1;
+            }
+        }
+        return Ok(status);
+    }
+    let targets: Vec<String> = if names.is_empty() {
+        vec![
+            "dotglob".to_owned(),
+            "failglob".to_owned(),
+            "globstar".to_owned(),
+            "nocaseglob".to_owned(),
+            "nocasematch".to_owned(),
+            "nullglob".to_owned(),
+        ]
+    } else {
+        names.into_iter().cloned().collect()
+    };
+    let mut status = 0;
+    for name in &targets {
+        match get_opt(shell, name) {
+            Some(val) => {
+                if !val {
+                    status = 1;
+                }
+                if !quiet {
+                    if print_reusable {
+                        io.out_str(&format!("shopt {} {name}\n", if val { "-s" } else { "-u" }));
+                    } else {
+                        io.out_str(&format!("{name:<16}\t{}\n", if val { "on" } else { "off" }));
+                    }
+                }
+            }
+            None => {
+                if !quiet {
+                    io.err_str(&format!(
+                        "ggs-bash: shopt: {name}: invalid shell option name\n"
+                    ));
+                }
+                status = 1;
+            }
+        }
+    }
+    Ok(status)
 }
 
 fn shift(shell: &mut Shell, args: &[String]) -> ExecResult {
@@ -982,20 +1662,102 @@ fn shift(shell: &mut Shell, args: &[String]) -> ExecResult {
 }
 
 fn type_of(shell: &mut Shell, io: &Io, args: &[String]) -> ExecResult {
-    let mut status = 0;
-    for name in args {
-        if shell.funcs.contains_key(name) {
-            io.out_str(&format!("{name} is a function\n"));
-        } else if shell.aliases.contains_key(name) {
-            io.out_str(&format!("{name} is aliased to `{}`\n", shell.aliases[name]));
-        } else if is_builtin(name) {
-            io.out_str(&format!("{name} is a shell builtin\n"));
-        } else if super::applets::is_applet(name) {
-            io.out_str(&format!("{name} is a ggs-bash applet\n"));
-        } else if let Some(path) = super::exec::resolve_on_path(name, &shell.path_var()) {
-            io.out_str(&format!("{name} is {}\n", path.display()));
+    let mut type_only = false;
+    let mut path_only = false;
+    let mut all = false;
+    let mut names: Vec<&String> = Vec::new();
+    for arg in args {
+        if let Some(flags) = arg.strip_prefix('-').filter(|f| !f.is_empty()) {
+            for c in flags.chars() {
+                match c {
+                    't' => type_only = true,
+                    'p' | 'P' => path_only = true,
+                    'a' => all = true,
+                    _ => {}
+                }
+            }
         } else {
-            io.err_str(&format!("type: {name}: not found\n"));
+            names.push(arg);
+        }
+    }
+    const KEYWORDS: &[&str] = &[
+        "if", "then", "elif", "else", "fi", "for", "while", "until", "do", "done", "case", "esac",
+        "in", "function", "{", "}", "!", "[[", "]]",
+    ];
+    let mut status = 0;
+    for name in names {
+        let mut found = false;
+        if shell.aliases.contains_key(name) {
+            found = true;
+            if type_only {
+                io.out_str("alias\n");
+            } else if !path_only {
+                io.out_str(&format!("{name} is aliased to `{}`\n", shell.aliases[name]));
+            }
+            if !all {
+                continue;
+            }
+        }
+        if KEYWORDS.contains(&name.as_str()) {
+            found = true;
+            if type_only {
+                io.out_str("keyword\n");
+            } else if !path_only {
+                io.out_str(&format!("{name} is a shell keyword\n"));
+            }
+            if !all {
+                continue;
+            }
+        }
+        if shell.funcs.contains_key(name) {
+            found = true;
+            if type_only {
+                io.out_str("function\n");
+            } else if !path_only {
+                io.out_str(&format!("{name} is a function\n"));
+            }
+            if !all {
+                continue;
+            }
+        }
+        if is_builtin(name) {
+            found = true;
+            if type_only {
+                io.out_str("builtin\n");
+            } else if !path_only {
+                io.out_str(&format!("{name} is a shell builtin\n"));
+            }
+            if !all {
+                continue;
+            }
+        }
+        if super::applets::is_applet(name) {
+            found = true;
+            if type_only {
+                io.out_str("file\n");
+            } else if path_only {
+                io.out_str(&format!("/usr/bin/{name}\n"));
+            } else {
+                io.out_str(&format!("{name} is a ggs-bash applet\n"));
+            }
+            if !all {
+                continue;
+            }
+        }
+        if let Some(path) = super::exec::resolve_on_path(name, &shell.path_var()) {
+            found = true;
+            if type_only {
+                io.out_str("file\n");
+            } else if path_only {
+                io.out_str(&format!("{}\n", super::msys::to_msys(&path)));
+            } else {
+                io.out_str(&format!("{name} is {}\n", path.display()));
+            }
+        }
+        if !found {
+            if !type_only && !path_only {
+                io.err_str(&format!("type: {name}: not found\n"));
+            }
             status = 1;
         }
     }
@@ -1045,7 +1807,6 @@ fn local(shell: &mut Shell, io: &Io, args: &[String]) -> ExecResult {
         io.err_str("local: only inside a function\n");
         return Ok(1);
     };
-    // `local -A m` / `local -a l`: containers, kept shell-wide (the flat model).
     let assoc = args.iter().any(|a| a.starts_with('-') && a.contains('A'));
     let array = args.iter().any(|a| a.starts_with('-') && a.contains('a'));
     for arg in args {
@@ -1074,18 +1835,60 @@ fn local(shell: &mut Shell, io: &Io, args: &[String]) -> ExecResult {
 }
 
 fn read(shell: &mut Shell, io: &Io, args: &[String]) -> ExecResult {
+    let mut raw = false;
     let mut into_array = false;
     let mut names: Vec<String> = Vec::new();
     let mut prompt = String::new();
+    let mut delim: Option<u8> = None;
+    let mut nchars: Option<usize> = None;
     let mut index = 0;
     while index < args.len() {
         match args[index].as_str() {
-            "-r" | "-s" => {}
-            "-a" => into_array = true,
+            "-r" => raw = true,
+            "-s" => {}
+            "-a" => {
+                into_array = true;
+                if let Some(arr_name) = args.get(index + 1) {
+                    names.push(arr_name.clone());
+                    index += 1;
+                }
+            }
             "-p" => {
                 index += 1;
                 if let Some(text) = args.get(index) {
                     prompt = text.clone();
+                }
+            }
+            "-d" => {
+                index += 1;
+                if let Some(d) = args.get(index) {
+                    delim = Some(d.as_bytes().first().copied().unwrap_or(0));
+                }
+            }
+            "-n" | "-N" => {
+                index += 1;
+                if let Some(n) = args.get(index).and_then(|s| s.parse::<usize>().ok()) {
+                    nchars = Some(n);
+                }
+            }
+            "-t" | "-u" => {
+                index += 1;
+            }
+            "--" => {
+                index += 1;
+                while index < args.len() {
+                    names.push(args[index].clone());
+                    index += 1;
+                }
+                break;
+            }
+            other if other.starts_with('-') && other.len() > 1 => {
+                for c in other[1..].chars() {
+                    if c == 'r' {
+                        raw = true;
+                    } else if c == 'a' {
+                        into_array = true;
+                    }
                 }
             }
             other => names.push(other.to_owned()),
@@ -1098,17 +1901,70 @@ fn read(shell: &mut Shell, io: &Io, args: &[String]) -> ExecResult {
     if !prompt.is_empty() {
         io.err_str(&prompt);
     }
-    // The line read drains a stdin the caller still holds — the clone shares every
-    // sink (Arc/Mutex), only the Str content is consumed, once.
     let mut line_io = io.clone();
-    let Some(line) = line_io.read_one_line() else {
-        return Ok(1);
+    let raw_line = if let Some(limit) = nchars {
+        let all = line_io.read_all_stdin();
+        if all.is_empty() {
+            return Ok(1);
+        }
+        all.chars().take(limit).collect::<String>()
+    } else if let Some(delim_byte) = delim {
+        let bytes = line_io.read_all_stdin_bytes();
+        if bytes.is_empty() {
+            return Ok(1);
+        }
+        let end = bytes
+            .iter()
+            .position(|&b| b == delim_byte)
+            .unwrap_or(bytes.len());
+        String::from_utf8_lossy(&bytes[..end]).into_owned()
+    } else {
+        let Some(line) = line_io.read_one_line() else {
+            return Ok(1);
+        };
+        line
+    };
+    let line = if raw {
+        raw_line
+    } else {
+        let mut out = String::with_capacity(raw_line.len());
+        let mut chars = raw_line.chars();
+        while let Some(c) = chars.next() {
+            if c == '\\' {
+                if let Some(next) = chars.next() {
+                    out.push(next);
+                }
+            } else {
+                out.push(c);
+            }
+        }
+        out
     };
     let ifs: Vec<char> = shell
         .get_var("IFS")
         .unwrap_or_else(|| " \t\n".to_owned())
         .chars()
         .collect();
+    if ifs.is_empty() {
+        if into_array {
+            let name = names[0].clone();
+            shell.vars.remove(&name);
+            shell.arrays.insert(
+                name,
+                if line.is_empty() {
+                    Vec::new()
+                } else {
+                    vec![line]
+                },
+            );
+        } else {
+            shell.set_var(&names[0], &line);
+            for extra in &names[1..] {
+                shell.set_var(extra, "");
+            }
+        }
+        return Ok(0);
+    }
     let fields: Vec<&str> = line
         .split(|c| ifs.contains(&c))
         .filter(|f| !f.is_empty())
@@ -1127,7 +1983,6 @@ fn read(shell: &mut Shell, io: &Io, args: &[String]) -> ExecResult {
         .unwrap_or_else(|| " ".to_owned());
     for (slot, name) in names.iter().enumerate() {
         let value = if slot + 1 == names.len() && fields.len() > names.len() {
-            // The last name takes everything that remains, re-joined on the IFS.
             fields[slot..].join(&joiner)
         } else {
             fields
@@ -1140,13 +1995,110 @@ fn read(shell: &mut Shell, io: &Io, args: &[String]) -> ExecResult {
     Ok(0)
 }
 
+/// `getopts optstring name [arg...]`: POSIX/Bash option parser using `OPTIND`/`OPTARG`.
+fn getopts_command(shell: &mut Shell, io: &Io, args: &[String]) -> ExecResult {
+    if args.len() < 2 {
+        io.err_str("getopts: usage: getopts optstring name [arg ...]\n");
+        return Ok(2);
+    }
+    let optstring = &args[0];
+    let var_name = &args[1];
+    let silent = optstring.starts_with(':');
+    let spec = optstring.strip_prefix(':').unwrap_or(optstring);
+    let source_args: Vec<String> = if args.len() > 2 {
+        args[2..].to_vec()
+    } else {
+        shell.args.clone()
+    };
+    let optind: usize = shell
+        .get_var("OPTIND")
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(1)
+        .max(1);
+    if optind > source_args.len() {
+        shell.set_var(var_name, "?");
+        shell.vars.remove("OPTARG");
+        return Ok(1);
+    }
+    let current = &source_args[optind - 1];
+    if current == "--" {
+        shell.set_var("OPTIND", &(optind + 1).to_string());
+        shell.set_var(var_name, "?");
+        shell.vars.remove("OPTARG");
+        return Ok(1);
+    }
+    if !current.starts_with('-') || current == "-" {
+        shell.set_var(var_name, "?");
+        shell.vars.remove("OPTARG");
+        return Ok(1);
+    }
+    let chars: Vec<char> = current[1..].chars().collect();
+    let offset = shell.getopts_char_offset;
+    let Some(&opt_char) = chars.get(offset) else {
+        shell.set_var("OPTIND", &(optind + 1).to_string());
+        shell.set_var(var_name, "?");
+        return Ok(1);
+    };
+    let spec_chars: Vec<char> = spec.chars().collect();
+    let found = spec_chars.iter().position(|&c| c == opt_char && c != ':');
+    let Some(pos) = found else {
+        if offset + 1 < chars.len() {
+            shell.getopts_char_offset = offset + 1;
+        } else {
+            shell.set_var("OPTIND", &(optind + 1).to_string());
+        }
+        shell.set_var(var_name, "?");
+        if silent {
+            shell.set_var("OPTARG", &opt_char.to_string());
+        } else {
+            shell.vars.remove("OPTARG");
+            io.err_str(&format!("ggs-bash: illegal option -- {opt_char}\n"));
+        }
+        return Ok(0);
+    };
+    let takes_arg = spec_chars.get(pos + 1) == Some(&':');
+    if !takes_arg {
+        if offset + 1 < chars.len() {
+            shell.getopts_char_offset = offset + 1;
+        } else {
+            shell.set_var("OPTIND", &(optind + 1).to_string());
+        }
+        shell.set_var(var_name, &opt_char.to_string());
+        shell.vars.remove("OPTARG");
+        return Ok(0);
+    }
+    if offset + 1 < chars.len() {
+        let rest: String = chars[offset + 1..].iter().collect();
+        shell.set_var("OPTIND", &(optind + 1).to_string());
+        shell.set_var(var_name, &opt_char.to_string());
+        shell.set_var("OPTARG", &rest);
+        return Ok(0);
+    }
+    if let Some(next_val) = source_args.get(optind) {
+        shell.set_var("OPTIND", &(optind + 2).to_string());
+        shell.set_var(var_name, &opt_char.to_string());
+        shell.set_var("OPTARG", next_val);
+        return Ok(0);
+    }
+    shell.set_var("OPTIND", &(optind + 1).to_string());
+    if silent {
+        shell.set_var(var_name, ":");
+        shell.set_var("OPTARG", &opt_char.to_string());
+    } else {
+        shell.set_var(var_name, "?");
+        shell.vars.remove("OPTARG");
+        io.err_str(&format!(
+            "ggs-bash: option requires an argument -- {opt_char}\n"
+        ));
+    }
+    Ok(0)
+}
+
 fn source(shell: &mut Shell, io: &Io, args: &[String]) -> ExecResult {
     let Some(path) = args.first() else {
         io.err_str("source: a file is required\n");
         return Ok(2);
     };
-    // The MSYS dialect crosses here too — `. /d/tools/env.sh` reads the D: drive,
-    // not a `D:`-relative path on the current one.
     let resolved = shell.resolve_working_path(path);
     let text = match std::fs::read_to_string(&resolved) {
         Ok(text) => text,
@@ -1160,6 +2112,11 @@ fn source(shell: &mut Shell, io: &Io, args: &[String]) -> ExecResult {
         shell.depth -= 1;
         return Err(ExecError::Io("source nested too deeply".into()));
     }
+    let saved_args = if args.len() > 1 {
+        Some(std::mem::replace(&mut shell.args, args[1..].to_vec()))
+    } else {
+        None
+    };
     let result = match parse::parse_script(&text) {
         Ok(script) => shell.exec_block(&script, io, false),
         Err(error) => {
@@ -1167,6 +2124,9 @@ fn source(shell: &mut Shell, io: &Io, args: &[String]) -> ExecResult {
             Ok(2)
         }
     };
+    if let Some(prev) = saved_args {
+        shell.args = prev;
+    }
     shell.depth -= 1;
     match result {
         Err(ExecError::Return(code)) => Ok(code),
@@ -1188,13 +2148,130 @@ fn eval(shell: &mut Shell, io: &Io, args: &[String]) -> ExecResult {
     }
 }
 
+fn exec_builtin(shell: &mut Shell, io: &Io, args: &[String]) -> ExecResult {
+    if args.is_empty() {
+        return Ok(0);
+    }
+    let code = shell.run_argv(args, io)?;
+    Err(ExecError::Exit(code))
+}
+
+fn builtin_command(shell: &mut Shell, io: &Io, args: &[String]) -> ExecResult {
+    let Some(name) = args.first() else {
+        return Ok(0);
+    };
+    match run_builtin(shell, io, name, &args[1..]) {
+        Some(result) => result,
+        None => {
+            io.err_str(&format!("ggs-bash: builtin: {name}: not a shell builtin\n"));
+            Ok(1)
+        }
+    }
+}
+
+fn hash_command(shell: &mut Shell, io: &Io, args: &[String]) -> ExecResult {
+    let mut status = 0;
+    for arg in args {
+        if arg == "-r" || arg == "-l" || arg == "-d" || arg == "-t" || arg.starts_with('-') {
+            continue;
+        }
+        if is_builtin(arg)
+            || super::applets::is_applet(arg)
+            || super::exec::resolve_on_path(arg, &shell.path_var()).is_some()
+        {
+            continue;
+        }
+        io.err_str(&format!("ggs-bash: hash: {arg}: not found\n"));
+        status = 1;
+    }
+    Ok(status)
+}
+
+fn umask_command(shell: &mut Shell, io: &Io, args: &[String]) -> ExecResult {
+    let symbolic = args.iter().any(|a| a == "-S");
+    let operand = args.iter().find(|a| !a.starts_with('-'));
+    if let Some(mode) = operand {
+        if let Ok(val) = u32::from_str_radix(mode, 8) {
+            shell.umask_val = val & 0o777;
+            return Ok(0);
+        }
+        io.err_str(&format!("umask: {mode}: invalid mode\n"));
+        return Ok(1);
+    }
+    if symbolic {
+        let perms = !shell.umask_val & 0o777;
+        let fmt = |bits: u32| -> String {
+            let mut s = String::new();
+            if bits & 4 != 0 {
+                s.push('r');
+            }
+            if bits & 2 != 0 {
+                s.push('w');
+            }
+            if bits & 1 != 0 {
+                s.push('x');
+            }
+            s
+        };
+        io.out_str(&format!(
+            "u={},g={},o={}\n",
+            fmt((perms >> 6) & 7),
+            fmt((perms >> 3) & 7),
+            fmt(perms & 7)
+        ));
+    } else {
+        io.out_str(&format!("{:04o}\n", shell.umask_val));
+    }
+    Ok(0)
+}
+
+fn ulimit_command(io: &Io, args: &[String]) -> ExecResult {
+    if args.iter().any(|a| a == "-a") {
+        io.out_str("open files                      (-n) 2048\n");
+        io.out_str("stack size              (kbytes, -s) 8192\n");
+        io.out_str("max user processes              (-u) 256\n");
+        io.out_str("file size               (blocks, -f) unlimited\n");
+        return Ok(0);
+    }
+    if args.iter().any(|a| a == "-n") {
+        io.out_str("2048\n");
+    } else if args.iter().any(|a| a == "-s") {
+        io.out_str("8192\n");
+    } else {
+        io.out_str("unlimited\n");
+    }
+    Ok(0)
+}
+
 fn command(shell: &mut Shell, io: &Io, args: &[String]) -> ExecResult {
-    if args.first().map(String::as_str) == Some("-v") {
+    let mut index = 0;
+    let mut mode_v = false;
+    let mut mode_big_v = false;
+    while index < args.len() {
+        match args[index].as_str() {
+            "-p" => index += 1,
+            "-v" => {
+                mode_v = true;
+                index += 1;
+            }
+            "-V" => {
+                mode_big_v = true;
+                index += 1;
+            }
+            "--" => {
+                index += 1;
+                break;
+            }
+            _ => break,
+        }
+    }
+    let rest = &args[index..];
+    if mode_big_v {
+        return type_of(shell, io, rest);
+    }
+    if mode_v {
         let mut status = 0;
-        for name in &args[1..] {
-            // A membership answer, never an execution — probing by running the builtin
-            // had `command -v cd` change the directory and `command -v set` dump the
-            // whole environment.
+        for name in rest {
             if is_builtin(name) || super::applets::is_applet(name) {
                 io.out_str(&format!("{name}\n"));
             } else if let Some(path) = super::exec::resolve_on_path(name, &shell.path_var()) {
@@ -1205,24 +2282,23 @@ fn command(shell: &mut Shell, io: &Io, args: &[String]) -> ExecResult {
         }
         return Ok(status);
     }
-    if args.is_empty() {
+    if rest.is_empty() {
         return Ok(0);
     }
-    // `command cmd` skips functions and aliases, not builtins.
-    let name = args[0].clone();
-    if let Some(result) = run_builtin(shell, io, &name, &args[1..]) {
+    let name = rest[0].clone();
+    if let Some(result) = run_builtin(shell, io, &name, &rest[1..]) {
         return result;
     }
-    if let Some(result) = super::applets::run_applet(shell, io, &name, &args[1..]) {
+    if let Some(result) = super::applets::run_applet(shell, io, &name, &rest[1..]) {
         return result;
     }
-    shell.spawn_external(&name, &args[1..], &[], io)
+    shell.spawn_external(&name, &rest[1..], &[], io)
 }
 
 /* ---------- test / [ ] / [[ ]] ---------- */
 
-fn test_command(_shell: &mut Shell, io: &Io, words: &[String], patterns: bool) -> ExecResult {
-    match eval_condition(words, patterns) {
+fn test_command(shell: &mut Shell, io: &Io, words: &[String], patterns: bool) -> ExecResult {
+    match eval_condition_in(shell, words, patterns) {
         Ok(true) => Ok(0),
         Ok(false) => Ok(1),
         Err(text) => {
@@ -1232,17 +2308,25 @@ fn test_command(_shell: &mut Shell, io: &Io, words: &[String], patterns: bool) -
     }
 }
 
-/// Evaluate a `test` / `[[ ]]` expression over already-expanded words. `patterns`
-/// selects `[[ ]]` semantics: `==`/`!=` match the right side as a glob, `&&`/`||` join.
-pub fn eval_condition(words: &[String], patterns: bool) -> Result<bool, String> {
+/// Evaluate a `test` / `[[ ]]` expression with full shell context: relative file paths
+/// resolve against `shell.cwd`, `-v` checks variables, `=~` populates `BASH_REMATCH`,
+/// and `shopt -s nocasematch` applies to `==`/`!=`/`=~`.
+pub fn eval_condition_in(
+    shell: &mut Shell,
+    words: &[String],
+    patterns: bool,
+) -> Result<bool, String> {
+    if words.is_empty() {
+        return Ok(false);
+    }
     let mut parser = CondParser {
+        shell,
         words,
         at: 0,
         patterns,
     };
     let value = parser.parse_or()?;
     if parser.at != words.len() {
-        // `at` may sit past the end after a dangling operator — never index blind.
         let unexpected = words
             .get(parser.at)
             .cloned()
@@ -1253,6 +2337,7 @@ pub fn eval_condition(words: &[String], patterns: bool) -> Result<bool, String> 
 }
 
 struct CondParser<'a> {
+    shell: &'a mut Shell,
     words: &'a [String],
     at: usize,
     patterns: bool,
@@ -1304,34 +2389,60 @@ impl<'a> CondParser<'a> {
             self.at += 1;
             return Ok(value);
         }
-        // A unary operator with its operand. A lone operator is the one-argument
-        // form (POSIX: non-null is true) — not an operand-less unary that would
-        // walk the cursor past the end.
         if let Some(word) = self.peek() {
             if word.starts_with('-') && word.len() == 2 {
                 let op = word.clone();
                 if matches!(
                     op.as_str(),
-                    "-e" | "-f" | "-d" | "-r" | "-w" | "-x" | "-s" | "-z" | "-n"
+                    "-e" | "-a"
+                        | "-f"
+                        | "-d"
+                        | "-L"
+                        | "-h"
+                        | "-r"
+                        | "-w"
+                        | "-x"
+                        | "-s"
+                        | "-z"
+                        | "-n"
+                        | "-v"
+                        | "-t"
+                        | "-p"
+                        | "-S"
+                        | "-b"
+                        | "-c"
+                        | "-O"
+                        | "-G"
                 ) {
                     if self.words.get(self.at + 1).is_some() {
                         self.at += 2;
-                        return unary(&op, &self.words[self.at - 1]);
+                        return unary(self.shell, &op, &self.words[self.at - 1]);
                     }
-                    // One argument, spelled like an operator: non-null is true.
                     self.at += 1;
                     return Ok(true);
                 }
             }
         }
-        // A binary: `a op b`.
         let left = self.words.get(self.at).cloned().ok_or("missing operand")?;
         self.at += 1;
         let op = match self.peek() {
             Some(op)
                 if matches!(
                     op.as_str(),
-                    "=" | "==" | "!=" | "<" | ">" | "-eq" | "-ne" | "-lt" | "-le" | "-gt" | "-ge"
+                    "=" | "=="
+                        | "!="
+                        | "=~"
+                        | "<"
+                        | ">"
+                        | "-eq"
+                        | "-ne"
+                        | "-lt"
+                        | "-le"
+                        | "-gt"
+                        | "-ge"
+                        | "-nt"
+                        | "-ot"
+                        | "-ef"
                 ) =>
             {
                 let op = op.clone();
@@ -1339,7 +2450,6 @@ impl<'a> CondParser<'a> {
                 op
             }
             _ => {
-                // A single bare word tests for non-emptiness.
                 return Ok(!left.is_empty());
             }
         };
@@ -1349,56 +2459,121 @@ impl<'a> CondParser<'a> {
             .cloned()
             .ok_or_else(|| format!("missing operand after {op}"))?;
         self.at += 1;
-        binary(&left, &op, &right, self.patterns)
+        binary(self.shell, &left, &op, &right, self.patterns)
     }
 }
 
-fn unary(op: &str, operand: &str) -> Result<bool, String> {
+fn unary(shell: &Shell, op: &str, operand: &str) -> Result<bool, String> {
     match op {
         "-z" => Ok(operand.is_empty()),
         "-n" => Ok(!operand.is_empty()),
+        "-v" => {
+            if let Some((base, index)) = super::expand::split_subscript(operand) {
+                if let Some(entries) = shell.assoc.get(base) {
+                    return Ok(entries.iter().any(|(k, _)| k == index));
+                }
+                if let (Some(items), Ok(i)) = (shell.arrays.get(base), index.parse::<usize>()) {
+                    return Ok(i < items.len());
+                }
+                return Ok(false);
+            }
+            Ok(shell.get_var(operand).is_some()
+                || shell.arrays.contains_key(operand)
+                || shell.assoc.contains_key(operand))
+        }
+        "-t" => {
+            let fd = operand.parse::<i32>().unwrap_or(-1);
+            if fd == 0 {
+                Ok(super::sysinfo::stdin_is_terminal())
+            } else {
+                Ok(false)
+            }
+        }
         _ => {
-            // The MSYS dialect resolves first: a /c/... operand reads the
-            // drive, not a root-relative path off the process's cwd.
-            let native = super::msys::from_msys(operand);
-            let path = Path::new(&native);
-            let metadata = path.symlink_metadata();
+            let path = shell.resolve_working_path(operand);
+            let sym_meta = path.symlink_metadata();
+            let meta = path.metadata();
             match op {
-                "-e" => Ok(metadata.is_ok()),
-                "-f" => Ok(metadata.map(|m| m.is_file()).unwrap_or(false)),
-                "-d" => Ok(metadata.map(|m| m.is_dir()).unwrap_or(false)),
-                "-s" => Ok(metadata.map(|m| m.len() > 0).unwrap_or(false)),
-                "-r" => Ok(metadata.is_ok()),
-                "-w" => Ok(metadata
-                    .map(|m| !m.permissions().readonly())
-                    .unwrap_or(false)),
-                "-x" => Ok(metadata.is_ok()),
+                "-L" | "-h" => Ok(sym_meta.map(|m| m.file_type().is_symlink()).unwrap_or(false)),
+                "-e" | "-a" => Ok(meta.is_ok() || sym_meta.is_ok()),
+                "-f" => Ok(meta.map(|m| m.is_file()).unwrap_or(false)),
+                "-d" => Ok(meta.map(|m| m.is_dir()).unwrap_or(false)),
+                "-s" => Ok(meta.map(|m| m.len() > 0).unwrap_or(false)),
+                "-r" | "-x" | "-O" | "-G" => Ok(meta.is_ok()),
+                "-w" => Ok(meta.map(|m| !m.permissions().readonly()).unwrap_or(false)),
+                "-p" | "-S" | "-b" | "-c" => Ok(false),
                 other => Err(format!("unsupported operator {other}")),
             }
         }
     }
 }
 
-fn binary(left: &str, op: &str, right: &str, patterns: bool) -> Result<bool, String> {
+fn binary(
+    shell: &mut Shell,
+    left: &str,
+    op: &str,
+    right: &str,
+    patterns: bool,
+) -> Result<bool, String> {
+    let nocase = patterns && shell.shopt_nocasematch;
     match op {
         "=" | "==" => {
             if patterns && (right.contains('*') || right.contains('?') || right.contains('[')) {
-                // `[[ ]]` is pattern matching, not pathname expansion: no hidden-file
-                // rule (`[[ .git == * ]]` is true), and `*` crosses `/`.
-                Ok(super::glob::glob_match_raw(right, left))
+                Ok(super::glob::glob_match_raw_icase(right, left, nocase))
+            } else if nocase {
+                Ok(left.eq_ignore_ascii_case(right))
             } else {
                 Ok(left == right)
             }
         }
         "!=" => {
             if patterns && (right.contains('*') || right.contains('?') || right.contains('[')) {
-                Ok(!super::glob::glob_match_raw(right, left))
+                Ok(!super::glob::glob_match_raw_icase(right, left, nocase))
+            } else if nocase {
+                Ok(!left.eq_ignore_ascii_case(right))
             } else {
                 Ok(left != right)
             }
         }
+        "=~" => {
+            let regex = super::regexlite::Regex::compile(right, true, nocase)?;
+            match regex.find(left) {
+                Some(found) => {
+                    let mut matches = vec![left[found.start..found.end].to_owned()];
+                    for group in found.groups.iter().skip(1) {
+                        match group {
+                            Some((s, e)) => matches.push(left[*s..*e].to_owned()),
+                            None => matches.push(String::new()),
+                        }
+                    }
+                    shell.arrays.insert("BASH_REMATCH".to_owned(), matches);
+                    Ok(true)
+                }
+                None => {
+                    shell.arrays.remove("BASH_REMATCH");
+                    Ok(false)
+                }
+            }
+        }
         "<" => Ok(left < right),
         ">" => Ok(left > right),
+        "-nt" | "-ot" | "-ef" => {
+            let lp = shell.resolve_working_path(left);
+            let rp = shell.resolve_working_path(right);
+            if op == "-ef" {
+                let lc = std::fs::canonicalize(&lp).ok();
+                let rc = std::fs::canonicalize(&rp).ok();
+                return Ok(lc.is_some() && lc == rc);
+            }
+            let lm = std::fs::metadata(&lp).and_then(|m| m.modified()).ok();
+            let rm = std::fs::metadata(&rp).and_then(|m| m.modified()).ok();
+            match (lm, rm) {
+                (Some(a), Some(b)) => Ok(if op == "-nt" { a > b } else { a < b }),
+                (Some(_), None) => Ok(op == "-nt"),
+                (None, Some(_)) => Ok(op == "-ot"),
+                (None, None) => Ok(false),
+            }
+        }
         "-eq" | "-ne" | "-lt" | "-le" | "-gt" | "-ge" => {
             let a: i64 = left
                 .parse()

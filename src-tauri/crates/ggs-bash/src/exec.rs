@@ -314,7 +314,18 @@ pub struct Shell {
     pub errexit: bool,
     pub xtrace: bool,
     pub noglob: bool,
+    pub nounset: bool,
+    pub pipefail: bool,
+    pub noclobber: bool,
+    pub noexec: bool,
     pub interactive: bool,
+    /// `shopt` options
+    pub shopt_nullglob: bool,
+    pub shopt_dotglob: bool,
+    pub shopt_failglob: bool,
+    pub shopt_globstar: bool,
+    pub shopt_nocasematch: bool,
+    pub shopt_nocaseglob: bool,
     /// `local` frames, innermost last.
     pub locals: Vec<HashMap<String, String>>,
     /// Alias expansion in flight (an alias may not invoke itself).
@@ -326,8 +337,7 @@ pub struct Shell {
     /// The last pipeline ran in an `set -e`-exempt position (condition, `&&` left,
     /// negated): its failure must not end the script.
     pub last_was_exempt: bool,
-    /// `trap 'cmd' SIG` handlers by signal name; only `EXIT` fires (a shell has no
-    /// signals to deliver here), the rest are accepted and remembered for `trap -p`.
+    /// `trap 'cmd' SIG` handlers by signal name (`EXIT` and `ERR` fire).
     pub traps: HashMap<String, String>,
     /// Indexed arrays (`arr=(a b)`); `$arr` is element 0. Not exported to children.
     pub arrays: HashMap<String, Vec<String>>,
@@ -335,6 +345,29 @@ pub struct Shell {
     pub assoc: HashMap<String, Vec<(String, String)>>,
     /// Background jobs (`cmd &`), shared with the clones that run them.
     pub jobs: Arc<Mutex<JobTable>>,
+    /// Directory stack for `pushd`/`popd`/`dirs` (entries below current cwd).
+    pub dir_stack: Vec<PathBuf>,
+    /// Readonly variable names (`readonly` / `declare -r`).
+    pub readonly_vars: std::collections::HashSet<String>,
+    /// Variable type/case attributes (`declare -i/-l/-u`).
+    pub int_vars: std::collections::HashSet<String>,
+    pub lower_vars: std::collections::HashSet<String>,
+    pub upper_vars: std::collections::HashSet<String>,
+    /// Active function call stack for `FUNCNAME`.
+    pub func_stack: Vec<String>,
+    /// Last argument of the previous simple command (`$_`).
+    pub last_arg: String,
+    /// Shell start instant & offset for `$SECONDS`.
+    pub start_time: std::time::Instant,
+    pub seconds_offset: i64,
+    /// PRNG state for `$RANDOM`.
+    pub random_state: Arc<std::sync::atomic::AtomicU64>,
+    /// Current `umask` value (default 0022).
+    pub umask_val: u32,
+    /// Character offset within a clustered option for `getopts`.
+    pub getopts_char_offset: usize,
+    /// Persistent stdio overrides installed by `exec >file`.
+    pub exec_io: Option<Io>,
 }
 
 /// One background job: a thread running a clone of the shell on the statement.
@@ -377,7 +410,52 @@ impl Shell {
                 vars.insert("HOME".to_owned(), profile.clone());
             }
         }
+        // Standard Bash / Git Bash environment defaults.
+        let next_shlvl = vars
+            .get("SHLVL")
+            .and_then(|v| v.value.parse::<i64>().ok())
+            .unwrap_or(0)
+            + 1;
+        vars.insert(
+            "SHLVL".to_owned(),
+            Var {
+                value: next_shlvl.to_string(),
+                exported: true,
+            },
+        );
+        if cfg!(windows) && !vars.keys().any(|k| k.eq_ignore_ascii_case("MSYSTEM")) {
+            vars.insert(
+                "MSYSTEM".to_owned(),
+                Var {
+                    value: "MINGW64".to_owned(),
+                    exported: true,
+                },
+            );
+        }
         let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+        let mut arrays = HashMap::new();
+        arrays.insert(
+            "BASH_VERSINFO".to_owned(),
+            vec![
+                "5".to_owned(),
+                "2".to_owned(),
+                "26".to_owned(),
+                "1".to_owned(),
+                "release".to_owned(),
+                if cfg!(windows) {
+                    "x86_64-pc-msys".to_owned()
+                } else {
+                    "x86_64-unknown-unix".to_owned()
+                },
+            ],
+        );
+        arrays.insert("PIPESTATUS".to_owned(), vec!["0".to_owned()]);
+        let seed = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos() as u64)
+            .unwrap_or(0x9e37_79b9_7f4a_7c15)
+            ^ ((std::process::id() as u64) << 32)
+            | 1;
         Shell {
             vars,
             funcs: HashMap::new(),
@@ -389,17 +467,68 @@ impl Shell {
             errexit: false,
             xtrace: false,
             noglob: false,
+            nounset: false,
+            pipefail: false,
+            noclobber: false,
+            noexec: false,
             interactive: false,
+            shopt_nullglob: false,
+            shopt_dotglob: false,
+            shopt_failglob: false,
+            shopt_globstar: false,
+            shopt_nocasematch: false,
+            shopt_nocaseglob: false,
             locals: Vec::new(),
             alias_stack: Vec::new(),
             depth: 0,
             history: Vec::new(),
             last_was_exempt: false,
             traps: HashMap::new(),
-            arrays: HashMap::new(),
+            arrays,
             assoc: HashMap::new(),
             jobs: Arc::default(),
+            dir_stack: Vec::new(),
+            readonly_vars: std::collections::HashSet::new(),
+            int_vars: std::collections::HashSet::new(),
+            lower_vars: std::collections::HashSet::new(),
+            upper_vars: std::collections::HashSet::new(),
+            func_stack: Vec::new(),
+            last_arg: arg0.to_owned(),
+            start_time: std::time::Instant::now(),
+            seconds_offset: 0,
+            random_state: Arc::new(std::sync::atomic::AtomicU64::new(seed)),
+            umask_val: 0o022,
+            getopts_char_offset: 0,
+            exec_io: None,
         }
+    }
+
+    /// Current shell option flag letters (`$-`).
+    pub fn option_flags(&self) -> String {
+        let mut out = String::new();
+        if self.errexit {
+            out.push('e');
+        }
+        if self.noglob {
+            out.push('f');
+        }
+        if self.interactive {
+            out.push('i');
+        }
+        if self.noexec {
+            out.push('n');
+        }
+        if self.nounset {
+            out.push('u');
+        }
+        if self.xtrace {
+            out.push('x');
+        }
+        if self.noclobber {
+            out.push('C');
+        }
+        out.push('B');
+        out
     }
 
     pub fn get_var(&self, name: &str) -> Option<String> {
@@ -414,6 +543,39 @@ impl Shell {
             "$" => return Some(std::process::id().to_string()),
             "!" => return Some(self.jobs.lock().unwrap().last.to_string()),
             "0" => return Some(self.arg0.clone()),
+            "-" => return Some(self.option_flags()),
+            "_" => return Some(self.last_arg.clone()),
+            "RANDOM" => {
+                let mut s = self.random_state.load(Ordering::Relaxed);
+                let v = super::applets::next_random(&mut s);
+                self.random_state.store(s, Ordering::Relaxed);
+                return Some((v % 32768).to_string());
+            }
+            "SECONDS" => {
+                let secs = self.start_time.elapsed().as_secs() as i64 + self.seconds_offset;
+                return Some(secs.max(0).to_string());
+            }
+            "BASH_VERSION" => return Some("5.2.26(1)-release".to_owned()),
+            "OSTYPE" => {
+                return Some(if cfg!(windows) {
+                    "msys".to_owned()
+                } else if cfg!(target_os = "macos") {
+                    "darwin".to_owned()
+                } else {
+                    "linux-gnu".to_owned()
+                });
+            }
+            "HOSTTYPE" => return Some("x86_64".to_owned()),
+            "MACHTYPE" => {
+                return Some(if cfg!(windows) {
+                    "x86_64-pc-msys".to_owned()
+                } else {
+                    "x86_64-unknown-unix".to_owned()
+                });
+            }
+            "UID" | "EUID" => return Some("197609".to_owned()),
+            "PPID" => return Some("1".to_owned()),
+            "FUNCNAME" => return self.func_stack.last().cloned(),
             "@" => return Some(self.args.join(" ")),
             // `$*` glues with the FIRST IFS character (`IFS=:; "$*"` is a:b:c), space
             // when IFS is unset, nothing when it is set but empty.
@@ -479,17 +641,37 @@ impl Shell {
     }
 
     pub fn set_var(&mut self, name: &str, value: &str) {
+        if name == "SECONDS" {
+            self.start_time = std::time::Instant::now();
+            self.seconds_offset = value.trim().parse::<i64>().unwrap_or(0);
+            return;
+        }
+        if name == "RANDOM" {
+            let seed = value.trim().parse::<u64>().unwrap_or(1) | 1;
+            self.random_state.store(seed, Ordering::Relaxed);
+            return;
+        }
+        if name == "OPTIND" {
+            self.getopts_char_offset = 0;
+        }
+        let transformed = if self.lower_vars.contains(name) {
+            value.to_lowercase()
+        } else if self.upper_vars.contains(name) {
+            value.to_uppercase()
+        } else {
+            value.to_owned()
+        };
         if let Some(frame) = self.locals.last_mut() {
             if frame.contains_key(name) {
-                frame.insert(name.to_owned(), value.to_owned());
+                frame.insert(name.to_owned(), transformed);
                 return;
             }
         }
         // PATH keeps a Windows-native stored form whichever dialect set it.
         let value = if name.eq_ignore_ascii_case("PATH") {
-            self.store_path(value)
+            self.store_path(&transformed)
         } else {
-            value.to_owned()
+            transformed
         };
         match self
             .vars
@@ -802,6 +984,11 @@ impl Shell {
                     None => (target.to_owned(), None),
                 }
             };
+        if self.readonly_vars.contains(&base) {
+            io.err_str(&format!("ggs-bash: {base}: readonly variable\n"));
+            self.status = 1;
+            return Ok(());
+        }
         if self.assoc.contains_key(&base) {
             return self.assign_assoc(&base, subscript, append, &value, io);
         }
@@ -818,6 +1005,21 @@ impl Shell {
             return Ok(());
         }
         let text = expand::expand_assignment(self, &value, io)?;
+        let text = if self.int_vars.contains(&base) {
+            let rhs = expand::eval_arith(self, &text, io)?;
+            if append {
+                let old = self
+                    .get_var(&base)
+                    .and_then(|v| v.trim().parse::<i64>().ok())
+                    .unwrap_or(0);
+                (old.wrapping_add(rhs)).to_string()
+            } else {
+                rhs.to_string()
+            }
+        } else {
+            text
+        };
+        let append_text = append && !self.int_vars.contains(&base);
         if let Some(index) = subscript {
             let at = expand::eval_arith(self, &index, io)?;
             let mut items = self.array_snapshot(&base);
@@ -829,7 +1031,7 @@ impl Shell {
             if items.len() <= at {
                 items.resize(at + 1, String::new());
             }
-            items[at] = if append {
+            items[at] = if append_text {
                 format!("{}{text}", items[at])
             } else {
                 text
@@ -841,12 +1043,12 @@ impl Shell {
             if items.is_empty() {
                 items.push(String::new());
             }
-            items[0] = if append {
+            items[0] = if append_text {
                 format!("{}{text}", items[0])
             } else {
                 text
             };
-        } else if append {
+        } else if append_text {
             let old = self.get_var(&base).unwrap_or_default();
             self.set_var(&base, &format!("{old}{text}"));
         } else {
@@ -933,17 +1135,30 @@ impl Shell {
     /// early under `set -e` (a failing statement ends the block) unless the failure
     /// came from an exempt position (a condition, the left of `&&`, a negation).
     pub fn exec_block(&mut self, script: &Script, io: &Io, exempt_pass: bool) -> ExecResult {
+        if self.noexec {
+            return Ok(0);
+        }
         let mut status = 0;
         for stmt in &script.0 {
+            let active_io = self.exec_io.clone().unwrap_or_else(|| io.clone());
             // A closed pipe downstream ends this stage the way SIGPIPE ends a producer:
             // `while :; do echo; done | head -1` stops once head exits, not never.
-            if io.broken_pipe() {
+            if active_io.broken_pipe() {
                 return Err(ExecError::Exit(141));
             }
             self.last_was_exempt = false;
-            status = self.exec_stmt(stmt, io)?;
-            if self.errexit && status != 0 && !exempt_pass && !self.last_was_exempt {
-                return Ok(status);
+            status = self.exec_stmt(stmt, &active_io)?;
+            if status != 0 && !exempt_pass && !self.last_was_exempt {
+                if let Some(err_trap) = self.traps.get("ERR").cloned() {
+                    if let Ok(trap_script) = super::parse::parse_script(&err_trap) {
+                        let saved_status = self.status;
+                        let _ = self.exec_block(&trap_script, &active_io, true);
+                        self.status = saved_status;
+                    }
+                }
+                if self.errexit {
+                    return Ok(status);
+                }
             }
         }
         Ok(status)
@@ -1005,15 +1220,39 @@ impl Shell {
         if pipeline.stages.is_empty() {
             return Ok(0);
         }
-        let mut status = if pipeline.stages.len() == 1 {
+        let (mut status, stage_statuses) = if pipeline.stages.len() == 1 {
             let stage = &pipeline.stages[0];
+            // `exec >file` with no command words applies redirects persistently to this shell.
+            if let Command::Simple(simple) = &stage.command {
+                if simple.words.len() == 1
+                    && simple.words[0].as_literal().as_deref() == Some("exec")
+                    && simple.assigns.is_empty()
+                {
+                    let mut new_io = self.exec_io.clone().unwrap_or_else(|| io.clone());
+                    self.apply_redirects(&mut new_io, &stage.redirects)?;
+                    self.exec_io = Some(new_io);
+                    self.status = 0;
+                    self.arrays.insert("PIPESTATUS".to_owned(), vec!["0".to_owned()]);
+                    return Ok(0);
+                }
+            }
             let mut stage_io = io.clone();
-            self.apply_redirects(&mut stage_io, &stage.redirects)?;
-            let result = self.exec_command(&stage.command, &stage_io);
-            // A `>(cmd)` consumer eats its temp file once the producer has finished,
-            // writing to the command's own stdout (never into the redirect target).
-            expand::flush_pending_process_subs(self, io);
-            result?
+            if let Err(err) = self.apply_redirects(&mut stage_io, &stage.redirects) {
+                match err {
+                    ExecError::Io(msg) => {
+                        stage_io.err_str(&format!("ggs-bash: {msg}\n"));
+                        (1, vec![1])
+                    }
+                    other => return Err(other),
+                }
+            } else {
+                let result = self.exec_command(&stage.command, &stage_io);
+                // A `>(cmd)` consumer eats its temp file once the producer has finished,
+                // writing to the command's own stdout (never into the redirect target).
+                expand::flush_pending_process_subs(self, io);
+                let code = result?;
+                (code, vec![code])
+            }
         } else {
             let result = self.run_threaded_pipeline(pipeline, io);
             // The stages' redirect expansions queued their `>(cmd)` consumers on
@@ -1021,12 +1260,22 @@ impl Shell {
             expand::flush_pending_process_subs(self, io);
             result?
         };
+        self.arrays.insert(
+            "PIPESTATUS".to_owned(),
+            stage_statuses.iter().map(|c| c.to_string()).collect(),
+        );
+        if self.pipefail {
+            status = stage_statuses
+                .iter()
+                .rev()
+                .copied()
+                .find(|&c| c != 0)
+                .unwrap_or(0);
+        }
         if pipeline.negated {
             status = if status == 0 { 1 } else { 0 };
             self.last_was_exempt = true;
         } else if pipeline.stages.len() > 1 {
-            // Only the last stage's status is the pipeline's; a failure mid-pipe that
-            // surfaced through is not an -e trigger of its own.
             self.last_was_exempt = false;
         }
         // `$?` reads the last pipeline's answer, always.
@@ -1037,7 +1286,7 @@ impl Shell {
     /// One thread per stage, joined at both ends; each stage runs on a cloned shell
     /// (bash's pipeline segments are subshells). The channels are made up front so an
     /// early error drops every sender and the already-spawned stages see clean closes.
-    fn run_threaded_pipeline(&mut self, pipeline: &Pipeline, io: &Io) -> ExecResult {
+    fn run_threaded_pipeline(&mut self, pipeline: &Pipeline, io: &Io) -> Result<(i32, Vec<i32>), ExecError> {
         type PipeEnd = Arc<Mutex<PipeRx>>;
         let count = pipeline.stages.len();
         let mut senders: Vec<Option<Sender<Vec<u8>>>> = vec![None; count];
@@ -1071,10 +1320,15 @@ impl Shell {
                     broken: Arc::new(std::sync::atomic::AtomicBool::new(false)),
                 }
             };
+            let stderr = if stage.pipe_stderr && index + 1 < count {
+                stdout.clone()
+            } else {
+                io.stderr.clone()
+            };
             let mut stage_io = Io {
                 stdin,
                 stdout,
-                stderr: io.stderr.clone(),
+                stderr,
             };
             self.apply_redirects(&mut stage_io, &stage.redirects)?;
             let mut shell = self.clone();
@@ -1083,32 +1337,23 @@ impl Shell {
                 shell.exec_command(&command, &stage_io)
             }));
         }
-        // The vec's originals of each sender must go before the joins: a downstream
-        // stage's recv() only reports EOF once every sender clone is gone, and each
-        // stage's own clone dies with its thread. Joining first would deadlock the
-        // reader of the very channel we are holding open. The receiver originals
-        // matter just as much: a producer's send() only fails once the receiver is
-        // fully dropped, and an early-finishing consumer must close its pipe so an
-        // endless producer (`while :; do echo; done | head -1`) sees the close and
-        // stops instead of pumping forever.
         drop(senders);
         drop(receivers);
         let mut status = 0;
+        let mut statuses = Vec::with_capacity(count);
         for thread in threads {
-            match thread.join() {
-                Ok(result) => {
-                    status = match result {
-                        Ok(code) => code,
-                        // A pipeline segment is a subshell: `exit` stays inside it and
-                        // its code is the stage's status.
-                        Err(ExecError::Exit(code)) => code,
-                        Err(_) => 1,
-                    }
-                }
-                Err(_) => status = 1,
-            }
+            let code = match thread.join() {
+                Ok(result) => match result {
+                    Ok(code) => code,
+                    Err(ExecError::Exit(code)) => code,
+                    Err(_) => 1,
+                },
+                Err(_) => 1,
+            };
+            statuses.push(code);
+            status = code;
         }
-        Ok(status)
+        Ok((status, statuses))
     }
 
     fn exec_command(&mut self, command: &Command, io: &Io) -> ExecResult {
@@ -1122,7 +1367,7 @@ impl Shell {
                         CondTok::Op(op) => Ok(op.clone()),
                     })
                     .collect::<Result<Vec<_>, _>>()?;
-                match builtins::eval_condition(&words, true) {
+                match builtins::eval_condition_in(self, &words, true) {
                     Ok(true) => Ok(0),
                     Ok(false) => Ok(1),
                     Err(text) => {
@@ -1219,7 +1464,10 @@ impl Shell {
                 words,
                 body,
             } => {
-                let fields = expand::expand_words(self, words, io)?;
+                let fields = match words {
+                    Some(words) => expand::expand_words(self, words, io)?,
+                    None => self.positional(),
+                };
                 let mut status = 0;
                 for field in fields {
                     self.set_var(variable, &field);
@@ -1243,7 +1491,11 @@ impl Shell {
                         let pattern_text = expand::expand_pattern(self, pattern, io)?;
                         // `case` is pattern matching, not pathname expansion — no
                         // hidden-file rule (`case .git in *) …` must take the arm).
-                        if super::glob::glob_match_raw(&pattern_text, &value) {
+                        if super::glob::glob_match_raw_icase(
+                            &pattern_text,
+                            &value,
+                            self.shopt_nocasematch,
+                        ) {
                             return self.exec_block(&arm.body, io, false);
                         }
                     }
@@ -1343,12 +1595,19 @@ impl Shell {
         extra_env: &[(String, String)],
         io: &Io,
     ) -> ExecResult {
+        if let Some(last) = argv.last() {
+            self.last_arg = last.clone();
+        }
         let name = argv[0].clone();
         // A function call: fresh positional parameters, `local` frame, `return` unwinds.
         if let Some(body) = self.funcs.get(&name).cloned() {
             let saved_args = std::mem::replace(&mut self.args, argv[1..].to_vec());
             let saved_arg0 = std::mem::replace(&mut self.arg0, name.clone());
             self.locals.push(HashMap::new());
+            self.func_stack.push(name.clone());
+            let mut fn_arr: Vec<String> = self.func_stack.iter().rev().cloned().collect();
+            fn_arr.push("main".to_owned());
+            self.arrays.insert("FUNCNAME".to_owned(), fn_arr);
             self.depth += 1;
             let result = if self.depth > 100 {
                 Err(ExecError::Io("function recursion too deep".into()))
@@ -1356,6 +1615,14 @@ impl Shell {
                 self.exec_block(&body, io, false)
             };
             self.depth -= 1;
+            self.func_stack.pop();
+            if self.func_stack.is_empty() {
+                self.arrays.remove("FUNCNAME");
+            } else {
+                let mut fn_arr: Vec<String> = self.func_stack.iter().rev().cloned().collect();
+                fn_arr.push("main".to_owned());
+                self.arrays.insert("FUNCNAME".to_owned(), fn_arr);
+            }
             self.locals.pop();
             self.args = saved_args;
             self.arg0 = saved_arg0;
@@ -1491,13 +1758,13 @@ impl Shell {
                 if fields.len() == 1 && fields[0] == "/dev/null" {
                     match redirect.op {
                         RedirOp::Input => io.stdin = Source::Null,
-                        // `&>` nulls both streams; a plain `>`/`>>` nulls only the fd it
+                        // `&>` / `&>>` null both streams; a plain `>`/`>>` nulls only the fd it
                         // names (`2>/dev/null` must leave stdout alone).
-                        RedirOp::Both => {
+                        RedirOp::Both | RedirOp::AppendBoth => {
                             io.stdout = Sink::Null;
                             io.stderr = Sink::Null;
                         }
-                        RedirOp::Output | RedirOp::Append => match redirect.fd {
+                        RedirOp::Output | RedirOp::Clobber | RedirOp::Append => match redirect.fd {
                             None | Some(1) => io.stdout = Sink::Null,
                             Some(2) => io.stderr = Sink::Null,
                             // A descriptor the shell does not model (`3>/dev/null`)
@@ -1511,11 +1778,17 @@ impl Shell {
             }
         }
         match redirect.op {
-            RedirOp::Output | RedirOp::Append => {
+            RedirOp::Output | RedirOp::Clobber | RedirOp::Append => {
                 let path = self.redirect_path(io, redirect)?;
+                if matches!(redirect.op, RedirOp::Output) && self.noclobber && path.exists() {
+                    return Err(ExecError::Io(format!(
+                        "{}: cannot overwrite existing file",
+                        path.display()
+                    )));
+                }
                 let mut options = std::fs::OpenOptions::new();
                 options.write(true).create(true);
-                if matches!(redirect.op, RedirOp::Output) {
+                if matches!(redirect.op, RedirOp::Output | RedirOp::Clobber) {
                     options.truncate(true);
                 } else {
                     options.append(true);
@@ -1526,12 +1799,16 @@ impl Shell {
                 let sink = Sink::File(Arc::new(Mutex::new(file)));
                 self.place_sink(io, redirect.fd, sink)?;
             }
-            RedirOp::Both => {
+            RedirOp::Both | RedirOp::AppendBoth => {
                 let path = self.redirect_path(io, redirect)?;
-                let file = std::fs::OpenOptions::new()
-                    .write(true)
-                    .create(true)
-                    .truncate(true)
+                let mut options = std::fs::OpenOptions::new();
+                options.write(true).create(true);
+                if matches!(redirect.op, RedirOp::Both) {
+                    options.truncate(true);
+                } else {
+                    options.append(true);
+                }
+                let file = options
                     .open(&path)
                     .map_err(|e| ExecError::Io(format!("{}: {e}", path.display())))?;
                 let sink = Sink::File(Arc::new(Mutex::new(file)));
@@ -1545,6 +1822,12 @@ impl Shell {
                 io.stdin = Source::File(Arc::new(Mutex::new(file)));
             }
             RedirOp::Dup => match &redirect.target {
+                RedirTarget::Close => match redirect.fd.unwrap_or(1) {
+                    0 => io.stdin = Source::Null,
+                    1 => io.stdout = Sink::Null,
+                    2 => io.stderr = Sink::Null,
+                    _ => {}
+                },
                 RedirTarget::Fd(from) => {
                     let sink = match from {
                         1 => io.stdout.clone(),

@@ -35,6 +35,8 @@ pub struct Pipeline {
 pub struct Stage {
     pub redirects: Vec<Redir>,
     pub command: Command,
+    /// `|&`: pipe both stdout and stderr into the next stage.
+    pub pipe_stderr: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -75,7 +77,8 @@ pub enum Compound {
     },
     For {
         variable: String,
-        words: Vec<Word>,
+        /// `None` when `in ...` was omitted — iterates over `"$@"`.
+        words: Option<Vec<Word>>,
         body: Arc<Script>,
     },
     /// `for ((init; cond; step)); do …; done` — each part a `(( ))` script; an empty
@@ -184,6 +187,10 @@ pub enum ParamOp {
     Alternate {
         colon: bool,
     },
+    /// `${name:?word}` / `${name?word}` — error and exit when unset (or empty)
+    Error {
+        colon: bool,
+    },
     /// `${#name}` (the word is unused)
     Length,
     /// `${name#pat}` / `${name##pat}`
@@ -209,6 +216,12 @@ pub enum ParamOp {
     },
     /// `${!arr[@]}` — the array's indices
     Keys,
+    /// `${!prefix*}` / `${!prefix@}` — names of variables starting with `prefix`
+    PrefixNames {
+        at: bool,
+    },
+    /// `${name@Q}` / `@U` / `@u` / `@L` / `@A` / `@a` — Bash 4.4+/5.x transforms
+    Transform(char),
 }
 
 /* ---------- Redirections ---------- */
@@ -224,6 +237,8 @@ pub struct Redir {
 pub enum RedirOp {
     /// `>` (truncate)
     Output,
+    /// `>|` (clobber even under `set -o noclobber`)
+    Clobber,
     /// `>>`
     Append,
     /// `<`
@@ -232,6 +247,8 @@ pub enum RedirOp {
     Dup,
     /// `&>` — both streams to the file
     Both,
+    /// `&>>` — append both streams to the file
+    AppendBoth,
     /// `<<` (content carried with the op)
     Heredoc,
     /// `<<-` (leading tabs stripped)
@@ -244,6 +261,8 @@ pub enum RedirOp {
 pub enum RedirTarget {
     Word(Word),
     Fd(u32),
+    /// `>&-` / `<&-` — close the descriptor
+    Close,
     /// The collected body; `expand` is false when the delimiter was quoted.
     Heredoc {
         content: Arc<String>,
