@@ -346,6 +346,11 @@ fn is_semicolon_directive(kw: &str) -> bool {
     )
 }
 
+/// A folded-later `VAL_` row: its (extended, id, signal) key and the (value, label) pair.
+type PendingVal = ((bool, u32, String), (f64, String));
+/// A folded-later `CM_` row: its (extended, id, optional signal) key and the comment text.
+type PendingCm = ((bool, u32, Option<String>), String);
+
 /// The document's parse. Comments (`CM_`, multi-line) and value tables (`VAL_`) fold
 /// into the messages after the main walk; anything unrecognised is skipped, not fatal —
 /// a real database mixes dialects.
@@ -358,8 +363,8 @@ pub fn parse(text: &str) -> Result<DbcDocument, String> {
     let mut nodes: Vec<String> = Vec::new();
     let mut messages: Vec<DbcMessage> = Vec::new();
     let mut by_id: HashMap<(bool, u32), usize> = HashMap::new();
-    let mut values: Vec<((bool, u32, String), (f64, String))> = Vec::new();
-    let mut comments: Vec<((bool, u32, Option<String>), String)> = Vec::new();
+    let mut values: Vec<PendingVal> = Vec::new();
+    let mut comments: Vec<PendingCm> = Vec::new();
     let mut saw_dbc_keyword = false;
     let mut i = 0;
     let lines: Vec<&str> = text.lines().collect();

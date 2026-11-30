@@ -329,16 +329,16 @@ fn the_script_module_compiler_holds_every_load_context() {
     );
 }
 
-/// Why the module loader compiles with every binding escaping: Boa 0.21.1's register-local
-/// path cannot hold a module-sized function. A CommonJS wrapper whose body declares
-/// thousands of top-level names — every real bundle — puts each non-escaping one in a
-/// register, the register file lands on the VM stack, and the call fails before a line of
-/// the module runs ("exceeded maximum call stack length" here; loading Claude Code's
-/// bundle it surfaced as "access of uninitialized binding" instead). The escaping analysis
-/// — what the indirect-eval loader always ran, and what `parse_all_bindings_escaping`
-/// keeps on the script route — runs the same wrapper clean. The register-path failure is
-/// pinned too: when an upstream Boa holds it, this test says so and the loader can
-/// reconsider register locals.
+/// The module-sized wrapper runs on every compile path. It once pinned the register-local
+/// path FAILING — 16,000 register locals landing on the VM stack ("exceeded maximum call
+/// stack length" here; loading Claude Code's bundle it surfaced as "access of
+/// uninitialized binding" instead) — which is why the loader compiled CommonJS wrappers
+/// with `parse_all_bindings_escaping`, the analysis the indirect-eval loader always ran.
+/// Since the fork's per-function local-binding cap (boa-ast's
+/// `MAX_LOCAL_BINDINGS_PER_FUNCTION`), an oversized function's own scopes degrade to
+/// environment-backed bindings — its register file stays small while inner functions keep
+/// register locals — so the register path runs this wrapper clean too, and both routes
+/// agree on the result.
 #[test]
 fn a_module_sized_wrapper_runs_with_every_binding_escaping() {
     let names: Vec<String> = (0..16_000).map(|i| format!("p{i} = {i}")).collect();
@@ -374,10 +374,15 @@ fn a_module_sized_wrapper_runs_with_every_binding_escaping() {
     let registers =
         boa_engine::Script::parse(Source::from_bytes(source.as_bytes()), None, &mut context)
             .expect("the wrapper parses")
-            .evaluate(&mut context);
-    assert!(
-        registers.is_err(),
-        "Boa's register-local path now runs a module-sized function — the loader's          all-escaping analysis may be reconsidered (see require.rs)"
+            .evaluate(&mut context)
+            .expect(
+                "the module-sized wrapper runs on the register path — the oversized scopes \
+                 degraded to environment bindings (MAX_LOCAL_BINDINGS_PER_FUNCTION)",
+            );
+    assert_eq!(
+        registers.as_number(),
+        Some(3.0),
+        "the register path agrees with the escaping analysis"
     );
 }
 

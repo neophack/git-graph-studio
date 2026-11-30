@@ -275,7 +275,7 @@ fn find_sub(hay: &[u8], needle: &[u8], from: usize) -> Option<usize> {
     while pos <= limit {
         let rel = hay[pos..=limit].iter().position(|&b| b == first)?;
         let at = pos + rel;
-        if &hay[at + 1..at + nlen] == &needle[1..] {
+        if hay[at + 1..at + nlen] == needle[1..] {
             return Some(at);
         }
         pos = at + 1;

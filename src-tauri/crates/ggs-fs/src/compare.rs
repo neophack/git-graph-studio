@@ -161,11 +161,11 @@ pub fn compare_files(
             let wa = u64::from_ne_bytes(a[i..i + 8].try_into().unwrap());
             let wb = u64::from_ne_bytes(b[i..i + 8].try_into().unwrap());
             if wa == wb {
-                if let Some(_) = run_start {
+                if run_start.is_some() {
                     let at = offset + i as u64;
-                    if at >= run_end && at - run_end >= coalesce {
-                        close_run!();
-                    } else if at + 8 >= run_end && (at + 8) - run_end >= coalesce {
+                    if (at >= run_end && at - run_end >= coalesce)
+                        || (at + 8 >= run_end && (at + 8) - run_end >= coalesce)
+                    {
                         close_run!();
                     }
                 }

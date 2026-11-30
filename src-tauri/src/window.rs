@@ -227,9 +227,9 @@ pub mod boot_splash {
         if sa == 255 {
             return pack_rgb(sr, sg, sb);
         }
-        let dr = ((dst >> 16) & 0xff) as u32;
-        let dg = ((dst >> 8) & 0xff) as u32;
-        let db = (dst & 0xff) as u32;
+        let dr = (dst >> 16) & 0xff;
+        let dg = (dst >> 8) & 0xff;
+        let db = dst & 0xff;
         let a = sa as u32;
         let inv = 255 - a;
         let r = ((sr as u32 * a + dr * inv + 127) / 255) as u8;
@@ -238,6 +238,7 @@ pub mod boot_splash {
         pack_rgb(r, g, b)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn fill_rect(
         buf: &mut [u32],
         bw: i32,
@@ -263,6 +264,7 @@ pub mod boot_splash {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn fill_rect_alpha(
         buf: &mut [u32],
         bw: i32,
@@ -294,6 +296,7 @@ pub mod boot_splash {
     }
 
     /// Bilinearly resamples and alpha-blends `icon` into `(dst_x, dst_y, dst_w, dst_h)`.
+    #[allow(clippy::too_many_arguments)]
     fn blit_icon_bilinear(
         buf: &mut [u32],
         bw: i32,
@@ -398,6 +401,7 @@ pub mod boot_splash {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn draw_centered_text(
         buf: &mut [u32],
         bw: i32,
