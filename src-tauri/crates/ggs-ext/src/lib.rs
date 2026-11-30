@@ -84,8 +84,11 @@ pub fn real_node_allowed() -> bool {
 
 /// Whether `node` extension backends should run on a real Node.js runtime (`node-host.cjs`)
 /// instead of the bundled pure-Rust `ggs-node` (Boa) sidecar. `ggs-node` (Boa) is the
-/// default host so the app never depends on a system Node installation; set `GGS_REAL_NODE=1`
-/// to opt into a real Node runtime (`GGS_USE_BOA=1` always forces Boa).
+/// default host so the app never depends on a system Node installation. The choice is the
+/// Settings dialog's `extensionHost` row (`~/.ggs/settings.json` — the same file the
+/// terminal-shell spawn path reads, consulted fresh on every start so a flip applies to
+/// newly started backends); the `GGS_REAL_NODE` / `GGS_USE_BOA` environment variables
+/// override it for diagnosis, tests and CI. Where neither names a side, Boa serves.
 pub fn prefer_real_node() -> bool {
     if let Ok(val) = std::env::var("GGS_USE_BOA") {
         if !val.is_empty() && val != "0" && !val.eq_ignore_ascii_case("false") {
@@ -100,7 +103,41 @@ pub fn prefer_real_node() -> bool {
             return true;
         }
     }
-    false
+    settings_prefer_real_node()
+}
+
+/// The Settings dialog's `extensionHost: "node"` (`systemNode` is accepted as the same
+/// pick): a real Node.js hosts `node` backends. Unset, unreadable or any other value
+/// keeps the bundled Boa sidecar. A tiny read per backend start — the file is a few
+/// hundred bytes and the spawn path is cold.
+fn settings_prefer_real_node() -> bool {
+    use std::path::PathBuf;
+    let root = std::env::var("GGS_SETTINGS_DIR").ok().map(PathBuf::from).or_else(
+        || {
+            std::env::var(if cfg!(windows) { "USERPROFILE" } else { "HOME" })
+                .ok()
+                .map(|home| PathBuf::from(home).join(".ggs"))
+        },
+    );
+    let Some(root) = root else {
+        return false;
+    };
+    std::fs::read_to_string(root.join("settings.json"))
+        .ok()
+        .and_then(|text| real_node_of_settings_text(&text))
+        .unwrap_or(false)
+}
+
+/// The pure half of [`settings_prefer_real_node`]: the `"extensionHost"` pick a settings
+/// document names, `Some(true)` for a real Node. `None` — keep the bundled sidecar — for
+/// anything the document does not name.
+fn real_node_of_settings_text(text: &str) -> Option<bool> {
+    let value: serde_json::Value = serde_json::from_str(text).ok()?;
+    match value.get("extensionHost")?.as_str()? {
+        "node" | "systemNode" => Some(true),
+        "bundled" => Some(false),
+        _ => None,
+    }
 }
 
 #[cfg(test)]
@@ -110,5 +147,28 @@ mod node_host_policy_tests {
         if std::env::var("GGS_REAL_NODE").is_err() && std::env::var("GGS_USE_BOA").is_err() {
             assert!(!super::prefer_real_node());
         }
+    }
+
+    #[test]
+    fn the_settings_file_picks_the_real_node_host() {
+        // The Settings dialog's row: only the `extensionHost` key speaks, and only its
+        // two spellings answer — every other document keeps the bundled sidecar.
+        assert_eq!(
+            super::real_node_of_settings_text(r#"{"extensionHost": "node"}"#),
+            Some(true)
+        );
+        assert_eq!(
+            super::real_node_of_settings_text(r#"{"extensionHost": "systemNode"}"#),
+            Some(true)
+        );
+        assert_eq!(
+            super::real_node_of_settings_text(r#"{"extensionHost": "bundled"}"#),
+            Some(false)
+        );
+        assert_eq!(
+            super::real_node_of_settings_text(r#"{"theme": "dark-modern"}"#),
+            None
+        );
+        assert_eq!(super::real_node_of_settings_text("not json"), None);
     }
 }

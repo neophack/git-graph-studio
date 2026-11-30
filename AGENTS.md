@@ -1005,9 +1005,14 @@ into Boa and serves the reads (an integration test and the live check assert the
 process carries it). A main-only package with no native binaries installs no backend at
 all — the sandboxed frame host owns it. The real-Node extension host (`node node-host.cjs <extension-dir> <entry>`,
 VS Code's own architecture, where `.node` NAPI addons, ESM, workers and `node_modules`
-behave natively) is an explicit opt-in — `GGS_REAL_NODE=1`. A plain VSIX with the packers'
-engine layout derives, at install, the engine `.node` as its backend only under that
-opt-in; by default its JS `main` is the derived backend (`resolve_node_binaries`);
+behave natively) is the Settings dialog's `extensionHost: "System Node.js"` pick (2026-11-30,
+measured: the streaming AI chat backends interpret megabyte-scale bundles per send, and a
+real session's first token took 4.2 s on the bundled interpreter where a real Node took
+0.3 s — the setting is that 14× lever; `GGS_REAL_NODE=1` still forces it, `GGS_USE_BOA=1`
+still forces the sidecar, and a machine with no usable `node` falls back to Boa whatever
+the row says). A plain VSIX with the packers'
+engine layout derives, at install, the engine `.node` as its backend only under the
+`GGS_REAL_NODE=1` env opt-in; by default its JS `main` is the derived backend (`resolve_node_binaries`);
 plus the Extensions view with detail
 pages, backend status and restart, and the **marketplace** (2026-09-24): Open VSX — the
 open-source registry the VS Code ecosystem publishes to, the same service code-server and

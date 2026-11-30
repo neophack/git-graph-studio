@@ -45,6 +45,14 @@ export type DeviceMode = 'auto' | 'phone' | 'tablet';
 /** The extension host log's threshold (`extLog.ts`): what reaches the Output channel and
  *  `~/.ggs/logs/ext-host.log`. */
 export type ExtensionLogLevel = 'trace' | 'debug' | 'info' | 'warn' | 'error';
+/** The runtime a `node`-kind extension backend runs on (module 12): the bundled pure-Rust
+ *  `ggs-node` (Boa) sidecar — the default, no system Node required — or a real system
+ *  Node.js runtime (`node-host.cjs`, VS Code's own shape). A streaming AI backend (the
+ *  chat extensions) interprets its own megabyte-scale bundle per send; on the bundled
+ *  interpreter that is seconds where a real Node takes fractions of one. The spawn path
+ *  reads the persisted `~/.ggs/settings.json` (the same file `terminalShell` rides), and
+ *  falls back to the bundled sidecar wherever no usable `node` answers. */
+export type ExtensionHostRuntime = 'bundled' | 'node';
 
 export interface AppSettings {
 	theme: string;
@@ -118,6 +126,11 @@ export interface AppSettings {
 	 *  exceptions, unsupported API use) always reach the log at `info`; `debug` adds every
 	 *  host request an extension makes, `trace` their answers. */
 	extensionLogLevel: ExtensionLogLevel;
+	/** Which runtime hosts a `node` extension backend (`bundled` = the Boa sidecar, the
+	 *  default; `node` = a system Node.js through `node-host.cjs`). Read by the backend's
+	 *  spawn path per start — a change reaches newly started backends, the Extensions
+	 *  view's Restart picks it up at once. */
+	extensionHost: ExtensionHostRuntime;
 	/** Whether extensions may read the Claude Code conversations' live traffic (the
 	 *  `ggs.claudeTap` relay): `ask` prompts once per extension and remembers the grant,
 	 *  `deny` refuses every subscription (the revocation path: flip it and every tap
@@ -158,6 +171,7 @@ export const DEFAULT_SETTINGS: AppSettings = {
 	density: 'comfortable',
 	searchSmartCase: true,
 	extensionLogLevel: 'info',
+	extensionHost: 'bundled',
 	claudeTapAccess: 'ask',
 	remoteHideNotice: true,
 	deviceMode: 'auto',
@@ -270,6 +284,10 @@ export const SETTING_DEFS: SettingDef[] = [
 		{ value: 'keep', label: 'settings.linuxDmabuf.keep' }
 	] },
 	{ key: 'extensionLogLevel', category: 'general', kind: 'enum', options: (['trace', 'debug', 'info', 'warn', 'error'] as const).map((value) => ({ value, label: `settings.extensionLogLevel.${value}` })) },
+	{ key: 'extensionHost', category: 'general', kind: 'enum', options: [
+		{ value: 'bundled', label: 'settings.extensionHost.bundled' },
+		{ value: 'node', label: 'settings.extensionHost.node' }
+	] },
 	{ key: 'claudeTapAccess', category: 'general', kind: 'enum', options: [
 		{ value: 'ask', label: 'settings.claudeTapAccess.ask' },
 		{ value: 'deny', label: 'settings.claudeTapAccess.deny' }
