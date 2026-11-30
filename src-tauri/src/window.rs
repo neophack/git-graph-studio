@@ -168,7 +168,6 @@ pub mod boot_splash {
         _context: Option<softbuffer::Context<tauri::Window>>,
         window: tauri::Window,
         icon: Option<RgbaImage>,
-        last_painted: Option<(u32, u32, u64)>,
     }
 
     thread_local! {
@@ -620,10 +619,6 @@ pub mod boot_splash {
         };
         let w = raw_w.clamp(1, 4096);
         let h = raw_h.clamp(1, 4096);
-        let key = (w, h, scale.to_bits());
-        if state.last_painted == Some(key) {
-            return true;
-        }
         let (Some(nz_w), Some(nz_h)) = (NonZeroU32::new(w), NonZeroU32::new(h)) else {
             return false;
         };
@@ -647,7 +642,6 @@ pub mod boot_splash {
             eprintln!("[boot] softbuffer present failed: {err}");
             return false;
         }
-        state.last_painted = Some(key);
         true
     }
 
@@ -676,7 +670,14 @@ pub mod boot_splash {
             .always_on_top(true)
             .skip_taskbar(true)
             .visible(false)
-            .background_color(tauri::window::Color(10, 15, 22, 255))
+            // No `background_color` here — on Windows it makes tao's WM_ERASEBKGND handler
+            // FillRect the whole client with that color, and WM_PAINT is generated only after
+            // every other message, i.e. after all the frame 0 blits below: the erase painted
+            // over them and the splash showed as an empty dark rectangle (2026-11-30, the
+            // Windows splash was black with no content). With no color set the class brush is
+            // NULL, DefWindowProc erases nothing, and the blitted frame stays presented. The
+            // frame 0 paint before `show()` already covers the pre-paint gap, so the window
+            // never shows an unpainted surface.
             .build()
         {
             Ok(win) => win,
@@ -691,17 +692,17 @@ pub mod boot_splash {
             _context: None,
             window: splash.clone(),
             icon: decode_png(ICON_PNG),
-            last_painted: None,
         };
 
-        // Paint frame 0 before revealing so macOS & Windows show the rendered PNG immediately
-        // with zero blank frame. On Wayland/GTK3 backends where a native surface is only ready
-        // after mapping, retry right after `show()` and again on configure/resize events.
-        let painted_before_show = paint_state(&mut state);
+        // Paint frame 0 before revealing so macOS & Wayland never show a blank frame, then
+        // repaint once after `show()` — always, even when nothing changed: an erase or
+        // invalidation the OS performed while showing must not leave a stale frame standing,
+        // and the Resized/ScaleFactorChanged/Focused handlers below repaint for the same
+        // reason (2026-11-30: a skip-when-identical guard here answered "nothing changed"
+        // to exactly the repaints that were needed).
+        let _ = paint_state(&mut state);
         let _ = state.window.show();
-        if !painted_before_show {
-            let _ = paint_state(&mut state);
-        }
+        let _ = paint_state(&mut state);
 
         // Re-present whenever the compositor resizes, rescales, or focuses the splash window
         // (essential for Wayland configure events, Linux tiling WMs, and multi-DPI setups).
