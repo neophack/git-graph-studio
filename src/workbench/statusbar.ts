@@ -12,7 +12,7 @@ import type { WatcherReport } from '../platform/ipc/fs';
 import { ENCODING_LABELS } from '../features/editor';
 import { t, tf, trText } from '../platform/i18n';
 import { SETTINGS_EVENT, settings } from '../platform/settings';
-import { clearAllNotifications, clearNotification, el, icon, labelWithIcons, notificationEntries, onNotificationsChange, tooltip, type CentreEntry } from '../platform/ui/index';
+import { clearAllNotifications, clearNotification, el, icon, labelWithIcons, notificationEntries, onNotificationsChange, showContextMenu, tooltip, type CentreEntry } from '../platform/ui/index';
 
 /** How long ago an entry landed, in VS Code's wording ("just now", "5m ago"). */
 function ago(at: number): string {
@@ -90,6 +90,8 @@ export class StatusBar {
 	onConflictsClick: (() => void) | null = null;
 	/** The symbols item was clicked - the workbench offers the rebuild. */
 	onSymbolsClick: (() => void) | null = null;
+	/** Clear `.ggs` cache chosen from the symbols item's context menu. */
+	onSymbolsClearCache: (() => void) | null = null;
 	/** The encoding / line-ending / indent items were clicked (the workbench offers pickers). */
 	onEncodingClick: (() => void) | null = null;
 	onEolClick: (() => void) | null = null;
@@ -134,6 +136,14 @@ export class StatusBar {
 		this.renderSymbolsIdle();
 		tooltip(this.symbolsItem, () => this.symbolsTooltip);
 		this.symbolsItem.addEventListener('click', () => this.onSymbolsClick?.());
+		this.symbolsItem.addEventListener('contextmenu', (event) => {
+			event.preventDefault();
+			event.stopPropagation();
+			showContextMenu(event.clientX, event.clientY, [
+				{ label: t('symbols.rebuild'), run: () => this.onSymbolsClick?.() },
+				{ label: t('analysis.clearCache'), run: () => this.onSymbolsClearCache?.() }
+			]);
+		});
 		this.saveItem = el('div', 'status-item status-save');
 		this.saveItem.hidden = true;
 		this.saveFill = el('i');

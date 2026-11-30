@@ -418,6 +418,8 @@ export const en = {
 	'analysis.index.state.ready': 'Ready',
 	'analysis.index.summary': '{0} files · {1} symbols · {2} calls',
 	'analysis.rebuild': 'Rebuild the analysis index',
+	'analysis.clearCache': 'Clear .ggs Cache',
+	'analysis.clearCacheDone': 'Cleared .ggs cache.',
 	'analysis.tool.modules': 'Module Analysis',
 	'analysis.tool.modules.desc': 'Module and file call dependencies, expandable to every call site',
 	'analysis.tool.metrics': 'Complexity & Hotspots',

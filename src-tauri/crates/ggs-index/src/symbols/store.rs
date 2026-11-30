@@ -1705,6 +1705,16 @@ impl SymbolStore {
         }
     }
 
+    /// Clear all cached analysis volumes under `<root>/.ggs/analysis` (plus the legacy
+    /// `~/.ggs/index/<hash>` directory) and remove `<root>/.ggs` itself when empty so
+    /// user-authored config files (`conditions.json`, `base-projects.json`) are preserved.
+    pub fn clear_project_cache(root: &str, home: &Path) {
+        Self::remove_store_dirs(root, home);
+        let dot_ggs = Path::new(root).join(PROJECT_ANALYSIS_DIR);
+        let _ = fs::remove_dir_all(dot_ggs.join("analysis"));
+        let _ = fs::remove_dir(&dot_ggs);
+    }
+
     /// Persist the root's index as the nine `.ggs_*` project volumes (`project.ggs_sym`,
     /// `project.ggs_xab`, `project.ggs_xad`, `project.ggs_xc`, `project.ggs_xf`,
     /// `project.ggs_xm`, `project.ggs_xr`, `project.ggs_xsb`, `project.ggs_xsd`) — and remove
@@ -3335,6 +3345,31 @@ class Leaf : public Mid, Extra {};
         );
         let loaded = SymbolStore::load(&root, home.path()).expect("loads from the nine project volumes");
         assert_eq!(loaded.all_symbols(), rebuilt.all_symbols());
+    }
+
+    #[test]
+    fn clear_project_cache_removes_analysis_dir_and_preserves_user_config() {
+        let dir = tempfile::tempdir().unwrap();
+        write(dir.path(), "src/a.c", "void foo(void) {}\n");
+        let root = dir.path().display().to_string();
+        let home = tempfile::tempdir().unwrap();
+
+        let store = SymbolStore::build(&root, 4, &|_, _| {}, &|| false).unwrap();
+        store.save(home.path()).unwrap();
+        let dot_ggs = dir.path().join(PROJECT_ANALYSIS_DIR);
+        assert!(dot_ggs.join("analysis").exists());
+
+        // When no user config exists, clearing removes .ggs completely.
+        SymbolStore::clear_project_cache(&root, home.path());
+        assert!(!dot_ggs.exists());
+
+        // When conditions.json exists, clearing removes analysis/ but preserves conditions.json.
+        store.save(home.path()).unwrap();
+        let cond = dot_ggs.join("conditions.json");
+        fs::write(&cond, r#"{"macros":{"DEBUG":1}}"#).unwrap();
+        SymbolStore::clear_project_cache(&root, home.path());
+        assert!(!dot_ggs.join("analysis").exists());
+        assert!(cond.exists());
     }
 
     /// The live `.ggs_sym` records of a written volume: the header's count slots after

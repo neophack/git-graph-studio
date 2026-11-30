@@ -61,6 +61,7 @@ export function commonHandlers(): [string, Handler][] {
 		['analysis_security', ({ onEvent }) => { (onEvent as { onmessage: (e: unknown) => void }).onmessage({ kind: 'done', files: 3, findings: 0, cancelled: false }); return null; }],
 		['analysis_import_graph', () => ({ edges: [], cycles: [] })],
 		['analysis_rebuild', () => ({ state: 'ready', done: 3, total: 3, files: 3, symbols: 8, calls: 5 })],
+		['analysis_clear_cache', () => ({ state: 'empty', done: 0, total: 0, files: 0, symbols: 0, calls: 0 })],
 		['boot_context', () => ({ file: null, actions: [], repo: SCENARIO_ROOT, roots: [{ root: SCENARIO_ROOT, isRepo: true }], workspaceFile: null })],
 		['open_folder', ({ path }) => ({ root: path, isRepo: true })],
 		['read_file', ({ path }) => ({

@@ -279,6 +279,8 @@ export const bootMethods: ThisType<Workbench> = {
 		register({ id: 'analysis.showSecurity', title: 'Security Scan', category: 'Analysis', enabled: hasRepo, run: () => void this.editors.openAnalysisPage('security') });
 		register({ id: 'analysis.showImports', title: 'Import Graph', category: 'Analysis', enabled: hasRepo, run: () => void this.editors.openAnalysisPage('imports') });
 		register({ id: 'analysis.showMcp', title: 'MCP Server', category: 'Analysis', run: () => void this.editors.openAnalysisPage('mcp') });
+		register({ id: 'analysis.clearCache', title: 'Clear .ggs Cache', category: 'Analysis', enabled: hasRepo, run: () => void this.clearAnalysisCache() });
+		registerZhCnText({ 'Clear .ggs Cache': '清空 .ggs 缓存' });
 		register({ id: 'git.openFileHistory', title: 'Git: Open File History', category: 'Git', enabled: () => hasRepo() && this.editors.activeInput?.kind === 'file', run: () => this.editors.openFileHistory() });
 		register({ id: 'git.toggleBlame', title: 'Git: Toggle Blame', category: 'Git', keybinding: 'Ctrl+K Ctrl+B', enabled: () => hasRepo() && this.editors.activeView !== null && this.editors.activeInput?.kind === 'file', run: () => this.editors.toggleBlame() });
 		register({ id: 'markdown.showPreview', title: 'Markdown: Open Preview', category: 'View', keybinding: 'Ctrl+Shift+V', enabled: () => this.editors.activeInput?.kind === 'file' && /\.(md|markdown)$/i.test(this.editors.activeInput.path), run: () => this.editors.openMarkdownPreview() });
@@ -752,6 +754,7 @@ export const bootMethods: ThisType<Workbench> = {
 		this.statusBar.onEolClick = () => void this.pickEol();
 		this.statusBar.onIndentClick = () => void this.pickIndent();
 		this.statusBar.onSymbolsClick = () => void commands.execute('symbols.rebuild');
+		this.statusBar.onSymbolsClearCache = () => void commands.execute('analysis.clearCache');
 		this.panel.context.onOpenDefinition = (definition) => {
 			// The context window's feed speaks absolute paths, its chain browse the index's
 			// repo-relative ones — an open joins the root, an absolute path passes through.

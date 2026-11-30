@@ -7,6 +7,7 @@ import { Channel } from '../platform/ipc/core';
 import { bootReady, bootStage } from '../platform/ipc/app';
 import { encodings, listFiles, readFile, type WatcherReport } from '../platform/ipc/fs';
 import { workspaceSymbols } from '../platform/ipc/search';
+import { analysisClearCache } from '../platform/ipc/analysis';
 import { symbolLookup, symbolMemberLookup, symbolScopeLookup, symbolsRebuild, type SymbolIndexEvent } from '../platform/ipc/symbols';
 import { viewerClose, viewerOpen } from '../platform/ipc/viewer';
 import { open as openDialog } from '@tauri-apps/plugin-dialog';
@@ -570,6 +571,20 @@ export class Workbench {
 			const status = await symbolsRebuild(onEvent);
 			if (status) this.statusBar.setSymbols(status);
 			notify('info', t('symbols.rebuildDone'));
+		} catch (error) {
+			notify('error', String(error));
+		} finally {
+			busy(false);
+		}
+	}
+
+	async clearAnalysisCache(): Promise<void> {
+		busy(true);
+		try {
+			const status = await analysisClearCache();
+			if (status) this.analysis.noteStatus(status);
+			this.statusBar.setSymbols({ state: 'empty', done: 0, total: 0, files: 0, symbols: 0 });
+			notify('info', t('analysis.clearCacheDone'));
 		} catch (error) {
 			notify('error', String(error));
 		} finally {

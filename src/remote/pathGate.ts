@@ -169,6 +169,7 @@ export const PATH_GATED: Record<
 	symbols_status: REPO_ANCHORED,
 	analysis_status: REPO_ANCHORED,
 	analysis_rebuild: REPO_ANCHORED,
+	analysis_clear_cache: REPO_ANCHORED,
 	analysis_metrics: REPO_ANCHORED,
 	analysis_dead_code: REPO_ANCHORED,
 	analysis_security: REPO_ANCHORED,

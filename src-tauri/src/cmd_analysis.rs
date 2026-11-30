@@ -61,6 +61,46 @@ pub async fn analysis_rebuild(
     .map_err(|e| e.to_string())?
 }
 
+/// Clear the project's `.ggs` analysis/symbol cache on disk and release both in-memory
+/// indexes for the open root, announcing both as `empty`.
+#[tauri::command]
+pub async fn analysis_clear_cache(
+    app: tauri::AppHandle,
+    roots: State<'_, WorkspaceRoots>,
+    analysis_index: State<'_, std::sync::Arc<ggs_analysis::index::AnalysisIndex>>,
+    symbol_index: State<'_, std::sync::Arc<ggs_index::symbols::index::SymbolIndex>>,
+    repo: Option<String>,
+) -> Result<AnalysisStatus, String> {
+    let root = resolve_root(roots.inner(), repo)?;
+    let analysis = std::sync::Arc::clone(analysis_index.inner());
+    let symbols = std::sync::Arc::clone(symbol_index.inner());
+    tauri::async_runtime::spawn_blocking(move || {
+        analysis.cancel();
+        analysis.remove(&root);
+        symbols.clear_cache(&root);
+        let analysis_status = analysis.status(&root);
+        let symbol_status = symbols.status(&root);
+        let sink = crate::events::TauriEvents(app);
+        if let Ok(payload) = serde_json::to_value(&analysis_status) {
+            ggs_base::sink::EventSink::emit(
+                &sink,
+                ggs_analysis::index::ANALYSIS_INDEX_EVENT,
+                payload,
+            );
+        }
+        if let Ok(payload) = serde_json::to_value(&symbol_status) {
+            ggs_base::sink::EventSink::emit(
+                &sink,
+                ggs_index::symbols::index::SYMBOL_INDEX_EVENT,
+                payload,
+            );
+        }
+        analysis_status
+    })
+    .await
+    .map_err(|e| e.to_string())
+}
+
 /// Scoped, layered module architecture overview read directly from the nine `project.ggs_*`
 /// volumes via zero-clone `&SymbolStore` access — no `AnalysisData` build.
 #[tauri::command]

@@ -7,17 +7,18 @@ import { Channel } from '../../platform/ipc/core';
 
 import { onLocaleChange, t, tf } from '../../platform/i18n';
 import { ANALYSIS_TOOLS, type AnalysisToolId } from './analysisTools';
-import { actionButton, el, icon } from '../../platform/ui/index';
+import { actionButton, el, icon, notify } from '../../platform/ui/index';
 
 /** The `analysis_status` answer (cmd_analysis). */
 export type { AnalysisStatus } from '../../platform/ipc/analysis';
 import type { AnalysisIndexEvent, AnalysisStatus } from '../../platform/ipc/analysis';
-import { analysisRebuild, analysisStatus } from '../../platform/ipc/analysis';
+import { analysisClearCache, analysisRebuild, analysisStatus } from '../../platform/ipc/analysis';
 export class AnalysisView {
 	private readonly titleLabel: HTMLElement;
 	private readonly toolsLabel: HTMLElement;
 	private readonly indexLabel: HTMLElement;
 	private readonly rebuildButton: HTMLButtonElement;
+	private readonly clearCacheButton: HTMLButtonElement;
 	private readonly toolsBody: HTMLElement;
 	private readonly statusLine: HTMLElement;
 	private status: AnalysisStatus | null = null;
@@ -32,6 +33,7 @@ export class AnalysisView {
 		this.toolsLabel = el('span', 'label', [t('analysis.tools')]);
 		this.indexLabel = el('span', 'label', [t('analysis.index')]);
 		this.rebuildButton = actionButton('refresh', t('analysis.rebuild'), () => void this.rebuild());
+		this.clearCacheButton = actionButton('trash', t('analysis.clearCache'), () => void this.clearCache());
 		container.append(
 			el('div', 'sidebar-title', [this.titleLabel]),
 			el('div', 'view-pane', [
@@ -39,7 +41,7 @@ export class AnalysisView {
 				this.toolsBody = el('div', 'pane-body list')
 			]),
 			el('div', 'view-pane', [
-				el('div', 'pane-header', [this.indexLabel, el('div', 'actions', [this.rebuildButton])]),
+				el('div', 'pane-header', [this.indexLabel, el('div', 'actions', [this.rebuildButton, this.clearCacheButton])]),
 				el('div', 'pane-body', [this.statusLine = el('div', 'an-status')])
 			])
 		);
@@ -54,6 +56,8 @@ export class AnalysisView {
 		this.indexLabel.textContent = t('analysis.index');
 		this.rebuildButton.title = t('analysis.rebuild');
 		this.rebuildButton.setAttribute('aria-label', t('analysis.rebuild'));
+		this.clearCacheButton.title = t('analysis.clearCache');
+		this.clearCacheButton.setAttribute('aria-label', t('analysis.clearCache'));
 		this.renderTools();
 		this.renderStatus();
 	}
@@ -124,5 +128,16 @@ export class AnalysisView {
 			// A cancelled rebuild: the state line stands as it is.
 		}
 		await this.refresh();
+	}
+
+	private async clearCache(): Promise<void> {
+		try {
+			const status = await analysisClearCache();
+			if (status) this.noteStatus(status);
+			else await this.refresh();
+			notify('info', t('analysis.clearCacheDone'));
+		} catch (error) {
+			notify('error', String(error));
+		}
 	}
 }

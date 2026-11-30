@@ -45,7 +45,7 @@ export const menusMethods: ThisType<Workbench> = {
 			item('workbench.commandPalette'), 'separator',
 			item('workbench.showExplorer'), item('workbench.showSearch'), item('workbench.showScm'), item('workbench.showOutput'), item('workbench.showContext'), item('workbench.showSymbolDatabase'), 'separator',
 			{ label: t('menu.analysis'), submenu: [
-				item('analysis.showModules'), item('analysis.showMetrics'), item('analysis.showDeadCode'), item('analysis.showSecurity'), item('analysis.showImports'), item('analysis.showMcp')
+				item('analysis.showModules'), item('analysis.showMetrics'), item('analysis.showDeadCode'), item('analysis.showSecurity'), item('analysis.showImports'), item('analysis.showMcp'), 'separator', item('analysis.clearCache')
 			] },
 			'separator', item('editor.toggleWordWrap'), commands.menuItem('editor.toggleSymbolHover', { checked: settings.symbolHover }), 'separator', item('markdown.showPreview'), item('markdown.showPreviewToSide'), item('git.openFileHistory'), item('git.toggleBlame'), 'separator',
 				// The phone shell's CSS keeps one editor group on screen — the split/move

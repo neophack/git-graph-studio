@@ -418,6 +418,8 @@ export const zhCn: typeof en = {
 	'analysis.index.state.ready': '就绪',
 	'analysis.index.summary': '{0} 个文件 · {1} 个符号 · {2} 处调用',
 	'analysis.rebuild': '重建代码分析索引',
+	'analysis.clearCache': '清空 .ggs 缓存',
+	'analysis.clearCacheDone': '已清空 .ggs 缓存。',
 	'analysis.tool.modules': '模块分析',
 	'analysis.tool.modules.desc': '模块与文件级调用依赖，可展开到每个调用点',
 	'analysis.tool.metrics': '复杂度与热点',

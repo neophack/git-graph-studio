@@ -212,6 +212,14 @@ impl SymbolIndex {
         SymbolStore::remove_store_dirs(root, &self.home);
     }
 
+    /// Cancel any in-flight build, drop the root's resident store, and clear its on-disk
+    /// `.ggs` analysis cache (preserving user config files like `conditions.json`).
+    pub fn clear_cache(&self, root: &str) {
+        self.cancel();
+        self.remove(root);
+        SymbolStore::clear_project_cache(root, &self.home);
+    }
+
     /// Make the root's index resident: resume (or build) it now when it is not — what
     /// every symbol query runs first. Concurrent callers wait for the one build in
     /// flight; a cancelled build (a folder switch) answers an error.

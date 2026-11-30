@@ -91,6 +91,7 @@ function richHandlers(): Map<string, Handler> {
 		channel.onmessage({ kind: 'done', files: 2, symbols: 4, calls: 2, cancelled: false });
 		return { state: 'ready', done: 2, total: 2, files: 2, symbols: 4, calls: 2 };
 	});
+	map.set('analysis_clear_cache', () => ({ state: 'empty', done: 0, total: 0, files: 0, symbols: 0, calls: 0 }));
 	map.set('analysis_module_overview', () => ({
 		scope: '',
 		depth: 1,

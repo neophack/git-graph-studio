@@ -138,6 +138,7 @@ export interface ModuleEdgeDetail {
 
 export const analysisStatus = () => invoke<AnalysisStatus>('analysis_status');
 export const analysisRebuild = (onEvent: Channel<AnalysisIndexEvent>) => invoke<AnalysisStatus>('analysis_rebuild', { onEvent });
+export const analysisClearCache = () => invoke<AnalysisStatus>('analysis_clear_cache');
 export const analysisMetrics = (onEvent: Channel<MetricsEvent>) => invoke<void>('analysis_metrics', { onEvent });
 export const analysisDeadCode = (includeExported: boolean, onEvent: Channel<DeadCodeEvent>) =>
 	invoke<void>('analysis_dead_code', { includeExported, onEvent });

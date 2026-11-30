@@ -87,6 +87,21 @@ describe('the Analysis sidebar', () => {
 		await flush(6);
 		expect(backend.callsTo('analysis_rebuild').length).toBe(1);
 	});
+
+	it('clears the .ggs cache from the index header action', async () => {
+		await modules();
+		backend.on('analysis_status', () => ({ state: 'ready', done: 3, total: 3, files: 3, symbols: 9, calls: 5 }));
+		backend.on('analysis_clear_cache', () => ({ state: 'empty', done: 0, total: 0, files: 0, symbols: 0, calls: 0 }));
+		const view = new AnalysisView(host());
+		await view.refresh();
+		expect(texts('.an-status')[0]).toContain('3');
+		const buttons = document.querySelectorAll<HTMLElement>('.pane-header .action-btn');
+		expect(buttons.length).toBe(2);
+		buttons[1]!.click();
+		await flush(6);
+		expect(backend.callsTo('analysis_clear_cache').length).toBe(1);
+		expect(texts('.an-status')[0]).toContain('Not loaded');
+	});
 });
 
 describe('the report pages', () => {

@@ -168,6 +168,21 @@ describe('the status bar symbols item', () => {
 		bar.setSymbols(null);
 		expect(ready.hidden).toBe(true);
 	});
+
+	it('opens a context menu on right-click with rebuild and clear .ggs cache actions', () => {
+		const bar = new StatusBar(document.getElementById('statusbar')!);
+		bar.setRepo(true);
+		bar.setSymbols({ state: 'ready', done: 10, total: 10, files: 10, symbols: 42 });
+		let cleared = 0;
+		bar.onSymbolsClearCache = () => { cleared++; };
+		const item = Array.from(document.querySelectorAll<HTMLElement>('.status-left .status-item')).find((e) => !e.hidden && e.textContent!.includes('42'))!;
+		item.dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, cancelable: true, clientX: 20, clientY: 20 }));
+		const items = Array.from(document.querySelectorAll<HTMLElement>('.context-menu .item'));
+		expect(items.map((el) => el.textContent)).toContain('Clear .ggs Cache');
+		const clearEntry = items.find((el) => el.textContent?.includes('Clear .ggs Cache'))!;
+		click(clearEntry);
+		expect(cleared).toBe(1);
+	});
 });
 
 describe('the Context Window', () => {

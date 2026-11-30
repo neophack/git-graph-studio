@@ -51,6 +51,7 @@ beforeEach(async () => {
 		['workspace_symbols', () => [{ kind: 'function', name: 'two', path: 'notes.txt', line: 1 }]],
 		['analysis_status', () => ({ state: 'ready', done: 2, total: 2, files: 2, symbols: 3, calls: 2 })],
 		['analysis_rebuild', () => ({ state: 'ready', done: 2, total: 2, files: 2, symbols: 3, calls: 2 })],
+		['analysis_clear_cache', () => ({ state: 'empty', done: 0, total: 0, files: 0, symbols: 0, calls: 0 })],
 		['analysis_module_overview', () => ({ scope: '', depth: 1, breadcrumbs: [], totalFiles: 0, totalSymbols: 0, totalEdges: 0, nodes: [], edges: [], cycles: [], mermaid: 'flowchart LR\n' })],
 		['analysis_module_edge_detail', () => ({ from: '', to: '', totalRefs: 0, imports: [], callSites: [], filePairs: [] })],
 		['mcp_tools', () => [{ name: 'symbol_lookup', description: 'look up a symbol' }]],

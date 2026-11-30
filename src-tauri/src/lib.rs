@@ -835,6 +835,7 @@ mod desktop {
                 cmd_symbols::symbol_rename_apply,
                 cmd_analysis::analysis_status,
                 cmd_analysis::analysis_rebuild,
+                cmd_analysis::analysis_clear_cache,
                 cmd_analysis::analysis_module_overview,
                 cmd_analysis::analysis_module_edge_detail,
                 cmd_analysis::analysis_metrics,
