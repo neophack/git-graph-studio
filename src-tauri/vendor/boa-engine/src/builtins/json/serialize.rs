@@ -20,6 +20,7 @@
 use crate::{
     Context, JsObject, JsString, JsValue,
     builtins::json::Json,
+    object::IndexedProperties,
     property::{PropertyKey, PropertyNameKind},
 };
 
@@ -70,6 +71,13 @@ enum Outcome {
     Written,
     Omitted,
     Fallback,
+}
+
+/// Which base prototype a clean chain ends at (`Writer::clean_chain_base`).
+#[derive(Clone, Copy)]
+enum Base {
+    Array,
+    Object,
 }
 
 struct Writer {
@@ -160,7 +168,70 @@ impl Writer {
         if prototype.as_ref() == Some(&self.object_proto) {
             return self.object(&object, context);
         }
-        Outcome::Fallback
+        // GGS-patch: a class instance (2026-11-30, the Kimi send path: the agent's
+        // message objects are class instances, and a tree of them fell back to the
+        // generic serializer wholesale). A prototype chain this boring — ordinary
+        // links only, every own named property a data property, none named `toJSON`
+        // — behaves, for JSON purposes, like the base it ends at: the instance's own
+        // storage still drives the output and the reads stay direct.
+        match Self::clean_chain_base(&object, self) {
+            Some(Base::Array) => self.array(&object, context),
+            Some(Base::Object) => self.object(&object, context),
+            None => Outcome::Fallback,
+        }
+    }
+
+    /// The base ([`Base::Array`] or [`Base::Object`]) an object's prototype chain
+    /// behaves like, when every link is boring: a plain object (never callable — a
+    /// function on the chain is exotic), carrying no `toJSON` own property, and every
+    /// own named property a data property (an accessor anywhere on the chain can
+    /// answer a read the direct storage never sees). Reaching `Object.prototype` or
+    /// nothing answers `Object`; reaching `Array.prototype` answers `Array`.
+    /// `None` — the chain is interesting; the generic serializer takes it.
+    fn clean_chain_base(object: &JsObject, writer: &Writer) -> Option<Base> {
+        let mut current = object.prototype();
+        loop {
+            match current {
+                // A null chain end reads like `Object.prototype` (which the call's
+                // gate already verified carries no `toJSON`).
+                None => return Some(Base::Object),
+                Some(proto) => {
+                    if proto == writer.array_proto {
+                        return Some(Base::Array);
+                    }
+                    if proto == writer.object_proto {
+                        return Some(Base::Object);
+                    }
+                    if proto.is_callable() {
+                        return None;
+                    }
+                    {
+                        let borrowed = proto.borrow();
+                        let properties = borrowed.properties();
+                        let shape = &properties.shape;
+                        for key in shape.keys() {
+                            if let PropertyKey::String(name) = &key
+                                && name == &JsString::from("toJSON")
+                            {
+                                return None;
+                            }
+                            if let Some(slot) = shape.lookup(&key)
+                                && slot.attributes.is_accessor_descriptor()
+                            {
+                                return None;
+                            }
+                        }
+                        // Sparse index storage can hold accessors too (a
+                        // `defineProperty` on an index); a sparse prototype is unusual
+                        // enough to give the benefit to the generic path.
+                        if matches!(properties.indexed_properties, IndexedProperties::Sparse(_)) {
+                            return None;
+                        }
+                    }
+                    current = proto.prototype();
+                }
+            }
+        }
     }
 
     fn array(&mut self, object: &JsObject, context: &mut Context) -> Outcome {

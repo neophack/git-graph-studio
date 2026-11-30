@@ -1003,7 +1003,13 @@ fn js_main(rx: mpsc::Receiver<Job>, wake: Arc<(Mutex<bool>, Condvar)>, mode: Lau
 }
 
 /// The out-of-heap growth that forces a collection even when the baseline is small.
-const EXTERNAL_PRESSURE_FLOOR: usize = 64 * 1024 * 1024;
+/// One streaming chat turn churns tens of megabytes of transient ArrayBuffers (the
+/// response chunks, the request body's byte crossings); at the 64 MiB floor the
+/// external-pressure pacing forced ~7 full-heap marks per send (~500 ms, the 2026-11-30
+/// Kimi replay profile) for bytes most of those collections released anyway. 128 MiB
+/// halves the cadence; the growth stays bounded, and the JS-heap threshold above is
+/// unchanged.
+const EXTERNAL_PRESSURE_FLOOR: usize = 128 * 1024 * 1024;
 
 /// Collect the JS heap when the memory it holds OUTSIDE itself has grown. Boa paces its
 /// collector by the bytes of its own boxes, and a box is small while what it holds is not:

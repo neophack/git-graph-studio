@@ -322,8 +322,21 @@ impl<'a> JsStr<'a> {
         // a. Let candidate be the substring of string from i to i + searchLen.
         // b. If candidate is the same sequence of code units as searchValue, return i.
         // 8. Return -1.
-        self.windows(search_value.len())
-            .skip(from_index)
+
+        // GGS-patch: scan the tail that starts at `from_index` directly, instead of
+        // advancing `windows` from the string's start (`skip` is lazy but still walks
+        // every position before `from_index` to get there). A caller that searches
+        // repeatedly with a running position — `String.prototype.split` does exactly
+        // that, once per separator — paid the whole prefix on every call: splitting a
+        // megabyte-scale string by its ~10k lines was quadratic in the string length
+        // (the Kimi session replay burned ~47% of its send path here, 2026-11-30).
+        if from_index >= len {
+            return None;
+        }
+        let tail = self
+            .get(from_index..)
+            .expect("from_index < len, bounds checked above");
+        tail.windows(search_value.len())
             .position(|s| s == search_value)
             .map(|i| i + from_index)
     }
@@ -809,5 +822,43 @@ impl<'a> JsSliceIndex<'a> for std::ops::RangeFull {
     #[inline]
     unsafe fn get_unchecked(value: JsStr<'a>, _index: Self) -> Self::Value {
         value
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::JsStr;
+
+    /// GGS-patch: `index_of` scans the tail that starts at `from_index` (it once
+    /// advanced `windows` from the string's start, making `split`'s once-per-separator
+    /// search quadratic in the string length). The contract: identical answers, in
+    /// code units, on both encodings, with the bounds cases pinned.
+    #[test]
+    fn index_of_scans_from_the_position_not_the_start() {
+        let latin1 = JsStr::latin1("ab\nab\nab".as_bytes());
+        assert_eq!(latin1.index_of(JsStr::latin1("\n".as_bytes()), 0), Some(2));
+        assert_eq!(latin1.index_of(JsStr::latin1("\n".as_bytes()), 3), Some(5));
+        assert_eq!(latin1.index_of(JsStr::latin1("\n".as_bytes()), 6), None);
+        // A match before `from_index` is never reported; nothing after it answers None.
+        assert_eq!(latin1.index_of(JsStr::latin1("ab".as_bytes()), 3), Some(3));
+        assert_eq!(latin1.index_of(JsStr::latin1("ab".as_bytes()), 4), Some(6));
+        assert_eq!(latin1.index_of(JsStr::latin1("ab".as_bytes()), 7), None);
+        // From the end (and past it): no window fits.
+        assert_eq!(latin1.index_of(JsStr::latin1("\n".as_bytes()), 8), None);
+        assert_eq!(latin1.index_of(JsStr::latin1("\n".as_bytes()), 100), None);
+        // The empty needle answers `from_index` while it is in bounds.
+        assert_eq!(latin1.index_of(JsStr::latin1("".as_bytes()), 4), Some(4));
+        assert_eq!(latin1.index_of(JsStr::latin1("".as_bytes()), 100), None);
+
+        let utf16 = JsStr::utf16(&[0x61, 0x0A, 0x62, 0x61, 0x0A, 0x62]);
+        let nl = JsStr::utf16(&[0x0A]);
+        assert_eq!(utf16.index_of(nl, 0), Some(1));
+        assert_eq!(utf16.index_of(nl, 2), Some(4));
+        assert_eq!(utf16.index_of(nl, 5), None);
+        // A multi-code-unit needle still matches whole windows from `from_index`
+        // ("ba" occurs at 2: 'b' then 'a').
+        let ba = JsStr::utf16(&[0x62, 0x61]);
+        assert_eq!(utf16.index_of(ba, 0), Some(2));
+        assert_eq!(utf16.index_of(ba, 3), None);
     }
 }

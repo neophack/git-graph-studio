@@ -372,3 +372,10 @@ panic = "unwind"
 # third-party JS, and at "z" Boa's parser and VM ran ~25% slower (the size budgets that
 # motivated "z" were removed, 2026-09-15).
 opt-level = 3
+
+# A symbolized twin of the `ggs-node` profile for sampling on the developer's machine
+# (`sample`/`atos` need the symbol table; the shipped sidecar strips it). Never packaged.
+[profile.ggs-prof]
+inherits = "ggs-node"
+strip = false
+debug = true

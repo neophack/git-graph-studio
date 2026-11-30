@@ -321,3 +321,58 @@ module.exports = { dispatch: async () => {
     assert!(body.contains("Content-Type: text/plain"));
     assert!(body.contains("abc"));
 }
+
+#[test]
+fn json_stringify_serializes_class_instances_from_their_own_storage() {
+    // The AI chat backends' payloads are class instances; their prototype chains are
+    // clean (data properties only, no `toJSON`), so the fast writer reads them
+    // directly — byte-identical to the generic serializer, without its per-property
+    // `Get` walk. Every escape hatch keeps the spec shape.
+    let tmp = tempfile::tempdir().unwrap();
+    let entry = make_package(
+        tmp.path(),
+        r#"
+module.exports = { dispatch: async () => {
+    class Message { constructor(role, text) { this.role = role; this.text = text; } send() {} }
+    class Base { constructor() { this.a = 1; } }
+    class Mid extends Base { constructor() { super(); this.b = 2; } mid() {} }
+    class Leaf extends Mid { constructor() { super(); this.c = 3; } leaf() {} }
+    class WithToJSON { constructor() { this.a = 1; } toJSON() { return { picked: true }; } }
+    class WithGetter { constructor() { this.v = 7; } get doubled() { return this.v * 2; } }
+    class List extends Array {}
+    const list = new List(); list.push(1, 'x');
+    const sparse = new List(); sparse.length = 3; sparse[2] = 'end';
+    const bare = new Bare2(); bare.x = undefined; bare.y = function () {};
+    function Bare2() {}
+    return {
+        message: JSON.stringify(new Message('user', 'hi')),
+        deep: JSON.stringify(new Leaf()),
+        mixed: JSON.stringify({ items: [new Message('u', 'i')], ok: true }),
+        arraySubclass: JSON.stringify(list),
+        toJSONClass: JSON.stringify({ w: new WithToJSON() }),
+        getterClass: JSON.stringify({ inner: new WithGetter() }),
+        sparseSubclass: JSON.stringify(sparse),
+        omitted: JSON.stringify({ w: bare }),
+        plainUnchanged: JSON.stringify({ b: 1, a: 2, 1: 'x', '-3': true, 0.5: null }),
+    };
+} };
+"#,
+    );
+    let answers = serve(entry);
+    let result = answers[1]
+        .clone()
+        .expect("JSON.stringify class-instance answer");
+    assert_eq!(result["message"], json!(r#"{"role":"user","text":"hi"}"#));
+    assert_eq!(result["deep"], json!(r#"{"a":1,"b":2,"c":3}"#));
+    assert_eq!(result["mixed"], json!(r#"{"items":[{"role":"u","text":"i"}],"ok":true}"#));
+    assert_eq!(result["arraySubclass"], json!(r#"[1,"x"]"#));
+    // The sparse Array subclass falls back to the generic path: holes read as null.
+    assert_eq!(result["sparseSubclass"], json!(r#"[null,null,"end"]"#));
+    assert_eq!(result["toJSONClass"], json!(r#"{"w":{"picked":true}}"#));
+    assert_eq!(result["getterClass"], json!(r#"{"inner":{"v":7}}"#));
+    assert_eq!(result["omitted"], json!(r#"{"w":{}}"#));
+    assert_eq!(
+        result["plainUnchanged"],
+        json!(r#"{"1":"x","b":1,"a":2,"-3":true,"0.5":null}"#)
+    );
+}

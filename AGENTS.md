@@ -1005,12 +1005,17 @@ into Boa and serves the reads (an integration test and the live check assert the
 process carries it). A main-only package with no native binaries installs no backend at
 all — the sandboxed frame host owns it. The real-Node extension host (`node node-host.cjs <extension-dir> <entry>`,
 VS Code's own architecture, where `.node` NAPI addons, ESM, workers and `node_modules`
-behave natively) is the Settings dialog's `extensionHost: "System Node.js"` pick (2026-11-30,
-measured: the streaming AI chat backends interpret megabyte-scale bundles per send, and a
-real session's first token took 4.2 s on the bundled interpreter where a real Node took
-0.3 s — the setting is that 14× lever; `GGS_REAL_NODE=1` still forces it, `GGS_USE_BOA=1`
-still forces the sidecar, and a machine with no usable `node` falls back to Boa whatever
-the row says). A plain VSIX with the packers'
+behave natively) is the Settings dialog's `extensionHost: "System Node.js"` pick
+(`GGS_REAL_NODE=1` still forces it, `GGS_USE_BOA=1` still forces the sidecar, and a
+machine with no usable `node` falls back to Boa whatever the row says). Boa stays the
+default and the supported host (2026-11-30, the owner's direction after the same-day
+profile: do not reach for system Node — make Boa carry it). That profile found the AI
+chat's send path spending 47% of its window in `String.prototype.split` — `JsStr::index_of`
+re-advanced `windows` from the string start per separator, quadratic in a megabyte-scale
+string — and the fixes since (that one, the JSON fast writer taking clean class
+instances, the GC external-pressure step to 128 MiB, the zero-copy fetch chunk) took the
+measured first-token gap from 14× to 1.6× on a cold session (383 ms vs native Node's
+238 ms); a 5 MB session's first open remains interpreter-bound at ~2.5 s. A plain VSIX with the packers'
 engine layout derives, at install, the engine `.node` as its backend only under the
 `GGS_REAL_NODE=1` env opt-in; by default its JS `main` is the derived backend (`resolve_node_binaries`);
 plus the Extensions view with detail

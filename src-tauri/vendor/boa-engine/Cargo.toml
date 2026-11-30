@@ -408,6 +408,9 @@ features = [
     "large-dates",
     "parsing",
     "formatting",
+    # GGS-patch: date's tests build `format_description!` macros (2026-11-30 — a
+    # standalone `cargo test` in this crate failed on the import before this).
+    "macros",
 ]
 default-features = false
 
@@ -563,3 +566,4 @@ private_intra_doc_links = "warn"
 boa_ast = { path = "../boa-ast" }
 boa_parser = { path = "../boa-parser" }
 boa_gc = { path = "../boa-gc" }
+boa_string = { path = "../boa-string" }

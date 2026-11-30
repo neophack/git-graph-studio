@@ -427,3 +427,54 @@ fn json_parse_with_no_args_throws_syntax_error() {
         "unexpected token at position 0",
     )]);
 }
+
+// GGS-patch: class instances over a clean prototype chain serialize straight from
+// their own storage — the agent payloads are class instances, and they used to fall
+// back to the generic serializer wholesale. Every bail-out keeps the spec shape.
+#[test]
+fn json_stringify_fast_writer_clean_chains() {
+    run_test_actions([
+        // A class instance with plain fields reads exactly like its plain-data twin.
+        TestAction::assert(indoc! {r#"
+            class Message { constructor(role, text) { this.role = role; this.text = text; } }
+            JSON.stringify(new Message('user', 'hi')) === '{"role":"user","text":"hi"}'
+        "#}),
+        // Two levels of subclassing over the plain base, methods on the chain.
+        TestAction::assert(indoc! {r#"
+            class Base { constructor() { this.a = 1; } }
+            class Mid extends Base { constructor() { super(); this.b = 2; } mid() {} }
+            class Leaf extends Mid { constructor() { super(); this.c = 3; } leaf() {} }
+            JSON.stringify(new Leaf()) === '{"a":1,"b":2,"c":3}'
+        "#}),
+        // A deep array of instances, arrays and plain objects mixed.
+        TestAction::assert(indoc! {r#"
+            class Item { constructor(n) { this.n = n; } run() {} }
+            JSON.stringify({ items: [new Item(1), new Item(2)], ok: true })
+                === '{"items":[{"n":1},{"n":2}],"ok":true}'
+        "#}),
+        // An Array subclass instance with plain data serializes as an array.
+        TestAction::assert(indoc! {r#"
+            class List extends Array {}
+            const l = new List(); l.push(1, 'x');
+            JSON.stringify(l) === '[1,"x"]'
+        "#}),
+        // A class carrying `toJSON` must keep running it (the chain is not clean).
+        TestAction::assert(indoc! {r#"
+            class WithToJSON { constructor() { this.a = 1; } toJSON() { return { picked: true }; } }
+            JSON.stringify(new WithToJSON()) === '{"picked":true}'
+        "#}),
+        // An accessor on the chain must run for the read.
+        TestAction::assert(indoc! {r#"
+            class WithGetter { constructor() { this.v = 7; }
+                get doubled() { return this.v * 2; } }
+            JSON.stringify({ inner: new WithGetter() }) === '{"inner":{"v":7}}'
+        "#}),
+        // `undefined`/function members omit; holes in an Array subclass go `null` —
+        // the sparse subclass falls back to the generic path for that.
+        TestAction::assert(indoc! {r#"
+            class Bare {}
+            const b = new Bare(); b.x = undefined; b.y = function () {};
+            JSON.stringify({ w: b }) === '{"w":{}}'
+        "#}),
+    ]);
+}

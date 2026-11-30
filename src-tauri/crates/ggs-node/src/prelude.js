@@ -5918,7 +5918,10 @@ for (const name of ['dispose', 'asyncDispose']) {
 						settled = true;
 						resolve(response);
 					} else if (event === 'data') {
-						controller?.enqueue(new Uint8Array(bytes));
+						// The chunk arrives as its own fresh Buffer (one per event), so it
+						// enqueues directly — a `new Uint8Array(bytes)` here copied every
+						// byte a second time, and a streamed response pays it per chunk.
+						controller?.enqueue(bytes);
 					} else if (event === 'end') {
 						nativeRoutes.delete(id);
 						signal?.removeEventListener?.('abort', onAbort);

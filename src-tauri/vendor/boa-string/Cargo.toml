@@ -153,3 +153,5 @@ invalid_rust_codeblocks = "warn"
 missing_crate_level_docs = "warn"
 private_doc_tests = "warn"
 private_intra_doc_links = "warn"
+
+[workspace]
