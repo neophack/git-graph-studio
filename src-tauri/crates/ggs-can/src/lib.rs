@@ -968,23 +968,31 @@ fn next_lobj(buf: &[u8], from: usize) -> Option<usize> {
         .map(|skip| from + skip)
 }
 
-/// The uncompressed payload of one log container: a run of LOBJ objects, each padded to a
-/// 4-byte boundary.
-fn walk_blf_objects(buf: &[u8], sink: &mut dyn FrameSink) {
+/// A run of LOBJ objects, each padded to a 4-byte boundary. Returns how many bytes were
+/// consumed: a final incomplete object stays for the next container, whose payload continues
+/// the same logical stream (Vector's fixed-size containers do not align to object boundaries).
+fn walk_blf_objects(buf: &[u8], sink: &mut dyn FrameSink) -> usize {
     let mut pos = 0usize;
     while let Some(at) = next_lobj(buf, pos) {
         if at + 16 > buf.len() {
-            break;
+            return at;
         }
         pos = at;
         let header_size = u16_at(buf, pos + 4) as usize;
         let header_version = u16_at(buf, pos + 6);
         let object_size = u32_at(buf, pos + 8) as usize;
         let object_type = u32_at(buf, pos + 12);
-        if object_size == 0 || pos + object_size > buf.len() {
-            break;
+        if object_size == 0 || object_size > MAX_BLF_OBJECT {
+            return buf.len();
         }
-        let fallback_hsize = if header_version == 2 { 40usize } else { 32usize };
+        if pos + object_size > buf.len() {
+            return pos;
+        }
+        let fallback_hsize = if header_version == 2 {
+            40usize
+        } else {
+            32usize
+        };
         let full_header = if header_size >= 32 && header_size <= object_size {
             header_size
         } else {
@@ -1112,6 +1120,12 @@ fn walk_blf_objects(buf: &[u8], sink: &mut dyn FrameSink) {
         }
         pos += object_size;
     }
+    // A container can end in the middle of the four-byte signature too. Padding is done;
+    // only a suffix that can still become LOBJ needs to cross into the next container.
+    (1..4usize)
+        .rev()
+        .find(|&width| buf.ends_with(&b"LOBJ"[..width]))
+        .map_or(buf.len(), |width| buf.len() - width)
 }
 
 /// One LOBJ object's size ceiling: a log container is 128 KiB plus its headers, so 512 MiB
@@ -1172,6 +1186,9 @@ fn walk_blf_progress<R: Read>(
     let start_timestamp_s = systemtime_to_epoch(&start_timestamp_s);
     // The bytes consumed so far: the header plus every container's size.
     let mut bytes = header_size as u64;
+    // Containers are slices of one object stream, not independent object runs. Keep the
+    // incomplete tail here and prepend it to the next decompressed container.
+    let mut pending = Vec::new();
     while let Some(base) = next_base(&mut r, &mut bytes) {
         let object_size = u32_at(&base, 8) as usize;
         let object_type = u32_at(&base, 12);
@@ -1187,27 +1204,34 @@ fn walk_blf_progress<R: Read>(
         if object_type == OBJ_LOG_CONTAINER && body.len() >= 16 {
             let method = u16_at(&body, 0);
             let payload = &body[16..];
-            if method == 0 {
-                walk_blf_objects(payload, sink);
+            let mut plain = std::mem::take(&mut pending);
+            let previous_len = plain.len();
+            let decoded = if method == 0 {
+                plain.extend_from_slice(payload);
+                true
             } else if method == 2 {
-                // `take` caps the decompressed size: a small corrupt (or crafted)
-                // container cannot expand into an unbounded buffer.
-                let mut plain = Vec::new();
+                // `take` caps each container's decompressed size: a small corrupt (or
+                // crafted) container cannot expand into an unbounded buffer.
                 let res = flate2::read::ZlibDecoder::new(payload)
                     .take(MAX_BLF_UNCOMPRESSED as u64)
                     .read_to_end(&mut plain);
-                if res.is_ok() || !plain.is_empty() {
-                    // Even a truncated tail container from an abrupt logger power-off
-                    // yields valid prefix objects before the cut.
-                    walk_blf_objects(&plain, sink);
-                } else {
-                    sink.other();
-                }
+                // Even a truncated tail container from an abrupt logger power-off yields
+                // valid prefix objects before the cut.
+                res.is_ok() || plain.len() > previous_len
             } else {
-                // Tolerate unknown container compression methods without failing the whole log.
+                false
+            };
+            if decoded {
+                let consumed = walk_blf_objects(&plain, sink);
+                pending = plain.split_off(consumed);
+            } else {
+                // Without this container's bytes a pending object can never be completed.
+                pending.clear();
+                // Tolerate corrupt or unknown compression without failing the whole log.
                 sink.other();
             }
         } else {
+            pending.clear();
             sink.other();
         }
         bytes += object_size as u64;
@@ -3363,6 +3387,27 @@ mod tests {
         let stats = stats_of_blf(&file);
         assert_eq!(stats.total_frames, 7);
         assert_eq!(stats.messages.len(), 7);
+    }
+
+    #[test]
+    fn blf_reads_objects_split_across_log_containers() {
+        // Vector's fixed 128 KiB containers may cut an object at any byte. The next
+        // container starts with the rest of that object, not necessarily with a LOBJ header.
+        for split in 1..48usize {
+            let boundary = can_message(1_000_000, 1, 0x200, 8);
+            let mut first = can_message(0, 1, 0x100, 8);
+            first.extend(&boundary[..split]);
+            let mut second = boundary[split..].to_vec();
+            second.extend(can_message(2_000_000, 1, 0x300, 8));
+            let mut file = vec![0u8; 144];
+            file[0..4].copy_from_slice(b"LOGG");
+            file[4..8].copy_from_slice(&144u32.to_le_bytes());
+            file.extend(container_with(&first));
+            file.extend(container_with(&second));
+            let stats = stats_of_blf(&file);
+            assert_eq!(stats.total_frames, 3, "split after byte {split}");
+            assert_eq!(stats.messages.len(), 3, "split after byte {split}");
+        }
     }
 
     #[test]
