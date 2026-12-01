@@ -96,9 +96,21 @@
 .refs-pill-decl:not(.active) { color: #4ec9b0; }
 
 .refs-comment-chip {
-	font-size: 10px; line-height: 16px; padding: 0 6px; border-radius: 8px;
-	background: color-mix(in srgb, var(--vscode-descriptionForeground) 14%, transparent);
-	color: var(--vscode-descriptionForeground); flex: none;
+	font-size: 10px; line-height: 16px; padding: 0 7px; border-radius: 8px;
+	background: color-mix(in srgb, var(--vscode-descriptionForeground) 12%, transparent);
+	border: 1px solid color-mix(in srgb, var(--vscode-panel-border) 80%, transparent);
+	color: var(--vscode-descriptionForeground); flex: none; cursor: pointer;
+	transition: background 110ms ease, border-color 110ms ease, color 110ms ease;
+}
+.refs-comment-chip:hover {
+	color: var(--vscode-sideBar-foreground);
+	border-color: var(--vscode-focusBorder);
+}
+.refs-comment-chip.active {
+	background: color-mix(in srgb, var(--vscode-focusBorder, #0078d4) 22%, transparent);
+	border-color: var(--vscode-focusBorder, #0078d4);
+	color: var(--vscode-foreground);
+	font-weight: 500;
 }
 
 .refs-dist-bar {

@@ -356,6 +356,11 @@ const CPP_QUERY: &str = r#"
 (function_definition declarator: (function_declarator declarator: (qualified_identifier) @def.method))
 (function_definition declarator: (pointer_declarator declarator: (function_declarator declarator: (qualified_identifier) @def.method)))
 (function_definition declarator: (reference_declarator (function_declarator declarator: (qualified_identifier) @def.method)))
+(function_definition declarator: (function_declarator declarator: (destructor_name) @def.method))
+(function_definition declarator: (function_declarator declarator: (operator_name) @def.method))
+(function_definition declarator: (pointer_declarator declarator: (function_declarator declarator: (operator_name) @def.method)))
+(function_definition declarator: (reference_declarator (function_declarator declarator: (operator_name) @def.method)))
+(namespace_definition name: (namespace_identifier) @def.module)
 (struct_specifier name: (type_identifier) @def.struct body: (field_declaration_list))
 (union_specifier name: (type_identifier) @def.struct body: (field_declaration_list))
 (class_specifier name: (type_identifier) @def.class body: (field_declaration_list))
@@ -630,7 +635,82 @@ pub fn parse_file(text: &str, ext: &str) -> ParsedFile {
             }
         }
     });
+    if matches!(lang, Lang::C | Lang::Cpp) {
+        append_missing_c_macros_parsed(text, &mut out.symbols);
+    }
     out
+}
+
+/// Conditional-compilation-aware wrapper around [`parse_file`]: for C/C++ sources,
+/// blanks out inactive `#ifdef`/`#if` branches under `macros` (preserving exact 0-based
+/// line numbers) before building the syntax tree.
+pub fn parse_file_with_macros(
+    text: &str,
+    ext: &str,
+    macros: &HashMap<String, Option<i64>>,
+) -> ParsedFile {
+    if matches!(lang_of(ext), Some(Lang::C | Lang::Cpp)) {
+        if let Some(pruned) = crate::symbols::preprocessor::strip_inactive_lines(text, macros) {
+            return parse_file(&pruned, ext);
+        }
+    }
+    parse_file(text, ext)
+}
+
+/// Conditional-compilation-aware wrapper around [`parse_for_index`]: blanks inactive
+/// C/C++ preprocessor branches under `macros` before indexing while preserving line numbers.
+pub fn parse_for_index_with_macros(
+    text: &str,
+    ext: &str,
+    macros: &HashMap<String, Option<i64>>,
+) -> IndexParsedFile {
+    if matches!(lang_of(ext), Some(Lang::C | Lang::Cpp)) {
+        if let Some(pruned) = crate::symbols::preprocessor::strip_inactive_lines(text, macros) {
+            return parse_for_index(&pruned, ext);
+        }
+    }
+    parse_for_index(text, ext)
+}
+
+/// Project-aware conditional-compilation wrapper around [`parse_file`]: uses per-file
+/// `compile_commands.json` macros, `.ggs/conditions.json` overrides, and transitive
+/// `#include "..."` macro propagation to prune inactive C/C++ branches before full AST
+/// extraction (used by `ggs-analysis`).
+pub fn parse_file_in_project(
+    root: &str,
+    rel_path: &str,
+    text: &str,
+    ext: &str,
+    db: &crate::symbols::preprocessor::CompileCommandsDb,
+) -> ParsedFile {
+    if matches!(lang_of(ext), Some(Lang::C | Lang::Cpp)) {
+        if let Some(pruned) =
+            crate::symbols::preprocessor::strip_inactive_lines_in_project(root, rel_path, text, db)
+        {
+            return parse_file(&pruned, ext);
+        }
+    }
+    parse_file(text, ext)
+}
+
+/// Project-aware conditional-compilation wrapper around [`parse_for_index`]: uses per-file
+/// `compile_commands.json` macros, `.ggs/conditions.json` overrides, and transitive
+/// `#include "..."` macro propagation to prune inactive C/C++ branches before indexing.
+pub fn parse_for_index_in_project(
+    root: &str,
+    rel_path: &str,
+    text: &str,
+    ext: &str,
+    db: &crate::symbols::preprocessor::CompileCommandsDb,
+) -> IndexParsedFile {
+    if matches!(lang_of(ext), Some(Lang::C | Lang::Cpp)) {
+        if let Some(pruned) =
+            crate::symbols::preprocessor::strip_inactive_lines_in_project(root, rel_path, text, db)
+        {
+            return parse_for_index(&pruned, ext);
+        }
+    }
+    parse_for_index(text, ext)
 }
 
 /// Fast-path extraction for `SymbolStore` indexing: produces the exact same global
@@ -733,8 +813,241 @@ pub fn parse_for_index(text: &str, ext: &str) -> IndexParsedFile {
             }
         }
     });
+    if is_c_cpp_header(ext) {
+        append_header_prototypes(&tree, text, lang, &mut out.symbols);
+    }
+    if matches!(lang, Lang::C | Lang::Cpp) {
+        append_missing_c_macros_index(text, &mut out.symbols);
+    }
     out.calls.sort_unstable();
     out
+}
+
+/// Fallback scanner for C/C++ `#define` directives that tree-sitter drops when a macro
+/// body contains inline `/* ... */` block comments or unusual preprocessor tokens.
+fn scan_c_macro_defs(text: &str) -> Vec<(String, usize, usize, usize, String)> {
+    let lines: Vec<&str> = text.lines().collect();
+    let mut out = Vec::new();
+    let mut in_block = false;
+    let mut idx = 0usize;
+    while idx < lines.len() {
+        let line = lines[idx];
+        if !in_block {
+            let trimmed = line.trim_start();
+            if let Some(after_hash) = trimmed.strip_prefix('#') {
+                let after_ws = after_hash.trim_start_matches([' ', '\t']);
+                if let Some(rest) = after_ws.strip_prefix("define") {
+                    if rest.starts_with([' ', '\t']) {
+                        let after_kw = rest.trim_start_matches([' ', '\t']);
+                        let name_len = after_kw
+                            .bytes()
+                            .take_while(|b| b.is_ascii_alphanumeric() || *b == b'_')
+                            .count();
+                        if name_len > 0 {
+                            let name = &after_kw[..name_len];
+                            if name
+                                .as_bytes()
+                                .first()
+                                .is_some_and(|b| b.is_ascii_alphabetic() || *b == b'_')
+                            {
+                                let col = after_kw.as_ptr() as usize - line.as_ptr() as usize;
+                                let mut end_line = idx;
+                                while end_line + 1 < lines.len()
+                                    && lines[end_line].trim_end().ends_with('\\')
+                                {
+                                    end_line += 1;
+                                }
+                                let sig: String =
+                                    line.chars().take(120).collect::<String>().trim().to_owned();
+                                out.push((name.to_owned(), idx, col, end_line, sig));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        // Update block-comment state across this line (ignoring strings and // comments).
+        let bytes = line.as_bytes();
+        let mut i = 0usize;
+        let mut in_str: Option<u8> = None;
+        while i < bytes.len() {
+            if in_block {
+                if i + 1 < bytes.len() && bytes[i] == b'*' && bytes[i + 1] == b'/' {
+                    in_block = false;
+                    i += 2;
+                    continue;
+                }
+                i += 1;
+                continue;
+            }
+            if let Some(q) = in_str {
+                if bytes[i] == b'\\' {
+                    i += 2;
+                    continue;
+                }
+                if bytes[i] == q {
+                    in_str = None;
+                }
+                i += 1;
+                continue;
+            }
+            if bytes[i] == b'"' || bytes[i] == b'\'' {
+                in_str = Some(bytes[i]);
+                i += 1;
+                continue;
+            }
+            if i + 1 < bytes.len() && bytes[i] == b'/' && bytes[i + 1] == b'/' {
+                break;
+            }
+            if i + 1 < bytes.len() && bytes[i] == b'/' && bytes[i + 1] == b'*' {
+                in_block = true;
+                i += 2;
+                continue;
+            }
+            i += 1;
+        }
+        idx += 1;
+    }
+    out
+}
+
+fn append_missing_c_macros_index(text: &str, out: &mut Vec<IndexSymbol>) {
+    let mut existing: std::collections::HashSet<(String, usize)> = out
+        .iter()
+        .map(|s| (s.name.clone(), s.line))
+        .collect();
+    for (name, line, column, end_line, _) in scan_c_macro_defs(text) {
+        if out.len() >= MAX_SYMBOLS {
+            break;
+        }
+        if existing.insert((name.clone(), line)) {
+            out.push(IndexSymbol {
+                kind: "macro",
+                name,
+                line,
+                column,
+                end_line,
+                container: None,
+                exported: true,
+                bases: Vec::new(),
+            });
+        }
+    }
+}
+
+fn append_missing_c_macros_parsed(text: &str, out: &mut Vec<ParsedSymbol>) {
+    let mut existing: std::collections::HashSet<(String, usize)> = out
+        .iter()
+        .map(|s| (s.name.clone(), s.line))
+        .collect();
+    for (name, line, column, end_line, signature) in scan_c_macro_defs(text) {
+        if out.len() >= MAX_SYMBOLS {
+            break;
+        }
+        if existing.insert((name.clone(), line)) {
+            out.push(ParsedSymbol {
+                kind: "macro",
+                name,
+                line,
+                column,
+                end_line,
+                container: None,
+                exported: true,
+                params: 0,
+                complexity: 1,
+                nesting: 0,
+                signature,
+                scope: None,
+                bases: Vec::new(),
+            });
+        }
+    }
+}
+
+fn is_c_cpp_header(ext: &str) -> bool {
+    matches!(
+        ext.to_ascii_lowercase().as_str(),
+        "h" | "hpp" | "hh" | "hxx" | "h++" | "ipp"
+    )
+}
+
+/// Extract function and method prototype declarations (`int init(int x);`, `virtual void run() = 0;`)
+/// in C/C++ header files so header-only API declarations are indexed alongside definitions.
+fn append_header_prototypes(
+    tree: &Tree,
+    text: &str,
+    lang: Lang,
+    out: &mut Vec<IndexSymbol>,
+) {
+    let mut existing: std::collections::HashSet<(String, usize)> = out
+        .iter()
+        .map(|s| (s.name.clone(), s.line))
+        .collect();
+    let mut stack = vec![tree.root_node()];
+    while let Some(node) = stack.pop() {
+        let k = node.kind();
+        if k == "declaration" || k == "field_declaration" {
+            if let Some(decl) = node.child_by_field_name("declarator") {
+                if let Some((name_node, is_fn)) = unwrap_fn_proto_declarator(decl) {
+                    if is_fn {
+                        let raw_name = &text[name_node.byte_range()];
+                        let line = name_node.start_position().row;
+                        if !raw_name.is_empty() && existing.insert((raw_name.to_owned(), line)) {
+                            let container = container_of(lang, Some(node), text);
+                            let sym_kind = if container.is_some() {
+                                "method"
+                            } else {
+                                "function"
+                            };
+                            if out.len() < MAX_SYMBOLS {
+                                out.push(IndexSymbol {
+                                    kind: sym_kind,
+                                    name: raw_name.to_owned(),
+                                    line,
+                                    column: name_node.start_position().column,
+                                    end_line: end_row_of(node),
+                                    container,
+                                    exported: exported_of(lang, Some(node), raw_name, text),
+                                    bases: Vec::new(),
+                                });
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if k != "function_definition" {
+            let child_count = node.named_child_count();
+            for i in (0..child_count).rev() {
+                if let Some(ch) = node.named_child(i as u32) {
+                    stack.push(ch);
+                }
+            }
+        }
+    }
+}
+
+fn unwrap_fn_proto_declarator(mut node: tree_sitter::Node) -> Option<(tree_sitter::Node, bool)> {
+    let mut saw_fn = false;
+    loop {
+        match node.kind() {
+            "function_declarator" => {
+                saw_fn = true;
+                node = node.child_by_field_name("declarator")?;
+            }
+            "pointer_declarator" | "reference_declarator" => {
+                if let Some(inner) = node.child_by_field_name("declarator") {
+                    node = inner;
+                } else {
+                    node = node.named_child(0)?;
+                }
+            }
+            "identifier" | "field_identifier" | "destructor_name" | "operator_name" => {
+                return Some((node, saw_fn));
+            }
+            _ => return None,
+        }
+    }
 }
 
 /// Slim counterpart of [`symbol_of`] for workspace indexing: omits `complexity_of`,
@@ -1134,6 +1447,7 @@ fn container_of(lang: Lang, decl: Option<tree_sitter::Node>, text: &str) -> Opti
             | (Lang::C | Lang::Cpp, "union_specifier")
             | (Lang::C | Lang::Cpp, "enum_specifier")
             | (Lang::Cpp, "class_specifier")
+            | (Lang::Cpp, "namespace_definition")
             | (Lang::CSharp, "class_declaration")
             | (Lang::CSharp, "struct_declaration")
             | (Lang::CSharp, "interface_declaration")

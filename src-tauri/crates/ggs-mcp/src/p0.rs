@@ -10,7 +10,7 @@ use serde_json::Value;
 use ggs_analysis::security::scan_file;
 use ggs_analysis::Direction;
 use ggs_index::symbols::preprocessor::{
-    eval_inactive_ranges, expand_macro_at, load_conditions,
+    eval_inactive_ranges_in_project, expand_macro_at, load_compile_commands_db,
 };
 use ggs_index::symbols::rename::{rename_apply, rename_plan};
 
@@ -471,8 +471,9 @@ impl McpServer {
     }
 
     /// `compile_context`: inspect active C/C++ preprocessor macros (`.ggs/conditions.json`
-    /// plus `compile_commands.json` `-D`/`-I` flags when present), evaluate inactive
-    /// `#ifdef`/`#if` ranges in a file, and/or expand a `#define` macro.
+    /// plus per-file `compile_commands.json` `-D`/`-U`/`-I` flags and transitive local
+    /// `#include` macro propagation), evaluate inactive `#ifdef`/`#if` ranges in a file,
+    /// and/or expand a `#define` macro.
     pub(crate) fn tool_compile_context(&self, args: &Value) -> Result<String, (i64, String)> {
         let path = args
             .get("path")
@@ -484,37 +485,21 @@ impl McpServer {
             .filter(|s| !s.is_empty());
         let call_line = args.get("callLine").and_then(Value::as_str);
 
-        let mut macros = load_conditions(&self.root).macros;
-        let mut include_dirs: Vec<String> = Vec::new();
-        let mut cc_source: Option<String> = None;
-
-        // Also inspect compile_commands.json if present at root or build/.
-        for candidate in ["compile_commands.json", "build/compile_commands.json"] {
-            let cc_path = Path::new(&self.root).join(candidate);
-            if let Ok(raw) = std::fs::read_to_string(&cc_path) {
-                if let Ok(entries) = serde_json::from_str::<Vec<Value>>(&raw) {
-                    cc_source = Some(format!("{candidate} ({} entries)", entries.len()));
-                    if let Some(rel) = &path {
-                        if let Some(entry) = entries.iter().find(|e| {
-                            e.get("file")
-                                .and_then(Value::as_str)
-                                .is_some_and(|f| f.replace('\\', "/").ends_with(rel))
-                        }) {
-                            let cmd_tokens = extract_compile_tokens(entry);
-                            parse_compiler_flags(&cmd_tokens, &mut macros, &mut include_dirs);
-                        }
-                    }
-                    break;
-                }
-            }
-        }
+        let db = load_compile_commands_db(&self.root);
+        let macros = match &path {
+            Some(rel) => db.macros_for_file(rel),
+            None => db.default_macros.clone(),
+        };
 
         let mut out = format!(
             "Compile context for {}:",
             path.as_deref().unwrap_or("(workspace)")
         );
-        if let Some(src) = &cc_source {
-            out.push_str(&format!("\ncompile_commands: {src}"));
+        if !db.per_file_macros.is_empty() {
+            out.push_str(&format!(
+                "\ncompile_commands: loaded ({} translation unit(s))",
+                db.per_file_macros.len()
+            ));
         } else {
             out.push_str("\ncompile_commands: none found");
         }
@@ -532,10 +517,10 @@ impl McpServer {
             out.push_str(&format!("\n  … +{} more macro(s)", macro_rows.len() - 40));
         }
 
-        if !include_dirs.is_empty() {
-            out.push_str(&format!("\ninclude paths ({}):", include_dirs.len()));
-            for inc in include_dirs.iter().take(20) {
-                out.push_str(&format!("\n  -I {inc}"));
+        if !db.include_dirs.is_empty() {
+            out.push_str(&format!("\ninclude paths ({}):", db.include_dirs.len()));
+            for inc in db.include_dirs.iter().take(20) {
+                out.push_str(&format!("\n  -I {}", inc.display()));
             }
         }
 
@@ -543,7 +528,7 @@ impl McpServer {
             match self.resolve_repo_path(rel) {
                 Ok(abs) => match std::fs::read_to_string(&abs) {
                     Ok(text) => {
-                        let inactive = eval_inactive_ranges(&text, &macros);
+                        let inactive = eval_inactive_ranges_in_project(&self.root, rel, &text, &db);
                         if inactive.is_empty() {
                             out.push_str(&format!("\ninactive branches in {rel}: none"));
                         } else {
@@ -621,66 +606,3 @@ fn parse_diff_hunks(diff: &str) -> BTreeMap<String, Vec<(usize, usize)>> {
     out
 }
 
-fn extract_compile_tokens(entry: &Value) -> Vec<String> {
-    if let Some(arr) = entry.get("arguments").and_then(Value::as_array) {
-        return arr
-            .iter()
-            .filter_map(Value::as_str)
-            .map(str::to_owned)
-            .collect();
-    }
-    entry
-        .get("command")
-        .and_then(Value::as_str)
-        .map(|s| s.split_whitespace().map(str::to_owned).collect())
-        .unwrap_or_default()
-}
-
-fn parse_compiler_flags(
-    tokens: &[String],
-    macros: &mut HashMap<String, Option<i64>>,
-    includes: &mut Vec<String>,
-) {
-    let mut i = 0;
-    while i < tokens.len() {
-        let tok = &tokens[i];
-        if let Some(def) = tok.strip_prefix("-D") {
-            let spec = if def.is_empty() && i + 1 < tokens.len() {
-                i += 1;
-                tokens[i].as_str()
-            } else {
-                def
-            };
-            if let Some((k, v)) = spec.split_once('=') {
-                let val = v.parse::<i64>().unwrap_or(1);
-                macros.insert(k.to_owned(), Some(val));
-            } else if !spec.is_empty() {
-                macros.insert(spec.to_owned(), Some(1));
-            }
-        } else if let Some(undef) = tok.strip_prefix("-U") {
-            let name = if undef.is_empty() && i + 1 < tokens.len() {
-                i += 1;
-                tokens[i].as_str()
-            } else {
-                undef
-            };
-            if !name.is_empty() {
-                macros.insert(name.to_owned(), None);
-            }
-        } else if let Some(inc) = tok.strip_prefix("-I") {
-            let dir = if inc.is_empty() && i + 1 < tokens.len() {
-                i += 1;
-                tokens[i].as_str()
-            } else {
-                inc
-            };
-            if !dir.is_empty() {
-                includes.push(dir.to_owned());
-            }
-        } else if tok == "-isystem" && i + 1 < tokens.len() {
-            i += 1;
-            includes.push(tokens[i].clone());
-        }
-        i += 1;
-    }
-}

@@ -353,6 +353,7 @@ impl AnalysisData {
                 .filter(|p| is_symbol_source(p))
                 .collect();
             let total = paths.len();
+            let cc_db = ggs_index::symbols::preprocessor::load_compile_commands_db(root);
             let mut data = AnalysisData::empty(root);
             for batch in paths.chunks(BUILD_BATCH) {
                 if cancelled() {
@@ -360,7 +361,7 @@ impl AnalysisData {
                 }
                 let mut parsed: Vec<ParsedOne> = batch
                     .par_iter()
-                    .filter_map(|relative| read_one(root, relative))
+                    .filter_map(|relative| read_one(root, relative, &cc_db))
                     .collect();
                 // The interning pass is serial on purpose: one shared table, no lock,
                 // and the strings never outlive this loop.
@@ -699,10 +700,11 @@ impl AnalysisData {
                 files.push(file);
             }
         }
+        let cc_db = ggs_index::symbols::preprocessor::load_compile_commands_db(&root);
         let mut reparsed: Vec<FileAnalysis> = to_parse
             .iter()
             .filter_map(|path| {
-                read_one(&root, path).map(|one| {
+                read_one(&root, path, &cc_db).map(|one| {
                     convert(&mut self.names, &mut self.sigs, one)
                 })
             })
@@ -973,7 +975,11 @@ pub(crate) struct ParsedOne {
 /// declarations and stays scannable instead of silently dropping out of the `files`
 /// count — and an extension-less name parses under the outline fallback (its extension
 /// table answers nothing) rather than being skipped.
-fn read_one(root: &str, relative: &str) -> Option<ParsedOne> {
+fn read_one(
+    root: &str,
+    relative: &str,
+    db: &ggs_index::symbols::preprocessor::CompileCommandsDb,
+) -> Option<ParsedOne> {
     let path = std::path::Path::new(root).join(relative);
     let (mtime_ms, size) = file_stat(&path)?;
     let bytes = std::fs::read(&path).ok()?;
@@ -982,7 +988,7 @@ fn read_one(root: &str, relative: &str) -> Option<ParsedOne> {
         .rsplit_once('.')
         .map(|(_, extension)| extension)
         .unwrap_or("");
-    let parsed = parse::parse_file(&text, ext);
+    let parsed = parse::parse_file_in_project(root, relative, &text, ext, db);
     Some(ParsedOne {
         path: relative.to_owned(),
         mtime_ms,
@@ -1217,5 +1223,25 @@ mod tests {
         assert!(!data.called_anywhere("never"));
         assert_eq!(data.call_count(), 2);
         assert_eq!(data.symbol_count(), 4);
+    }
+
+    #[test]
+    fn c_cpp_analysis_prunes_inactive_branches_via_compile_commands_and_includes() {
+        let dir = tempfile::tempdir().unwrap();
+        write(dir.path(), "include/cfg.h", "#define ENABLE_FAST 1\n");
+        write(
+            dir.path(),
+            "src/app.c",
+            "#include \"cfg.h\"\nvoid fast_fn(void) {}\nvoid slow_fn(void) {}\nint main(void) {\n#if ENABLE_FAST && defined(BUILD_A)\n    fast_fn();\n#else\n    slow_fn();\n#endif\n    return 0;\n}\n",
+        );
+        let cc_json = format!(
+            r#"[{{"directory":"{}","file":"src/app.c","arguments":["cc","-DBUILD_A","-Iinclude","-c","src/app.c"]}}]"#,
+            dir.path().display()
+        );
+        write(dir.path(), "compile_commands.json", &cc_json);
+        let root = dir.path().display().to_string();
+        let data = built(&root);
+        assert!(data.called_anywhere("fast_fn"));
+        assert!(!data.called_anywhere("slow_fn"));
     }
 }

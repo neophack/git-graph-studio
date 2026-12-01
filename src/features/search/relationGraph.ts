@@ -12,9 +12,9 @@
 //   numbered detail rows ("1. line N"), +/− branch expanders, O(degree) hover
 //   neighborhood tracing, dot-grid parallax canvas, keyboard shortcuts, and rAF glide.
 
-import { symbolRelationChildren, type RelationKind, type RelationNode, type SymSlotMetrics } from '../../platform/ipc/symbols';
+import { symbolRelationChildren, symbolRelationGraph, type RelationGraphFilter, type RelationGraphResult, type RelationKind, type RelationNode, type SymSlotMetrics } from '../../platform/ipc/symbols';
 
-import { t, type LocaleKey } from '../../platform/i18n';
+import { t, tf, type LocaleKey } from '../../platform/i18n';
 import { load, save } from '../../platform/state';
 import { el, icon, quickInput, showContextMenu, type MenuEntry } from '../../platform/ui/index';
 
@@ -79,6 +79,7 @@ const PAD_Y = 32;
 const DETAIL_ROW_H = 15;
 const DETAIL_X = 11;
 const MAX_DEPTH = 4;
+const DEPTH_CHOICES = [1, 2, 3, 4, 6] as const;
 
 const EXPANDER_R = 8;
 const EXPANDER_OFF = 13;
@@ -650,7 +651,13 @@ export class RelationGraphView {
 	private readonly edgeLayer: SVGGElement;
 	private readonly cardLayer: SVGGElement;
 	private readonly hint: HTMLElement;
+	private readonly filterPopover: HTMLElement;
 	private sideFilter: 'all' | 'callers' | 'calls' = 'all';
+	private graphDepth = 1;
+	private graphFilter: RelationGraphFilter = {};
+	private filterPopoverOpen = false;
+	private cyclesDetected = 0;
+	private graphTruncated = false;
 	private isolatedKey: string | null = null;
 	private readonly customPositions = new Map<string, { x: number; y: number }>();
 	private suppressNextCardClick = false;
@@ -723,6 +730,8 @@ export class RelationGraphView {
 		this.stage = el('div', 'rg-stage');
 		this.summaryBar = el('div', 'rg-summary-bar');
 		this.summaryBar.hidden = true;
+		this.filterPopover = el('div', 'rg-filter-popover');
+		this.filterPopover.hidden = true;
 		this.outlineHead = el('div', 'rg-ol-head');
 		this.outlineList = el('div', 'rg-ol-list');
 		this.outline = el('div', 'rg-outline', [this.outlineHead, this.outlineList]);
@@ -738,7 +747,7 @@ export class RelationGraphView {
 		this.board.appendChild(this.world);
 		this.hint = el('div', 'rg-hint rg-hint-overlay');
 		this.element = el('div', this.tabMode ? 'rg-root rg-tab-mode' : 'rg-root', [this.stage, this.outline, this.hint]);
-		this.stage.append(this.board, this.summaryBar);
+		this.stage.append(this.board, this.summaryBar, this.filterPopover);
 		if (this.tabMode) this.mountTabOverlays();
 		this.applyViewSurface();
 
@@ -1090,6 +1099,43 @@ export class RelationGraphView {
 		}
 	}
 
+	private hasGraphFilter(): boolean {
+		return Boolean(
+			this.graphFilter.excludeMacros
+			|| (this.graphFilter.excludeSymbols && this.graphFilter.excludeSymbols.length > 0)
+			|| (this.graphFilter.excludePaths && this.graphFilter.excludePaths.length > 0)
+		);
+	}
+
+	private graphFilterCount(): number {
+		let n = 0;
+		if (this.graphFilter.excludeMacros) n++;
+		n += this.graphFilter.excludeSymbols?.length ?? 0;
+		n += this.graphFilter.excludePaths?.length ?? 0;
+		return n;
+	}
+
+	private setGraphDepth(depth: number): void {
+		const clamped = Math.max(1, Math.min(8, Math.round(depth)));
+		if (clamped === this.graphDepth) return;
+		this.graphDepth = clamped;
+		void this.loadRoot();
+	}
+
+	private addExcludedSymbol(name: string): void {
+		const list = [...(this.graphFilter.excludeSymbols ?? [])];
+		if (!list.includes(name)) list.push(name);
+		this.graphFilter = { ...this.graphFilter, excludeSymbols: list };
+		void this.loadRoot();
+	}
+
+	private addExcludedPath(path: string): void {
+		const list = [...(this.graphFilter.excludePaths ?? [])];
+		if (!list.includes(path)) list.push(path);
+		this.graphFilter = { ...this.graphFilter, excludePaths: list };
+		void this.loadRoot();
+	}
+
 	private async loadRoot(): Promise<void> {
 		const generation = ++this.generation;
 		const root = this.root;
@@ -1100,6 +1146,8 @@ export class RelationGraphView {
 		this.onSelectNode?.(null);
 		this.sideFilter = 'all';
 		this.rootMetrics = undefined;
+		this.cyclesDetected = 0;
+		this.graphTruncated = false;
 		this.nodes.clear();
 		this.layout.clear();
 		this.layoutExp.clear();
@@ -1122,18 +1170,33 @@ export class RelationGraphView {
 		this.render();
 		if (!root) return;
 		try {
-			const answer = await symbolRelationChildren(root.name, root.path, root.line, this.kind);
-			if (generation !== this.generation) return;
-			this.rootMetrics = answer?.rootMetrics;
-			const node = this.nodes.get(this.rootKey);
-			if (node) {
-				node.hasChildren = (answer?.nodes.length ?? 0) > 0;
-				node.truncated = answer?.truncated === true;
-				this.emptyVerdict = !node.hasChildren;
-				if (node.hasChildren) {
-					node.expanded = true;
-					node.loaded = true;
-					this.absorbRing(node, answer?.nodes ?? []);
+			const useMultiGraph = this.graphDepth > 1 || this.hasGraphFilter();
+			if (useMultiGraph) {
+				const graphAnswer = await symbolRelationGraph(
+					root.name,
+					root.path,
+					root.line,
+					this.kind,
+					this.graphDepth,
+					this.hasGraphFilter() ? this.graphFilter : undefined
+				);
+				if (generation !== this.generation) return;
+				this.absorbGraph(graphAnswer);
+			} else {
+				const answer = await symbolRelationChildren(root.name, root.path, root.line, this.kind);
+				if (generation !== this.generation) return;
+				this.rootMetrics = answer?.rootMetrics;
+				const node = this.nodes.get(this.rootKey);
+				if (node) {
+					node.hasChildren = (answer?.nodes.length ?? 0) > 0;
+					node.truncated = answer?.truncated === true;
+					this.graphTruncated = node.truncated;
+					this.emptyVerdict = !node.hasChildren;
+					if (node.hasChildren) {
+						node.expanded = true;
+						node.loaded = true;
+						this.absorbRing(node, answer?.nodes ?? []);
+					}
 				}
 			}
 		} catch {
@@ -1143,6 +1206,67 @@ export class RelationGraphView {
 		this.rootLoading = false;
 		this.render();
 		this.fit();
+	}
+
+	private absorbGraph(answer: RelationGraphResult | undefined): void {
+		const rootNode = this.nodes.get(this.rootKey);
+		if (!rootNode) return;
+		const entries = [...(answer?.entries ?? [])].sort((a, b) => a.depth - b.depth);
+		this.cyclesDetected = answer?.cyclesDetected ?? 0;
+		this.graphTruncated = answer?.truncated === true;
+
+		const byNamePath = new Map<string, string>();
+		const byName = new Map<string, string>();
+		byNamePath.set(`${rootNode.name}\u0000${rootNode.path}`, rootNode.key);
+		byName.set(rootNode.name, rootNode.key);
+
+		for (const entry of entries) {
+			const parentKey = entry.depth <= 1
+				? this.rootKey
+				: (byNamePath.get(`${entry.parentName}\u0000${entry.parentPath}`)
+					?? byName.get(entry.parentName)
+					?? this.rootKey);
+			const parentNode = this.nodes.get(parentKey);
+			if (!parentNode) continue;
+			parentNode.hasChildren = true;
+			parentNode.expanded = true;
+			parentNode.loaded = true;
+
+			const childKey = nodeKey(entry.node.name, entry.node.path, entry.node.line);
+			if (this.nodes.has(childKey)) {
+				const up = this.kind === 'callsAndCallers'
+					? (entry.node.callerSide !== undefined ? entry.node.callerSide : entry.node.edgePath !== (this.root?.path ?? ''))
+					: this.pointsUp(parentNode);
+				const from = up ? childKey : parentNode.key;
+				const to = up ? parentNode.key : childKey;
+				const seen = `${from}\u0000${to}`;
+				if (!this.crossSeen.has(seen)) {
+					this.crossSeen.add(seen);
+					this.crossEdges.push({
+						id: seen,
+						from,
+						to,
+						kind: entry.node.edgeKind || 'member',
+						access: entry.node.access,
+						count: entry.node.edgeCount,
+						hideCount: false
+					});
+				}
+				continue;
+			}
+			const child = fromRelation(entry.node, parentKey);
+			if (entry.depth < this.graphDepth) child.loaded = true;
+			this.nodes.set(child.key, child);
+			parentNode.children.push(child.key);
+			byNamePath.set(`${child.name}\u0000${child.path}`, child.key);
+			if (!byName.has(child.name)) byName.set(child.name, child.key);
+		}
+
+		rootNode.hasChildren = rootNode.children.length > 0;
+		rootNode.expanded = rootNode.hasChildren;
+		rootNode.loaded = true;
+		rootNode.truncated = this.graphTruncated;
+		this.emptyVerdict = !rootNode.hasChildren;
 	}
 
 	private absorbRing(node: GraphNode, ring: RelationNode[]): void {
@@ -1692,8 +1816,11 @@ export class RelationGraphView {
 
 	private paintSummaryBar(scene: Scene): void {
 		this.summaryBar.textContent = '';
-		if (this.emptyVerdict || scene.nodes.length <= 1) {
+		const filterCount = this.graphFilterCount();
+		if ((this.emptyVerdict || scene.nodes.length <= 1) && filterCount === 0 && this.graphDepth === 1) {
 			this.summaryBar.hidden = true;
+			this.filterPopover.hidden = true;
+			this.filterPopoverOpen = false;
 			return;
 		}
 		this.summaryBar.hidden = false;
@@ -1712,10 +1839,94 @@ export class RelationGraphView {
 				}
 			}
 		}
-		const statText = this.kind === 'callsAndCallers'
+		const statText = this.kind === 'callsAndCallers' && this.graphDepth === 1
 			? `${callerCount} ↑ · ${calleeCount} ↓`
-			: `${scene.nodes.length - 1} nodes · ${scene.edges.length} edges`;
+			: `${Math.max(0, scene.nodes.length - 1)} nodes · ${scene.edges.length} edges`;
 		this.summaryBar.appendChild(el('span', 'rg-sum-stat', [statText]));
+
+		// Multi-depth BFS selector (1..6)
+		const depthSeg = el('span', 'rg-depth-seg');
+		for (const d of DEPTH_CHOICES) {
+			const btn = el('button', `rg-depth-btn${this.graphDepth === d ? ' active' : ''}`, [String(d)]) as HTMLButtonElement;
+			btn.type = 'button';
+			btn.title = t('relations.depthTitle');
+			btn.addEventListener('click', () => this.setGraphDepth(d));
+			depthSeg.appendChild(btn);
+		}
+		this.summaryBar.appendChild(el('span', 'rg-depth-group', [
+			el('span', 'rg-depth-label', [t('relations.depth')]),
+			depthSeg
+		]));
+
+		// Graph Filter toggle button (exclude macros / symbols / paths)
+		const filterBtn = el('button', `rg-filter-btn${this.filterPopoverOpen ? ' open' : ''}${filterCount > 0 ? ' has-active' : ''}`, [
+			icon('filter'),
+			el('span', undefined, [t('relations.filter')]),
+			...(filterCount > 0 ? [el('span', 'rg-filter-badge', [String(filterCount)])] : [])
+		]) as HTMLButtonElement;
+		filterBtn.type = 'button';
+		filterBtn.title = t('relations.filterTitle');
+		filterBtn.addEventListener('click', (ev) => {
+			ev.stopPropagation();
+			this.filterPopoverOpen = !this.filterPopoverOpen;
+			this.paintFilterPopover();
+			filterBtn.classList.toggle('open', this.filterPopoverOpen);
+		});
+		this.summaryBar.appendChild(filterBtn);
+
+		// Cycle detection & truncation badges from `symbol_relation_graph`
+		if (this.cyclesDetected > 0) {
+			const cycleBadge = el('span', 'rg-cycle-badge', [
+				icon('sync'),
+				el('span', undefined, [tf('relations.cyclesDetected', this.cyclesDetected)])
+			]);
+			cycleBadge.title = tf('relations.cyclesDetectedTitle', this.cyclesDetected);
+			this.summaryBar.appendChild(cycleBadge);
+		}
+		if (this.graphTruncated) {
+			const truncBadge = el('span', 'rg-trunc-badge', [t('relations.truncatedBadge')]);
+			truncBadge.title = t('relations.truncatedBadgeTitle');
+			this.summaryBar.appendChild(truncBadge);
+		}
+
+		// Active exclusion chips with one-click removal
+		if (filterCount > 0) {
+			const chips = el('span', 'rg-excl-chips');
+			const addChip = (label: string, onRemove: () => void) => {
+				const x = el('button', undefined, ['×']) as HTMLButtonElement;
+				x.type = 'button';
+				x.addEventListener('click', (ev) => {
+					ev.stopPropagation();
+					onRemove();
+				});
+				chips.appendChild(el('span', 'rg-excl-chip', [el('span', undefined, [label]), x]));
+			};
+			if (this.graphFilter.excludeMacros) {
+				addChip(`−${t('relations.filter.excludeMacros')}`, () => {
+					this.graphFilter = { ...this.graphFilter, excludeMacros: false };
+					void this.loadRoot();
+				});
+			}
+			for (const sym of this.graphFilter.excludeSymbols ?? []) {
+				addChip(`−${sym}`, () => {
+					this.graphFilter = {
+						...this.graphFilter,
+						excludeSymbols: (this.graphFilter.excludeSymbols ?? []).filter((s) => s !== sym)
+					};
+					void this.loadRoot();
+				});
+			}
+			for (const p of this.graphFilter.excludePaths ?? []) {
+				addChip(`−${baseName(p)}`, () => {
+					this.graphFilter = {
+						...this.graphFilter,
+						excludePaths: (this.graphFilter.excludePaths ?? []).filter((x) => x !== p)
+					};
+					void this.loadRoot();
+				});
+			}
+			this.summaryBar.appendChild(chips);
+		}
 
 		const legend = el('span', 'rg-sum-legend');
 		if (this.kind === 'callsAndCallers' || this.kind === 'callers') {
@@ -1743,6 +1954,66 @@ export class RelationGraphView {
 			}
 			this.summaryBar.appendChild(filters);
 		}
+		this.paintFilterPopover();
+	}
+
+	private paintFilterPopover(): void {
+		this.filterPopover.hidden = !this.filterPopoverOpen;
+		if (!this.filterPopoverOpen) return;
+		this.filterPopover.textContent = '';
+
+		const macroCb = el('input') as HTMLInputElement;
+		macroCb.type = 'checkbox';
+		macroCb.checked = Boolean(this.graphFilter.excludeMacros);
+
+		const symInput = el('input', 'rg-fp-input') as HTMLInputElement;
+		symInput.type = 'text';
+		symInput.placeholder = t('relations.filter.excludeSymbolsPlaceholder');
+		symInput.value = (this.graphFilter.excludeSymbols ?? []).join(', ');
+
+		const pathInput = el('input', 'rg-fp-input') as HTMLInputElement;
+		pathInput.type = 'text';
+		pathInput.placeholder = t('relations.filter.excludePathsPlaceholder');
+		pathInput.value = (this.graphFilter.excludePaths ?? []).join(', ');
+
+		const apply = () => {
+			const parseList = (raw: string) => raw.split(',').map((s) => s.trim()).filter(Boolean);
+			const syms = parseList(symInput.value);
+			const paths = parseList(pathInput.value);
+			this.graphFilter = {
+				...(macroCb.checked ? { excludeMacros: true } : {}),
+				...(syms.length > 0 ? { excludeSymbols: syms } : {}),
+				...(paths.length > 0 ? { excludePaths: paths } : {})
+			};
+			this.filterPopoverOpen = false;
+			this.filterPopover.hidden = true;
+			void this.loadRoot();
+		};
+		const onKey = (ev: KeyboardEvent) => {
+			if (ev.key === 'Enter') { ev.preventDefault(); apply(); }
+			else if (ev.key === 'Escape') { this.filterPopoverOpen = false; this.filterPopover.hidden = true; }
+		};
+		symInput.addEventListener('keydown', onKey);
+		pathInput.addEventListener('keydown', onKey);
+
+		const clearBtn = el('button', 'button secondary', [t('relations.filter.clear')]) as HTMLButtonElement;
+		clearBtn.type = 'button';
+		clearBtn.addEventListener('click', () => {
+			this.graphFilter = {};
+			this.filterPopoverOpen = false;
+			this.filterPopover.hidden = true;
+			void this.loadRoot();
+		});
+		const applyBtn = el('button', 'button', [t('relations.filter.apply')]) as HTMLButtonElement;
+		applyBtn.type = 'button';
+		applyBtn.addEventListener('click', apply);
+
+		this.filterPopover.append(
+			el('label', 'rg-fp-check', [macroCb, el('span', undefined, [t('relations.filter.excludeMacros')])]),
+			el('label', 'rg-fp-field', [el('span', 'rg-fp-label', [t('relations.filter.excludeSymbols')]), symInput]),
+			el('label', 'rg-fp-field', [el('span', 'rg-fp-label', [t('relations.filter.excludePaths')]), pathInput]),
+			el('div', 'rg-fp-actions', [clearBtn, applyBtn])
+		);
 	}
 
 	/* ---------- Outline View ---------- */
@@ -2779,6 +3050,13 @@ export class RelationGraphView {
 			{ label: t('relations.reRoot'), run: () => this.setRoot({ kind: node.kind, name: node.name, path: node.path, line: node.line }) },
 			{ label: t('relations.openDef'), run: () => this.onOpen?.(node.path, node.line + 1) }
 		);
+		if (node.parentKey !== null) {
+			entries.push(
+				'separator',
+				{ label: tf('relations.filter.excludeThisSymbol', node.name), run: () => this.addExcludedSymbol(node.name) },
+				{ label: tf('relations.filter.excludeThisPath', baseName(node.path)), run: () => this.addExcludedPath(node.path) }
+			);
+		}
 		showContextMenu(x, y, entries);
 	}
 

@@ -514,6 +514,146 @@ pub fn relation_children_budgeted_with_vols(
     Ok(answer)
 }
 
+/// Filter options for multi-level relation graph expansion (exclude noisy symbols,
+/// macros, or path prefixes).
+#[derive(serde::Deserialize, Clone, Debug, Default, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct RelationGraphFilter {
+    #[serde(default)]
+    pub exclude_symbols: Vec<String>,
+    #[serde(default)]
+    pub exclude_macros: bool,
+    #[serde(default)]
+    pub exclude_paths: Vec<String>,
+}
+
+/// One node in a multi-level depth-bounded relation graph expansion.
+#[derive(Serialize, Clone, Debug, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct RelationGraphEntry {
+    pub depth: usize,
+    pub parent_name: String,
+    pub parent_path: String,
+    pub node: RelationNode,
+}
+
+/// Result of a multi-level depth-bounded relation graph expansion with cycle & truncation guards.
+#[derive(Serialize, Clone, Debug, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct RelationGraphResult {
+    pub entries: Vec<RelationGraphEntry>,
+    pub truncated: bool,
+    pub cycles_detected: usize,
+}
+
+/// Expand a relation graph up to `max_depth` levels in BFS order with visited-set cycle
+/// detection, node/budget truncation guards, and optional [`RelationGraphFilter`].
+#[allow(clippy::too_many_arguments)]
+pub fn relation_graph_bounded(
+    root: &str,
+    store: &SymbolStore,
+    vol_dir: Option<&Path>,
+    name: &str,
+    path: &str,
+    line: usize,
+    kind: RelationKind,
+    max_depth: usize,
+    filter: &RelationGraphFilter,
+) -> Result<RelationGraphResult, String> {
+    use std::collections::VecDeque;
+    if max_depth == 0 {
+        return Ok(RelationGraphResult {
+            entries: Vec::new(),
+            truncated: false,
+            cycles_detected: 0,
+        });
+    }
+    let exclude_set: HashSet<&str> = filter.exclude_symbols.iter().map(String::as_str).collect();
+    let mut visited: HashSet<(String, String, usize)> = HashSet::new();
+    let mut queue: VecDeque<(String, String, usize, usize, RelationKind)> = VecDeque::new();
+    let mut entries: Vec<RelationGraphEntry> = Vec::new();
+    let mut truncated = false;
+    let mut cycles_detected = 0usize;
+
+    visited.insert((name.to_owned(), path.to_owned(), line));
+    queue.push_back((name.to_owned(), path.to_owned(), line, 0, kind));
+
+    let max_entries = MAX_NODES.saturating_mul(max_depth.min(8));
+    while let Some((cur_name, cur_path, cur_line, depth, step_kind)) = queue.pop_front() {
+        if depth >= max_depth {
+            continue;
+        }
+        let ring = relation_children_budgeted_with_vols(
+            root,
+            store,
+            vol_dir,
+            &cur_name,
+            &cur_path,
+            cur_line,
+            step_kind,
+            RELATION_BUDGET_MS,
+        )?;
+        if ring.truncated {
+            truncated = true;
+        }
+        for node in ring.nodes {
+            if filter.exclude_macros && node.kind == "macro" {
+                continue;
+            }
+            if exclude_set.contains(node.name.as_str()) {
+                continue;
+            }
+            if filter
+                .exclude_paths
+                .iter()
+                .any(|prefix| !prefix.is_empty() && node.path.starts_with(prefix.as_str()))
+            {
+                continue;
+            }
+            let key = (node.name.clone(), node.path.clone(), node.line);
+            if !visited.insert(key) {
+                cycles_detected += 1;
+                continue;
+            }
+            let next_depth = depth + 1;
+            let next_name = node.name.clone();
+            let next_path = node.path.clone();
+            let next_line = node.line;
+            let next_kind = if step_kind == RelationKind::CallsAndCallers {
+                match node.caller_side {
+                    Some(true) => RelationKind::Callers,
+                    Some(false) => RelationKind::Calls,
+                    None => step_kind,
+                }
+            } else {
+                step_kind
+            };
+            entries.push(RelationGraphEntry {
+                depth: next_depth,
+                parent_name: cur_name.clone(),
+                parent_path: cur_path.clone(),
+                node,
+            });
+            if entries.len() >= max_entries {
+                truncated = true;
+                return Ok(RelationGraphResult {
+                    entries,
+                    truncated,
+                    cycles_detected,
+                });
+            }
+            if next_depth < max_depth {
+                queue.push_back((next_name, next_path, next_line, next_depth, next_kind));
+            }
+        }
+    }
+    Ok(RelationGraphResult {
+        entries,
+        truncated,
+        cycles_detected,
+    })
+}
+
 /* ---------- refsTo ---------- */
 
 /// The ring's final shape: each edge's site lines sorted, deduplicated and capped (two
@@ -584,6 +724,9 @@ fn refs_to(
     let mut nodes: Vec<RelationNode> = Vec::new();
     let mut index_of: HashMap<(String, String, String, usize), usize> = HashMap::new();
     let mut masks: HashMap<String, Option<CodeMask>> = HashMap::new();
+    let mut inactive_by_file: HashMap<String, Option<Vec<crate::symbols::preprocessor::InactiveRange>>> =
+        HashMap::new();
+    let cc_db = crate::symbols::preprocessor::load_compile_commands_db(root);
     let mut truncated = false;
     let mut files_seen = 0usize;
     let mut hits_seen = 0usize;
@@ -631,6 +774,13 @@ fn refs_to(
             }
             if file_mask(root, &mut masks, &file.path)
                 .is_some_and(|mask| mask.is_masked(site, hit.column - 1))
+            {
+                continue;
+            }
+            if file_inactive(root, &mut inactive_by_file, &cc_db, &file.path)
+                .is_some_and(|ranges| {
+                    crate::symbols::preprocessor::is_line_inactive(ranges, site)
+                })
             {
                 continue;
             }
@@ -752,6 +902,31 @@ fn file_mask<'a>(
         .as_ref()
 }
 
+fn file_inactive<'a>(
+    root: &str,
+    cache: &'a mut HashMap<String, Option<Vec<crate::symbols::preprocessor::InactiveRange>>>,
+    db: &crate::symbols::preprocessor::CompileCommandsDb,
+    path: &str,
+) -> Option<&'a [crate::symbols::preprocessor::InactiveRange]> {
+    cache
+        .entry(path.to_owned())
+        .or_insert_with(|| {
+            let ext = path.rsplit_once('.').map(|(_, ext)| ext).unwrap_or("");
+            if lang_family(ext) != "c_cpp" {
+                return None;
+            }
+            let (bytes, _) = read_searchable(&Path::new(root).join(path))?;
+            let ranges = crate::symbols::preprocessor::eval_inactive_ranges_in_project(
+                root,
+                path,
+                &String::from_utf8_lossy(&bytes),
+                db,
+            );
+            (!ranges.is_empty()).then_some(ranges)
+        })
+        .as_deref()
+}
+
 /// Whether expanding `name` as a refsTo node yields children. **Precise while cheap**:
 /// while the name's occurrence list is narrow (at most [`PEEK_FILE_CAP`] files) the peek
 /// rescans just those files and re-attributes — through the same mask and declaration
@@ -857,6 +1032,17 @@ fn refs_from(
     let locals = crate::symbols::parse::parse_file(&text, ext).locals;
     let body_mask = mask_for_ext(ext, &text);
     let is_c_cpp = lang_family(ext) == "c_cpp";
+    let body_inactive = if is_c_cpp {
+        let cc_db = crate::symbols::preprocessor::load_compile_commands_db(store.root());
+        crate::symbols::preprocessor::eval_inactive_ranges_in_project(
+            store.root(),
+            &subject.path,
+            &text,
+            &cc_db,
+        )
+    } else {
+        Vec::new()
+    };
     let mut seen: HashSet<&str> = HashSet::new();
     let mut node_of: HashMap<&str, usize> = HashMap::new();
     let mut nodes: Vec<RelationNode> = Vec::new();
@@ -864,6 +1050,11 @@ fn refs_from(
     let mut words_seen = 0usize;
     for (line_no, line_text) in text.lines().enumerate() {
         if !(subject.line..=subject.end_line).contains(&line_no) {
+            continue;
+        }
+        if !body_inactive.is_empty()
+            && crate::symbols::preprocessor::is_line_inactive(&body_inactive, line_no)
+        {
             continue;
         }
         let mut chars = line_text.char_indices().peekable();
@@ -1216,6 +1407,9 @@ fn refs_by_files(
     let mut nodes: Vec<RelationNode> = Vec::new();
     let mut index_of: HashMap<String, usize> = HashMap::new();
     let mut masks: HashMap<String, Option<CodeMask>> = HashMap::new();
+    let mut inactive_by_file: HashMap<String, Option<Vec<crate::symbols::preprocessor::InactiveRange>>> =
+        HashMap::new();
+    let cc_db = crate::symbols::preprocessor::load_compile_commands_db(root);
     let mut truncated = false;
     let mut files_seen = 0usize;
     let mut hits_seen = 0usize;
@@ -1256,6 +1450,13 @@ fn refs_by_files(
             }
             if file_mask(root, &mut masks, &file.path)
                 .is_some_and(|mask| mask.is_masked(site, hit.column - 1))
+            {
+                continue;
+            }
+            if file_inactive(root, &mut inactive_by_file, &cc_db, &file.path)
+                .is_some_and(|ranges| {
+                    crate::symbols::preprocessor::is_line_inactive(ranges, site)
+                })
             {
                 continue;
             }
@@ -2873,5 +3074,79 @@ mod tests {
         let metrics = ans.root_metrics.expect("root_metrics should be decoded from project.ggs_sym");
         assert!(metrics.effective_lines >= 4, "metrics={metrics:?}");
         assert!(metrics.control_flow >= 1, "metrics={metrics:?}");
+    }
+
+    /// Multi-level relation graph expansion expands up to `max_depth`, detects cycles
+    /// without infinite recursion, and respects symbol/path exclusion filters.
+    #[test]
+    fn relation_graph_bounded_expands_multi_depth_detects_cycles_and_filters() {
+        let (_dir, store) = seeded(&[
+            (
+                "src/chain.c",
+                "int leaf(int x)\n{\n    return x;\n}\nint mid(int x)\n{\n    return leaf(x) + top(x);\n}\nint top(int x)\n{\n    return mid(x);\n}\n",
+            ),
+            (
+                "vendor/noise.c",
+                "int noisy(int x)\n{\n    return leaf(x);\n}\n",
+            ),
+        ]);
+        let filter = RelationGraphFilter {
+            exclude_symbols: Vec::new(),
+            exclude_macros: true,
+            exclude_paths: vec!["vendor/".to_owned()],
+        };
+        let graph = relation_graph_bounded(
+            store.root(),
+            &store,
+            None,
+            "leaf",
+            "src/chain.c",
+            0,
+            RelationKind::Callers,
+            3,
+            &filter,
+        )
+        .unwrap();
+        let names: Vec<(&str, usize)> = graph
+            .entries
+            .iter()
+            .map(|e| (e.node.name.as_str(), e.depth))
+            .collect();
+        assert!(names.contains(&("mid", 1)), "expected mid at depth 1: {names:?}");
+        assert!(names.contains(&("top", 2)), "expected top at depth 2: {names:?}");
+        assert!(
+            !names.iter().any(|(n, _)| *n == "noisy"),
+            "vendor/ path filter should exclude noisy: {names:?}"
+        );
+        assert!(
+            graph.cycles_detected >= 1,
+            "top -> mid -> top cycle should be counted"
+        );
+    }
+
+    /// Fragment search matches camelCase / snake_case queries and C/C++ header
+    /// prototypes are indexed alongside definitions.
+    #[test]
+    fn fragment_search_and_header_prototypes_work_end_to_end() {
+        let (_dir, store) = seeded(&[
+            (
+                "include/motor.h",
+                "int CalculateMotorSpeed(int rpm);\nvoid reset_motor_driver(void);\n",
+            ),
+            (
+                "src/motor.c",
+                "#include \"motor.h\"\nint CalculateMotorSpeed(int rpm)\n{\n    return rpm * 2;\n}\n",
+            ),
+        ]);
+        let frag_hits = store.matching_fragments("CalcMotSpd", 10);
+        assert!(
+            frag_hits.iter().any(|s| s.name == "CalculateMotorSpeed"),
+            "camelCase fragment query should match CalculateMotorSpeed: {frag_hits:?}"
+        );
+        let snake_hits = store.matching_fragments("res mot drv", 10);
+        assert!(
+            snake_hits.iter().any(|s| s.name == "reset_motor_driver"),
+            "multi-token fragment query should match header prototype reset_motor_driver: {snake_hits:?}"
+        );
     }
 }

@@ -139,7 +139,31 @@ export interface ModuleEdgeDetail {
 export const analysisStatus = () => invoke<AnalysisStatus>('analysis_status');
 export const analysisRebuild = (onEvent: Channel<AnalysisIndexEvent>) => invoke<AnalysisStatus>('analysis_rebuild', { onEvent });
 export const analysisClearCache = () => invoke<AnalysisStatus>('analysis_clear_cache');
+export interface MetricsFilter {
+	minComplexity?: number;
+	maxComplexity?: number;
+	minCognitive?: number;
+	maxCognitive?: number;
+	minNesting?: number;
+	maxNesting?: number;
+	minLines?: number;
+	maxLines?: number;
+	minParams?: number;
+	maxParams?: number;
+	minRefs?: number;
+	maxRefs?: number;
+	minMi?: number;
+	maxMi?: number;
+	kind?: string;
+	pathPrefix?: string;
+}
+
 export const analysisMetrics = (onEvent: Channel<MetricsEvent>) => invoke<void>('analysis_metrics', { onEvent });
+export const analysisMetricsFiltered = (filter: MetricsFilter, repo?: string) =>
+	invoke<MetricRow[]>('analysis_metrics_filtered', {
+		filter,
+		...(repo !== undefined && { repo })
+	});
 export const analysisDeadCode = (includeExported: boolean, onEvent: Channel<DeadCodeEvent>) =>
 	invoke<void>('analysis_dead_code', { includeExported, onEvent });
 export const analysisSecurity = (onEvent: Channel<SecurityEvent>) => invoke<void>('analysis_security', { onEvent });

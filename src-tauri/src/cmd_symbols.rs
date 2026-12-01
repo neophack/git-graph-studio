@@ -19,15 +19,17 @@ use tauri::State;
 use ggs_base::sink::BatchSink;
 use ggs_index::scan::read_searchable;
 use ggs_index::symbols::index::{
-    classified_references_for, tree_from, ClassifiedRefFile, IndexStatus, SymbolIndex,
+    classified_references_with_options, tree_from, ClassifiedRefFile, IndexStatus, SymbolIndex,
     SymbolIndexEvent, TreeFile,
 };
 use ggs_index::symbols::preprocessor::{
-    eval_inactive_ranges, expand_macro_at, load_base_projects, load_conditions,
-    save_base_projects, save_conditions, ConditionsConfig, InactiveRange, MacroExpansion,
+    eval_inactive_ranges, eval_inactive_ranges_in_project, expand_macro_at, load_base_projects,
+    load_compile_commands_db, load_conditions, save_base_projects, save_conditions,
+    ConditionsConfig, InactiveRange, MacroExpansion,
 };
 use ggs_index::symbols::relations::{
-    relation_children_with_vols, RelationAnswer, RelationKind, RelationNode,
+    relation_children_with_vols, relation_graph_bounded, RelationAnswer, RelationGraphFilter,
+    RelationGraphResult, RelationKind, RelationNode,
 };
 use ggs_index::symbols::rename::{rename_apply, rename_plan, RenameOutcome, RenamePlan};
 use ggs_index::symbols::type_resolve::{
@@ -156,11 +158,17 @@ pub async fn symbol_references(
     roots: State<'_, WorkspaceRoots>,
     symbol_index: State<'_, Arc<SymbolIndex>>,
     name: String,
+    include_comments: Option<bool>,
     repo: Option<String>,
 ) -> Result<Vec<ClassifiedRefFile>, String> {
     let root = resolve_root(roots.inner(), repo)?;
     ensure_symbols(&app, symbol_index.inner(), root.clone()).await?;
-    classified_references_for(&symbol_index, &root, &name)
+    classified_references_with_options(
+        &symbol_index,
+        &root,
+        &name,
+        include_comments.unwrap_or(false),
+    )
 }
 
 /// Receiver-disambiguated Go-to-Definition for member access (`ptr->foo`, `obj.bar`,
@@ -241,14 +249,19 @@ pub async fn symbol_semantic_kinds(
 pub async fn symbol_inactive_ranges(
     roots: State<'_, WorkspaceRoots>,
     text: String,
+    path: Option<String>,
     repo: Option<String>,
 ) -> Result<Vec<InactiveRange>, String> {
     let root = match resolve_root(roots.inner(), repo) {
         Ok(r) => r,
         Err(_) => return Ok(Vec::new()),
     };
-    let config = load_conditions(&root);
-    Ok(eval_inactive_ranges(&text, &config.macros))
+    let db = load_compile_commands_db(&root);
+    if let Some(p) = path {
+        let rel = store_relative(&root, &p);
+        return Ok(eval_inactive_ranges_in_project(&root, &rel, &text, &db));
+    }
+    Ok(eval_inactive_ranges(&text, &db.default_macros))
 }
 
 /// Expand a `#define` macro (with optional call-site argument substitution).
@@ -473,6 +486,52 @@ pub async fn symbol_relation_children(
         truncated: answer.truncated,
         root_metrics: answer.root_metrics,
     })
+}
+
+/// Multi-level depth-bounded relation graph expansion with visited-set cycle detection
+/// and optional symbol/macro/path exclusion filtering.
+#[allow(clippy::too_many_arguments)]
+#[tauri::command]
+pub async fn symbol_relation_graph(
+    app: tauri::AppHandle,
+    roots: State<'_, WorkspaceRoots>,
+    symbol_index: State<'_, Arc<SymbolIndex>>,
+    name: String,
+    path: String,
+    line: usize,
+    direction: String,
+    max_depth: Option<usize>,
+    filter: Option<RelationGraphFilter>,
+    repo: Option<String>,
+) -> Result<RelationGraphResult, String> {
+    let root = resolve_root(roots.inner(), repo)?;
+    let path = store_relative(&root, &path);
+    ensure_symbols(&app, symbol_index.inner(), root.clone()).await?;
+    let kind = RelationKind::parse(&direction)?;
+    let depth = max_depth.unwrap_or(2).min(8);
+    let filter = filter.unwrap_or_default();
+    let vol_dir = symbol_index.volume_dir_if_fresh(&root);
+    symbol_index
+        .with_store(&root, |store| {
+            relation_graph_bounded(
+                &root,
+                store,
+                vol_dir.as_deref(),
+                &name,
+                &path,
+                line,
+                kind,
+                depth,
+                &filter,
+            )
+        })
+        .unwrap_or_else(|| {
+            Ok(RelationGraphResult {
+                entries: Vec::new(),
+                truncated: false,
+                cycles_detected: 0,
+            })
+        })
 }
 
 /// What `symbol_ref_stats` answers: how many files contain the name in code (`.ggs_xc` /

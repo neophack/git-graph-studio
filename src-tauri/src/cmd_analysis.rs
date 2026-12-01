@@ -268,6 +268,37 @@ pub async fn analysis_metrics(
     .map_err(|e| e.to_string())?
 }
 
+/// Filtered code metrics report applying min/max thresholds on complexity, cognitive
+/// complexity, nesting, lines, parameters, refs, maintainability index, kind, and path.
+#[tauri::command]
+pub async fn analysis_metrics_filtered(
+    app: tauri::AppHandle,
+    roots: State<'_, WorkspaceRoots>,
+    analysis_index: State<'_, std::sync::Arc<ggs_analysis::index::AnalysisIndex>>,
+    symbol_index: State<'_, std::sync::Arc<ggs_index::symbols::index::SymbolIndex>>,
+    filter: ggs_analysis::metrics::MetricsFilter,
+    repo: Option<String>,
+) -> Result<Vec<ggs_analysis::metrics::MetricRow>, String> {
+    let root = resolve_root(roots.inner(), repo)?;
+    let _ = crate::cmd_symbols::ensure_symbols(&app, symbol_index.inner(), root.clone()).await;
+    let index = std::sync::Arc::clone(analysis_index.inner());
+    let symbols = std::sync::Arc::clone(symbol_index.inner());
+    tauri::async_runtime::spawn_blocking(move || {
+        let events = crate::events::TauriEvents(app.clone());
+        let data = index.ensure_with_batches(Some(&events), &root, None)?;
+        let refs_root = root.clone();
+        let refs_of = move |name: &str| symbols.ref_count(&refs_root, name).unwrap_or(0);
+        let guard = data
+            .lock()
+            .map_err(|_| "Analysis index lock poisoned".to_owned())?;
+        let rows = ggs_analysis::metrics::enriched_rows(&guard, &refs_of, &root);
+        drop(guard);
+        Ok(ggs_analysis::metrics::filter_metric_rows(rows, &filter))
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
 /// Declarations no call site in the workspace spells, streamed in batches — the rule
 /// reads the project volumes' store (`analysis_dead_code` never builds the Code
 /// Analysis engine): the store resumes on demand (the same path every symbol query

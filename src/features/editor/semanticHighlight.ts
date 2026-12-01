@@ -186,7 +186,7 @@ function createSemanticPlugin(fileName: string): Extension {
 				this.preprocTimer = setTimeout(() => {
 					if (this.destroyed) return;
 					if (this.view.state.doc.length > 512_000) return;
-					void symbolInactiveRanges(this.view.state.doc.toString())
+					void symbolInactiveRanges(this.view.state.doc.toString(), fileName)
 						.then((ranges) => {
 							if (this.destroyed || !Array.isArray(ranges)) return;
 							this.view.dispatch({ effects: setInactiveRangesEffect.of(ranges) });

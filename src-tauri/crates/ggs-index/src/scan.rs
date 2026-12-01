@@ -153,6 +153,167 @@ fn whole_word_wrap(query: &str, body: &str) -> String {
     format!("{start}(?:{body}){end}")
 }
 
+/// Unified text matcher: uses the linear-time `regex::bytes::Regex` fast path for all
+/// standard patterns and transparently falls back to `fancy_regex::Regex` when a query
+/// uses PCRE lookaround (`(?=...)`, `(?!...)`, `(?<=...)`, `(?<!...)`) or backreferences
+/// (`\1`, `\2`, ...).
+#[derive(Clone, Debug)]
+pub enum TextMatcher {
+    Fast(Regex),
+    Fancy(fancy_regex::Regex),
+}
+
+impl TextMatcher {
+    pub fn is_match_line(&self, line: &[u8]) -> bool {
+        match self {
+            TextMatcher::Fast(re) => re.is_match(line),
+            TextMatcher::Fancy(re) => {
+                let s = String::from_utf8_lossy(line);
+                re.is_match(&s).unwrap_or(false)
+            }
+        }
+    }
+
+    pub fn find_ranges(&self, line: &[u8]) -> Vec<(usize, usize)> {
+        match self {
+            TextMatcher::Fast(re) => re.find_iter(line).map(|m| (m.start(), m.end())).collect(),
+            TextMatcher::Fancy(re) => {
+                let s = String::from_utf8_lossy(line);
+                re.find_iter(&s)
+                    .filter_map(Result::ok)
+                    .map(|m| (m.start(), m.end()))
+                    .collect()
+            }
+        }
+    }
+
+    /// Return `(start_byte, end_byte, expanded_replacement)` for every match on `line`,
+    /// expanding `$0`/`$1`/`${name}` regex captures when `is_regex` is true (works for
+    /// both `Fast` and `Fancy` PCRE matchers).
+    pub fn match_replacements(
+        &self,
+        line: &[u8],
+        replacement: &str,
+        is_regex: bool,
+    ) -> Vec<(usize, usize, Vec<u8>)> {
+        match self {
+            TextMatcher::Fast(re) => re
+                .captures_iter(line)
+                .filter_map(|caps| {
+                    let whole = caps.get(0)?;
+                    let expanded = if is_regex {
+                        let mut buf = Vec::new();
+                        caps.expand(replacement.as_bytes(), &mut buf);
+                        buf
+                    } else {
+                        replacement.as_bytes().to_vec()
+                    };
+                    Some((whole.start(), whole.end(), expanded))
+                })
+                .collect(),
+            TextMatcher::Fancy(re) => {
+                let s = String::from_utf8_lossy(line);
+                re.captures_iter(&s)
+                    .filter_map(Result::ok)
+                    .filter_map(|caps| {
+                        let whole = caps.get(0)?;
+                        let expanded = if is_regex {
+                            let mut buf = String::new();
+                            caps.expand(replacement, &mut buf);
+                            buf.into_bytes()
+                        } else {
+                            replacement.as_bytes().to_vec()
+                        };
+                        Some((whole.start(), whole.end(), expanded))
+                    })
+                    .collect()
+            }
+        }
+    }
+}
+
+/// Build a PCRE-capable [`TextMatcher`]: uses `regex::bytes::Regex` whenever possible and
+/// automatically falls back to `fancy_regex::Regex` for lookaround and backreferences.
+pub fn build_text_matcher(
+    query: &str,
+    is_regex: bool,
+    case_sensitive: bool,
+    word_only: bool,
+) -> Result<TextMatcher, String> {
+    let body = if is_regex {
+        query.to_owned()
+    } else {
+        regex::escape(query)
+    };
+    let body = if word_only {
+        whole_word_wrap(query, &body)
+    } else {
+        body
+    };
+    let pattern = if case_sensitive {
+        body
+    } else {
+        format!("(?i){body}")
+    };
+    match Regex::new(&pattern) {
+        Ok(re) => Ok(TextMatcher::Fast(re)),
+        Err(fast_err) if is_regex => fancy_regex::Regex::new(&pattern)
+            .map(TextMatcher::Fancy)
+            .map_err(|_| format!("Invalid pattern: {fast_err}")),
+        Err(e) => Err(format!("Invalid pattern: {e}")),
+    }
+}
+
+/// Scan raw bytes using a PCRE-capable [`TextMatcher`], returning 1-based line and
+/// character-column matches.
+pub fn scan_text_with_matcher(bytes: &[u8], matcher: &TextMatcher) -> Vec<SearchMatch> {
+    match matcher {
+        TextMatcher::Fast(re) => scan_text(bytes, re),
+        TextMatcher::Fancy(_) => {
+            let mut out = Vec::new();
+            let mut start = 0usize;
+            let mut line_no = 0usize;
+            loop {
+                line_no += 1;
+                let end = match bytes[start..].iter().position(|&b| b == b'\n') {
+                    Some(p) => start + p,
+                    None => bytes.len(),
+                };
+                let mut line_end = end;
+                if line_end > start && bytes[line_end - 1] == b'\r' {
+                    line_end -= 1;
+                }
+                let line = &bytes[start..line_end];
+                let ranges = matcher.find_ranges(line);
+                if !ranges.is_empty() {
+                    let text = String::from_utf8_lossy(line).into_owned();
+                    for (hs, he) in ranges {
+                        let column = text
+                            .char_indices()
+                            .take_while(|(i, _)| *i < hs)
+                            .count()
+                            + 1;
+                        let length = text
+                            .get(hs..he)
+                            .map(|s| s.chars().count())
+                            .unwrap_or(0);
+                        out.push(SearchMatch {
+                            line: line_no,
+                            column,
+                            length,
+                            text: text.clone(),
+                        });
+                    }
+                }
+                if end == bytes.len() {
+                    return out;
+                }
+                start = end + 1;
+            }
+        }
+    }
+}
+
 /// The matcher behind every text query (the search, the replace, the reference scans):
 /// a literal or regex body, optional case folding, optional whole-word boundaries.
 pub fn build_matcher(

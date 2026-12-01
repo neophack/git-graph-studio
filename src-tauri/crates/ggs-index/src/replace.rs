@@ -6,12 +6,11 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use regex::bytes::Regex;
 use serde::Serialize;
 
 use rayon::prelude::*;
 
-use crate::scan::{build_matcher, encode_searchable, read_searchable, SearchMatch};
+use crate::scan::{build_text_matcher, encode_searchable, read_searchable, SearchMatch, TextMatcher};
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -94,17 +93,22 @@ pub fn apply_preserved_case(matched: &str, replacement: &str) -> String {
 /// Replace All rewrites exactly the set the results listed: `^`/`$` anchor at every line, a
 /// pattern containing a newline never matches, and each line's terminator (a kept `\r`, the
 /// `\n`) survives untouched. With `preserve_case`, every replacement's casing derives from
-/// its own match.
+/// its own match. Optional comment/string filtering (`skip_comments` / `only_comments`)
+/// restricts replacements using the file's `CodeMask`.
+#[allow(clippy::too_many_arguments)]
 fn replace_per_line(
     bytes: &[u8],
-    matcher: &Regex,
+    matcher: &TextMatcher,
     replacement: &str,
     is_regex: bool,
     preserve_case: bool,
+    code_mask: Option<&crate::symbols::mask::CodeMask>,
+    only_comments: bool,
 ) -> (Vec<u8>, usize) {
     let mut out = Vec::with_capacity(bytes.len());
     let mut count = 0usize;
     let mut start = 0usize;
+    let mut line_idx = 0usize;
     loop {
         let end = match bytes[start..].iter().position(|&b| b == b'\n') {
             Some(p) => start + p,
@@ -114,48 +118,66 @@ fn replace_per_line(
         if line_end > start && bytes[line_end - 1] == b'\r' {
             line_end -= 1;
         }
-        let replaced =
-            matcher.replace_all(&bytes[start..line_end], |caps: &regex::bytes::Captures| {
-                count += 1;
-                let expanded = if is_regex {
-                    let mut buf = Vec::new();
-                    caps.expand(replacement.as_bytes(), &mut buf);
-                    buf
-                } else {
-                    replacement.as_bytes().to_vec()
-                };
-                if preserve_case {
-                    let matched = String::from_utf8_lossy(&caps[0]).into_owned();
-                    let expanded = String::from_utf8_lossy(&expanded).into_owned();
-                    return apply_preserved_case(&matched, &expanded).into_bytes();
+        let line = &bytes[start..line_end];
+        let hits = matcher.match_replacements(line, replacement, is_regex);
+        if hits.is_empty() {
+            out.extend_from_slice(line);
+        } else {
+            let line_text = (code_mask.is_some() || preserve_case)
+                .then(|| String::from_utf8_lossy(line).into_owned());
+            let mut cursor = 0usize;
+            for (ms, me, expanded) in hits {
+                if let Some(mask) = code_mask {
+                    let col0 = line_text
+                        .as_deref()
+                        .unwrap_or("")
+                        .char_indices()
+                        .take_while(|(i, _)| *i < ms)
+                        .count();
+                    let masked = mask.is_masked(line_idx, col0);
+                    let keep = if only_comments { masked } else { !masked };
+                    if !keep {
+                        continue;
+                    }
                 }
-                expanded
-            });
-        out.extend_from_slice(&replaced);
+                if ms < cursor {
+                    continue;
+                }
+                out.extend_from_slice(&line[cursor..ms]);
+                count += 1;
+                if preserve_case {
+                    let matched = String::from_utf8_lossy(&line[ms..me]).into_owned();
+                    let exp_str = String::from_utf8_lossy(&expanded).into_owned();
+                    out.extend_from_slice(apply_preserved_case(&matched, &exp_str).as_bytes());
+                } else {
+                    out.extend_from_slice(&expanded);
+                }
+                cursor = me;
+            }
+            out.extend_from_slice(&line[cursor..]);
+        }
         out.extend_from_slice(&bytes[line_end..end]);
         if end == bytes.len() {
             return (out, count);
         }
         out.push(b'\n');
         start = end + 1;
+        line_idx += 1;
     }
 }
 
 /// One line's matches, recomputed over the (possibly rewritten) line bytes — the same
 /// columns/lengths convention `scan_text` reports, so a replaced row updates locally.
-fn line_matches(bytes: &[u8], matcher: &Regex, line_no: usize) -> Vec<SearchMatch> {
+fn line_matches(bytes: &[u8], matcher: &TextMatcher, line_no: usize) -> Vec<SearchMatch> {
     let text = String::from_utf8_lossy(bytes).into_owned();
     let mut out = Vec::new();
-    for caps in matcher.captures_iter(bytes) {
-        let Some(whole) = caps.get(0) else { continue };
+    for (hs, he) in matcher.find_ranges(bytes) {
         let column = text
             .char_indices()
-            .take_while(|(i, _)| *i < whole.start())
+            .take_while(|(i, _)| *i < hs)
             .count()
             + 1;
-        let length = String::from_utf8_lossy(&bytes[whole.start()..whole.end()])
-            .chars()
-            .count();
+        let length = String::from_utf8_lossy(&bytes[hs..he]).chars().count();
         out.push(SearchMatch {
             line: line_no,
             column,
@@ -167,11 +189,11 @@ fn line_matches(bytes: &[u8], matcher: &Regex, line_no: usize) -> Vec<SearchMatc
 }
 
 /// Replace exactly one match — the search result's own file, line and character column.
-/// The line is re-matched with the search's own matcher, the occurrence sitting at
-/// `column` is replaced (capture expansion included), the file is written back in its own
-/// encoding, and the line's remaining matches are recomputed for the row's local update.
-/// A match that has changed on disk since the search ran is an error, never a silent
-/// wrong-place rewrite.
+/// The line is re-matched with the search's own PCRE-capable matcher, the occurrence
+/// sitting at `column` is replaced (capture expansion included), the file is written back
+/// in its own encoding, and the line's remaining matches are recomputed for the row's
+/// local update. A match that has changed on disk since the search ran is an error, never
+/// a silent wrong-place rewrite.
 #[allow(clippy::too_many_arguments)]
 pub fn replace_one_in_file(
     path: &Path,
@@ -187,7 +209,7 @@ pub fn replace_one_in_file(
     if query.is_empty() {
         return Err("an empty query replaces nothing".into());
     }
-    let matcher = build_matcher(query, is_regex, case_sensitive, word_only)?;
+    let matcher = build_text_matcher(query, is_regex, case_sensitive, word_only)?;
     let Some((text, encoding)) = read_searchable(path) else {
         return Err(format!(
             "{}: the file is not searchable (binary, unreadable, or too large)",
@@ -209,35 +231,27 @@ pub fn replace_one_in_file(
         if current_line == line_no {
             let line = &text[start..line_end];
             let line_text = String::from_utf8_lossy(line).into_owned();
-            for caps in matcher.captures_iter(line) {
-                let Some(whole) = caps.get(0) else { continue };
+            for (ms, me, expanded_bytes) in matcher.match_replacements(line, replacement, is_regex) {
                 let hit_column = line_text
                     .char_indices()
-                    .take_while(|(i, _)| *i < whole.start())
+                    .take_while(|(i, _)| *i < ms)
                     .count()
                     + 1;
                 if hit_column != column {
                     continue;
                 }
-                let matched =
-                    String::from_utf8_lossy(&line[whole.start()..whole.end()]).into_owned();
-                let expanded = if is_regex {
-                    let mut buf = Vec::new();
-                    caps.expand(replacement.as_bytes(), &mut buf);
-                    String::from_utf8_lossy(&buf).into_owned()
-                } else {
-                    replacement.to_owned()
-                };
+                let matched = String::from_utf8_lossy(&line[ms..me]).into_owned();
+                let expanded = String::from_utf8_lossy(&expanded_bytes).into_owned();
                 let done = if preserve_case {
                     apply_preserved_case(&matched, &expanded)
                 } else {
                     expanded
                 };
                 let mut new_line =
-                    Vec::with_capacity(line.len() - (whole.end() - whole.start()) + done.len());
-                new_line.extend_from_slice(&line[..whole.start()]);
+                    Vec::with_capacity(line.len() - (me - ms) + done.len());
+                new_line.extend_from_slice(&line[..ms]);
                 new_line.extend_from_slice(done.as_bytes());
-                new_line.extend_from_slice(&line[whole.end()..]);
+                new_line.extend_from_slice(&line[me..]);
                 let remaining = line_matches(&new_line, &matcher, line_no);
                 let mut bytes = Vec::with_capacity(text.len() - line.len() + new_line.len());
                 bytes.extend_from_slice(&text[..start]);
@@ -262,7 +276,8 @@ pub fn replace_one_in_file(
 }
 
 /// The rewrite over a file list: every file the matcher touches is rewritten whole, in its
-/// own encoding; a failed write is counted rather than silently dropped.
+/// own encoding; a failed write is counted rather than silently dropped. Supports PCRE
+/// lookaround/backreferences via [`TextMatcher`].
 #[allow(clippy::too_many_arguments)]
 pub fn replace_root(
     files: Vec<String>,
@@ -274,6 +289,35 @@ pub fn replace_root(
     word_only: bool,
     preserve_case: bool,
 ) -> Result<ReplaceOutcome, String> {
+    replace_root_with_options(
+        files,
+        root,
+        query,
+        replacement,
+        is_regex,
+        case_sensitive,
+        word_only,
+        preserve_case,
+        false,
+        false,
+    )
+}
+
+/// Extended rewrite over a file list supporting PCRE regexes plus `skip_comments` and
+/// `only_comments` mask filtering.
+#[allow(clippy::too_many_arguments)]
+pub fn replace_root_with_options(
+    files: Vec<String>,
+    root: &str,
+    query: &str,
+    replacement: &str,
+    is_regex: bool,
+    case_sensitive: bool,
+    word_only: bool,
+    preserve_case: bool,
+    skip_comments: bool,
+    only_comments: bool,
+) -> Result<ReplaceOutcome, String> {
     // An empty query would match the empty string at every byte position; like the search,
     // it is a no-op.
     if query.is_empty() {
@@ -283,13 +327,26 @@ pub fn replace_root(
             failed: 0,
         });
     }
-    let matcher = build_matcher(query, is_regex, case_sensitive, word_only)?;
+    let matcher = build_text_matcher(query, is_regex, case_sensitive, word_only)?;
     let results: Vec<Option<(usize, bool)>> = files
         .into_par_iter()
         .map(|relative| {
             let path = Path::new(root).join(&relative);
             let (text, encoding) = read_searchable(&path)?;
-            let (replaced, count) = replace_per_line(&text, &matcher, replacement, is_regex, preserve_case);
+            let code_mask = (skip_comments || only_comments).then(|| {
+                let ext = relative.rsplit_once('.').map(|(_, e)| e).unwrap_or("");
+                let s = String::from_utf8_lossy(&text);
+                crate::symbols::mask::mask_for_ext(ext, &s)
+            });
+            let (replaced, count) = replace_per_line(
+                &text,
+                &matcher,
+                replacement,
+                is_regex,
+                preserve_case,
+                code_mask.as_ref(),
+                only_comments,
+            );
             // Report a failed write instead of discarding the count, which would make the
             // replace look like it never matched anything.
             let failed =
@@ -737,5 +794,74 @@ mod tests {
 
         replace_one_in_file(&file, 1, 9, "$100", "$PATH", false, true, false, false).unwrap();
         assert_eq!(std::fs::read_to_string(&file).unwrap(), "cost is $PATH\n");
+    }
+
+    #[test]
+    fn replace_supports_pcre_lookaround_backref_and_comment_filters() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("demo.c");
+        std::fs::write(
+            &file,
+            "// target in comment\nint target = 1;\nint dup_dup = 2;\n",
+        )
+        .unwrap();
+        let root = dir.path().display().to_string();
+
+        // skip_comments only replaces code, leaving the comment untouched.
+        let out = replace_root_with_options(
+            vec!["demo.c".to_owned()],
+            &root,
+            "target",
+            "value",
+            false,
+            true,
+            true,
+            false,
+            true,
+            false,
+        )
+        .unwrap();
+        assert_eq!(out.replacements, 1);
+        assert_eq!(
+            std::fs::read_to_string(&file).unwrap(),
+            "// target in comment\nint value = 1;\nint dup_dup = 2;\n"
+        );
+
+        // PCRE backreference replace via fancy-regex fallback.
+        let pcre = replace_root(
+            vec!["demo.c".to_owned()],
+            &root,
+            r"\b(\w+)_\1\b",
+            "${1}_single",
+            true,
+            true,
+            false,
+            false,
+        )
+        .unwrap();
+        assert_eq!(pcre.replacements, 1);
+        assert_eq!(
+            std::fs::read_to_string(&file).unwrap(),
+            "// target in comment\nint value = 1;\nint dup_single = 2;\n"
+        );
+
+        // PCRE lookahead single-site replace.
+        let one = replace_one_in_file(
+            &file,
+            2,
+            5,
+            r"value(?=\s*=)",
+            "metric",
+            true,
+            true,
+            false,
+            false,
+        )
+        .unwrap();
+        assert!(one.matches.is_empty());
+        assert_eq!(
+            std::fs::read_to_string(&file).unwrap(),
+            "// target in comment\nint metric = 1;\nint dup_single = 2;\n"
+        );
     }
 }

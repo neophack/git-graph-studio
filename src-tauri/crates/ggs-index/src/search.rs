@@ -206,7 +206,191 @@ pub fn search_files(
     (scanned, false, false)
 }
 
-/// The one-shot search over a file list (the `--measure` probe; the command streams instead).
+/// Extended workspace search options covering comment/string filtering, one-match-per-line
+/// mode, inverted (non-matching) line selection, and surrounding context lines.
+#[derive(serde::Deserialize, Clone, Debug, Default, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct SearchOptions {
+    pub is_regex: bool,
+    pub case_sensitive: bool,
+    pub word_only: bool,
+    /// Skip matches inside comments and string literals (using the per-language code mask).
+    pub skip_comments: bool,
+    /// Keep ONLY matches inside comments and string literals.
+    pub only_comments: bool,
+    /// Keep at most one match per line.
+    pub one_per_line: bool,
+    /// Return lines that do NOT match the pattern.
+    pub invert_match: bool,
+    /// Include up to `context_lines` surrounding lines around each hit (as match entries with length 0).
+    pub context_lines: usize,
+}
+
+/// Streaming workspace search supporting PCRE lookaround/backreferences (`TextMatcher`),
+/// comment/string filtering (`skip_comments` / `only_comments`), one-per-line,
+/// invert-match, surrounding context lines, and cancellation.
+pub fn search_files_with_options(
+    files: &[String],
+    root: &str,
+    matcher: &crate::scan::TextMatcher,
+    opts: &SearchOptions,
+    mut emit: impl FnMut(Vec<FileMatches>),
+    cancelled: impl Fn() -> bool + Send + Sync,
+) -> (usize, bool, bool) {
+    let plain_fast = !opts.skip_comments
+        && !opts.only_comments
+        && !opts.one_per_line
+        && !opts.invert_match
+        && opts.context_lines == 0;
+    if plain_fast {
+        if let crate::scan::TextMatcher::Fast(re) = matcher {
+            return search_files(files, root, re, emit, cancelled);
+        }
+    }
+    let mut scanned = 0usize;
+    let mut budget = MAX_MATCHES;
+    for batch in files.chunks(BATCH_FILES) {
+        if cancelled() {
+            return (scanned, false, true);
+        }
+        let found: Vec<Option<FileMatches>> = batch
+            .par_iter()
+            .map(|relative| {
+                let path = Path::new(root).join(relative);
+                let (bytes, _) = read_searchable(&path)?;
+                let text = String::from_utf8_lossy(&bytes);
+                let ext = relative.rsplit_once('.').map(|(_, e)| e).unwrap_or("");
+                let code_mask = (opts.skip_comments || opts.only_comments)
+                    .then(|| crate::symbols::mask::mask_for_ext(ext, &text));
+
+                let mut matches = if opts.invert_match {
+                    text.lines()
+                        .enumerate()
+                        .filter(|(_, line)| !matcher.is_match_line(line.as_bytes()))
+                        .map(|(idx, line)| SearchMatch {
+                            line: idx + 1,
+                            column: 1,
+                            length: 0,
+                            text: line.trim_end_matches('\r').to_owned(),
+                        })
+                        .collect()
+                } else {
+                    let mut raw = crate::scan::scan_text_with_matcher(&bytes, matcher);
+                    if let Some(ref mask) = code_mask {
+                        raw.retain(|m| {
+                            let masked = mask
+                                .is_masked(m.line.saturating_sub(1), m.column.saturating_sub(1));
+                            if opts.only_comments {
+                                masked
+                            } else {
+                                !masked
+                            }
+                        });
+                    }
+                    if opts.one_per_line {
+                        let mut last_line = 0usize;
+                        raw.retain(|m| {
+                            if m.line == last_line {
+                                false
+                            } else {
+                                last_line = m.line;
+                                true
+                            }
+                        });
+                    }
+                    raw
+                };
+
+                if opts.context_lines > 0 && !matches.is_empty() && !opts.invert_match {
+                    let lines: Vec<&str> = text.lines().collect();
+                    let mut hit_lines: std::collections::BTreeSet<usize> =
+                        std::collections::BTreeSet::new();
+                    for m in &matches {
+                        hit_lines.insert(m.line);
+                    }
+                    let mut ctx_lines: std::collections::BTreeSet<usize> =
+                        std::collections::BTreeSet::new();
+                    for &l in &hit_lines {
+                        let from = l.saturating_sub(opts.context_lines).max(1);
+                        let to = (l + opts.context_lines).min(lines.len());
+                        for c in from..=to {
+                            if !hit_lines.contains(&c) {
+                                ctx_lines.insert(c);
+                            }
+                        }
+                    }
+                    for c in ctx_lines {
+                        if let Some(&ltext) = lines.get(c - 1) {
+                            matches.push(SearchMatch {
+                                line: c,
+                                column: 1,
+                                length: 0,
+                                text: ltext.trim_end_matches('\r').to_owned(),
+                            });
+                        }
+                    }
+                    matches.sort_by_key(|m| (m.line, m.column));
+                }
+
+                (!matches.is_empty()).then(|| FileMatches {
+                    path: relative.clone(),
+                    matches,
+                })
+            })
+            .collect();
+        scanned += batch.len();
+        let mut hits: Vec<FileMatches> = found.into_iter().flatten().collect();
+        let mut truncated = false;
+        for file in &mut hits {
+            if file.matches.len() > budget {
+                file.matches.truncate(budget);
+                truncated = true;
+            }
+            budget -= file.matches.len();
+        }
+        hits.retain(|f| !f.matches.is_empty());
+        if !hits.is_empty() {
+            emit(hits);
+        }
+        if truncated || budget == 0 {
+            return (scanned, true, false);
+        }
+    }
+    (scanned, false, false)
+}
+
+/// Workspace search supporting comment/string filtering, one-per-line, invert-match, and
+/// context-line options while preserving path order and the global match cap.
+pub fn search_root_with_options(
+    files: Vec<String>,
+    root: &str,
+    query: &str,
+    opts: &SearchOptions,
+) -> Result<SearchOutcome, String> {
+    let matcher = crate::scan::build_text_matcher(
+        query,
+        opts.is_regex,
+        opts.case_sensitive,
+        opts.word_only,
+    )?;
+    let mut all = Vec::new();
+    let (scanned, truncated, _) = search_files_with_options(
+        &files,
+        root,
+        &matcher,
+        opts,
+        |batch| all.extend(batch),
+        || false,
+    );
+    Ok(SearchOutcome {
+        files: all,
+        truncated,
+        scanned,
+    })
+}
+
+/// The one-shot search over a file list (supports PCRE lookaround/backreferences via
+/// [`TextMatcher`], with the zero-overhead fast path for standard patterns).
 pub fn search_root(
     files: Vec<String>,
     root: &str,
@@ -215,10 +399,22 @@ pub fn search_root(
     case_sensitive: bool,
     word_only: bool,
 ) -> Result<SearchOutcome, String> {
-    let matcher = crate::scan::build_matcher(query, is_regex, case_sensitive, word_only)?;
+    let matcher = crate::scan::build_text_matcher(query, is_regex, case_sensitive, word_only)?;
+    let opts = SearchOptions {
+        is_regex,
+        case_sensitive,
+        word_only,
+        ..Default::default()
+    };
     let mut all = Vec::new();
-    let (scanned, truncated, _) =
-        search_files(&files, root, &matcher, |batch| all.extend(batch), || false);
+    let (scanned, truncated, _) = search_files_with_options(
+        &files,
+        root,
+        &matcher,
+        &opts,
+        |batch| all.extend(batch),
+        || false,
+    );
     Ok(SearchOutcome {
         files: all,
         truncated,
@@ -508,5 +704,93 @@ mod tests {
             (1, 5)
         );
         assert_eq!(outcome.files[0].matches[0].text, "foo bar");
+    }
+
+    #[test]
+    fn search_with_options_supports_pcre_comment_filters_invert_and_context() {
+        let dir = tempfile::tempdir().unwrap();
+        let src = "// target in comment\nint target = 1; // target again\nint foo_foo = 2;\nint other = 3;\n";
+        std::fs::write(dir.path().join("a.c"), src).unwrap();
+        let root = dir.path().display().to_string();
+        let files = ggs_fs::walk_files(&root);
+
+        let code_only = search_root_with_options(
+            files.clone(),
+            &root,
+            "target",
+            &SearchOptions {
+                skip_comments: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(code_only.files[0].matches.len(), 1);
+        assert_eq!(code_only.files[0].matches[0].line, 2);
+
+        let comments = search_root_with_options(
+            files.clone(),
+            &root,
+            "target",
+            &SearchOptions {
+                only_comments: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(comments.files[0].matches.len(), 2);
+
+        // PCRE backreference via fancy-regex fallback.
+        let pcre = search_root_with_options(
+            files.clone(),
+            &root,
+            r"\b(\w+)_\1\b",
+            &SearchOptions {
+                is_regex: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(pcre.files[0].matches.len(), 1);
+        assert_eq!(pcre.files[0].matches[0].line, 3);
+
+        // PCRE lookahead via fancy-regex fallback.
+        let lookahead = search_root_with_options(
+            files.clone(),
+            &root,
+            r"target(?=\s*=)",
+            &SearchOptions {
+                is_regex: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(lookahead.files[0].matches.len(), 1);
+        assert_eq!(lookahead.files[0].matches[0].line, 2);
+
+        let inverted = search_root_with_options(
+            files.clone(),
+            &root,
+            "target",
+            &SearchOptions {
+                invert_match: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let inv_lines: Vec<usize> = inverted.files[0].matches.iter().map(|m| m.line).collect();
+        assert_eq!(inv_lines, vec![3, 4]);
+
+        let with_ctx = search_root_with_options(
+            files,
+            &root,
+            "foo_foo",
+            &SearchOptions {
+                context_lines: 1,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let ctx_lines: Vec<usize> = with_ctx.files[0].matches.iter().map(|m| m.line).collect();
+        assert_eq!(ctx_lines, vec![2, 3, 4]);
     }
 }

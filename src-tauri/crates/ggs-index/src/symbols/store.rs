@@ -495,6 +495,65 @@ impl SymbolStore {
         self.symbols_named(|name| name.to_lowercase().contains(needle_lower), limit)
     }
 
+    /// Fragment-aware, relevance-ranked symbol search: supports camelCase, PascalCase,
+    /// snake_case, and space-separated multi-fragment prefix queries (e.g. `getSym`,
+    /// `sym_idx`, `get sym`), ranking exact > prefix > fragment-prefix > substring.
+    pub fn matching_fragments(&self, query: &str, limit: usize) -> Vec<WorkspaceSymbol> {
+        let trimmed = query.trim();
+        if trimmed.is_empty() || limit == 0 {
+            return self.symbols_named(|_| true, limit);
+        }
+        let query_lower = trimmed.to_ascii_lowercase();
+        let q_frags = split_symbol_fragments(trimmed);
+        let mut scored_ids: Vec<(u8, usize, u32)> = Vec::new();
+        for (id, name) in self.names.iter().enumerate() {
+            let name_lower = name.to_ascii_lowercase();
+            let tier = if name_lower == query_lower {
+                4
+            } else if name_lower.starts_with(&query_lower) {
+                3
+            } else if !q_frags.is_empty() && match_symbol_fragments_prepared(name, &q_frags) {
+                2
+            } else if name_lower.contains(&query_lower) {
+                1
+            } else {
+                0
+            };
+            if tier > 0 {
+                scored_ids.push((tier, name.len(), id as u32));
+            }
+        }
+        if scored_ids.is_empty() {
+            return Vec::new();
+        }
+        scored_ids.sort_by(|a, b| {
+            b.0.cmp(&a.0)
+                .then_with(|| a.1.cmp(&b.1))
+                .then_with(|| self.names[a.2 as usize].cmp(&self.names[b.2 as usize]))
+        });
+        let mut tier_by_id: HashMap<u32, (u8, usize)> = HashMap::with_capacity(scored_ids.len());
+        for (tier, len, id) in scored_ids.iter().take(limit.saturating_mul(4).max(256)) {
+            tier_by_id.insert(*id, (*tier, *len));
+        }
+        let mut hits: Vec<(u8, usize, WorkspaceSymbol)> = Vec::new();
+        for file in &self.files {
+            for symbol in &file.symbols {
+                if let Some(&(tier, len)) = tier_by_id.get(&symbol.name_id) {
+                    hits.push((tier, len, self.materialize(file, symbol)));
+                }
+            }
+        }
+        hits.sort_by(|a, b| {
+            b.0.cmp(&a.0)
+                .then_with(|| a.1.cmp(&b.1))
+                .then_with(|| a.2.name.cmp(&b.2.name))
+                .then_with(|| a.2.path.cmp(&b.2.path))
+                .then_with(|| a.2.line.cmp(&b.2.line))
+        });
+        hits.truncate(limit);
+        hits.into_iter().map(|(_, _, sym)| sym).collect()
+    }
+
     /// How many files contain each trusted name: the Symbol Database page's "n refs"
     /// chips read it (an untrusted name reports nothing, the same way its references
     /// fall back to a full scan).
@@ -1029,6 +1088,7 @@ impl SymbolStore {
         // Phase 1: declarations and fingerprints, one rayon task per file, batched so the
         // loop between batches can report and stop. Under `BUILD_TEXT_KEEP_BUDGET`, keep
         // the file's text in RAM so Phase 3 avoids re-reading every file from disk.
+        let cc_db = crate::symbols::preprocessor::load_compile_commands_db(root);
         let text_budget = AtomicUsize::new(0);
         let mut extracted: Vec<Extraction> = Vec::with_capacity(total);
         for batch in paths.chunks(BUILD_BATCH) {
@@ -1037,7 +1097,14 @@ impl SymbolStore {
             }
             let mut part: Vec<Extraction> = batch
                 .par_iter()
-                .map(|relative| extract_file_with_budget(root, relative, Some(&text_budget)))
+                .map(|relative| {
+                    extract_file_with_budget(
+                        root,
+                        relative,
+                        Some(&text_budget),
+                        &cc_db,
+                    )
+                })
                 .flatten()
                 .collect();
             extracted.append(&mut part);
@@ -1247,9 +1314,10 @@ impl SymbolStore {
                 to_extract.insert(path.to_owned());
             }
         }
+        let cc_db = crate::symbols::preprocessor::load_compile_commands_db(&root);
         let mut upserts: Vec<Extraction> = to_extract
             .iter()
-            .filter_map(|path| extract_file(&root, path))
+            .filter_map(|path| extract_file(&root, path, &cc_db))
             .collect();
         upserts.sort_by(|a, b| a.path.cmp(&b.path));
         if !upserts.is_empty() {
@@ -2067,15 +2135,112 @@ impl FileEntry {
 
 /* ---------- Extraction and word scanning ---------- */
 
+/// Split a symbol identifier or query into lowercase word fragments across camelCase,
+/// PascalCase, acronyms (`HTTPServer` -> `http`, `server`), snake_case, and alpha-digit
+/// boundaries. Deduplicates fragments in order of appearance.
+pub fn split_symbol_fragments(ident: &str) -> Vec<String> {
+    let chars: Vec<char> = ident.chars().collect();
+    let n = chars.len();
+    let mut out: Vec<String> = Vec::new();
+    let mut tok_start = 0usize;
+    let mut in_tok = false;
+
+    let mut push_frag = |slice: &[char]| {
+        if slice.is_empty() || out.len() >= 16 {
+            return;
+        }
+        let frag: String = slice.iter().map(|c| c.to_ascii_lowercase()).collect();
+        if !out.contains(&frag) {
+            out.push(frag);
+        }
+    };
+
+    for i in 0..n {
+        let ch = chars[i];
+        if !ch.is_alphanumeric() {
+            if in_tok {
+                push_frag(&chars[tok_start..i]);
+                in_tok = false;
+            }
+            continue;
+        }
+        if !in_tok {
+            tok_start = i;
+            in_tok = true;
+            continue;
+        }
+        let prev = chars[i - 1];
+        let next = chars.get(i + 1).copied();
+        let split = (prev.is_lowercase() && ch.is_uppercase())
+            || (prev.is_uppercase()
+                && ch.is_uppercase()
+                && next.is_some_and(char::is_lowercase))
+            || (prev.is_alphabetic() != ch.is_alphabetic());
+        if split {
+            push_frag(&chars[tok_start..i]);
+            tok_start = i;
+        }
+    }
+    if in_tok {
+        push_frag(&chars[tok_start..n]);
+    }
+    out
+}
+
+/// Multi-fragment prefix match: every fragment in `query` must prefix-match at least one
+/// fragment in `symbol_name`.
+pub fn match_symbol_fragments(symbol_name: &str, query: &str) -> bool {
+    let q_frags = split_symbol_fragments(query);
+    if q_frags.is_empty() {
+        return false;
+    }
+    match_symbol_fragments_prepared(symbol_name, &q_frags)
+}
+
+fn fragment_matches(sym_frag: &str, q_frag: &str) -> bool {
+    if sym_frag.starts_with(q_frag) {
+        return true;
+    }
+    let mut s_chars = sym_frag.chars();
+    let mut q_chars = q_frag.chars();
+    let Some(first_q) = q_chars.next() else {
+        return true;
+    };
+    if s_chars.next() != Some(first_q) {
+        return false;
+    }
+    for qc in q_chars {
+        if !s_chars.any(|sc| sc == qc) {
+            return false;
+        }
+    }
+    true
+}
+
+fn match_symbol_fragments_prepared(symbol_name: &str, q_frags: &[String]) -> bool {
+    let sym_frags = split_symbol_fragments(symbol_name);
+    if sym_frags.is_empty() {
+        return false;
+    }
+    q_frags
+        .iter()
+        .all(|qf| sym_frags.iter().any(|sf| fragment_matches(sf, qf)))
+}
+
 /// Read one file and extract its declarations, AST call sites, and fingerprint.
-fn extract_file(root: &str, relative: &str) -> Option<Extraction> {
-    extract_file_with_budget(root, relative, None)
+fn extract_file(
+    root: &str,
+    relative: &str,
+    db: &crate::symbols::preprocessor::CompileCommandsDb,
+) -> Option<Extraction> {
+    extract_file_with_budget(root, relative, None, db)
 }
 
 fn extract_file_with_budget(
     root: &str,
     relative: &str,
     text_budget: Option<&std::sync::atomic::AtomicUsize>,
+    db: &crate::symbols::preprocessor::CompileCommandsDb,
 ) -> Option<Extraction> {
     use std::sync::atomic::Ordering;
     let path = Path::new(root).join(relative);
@@ -2087,7 +2252,8 @@ fn extract_file_with_budget(
         || ext.eq_ignore_ascii_case("cc")
         || ext.eq_ignore_ascii_case("cxx")
         || ext.eq_ignore_ascii_case("c++");
-    let parsed = crate::symbols::parse::parse_for_index(&text, ext);
+    let parsed =
+        crate::symbols::parse::parse_for_index_in_project(root, relative, &text, ext, db);
     let symbols = parsed
         .symbols
         .into_iter()

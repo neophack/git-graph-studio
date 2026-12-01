@@ -13,9 +13,12 @@ use tauri::State;
 use ggs_fs::{cached_file_list, walk_files};
 use ggs_index::compare::{compare_roots, DirDiffEntry};
 use ggs_index::hexdiff::{hex_of, HexDiff};
-use ggs_index::replace::{replace_one_in_file, replace_root, ReplaceOutcome};
-use ggs_index::scan::{build_matcher, select_paths, FileMatches, SearchMatch};
-use ggs_index::search::{search_files, SearchEvent, FILE_LIST_TTL};
+use ggs_index::replace::{replace_one_in_file, replace_root_with_options, ReplaceOutcome};
+use ggs_index::scan::{build_text_matcher, select_paths, FileMatches, SearchMatch};
+use ggs_index::search::{
+    search_files_with_options, search_root_with_options, SearchEvent, SearchOptions, SearchOutcome,
+    FILE_LIST_TTL,
+};
 use ggs_index::symbols::index::references_for;
 use ggs_index::symbols::WorkspaceSymbol;
 
@@ -40,6 +43,11 @@ pub async fn search_workspace(
     include: Option<String>,
     exclude: Option<String>,
     word_only: Option<bool>,
+    skip_comments: Option<bool>,
+    only_comments: Option<bool>,
+    one_per_line: Option<bool>,
+    invert_match: Option<bool>,
+    context_lines: Option<usize>,
     repo: Option<String>,
     on_event: Channel<SearchEvent>,
 ) -> Result<(), String> {
@@ -56,17 +64,25 @@ pub async fn search_workspace(
         .or_else(|| roots.inner().first())
         .ok_or_else(|| "No folder is open".to_string())?;
     let whole_word = word_only.unwrap_or(false);
-    let matcher = build_matcher(&query, is_regex, case_sensitive, whole_word)?;
+    let opts = SearchOptions {
+        is_regex,
+        case_sensitive,
+        word_only: whole_word,
+        skip_comments: skip_comments.unwrap_or(false),
+        only_comments: only_comments.unwrap_or(false),
+        one_per_line: one_per_line.unwrap_or(false),
+        invert_match: invert_match.unwrap_or(false),
+        context_lines: context_lines.unwrap_or(0),
+    };
+    let matcher = build_text_matcher(&query, is_regex, case_sensitive, whole_word)?;
     let mut files = select_paths(
         &cached_file_list(cache.inner(), &root, FILE_LIST_TTL, walk_files),
         include.as_deref().unwrap_or(""),
         exclude.as_deref().unwrap_or(""),
     );
-    // When doing a whole-word literal ASCII identifier search and the 9-volume index is
-    // already resident & fresh, prefilter indexed source files with `.ggs_xr` (full-text
-    // Bloom signature including comments & strings) so non-matching files skip disk I/O.
     if !is_regex
         && whole_word
+        && !opts.invert_match
         && query.len() >= 2
         && query.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
     {
@@ -75,21 +91,18 @@ pub async fn search_workspace(
             if let Some(indexed_files) = symbol_index.inner().files_with_counts(&root) {
                 let indexed_set: std::collections::HashSet<String> =
                     indexed_files.into_iter().map(|(p, _)| p).collect();
-                // Keep any file not in the symbol store (e.g. .md/.json) plus `.ggs_xr` hits.
                 files.retain(|p| !indexed_set.contains(p) || xr_set.contains(p.as_str()));
             }
         }
     }
     let search = std::sync::Arc::clone(search.inner());
-    // The scan is CPU- and IO-bound rayon work: it runs on a blocking thread so the async
-    // runtime (and every other command) stays responsive while a big tree is searched.
     tauri::async_runtime::spawn_blocking(move || {
-        // The batch stream crosses through the BatchSink seam (events.rs).
         let mut sink = crate::events::ChannelSink(on_event);
-        let (scanned, truncated, cancelled) = search_files(
+        let (scanned, truncated, cancelled) = search_files_with_options(
             &files,
             &root,
             &matcher,
+            &opts,
             |batch| {
                 use ggs_base::sink::BatchSink;
                 sink.send(SearchEvent::Batch { files: batch });
@@ -111,6 +124,42 @@ pub async fn search_workspace(
 #[tauri::command]
 pub fn search_cancel(search: State<'_, std::sync::Arc<ggs_index::search::SearchState>>) {
     search.cancel();
+}
+
+/// Advanced workspace search supporting PCRE lookaround/backreferences, comment/string
+/// filtering (`skipComments` / `onlyComments`), one-match-per-line, inverted line match,
+/// and surrounding context lines.
+#[allow(clippy::too_many_arguments)]
+#[tauri::command]
+pub async fn search_workspace_advanced(
+    roots: State<'_, WorkspaceRoots>,
+    cache: State<'_, std::sync::Arc<ggs_fs::FileListCache>>,
+    query: String,
+    options: SearchOptions,
+    include: Option<String>,
+    exclude: Option<String>,
+    repo: Option<String>,
+) -> Result<SearchOutcome, String> {
+    if query.is_empty() {
+        return Ok(SearchOutcome {
+            files: Vec::new(),
+            truncated: false,
+            scanned: 0,
+        });
+    }
+    let root = repo
+        .or_else(|| roots.inner().first())
+        .ok_or_else(|| "No folder is open".to_string())?;
+    let files = select_paths(
+        &cached_file_list(cache.inner(), &root, FILE_LIST_TTL, walk_files),
+        include.as_deref().unwrap_or(""),
+        exclude.as_deref().unwrap_or(""),
+    );
+    tauri::async_runtime::spawn_blocking(move || {
+        search_root_with_options(files, &root, &query, &options)
+    })
+    .await
+    .map_err(|e| format!("The search thread failed: {e}"))?
 }
 
 /// The replace's file list: the exact workspace-relative paths a single-file replace names
@@ -165,6 +214,8 @@ pub async fn replace_in_files(
     repo: Option<String>,
     word_only: Option<bool>,
     preserve_case: Option<bool>,
+    skip_comments: Option<bool>,
+    only_comments: Option<bool>,
     files: Option<Vec<String>>,
 ) -> Result<ReplaceOutcome, String> {
     let root = repo
@@ -177,7 +228,7 @@ pub async fn replace_in_files(
         include.as_deref(),
         exclude.as_deref(),
     )?;
-    let outcome = replace_root(
+    let outcome = replace_root_with_options(
         files,
         &root,
         &query,
@@ -186,6 +237,8 @@ pub async fn replace_in_files(
         case_sensitive,
         word_only.unwrap_or(false),
         preserve_case.unwrap_or(false),
+        skip_comments.unwrap_or(false),
+        only_comments.unwrap_or(false),
     )?;
     cache.invalidate();
     Ok(outcome)
@@ -277,7 +330,7 @@ pub async fn workspace_symbols(
     // merged with in-memory `store.matching` for 100% completeness.
     Ok(symbol_index
         .inner()
-        .matching_with_vols(&root, &query.to_lowercase(), limit.unwrap_or(usize::MAX))
+        .matching_with_vols(&root, &query, limit.unwrap_or(usize::MAX))
         .unwrap_or_default())
 }
 

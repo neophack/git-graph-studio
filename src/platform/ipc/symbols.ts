@@ -79,7 +79,11 @@ export const symbolLocals = (text: string, ext: string, line: number) =>
 	invoke<ScopeDefinition[]>('symbol_locals', { text, ext, line });
 
 export const symbolTree = () => invoke<TreeFile[] | null>('symbol_tree');
-export const symbolReferences = (name: string) => invoke<SymbolRefFile[]>('symbol_references', { name });
+export const symbolReferences = (name: string, includeComments?: boolean) =>
+	invoke<SymbolRefFile[]>('symbol_references', {
+		name,
+		...(includeComments !== undefined && { includeComments })
+	});
 
 /** What `symbol_ref_stats` answers: how many files contain `name` at all — the index's
  *  occurrence list length, the declaration's own file included (the same number the
@@ -212,6 +216,42 @@ export type RelationDirection = 'refsTo' | 'refsFrom' | 'contains';
 export const symbolRelationChildren = (name: string, path: string, line: number, kind: RelationKind) =>
 	invoke<RelationAnswer>('symbol_relation_children', { name, path, line, direction: kind });
 
+export interface RelationGraphFilter {
+	excludeSymbols?: string[];
+	excludeMacros?: boolean;
+	excludePaths?: string[];
+}
+
+export interface RelationGraphEntry {
+	depth: number;
+	parentName: string;
+	parentPath: string;
+	node: RelationNode;
+}
+
+export interface RelationGraphResult {
+	entries: RelationGraphEntry[];
+	truncated: boolean;
+	cyclesDetected: number;
+}
+
+export const symbolRelationGraph = (
+	name: string,
+	path: string,
+	line: number,
+	kind: RelationKind,
+	maxDepth = 3,
+	filter?: RelationGraphFilter
+) =>
+	invoke<RelationGraphResult>('symbol_relation_graph', {
+		name,
+		path,
+		line,
+		direction: kind,
+		maxDepth,
+		...(filter !== undefined && { filter })
+	});
+
 /** One site a rename plans to rewrite: the identifier occurrence at a 0-based line and
  *  character column, rewritten word-boundary exact. */
 export interface RenameSite {
@@ -269,8 +309,11 @@ export interface InactiveRange {
 	endLine: number;
 }
 
-export const symbolInactiveRanges = (text: string) =>
-	invoke<InactiveRange[]>('symbol_inactive_ranges', { text });
+export const symbolInactiveRanges = (text: string, path?: string) =>
+	invoke<InactiveRange[]>('symbol_inactive_ranges', {
+		text,
+		...(path !== undefined && { path })
+	});
 
 export interface MacroExpansion {
 	name: string;

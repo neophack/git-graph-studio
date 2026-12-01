@@ -16,6 +16,7 @@ import {
 	analysisDeadCode,
 	analysisImportGraph,
 	analysisMetrics,
+	analysisMetricsFiltered,
 	analysisModuleEdgeDetail,
 	analysisModuleOverview,
 	analysisSecurity,
@@ -26,6 +27,7 @@ import {
 	type ImportGraphData,
 	type MetricRow,
 	type MetricsEvent,
+	type MetricsFilter,
 	type ModuleEdge,
 	type ModuleEdgeDetail,
 	type ModuleEdgeTypes,
@@ -246,12 +248,44 @@ const METRIC_SORTS = [
 ] as const;
 type MetricSortId = typeof METRIC_SORTS[number]['id'];
 
+const METRIC_PRESETS: readonly {
+	id: string;
+	labelKey: 'analysis.metrics.preset.all' | 'analysis.metrics.preset.highComplexity' | 'analysis.metrics.preset.highCognitive' | 'analysis.metrics.preset.lowMi' | 'analysis.metrics.preset.deepNesting' | 'analysis.metrics.preset.longFn' | 'analysis.metrics.preset.manyParams';
+	titleKey?: 'analysis.metrics.preset.highComplexityTitle' | 'analysis.metrics.preset.highCognitiveTitle' | 'analysis.metrics.preset.lowMiTitle' | 'analysis.metrics.preset.deepNestingTitle' | 'analysis.metrics.preset.longFnTitle' | 'analysis.metrics.preset.manyParamsTitle';
+	filter: MetricsFilter;
+}[] = [
+	{ id: 'all', labelKey: 'analysis.metrics.preset.all', filter: {} },
+	{ id: 'highC', labelKey: 'analysis.metrics.preset.highComplexity', titleKey: 'analysis.metrics.preset.highComplexityTitle', filter: { minComplexity: 15 } },
+	{ id: 'highCog', labelKey: 'analysis.metrics.preset.highCognitive', titleKey: 'analysis.metrics.preset.highCognitiveTitle', filter: { minCognitive: 20 } },
+	{ id: 'lowMi', labelKey: 'analysis.metrics.preset.lowMi', titleKey: 'analysis.metrics.preset.lowMiTitle', filter: { maxMi: 55 } },
+	{ id: 'deepNest', labelKey: 'analysis.metrics.preset.deepNesting', titleKey: 'analysis.metrics.preset.deepNestingTitle', filter: { minNesting: 4 } },
+	{ id: 'longFn', labelKey: 'analysis.metrics.preset.longFn', titleKey: 'analysis.metrics.preset.longFnTitle', filter: { minLines: 80 } },
+	{ id: 'manyParams', labelKey: 'analysis.metrics.preset.manyParams', titleKey: 'analysis.metrics.preset.manyParamsTitle', filter: { minParams: 6 } }
+];
+
+type NumericFilterKey = 'minComplexity' | 'minCognitive' | 'maxMi' | 'minNesting' | 'minLines' | 'minParams' | 'minRefs';
+
 class MetricsPage extends ReportPage<MetricRow> {
 	private sort: MetricSortId = 'hotspot';
+	private metricsFilter: MetricsFilter = {};
+	private activePreset = 'all';
+	private filterOpen = false;
+	private backendFiltered: MetricRow[] | null = null;
+	private filterQueryToken = 0;
+	private filterDebounce: ReturnType<typeof setTimeout> | null = null;
+
+	private readonly filterToggleBtn: HTMLButtonElement;
+	private readonly filterBadgeEl: HTMLElement;
+	private readonly ribbonEl: HTMLElement;
+	private readonly kpiHost: HTMLElement;
+	private readonly resetBtn: HTMLButtonElement;
+	private readonly filterDrawer: HTMLElement;
+	private readonly presetButtons = new Map<string, HTMLButtonElement>();
+	private readonly numInputs = new Map<NumericFilterKey, HTMLInputElement>();
+	private readonly kindSelect: HTMLSelectElement;
+	private readonly pathInput: HTMLInputElement;
 
 	constructor(container: HTMLElement) {
-		// The sort picker rides the header like the module page's layout picker; the
-		// order applies only through `resort`, never on the render path itself.
 		const sortSelect = el('select', 'an-sort') as HTMLSelectElement;
 		for (const entry of METRIC_SORTS) {
 			const option = el('option', undefined, [t(entry.key)]) as HTMLOptionElement;
@@ -265,33 +299,233 @@ class MetricsPage extends ReportPage<MetricRow> {
 			if (METRIC_SORTS.some((entry) => entry.id === picked)) this.sort = picked;
 			void this.resort();
 		});
-		super(container, 'metrics', [sortSelect]);
+
+		const filterBadge = el('span', 'an-filter-badge');
+		filterBadge.hidden = true;
+		const filterToggleBtn = el('button', 'an-metrics-filter-btn', [
+			icon('filter'),
+			el('span', undefined, [t('analysis.metrics.filters')]),
+			filterBadge
+		]) as HTMLButtonElement;
+		filterToggleBtn.type = 'button';
+		filterToggleBtn.title = t('analysis.metrics.filtersTitle');
+
+		super(container, 'metrics', [sortSelect, filterToggleBtn]);
+
+		this.filterToggleBtn = filterToggleBtn;
+		this.filterBadgeEl = filterBadge;
+		this.filterToggleBtn.addEventListener('click', () => {
+			this.filterOpen = !this.filterOpen;
+			this.filterDrawer.hidden = !this.filterOpen;
+			this.filterToggleBtn.classList.toggle('open', this.filterOpen);
+		});
+
+		// Quality-Gate Preset Pills + Live KPI Telemetry Ribbon
+		const presetsWrap = el('div', 'an-metrics-presets');
+		for (const preset of METRIC_PRESETS) {
+			const btn = el('button', `an-preset-pill${preset.id === 'all' ? ' active' : ''}`, [t(preset.labelKey)]) as HTMLButtonElement;
+			btn.type = 'button';
+			if (preset.titleKey) btn.title = t(preset.titleKey);
+			btn.addEventListener('click', () => this.applyPreset(preset.id));
+			this.presetButtons.set(preset.id, btn);
+			presetsWrap.appendChild(btn);
+		}
+		this.kpiHost = el('div', 'an-metrics-kpis');
+		this.resetBtn = el('button', 'an-metrics-reset', [t('analysis.metrics.resetFilters')]) as HTMLButtonElement;
+		this.resetBtn.type = 'button';
+		this.resetBtn.hidden = true;
+		this.resetBtn.addEventListener('click', () => this.resetAllFilters());
+		this.ribbonEl = el('div', 'an-metrics-ribbon', [presetsWrap, this.kpiHost, this.resetBtn]);
+
+		// Collapsible Precision Threshold Filter Drawer
+		const makeNumField = (key: NumericFilterKey, labelKey: Parameters<typeof t>[0], max?: number) => {
+			const input = el('input', 'an-mf-input') as HTMLInputElement;
+			input.type = 'number';
+			input.min = '0';
+			if (max !== undefined) input.max = String(max);
+			input.placeholder = '—';
+			input.addEventListener('input', () => {
+				const raw = input.value.trim();
+				const parsed = raw === '' ? undefined : Number(raw);
+				if (parsed !== undefined && !Number.isNaN(parsed)) this.metricsFilter[key] = parsed;
+				else delete this.metricsFilter[key];
+				this.activePreset = this.detectMatchingPreset();
+				this.onMetricsFilterChanged();
+			});
+			this.numInputs.set(key, input);
+			return el('label', 'an-mf-field', [el('span', 'an-mf-label', [t(labelKey)]), input]);
+		};
+
+		this.kindSelect = el('select', 'an-mf-select') as HTMLSelectElement;
+		for (const [val, label] of [
+			['', t('analysis.metrics.field.kindAll')],
+			['function', 'function'],
+			['method', 'method'],
+			['constructor', 'constructor'],
+			['closure', 'closure'],
+			['macro', 'macro']
+		] as const) {
+			const opt = el('option', undefined, [label]) as HTMLOptionElement;
+			opt.value = val;
+			this.kindSelect.appendChild(opt);
+		}
+		this.kindSelect.addEventListener('change', () => {
+			if (this.kindSelect.value) this.metricsFilter.kind = this.kindSelect.value;
+			else delete this.metricsFilter.kind;
+			this.activePreset = this.detectMatchingPreset();
+			this.onMetricsFilterChanged();
+		});
+
+		this.pathInput = el('input', 'an-mf-input') as HTMLInputElement;
+		this.pathInput.type = 'search';
+		this.pathInput.placeholder = t('analysis.metrics.field.pathPrefixPlaceholder');
+		this.pathInput.addEventListener('input', () => {
+			const val = this.pathInput.value.trim();
+			if (val) this.metricsFilter.pathPrefix = val;
+			else delete this.metricsFilter.pathPrefix;
+			this.activePreset = this.detectMatchingPreset();
+			this.onMetricsFilterChanged();
+		});
+
+		this.filterDrawer = el('div', 'an-metrics-filters', [
+			makeNumField('minComplexity', 'analysis.metrics.field.minComplexity'),
+			makeNumField('minCognitive', 'analysis.metrics.field.minCognitive'),
+			makeNumField('maxMi', 'analysis.metrics.field.maxMi', 100),
+			makeNumField('minNesting', 'analysis.metrics.field.minNesting'),
+			makeNumField('minLines', 'analysis.metrics.field.minLines'),
+			makeNumField('minParams', 'analysis.metrics.field.minParams'),
+			makeNumField('minRefs', 'analysis.metrics.field.minRefs'),
+			el('label', 'an-mf-field', [el('span', 'an-mf-label', [t('analysis.metrics.field.kind')]), this.kindSelect]),
+			el('label', 'an-mf-field wide', [el('span', 'an-mf-label', [t('analysis.metrics.field.pathPrefix')]), this.pathInput])
+		]);
+		this.filterDrawer.hidden = true;
+
+		this.list.before(this.ribbonEl, this.filterDrawer);
+		this.syncFilterChrome();
+	}
+
+	private activeMetricsFilterCount(): number {
+		const f = this.metricsFilter;
+		let n = 0;
+		if (f.minComplexity !== undefined) n++;
+		if (f.minCognitive !== undefined) n++;
+		if (f.maxMi !== undefined) n++;
+		if (f.minNesting !== undefined) n++;
+		if (f.minLines !== undefined) n++;
+		if (f.minParams !== undefined) n++;
+		if (f.minRefs !== undefined) n++;
+		if (f.kind) n++;
+		if (f.pathPrefix) n++;
+		return n;
+	}
+
+	private detectMatchingPreset(): string {
+		if (this.activeMetricsFilterCount() === 0) return 'all';
+		for (const p of METRIC_PRESETS) {
+			if (p.id === 'all') continue;
+			const keys = Object.keys(p.filter) as (keyof MetricsFilter)[];
+			if (this.activeMetricsFilterCount() === keys.length && keys.every((k) => this.metricsFilter[k] === p.filter[k])) {
+				return p.id;
+			}
+		}
+		return '';
+	}
+
+	private applyPreset(presetId: string): void {
+		const preset = METRIC_PRESETS.find((p) => p.id === presetId);
+		if (!preset) return;
+		this.metricsFilter = { ...preset.filter };
+		this.activePreset = presetId;
+		this.syncInputsFromFilter();
+		this.onMetricsFilterChanged();
+	}
+
+	private resetAllFilters(): void {
+		this.metricsFilter = {};
+		this.activePreset = 'all';
+		this.syncInputsFromFilter();
+		this.onMetricsFilterChanged();
+	}
+
+	private syncInputsFromFilter(): void {
+		for (const [key, input] of this.numInputs) {
+			const v = this.metricsFilter[key];
+			input.value = v === undefined ? '' : String(v);
+		}
+		this.kindSelect.value = this.metricsFilter.kind ?? '';
+		this.pathInput.value = this.metricsFilter.pathPrefix ?? '';
+	}
+
+	private syncFilterChrome(): void {
+		if (!this.filterToggleBtn) return;
+		const count = this.activeMetricsFilterCount();
+		this.filterToggleBtn.classList.toggle('has-active', count > 0);
+		this.filterBadgeEl.hidden = count === 0;
+		this.filterBadgeEl.textContent = count > 0 ? String(count) : '';
+		this.resetBtn.hidden = count === 0;
+		for (const [id, btn] of this.presetButtons) {
+			btn.classList.toggle('active', id === this.activePreset);
+		}
+	}
+
+	private onMetricsFilterChanged(): void {
+		this.syncFilterChrome();
+		if (this.filterDebounce !== null) {
+			clearTimeout(this.filterDebounce);
+			this.filterDebounce = null;
+		}
+		const count = this.activeMetricsFilterCount();
+		if (count === 0 || this.streamed <= this.rows.length) {
+			this.filterQueryToken++;
+			this.backendFiltered = null;
+			this.render();
+			return;
+		}
+		// Massive repo where client retention window was capped: query backend directly
+		// via `analysis_metrics_filtered` so no qualifying hotspot is missed.
+		this.render();
+		this.filterDebounce = setTimeout(() => {
+			this.filterDebounce = null;
+			void this.queryBackendFiltered();
+		}, 140);
+	}
+
+	private async queryBackendFiltered(): Promise<void> {
+		const token = ++this.filterQueryToken;
+		const filterSnapshot: MetricsFilter = { ...this.metricsFilter };
+		try {
+			const rows = await analysisMetricsFiltered(filterSnapshot);
+			if (token !== this.filterQueryToken) return;
+			const entry = METRIC_SORTS.find((s) => s.id === this.sort) ?? METRIC_SORTS[0];
+			rows.sort(entry.compare);
+			this.backendFiltered = rows;
+			this.render();
+		} catch {
+			if (token !== this.filterQueryToken) return;
+			this.backendFiltered = null;
+		}
 	}
 
 	protected async fetch(run: number): Promise<void> {
+		this.backendFiltered = null;
+		this.filterQueryToken++;
 		const onEvent = new Channel<MetricsEvent>();
 		onEvent.onmessage = (event) => {
 			if (!this.isCurrent(run)) return;
 			if (event.kind === 'batch') {
-				// Batches render in arrival order — sorting every batch would hold the
-				// UI thread for the whole stream; `resort` orders the rows once at the end.
 				this.retain(event.rows);
 				this.render();
 			} else if (!event.cancelled) {
-				// A cancelled run (a folder switch, a newer rebuild) retires quietly:
-				// its zero totals must not stand as the page's answer.
 				this.summary = tf('analysis.metrics.summary', event.functions);
 			}
 		};
 		await analysisMetrics(onEvent);
-		// Sort before the stream's final render (`render: false` — `start` renders).
 		await this.resort(false);
+		if (this.isCurrent(run) && this.streamed > this.rows.length && this.activeMetricsFilterCount() > 0) {
+			void this.queryBackendFiltered();
+		}
 	}
 
-	/** Sort the streamed rows by the picked dimension, off the synchronous render
-	 *  path: the yield lets the loading paint and the picker's change event land
-	 *  first, and a pass made stale — a rerun started, the dimension switched
-	 *  again — steps aside for the newest one. */
 	private async resort(render = true): Promise<void> {
 		const run = this.runId;
 		const picked = this.sort;
@@ -299,6 +533,7 @@ class MetricsPage extends ReportPage<MetricRow> {
 		if (!this.isCurrent(run) || picked !== this.sort) return;
 		const entry = METRIC_SORTS.find((sort) => sort.id === picked) ?? METRIC_SORTS[0];
 		this.rows.sort(entry.compare);
+		if (this.backendFiltered) this.backendFiltered.sort(entry.compare);
 		if (render) this.render();
 	}
 
@@ -307,10 +542,82 @@ class MetricsPage extends ReportPage<MetricRow> {
 	}
 
 	protected matches(row: MetricRow): boolean {
+		const f = this.metricsFilter;
+		if (f) {
+			if (f.minComplexity !== undefined && row.complexity < f.minComplexity) return false;
+			if (f.minCognitive !== undefined && (row.cognitive === undefined || row.cognitive < f.minCognitive)) return false;
+			if (f.maxMi !== undefined && (row.mi === undefined || row.mi > f.maxMi)) return false;
+			if (f.minNesting !== undefined && row.nesting < f.minNesting) return false;
+			if (f.minLines !== undefined && row.lines < f.minLines) return false;
+			if (f.minParams !== undefined && row.params < f.minParams) return false;
+			if (f.minRefs !== undefined && row.refs < f.minRefs) return false;
+			if (f.kind && row.kind.toLowerCase() !== f.kind.toLowerCase()) return false;
+			if (f.pathPrefix && !row.path.toLowerCase().startsWith(f.pathPrefix.toLowerCase())) return false;
+		}
 		if (!this.filter) return true;
 		return row.name.toLowerCase().includes(this.filter)
 			|| row.path.toLowerCase().includes(this.filter)
 			|| (row.container ?? '').toLowerCase().includes(this.filter);
+	}
+
+	private matchesTextOnly(row: MetricRow): boolean {
+		if (!this.filter) return true;
+		return row.name.toLowerCase().includes(this.filter)
+			|| row.path.toLowerCase().includes(this.filter)
+			|| (row.container ?? '').toLowerCase().includes(this.filter);
+	}
+
+	override render(): void {
+		super.render();
+		if (!this.kpiHost) return;
+		const source = this.backendFiltered ?? this.rows;
+		const visible = this.backendFiltered
+			? source.filter((r) => this.matchesTextOnly(r))
+			: source.filter((r) => this.matches(r));
+
+		if (this.backendFiltered && !this.running && !this.error) {
+			this.list.textContent = '';
+			if (visible.length === 0) {
+				this.list.appendChild(el('div', 'an-empty', [t('analysis.page.empty')]));
+			} else {
+				const cap = 5000;
+				for (const row of visible.slice(0, cap)) this.list.appendChild(this.renderRow(row));
+				if (visible.length > cap) {
+					this.list.appendChild(el('div', 'an-more', [tf('analysis.page.more', visible.length - cap)]));
+				}
+			}
+		}
+
+		this.kpiHost.textContent = '';
+		const total = Math.max(this.streamed, this.rows.length);
+		if (total === 0) return;
+		this.kpiHost.appendChild(el('span', 'an-kpi-chip', [
+			el('strong', undefined, [String(visible.length)]),
+			` / ${total}`
+		]));
+		if (visible.length > 0) {
+			let sumC = 0;
+			let sumMi = 0;
+			let miCount = 0;
+			for (const r of visible) {
+				sumC += r.complexity;
+				if (r.mi !== undefined) { sumMi += r.mi; miCount++; }
+			}
+			const avgC = sumC / visible.length;
+			const cTone = avgC >= 15 ? ' danger' : avgC >= 8 ? ' warn' : ' ok';
+			this.kpiHost.appendChild(el('span', `an-kpi-chip${cTone}`, [
+				tf('analysis.metrics.kpi.avgC', ''),
+				el('strong', undefined, [avgC.toFixed(1)])
+			]));
+			if (miCount > 0) {
+				const avgMi = sumMi / miCount;
+				const miTone = avgMi < 50 ? ' danger' : avgMi < 70 ? ' warn' : ' ok';
+				this.kpiHost.appendChild(el('span', `an-kpi-chip${miTone}`, [
+					tf('analysis.metrics.kpi.avgMi', ''),
+					el('strong', undefined, [String(Math.round(avgMi))])
+				]));
+			}
+		}
 	}
 
 	protected renderRow(row: MetricRow): HTMLElement {
@@ -320,6 +627,11 @@ class MetricsPage extends ReportPage<MetricRow> {
 		element.title = row.cognitive === undefined
 			? `${label}\n${row.path}:${row.line + 1}\n${metricsSummary}`
 			: `${label}\n${row.path}:${row.line + 1}\n${metricsSummary}\n${tf('analysis.metrics.rich', row.cognitive, row.lloc ?? 0, row.halstead ?? 0, row.mi ?? 0)}`;
+		const cCls = row.complexity >= 20 ? 'an-m-pill an-m-danger' : row.complexity >= 10 ? 'an-m-pill an-m-warn' : 'an-m-pill an-m-ok';
+		const coCls = (row.cognitive ?? 0) >= 25 ? 'an-m-pill an-m-danger' : (row.cognitive ?? 0) >= 15 ? 'an-m-pill an-m-warn' : 'an-m-pill';
+		const miCls = row.mi !== undefined
+			? (row.mi <= 45 ? 'an-m-pill an-m-danger' : row.mi <= 65 ? 'an-m-pill an-m-warn' : 'an-m-pill an-m-ok')
+			: 'an-m-pill';
 		element.append(
 			icon(KIND_ICONS[row.kind] ?? 'symbol-method'),
 			el('div', 'an-report-main', [
@@ -327,9 +639,9 @@ class MetricsPage extends ReportPage<MetricRow> {
 				el('span', 'description', [`${row.path}:${row.line + 1}`])
 			]),
 			el('span', 'an-metrics', [
-				el('span', 'an-hot', [`C ${row.complexity}`]),
-				...(row.cognitive !== undefined ? [el('span', undefined, [`Co ${row.cognitive}`])] : []),
-				...(row.mi !== undefined ? [el('span', undefined, [`MI ${row.mi}`])] : []),
+				el('span', cCls, [`C ${row.complexity}`]),
+				...(row.cognitive !== undefined ? [el('span', coCls, [`Co ${row.cognitive}`])] : []),
+				...(row.mi !== undefined ? [el('span', miCls, [`MI ${row.mi}`])] : []),
 				el('span', undefined, [`L ${row.lines}`]),
 				el('span', undefined, [`P ${row.params}`]),
 				el('span', undefined, [`N ${row.nesting}`]),

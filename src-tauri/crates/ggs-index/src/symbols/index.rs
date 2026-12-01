@@ -338,6 +338,19 @@ impl SymbolIndex {
         Some(hits)
     }
 
+    /// Fragment-aware, relevance-ranked symbol search over `root` (camelCase, snake_case,
+    /// and multi-fragment prefix matching).
+    pub fn matching_fragments(
+        &self,
+        root: &str,
+        query: &str,
+        limit: usize,
+    ) -> Option<Vec<WorkspaceSymbol>> {
+        let store = self.store(root)?;
+        let hits = store.read().unwrap().matching_fragments(query, limit);
+        Some(hits)
+    }
+
     /// Every declaration of exactly `name`.
     pub fn lookup(&self, root: &str, name: &str) -> Option<Vec<WorkspaceSymbol>> {
         let store = self.store(root)?;
@@ -451,22 +464,30 @@ impl SymbolIndex {
     /// Volume-accelerated workspace symbol search: uses `.ggs_xsb`/`.ggs_xsd` (symbol-name
     /// B-tree), `.ggs_xab`/`.ggs_xad` (camel/snake word-part B-tree), and `.ggs_xf`
     /// (word-part Bloom prefilter) to surface prefix and camel-part matches first, then
-    /// merges with `store.matching` so substring completeness is 100% preserved.
+    /// merges with `store.matching_fragments` so multi-fragment camel/snake/space queries
+    /// and substring completeness are 100% preserved.
     pub fn matching_with_vols(
         &self,
         root: &str,
         needle_lower: &str,
         limit: usize,
     ) -> Option<Vec<WorkspaceSymbol>> {
-        if needle_lower.len() < 2
-            || !needle_lower
+        let trimmed = needle_lower.trim();
+        if trimmed.is_empty() {
+            return self.matching(root, "", limit);
+        }
+        let is_multi_fragment = trimmed.contains(char::is_whitespace)
+            || crate::symbols::store::split_symbol_fragments(trimmed).len() > 1;
+        if is_multi_fragment
+            || trimmed.len() < 2
+            || !trimmed
                 .bytes()
                 .all(|b| b.is_ascii_alphanumeric() || b == b'_')
         {
-            return self.matching(root, needle_lower, limit);
+            return self.matching_fragments(root, trimmed, limit);
         }
         let Some(dir) = self.volume_dir_if_fresh(root) else {
-            return self.matching(root, needle_lower, limit);
+            return self.matching_fragments(root, trimmed, limit);
         };
         let mut boosted: Vec<WorkspaceSymbol> = Vec::new();
         let mut seen: std::collections::HashSet<(String, String, usize)> =
@@ -1074,13 +1095,36 @@ pub fn classify_reference_access(
     "read"
 }
 
-/// Find References with `.ggs_xc` prefiltering + Read/Write/Call/Decl classification.
+/// Find References with `.ggs_xc` prefiltering, comment/string/inactive-branch filtering,
+/// and Read/Write/Call/Decl access classification.
 pub fn classified_references_for(
     index: &SymbolIndex,
     root: &str,
     name: &str,
 ) -> Result<Vec<ClassifiedRefFile>, String> {
-    let raw = references_for(index, root, name)?;
+    classified_references_with_options(index, root, name, false)
+}
+
+/// Find References with configurable comment/string inclusion: when `include_comments` is
+/// `false`, skips hits inside comments, string literals, and inactive C/C++ preprocessor
+/// branches (`#ifdef`/`#if 0`).
+pub fn classified_references_with_options(
+    index: &SymbolIndex,
+    root: &str,
+    name: &str,
+    include_comments: bool,
+) -> Result<Vec<ClassifiedRefFile>, String> {
+    let raw = if include_comments {
+        let narrow = index.files_containing(root, name);
+        scan_references(root, name, narrow)?
+    } else {
+        references_for(index, root, name)?
+    };
+    let cc_db = if !include_comments {
+        Some(crate::symbols::preprocessor::load_compile_commands_db(root))
+    } else {
+        None
+    };
     let mut out = Vec::with_capacity(raw.len());
     for file in raw {
         let decl_lines: std::collections::HashSet<usize> = index
@@ -1090,9 +1134,47 @@ pub fn classified_references_for(
             .filter(|s| s.name == name)
             .map(|s| s.line + 1)
             .collect();
-        let matches = file
+        let (code_mask, inactive_ranges) = if !include_comments {
+            let ext = file.path.rsplit_once('.').map(|(_, e)| e).unwrap_or("");
+            if let Some((bytes, _)) = read_searchable(&PathBuf::from(root).join(&file.path)) {
+                let text = String::from_utf8_lossy(&bytes);
+                let mask = Some(crate::symbols::mask::mask_for_ext(ext, &text));
+                let ranges = if crate::symbols::sites::lang_family(ext) == "c_cpp" {
+                    cc_db.as_ref().map_or_else(Vec::new, |db| {
+                        crate::symbols::preprocessor::eval_inactive_ranges_in_project(
+                            root, &file.path, &text, db,
+                        )
+                    })
+                } else {
+                    Vec::new()
+                };
+                (mask, ranges)
+            } else {
+                (None, Vec::new())
+            }
+        } else {
+            (None, Vec::new())
+        };
+        let matches: Vec<ClassifiedRefMatch> = file
             .matches
             .into_iter()
+            .filter(|m| {
+                if include_comments {
+                    return true;
+                }
+                let line0 = m.line.saturating_sub(1);
+                if !inactive_ranges.is_empty()
+                    && crate::symbols::preprocessor::is_line_inactive(&inactive_ranges, line0)
+                {
+                    return false;
+                }
+                if let Some(ref mask) = code_mask {
+                    if mask.is_masked(line0, m.column.saturating_sub(1)) {
+                        return false;
+                    }
+                }
+                true
+            })
             .map(|m| {
                 let access = classify_reference_access(
                     &m.text,
@@ -1109,10 +1191,12 @@ pub fn classified_references_for(
                 }
             })
             .collect();
-        out.push(ClassifiedRefFile {
-            path: file.path,
-            matches,
-        });
+        if !matches.is_empty() {
+            out.push(ClassifiedRefFile {
+                path: file.path,
+                matches,
+            });
+        }
     }
     Ok(out)
 }

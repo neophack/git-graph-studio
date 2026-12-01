@@ -38,9 +38,14 @@ export interface SearchOptions {
 	preserveCase: boolean;
 	include: string;
 	exclude: string;
+	skipComments?: boolean;
+	onlyComments?: boolean;
+	onePerLine?: boolean;
+	invertMatch?: boolean;
+	contextLines?: number;
 }
 
-export const DEFAULT_OPTIONS: SearchOptions = { caseSensitive: false, wholeWord: false, useRegex: false, preserveCase: false, include: '', exclude: '' };
+export const DEFAULT_OPTIONS: SearchOptions = { caseSensitive: false, wholeWord: false, useRegex: false, preserveCase: false, include: '', exclude: '', skipComments: false, onlyComments: false, onePerLine: false, invertMatch: false, contextLines: 0 };
 
 /** How long after the last keystroke the as-you-type search fires, as in VS Code. */
 const TYPE_DEBOUNCE_MS = 300;
@@ -56,6 +61,10 @@ function remoteShell(): boolean {
 export function renderMatchLine(match: SearchMatch): HTMLElement {
 	const row = el('div', 'search-match');
 	const text = match.text;
+	if (match.length <= 0) {
+		row.append(document.createTextNode(text));
+		return row;
+	}
 	// Fast path: with no surrogate pairs (the common case), UTF-16 slicing is already
 	// code-point slicing. Only lines with astral characters need the Array.from walk.
 	let hasSurrogates = false;
@@ -86,10 +95,12 @@ export function renderMatchLine(match: SearchMatch): HTMLElement {
 }
 
 /** A regex query is only valid if the backend will accept it - checked here so the view can
- *  show the error before the search runs. */
+ *  show the error before the search runs. PCRE constructs (inline flags `(?i)`, atomic groups,
+ *  possessive quantifiers) are validated by the Rust backend. */
 export function validateQuery(query: string, options: SearchOptions): string | null {
 	if (query === '') return null;
 	if (options.useRegex) {
+		if (/\(\?[imsxU-]+|\(\?>|[+*?]\+/.test(query)) return null;
 		try {
 			new RegExp(query);
 			return null;
@@ -111,6 +122,8 @@ export class SearchView {
 	private readonly excludeInput: HTMLInputElement;
 	/** The fold-away include / exclude fields (the "…" toggle holds the local in buildBox). */
 	private filterRows: HTMLElement | null = null;
+	private filterButton: HTMLButtonElement | null = null;
+	private filterBadge: HTMLElement | null = null;
 	/** The fold-away replace row and the chevron that unfolds it. */
 	private replaceRow: HTMLElement | null = null;
 	private replaceToggleIcon: HTMLElement | null = null;
@@ -241,6 +254,7 @@ export class SearchView {
 		this.options.include = glob;
 		this.includeInput.value = glob;
 		state.save('searchOptions', this.options);
+		this.updateFilterBadge();
 		this.scheduleTypedSearch();
 	}
 
@@ -318,10 +332,101 @@ export class SearchView {
 		]);
 		this.replaceRow = replaceRow;
 
-		const filterButton = el('button', 'search-filters-toggle', [icon('ellipsis')]);
+		this.filterBadge = el('span', 'search-filters-badge');
+		this.filterBadge.hidden = true;
+		const filterButton = el('button', 'search-filters-toggle', [icon('ellipsis'), this.filterBadge]) as HTMLButtonElement;
 		filterButton.title = 'Toggle Search Details (Ctrl+Shift+J)';
 		filterButton.setAttribute('aria-label', t('search.more'));
 		filterButton.addEventListener('click', () => this.toggleFilters());
+		this.filterButton = filterButton;
+
+		// 3-way segmented Scope control: All | Code (skipComments) | Comments (onlyComments)
+		type ScopeMode = 'all' | 'code' | 'comments';
+		const currentScope = (): ScopeMode =>
+			this.options.skipComments ? 'code' : this.options.onlyComments ? 'comments' : 'all';
+		const scopeBtns = new Map<ScopeMode, HTMLButtonElement>();
+		const syncScope = () => {
+			const active = currentScope();
+			for (const [m, b] of scopeBtns) b.classList.toggle('active', m === active);
+		};
+		const scopeDefs: { mode: ScopeMode; label: string; title: string }[] = [
+			{ mode: 'all', label: t('search.scope.all'), title: t('search.scope.all') },
+			{ mode: 'code', label: t('search.scope.code'), title: t('search.scope.codeTitle') },
+			{ mode: 'comments', label: t('search.scope.comments'), title: t('search.scope.commentsTitle') }
+		];
+		const scopeSeg = el('div', 'search-seg');
+		for (const def of scopeDefs) {
+			const btn = el('button', 'search-seg-btn', [def.label]) as HTMLButtonElement;
+			btn.type = 'button';
+			btn.title = def.title;
+			btn.addEventListener('click', () => {
+				this.options.skipComments = def.mode === 'code';
+				this.options.onlyComments = def.mode === 'comments';
+				syncScope();
+				state.save('searchOptions', this.options);
+				this.updateFilterBadge();
+				if (this.query !== '') this.runSearchNow();
+			});
+			scopeBtns.set(def.mode, btn);
+			scopeSeg.appendChild(btn);
+		}
+		syncScope();
+
+		// Mode toggle pills: One Per Line & Invert Match
+		const makeModePill = (key: 'onePerLine' | 'invertMatch', iconName: string, labelText: string, titleText: string) => {
+			const btn = el('button', `search-pill-btn${this.options[key] ? ' active' : ''}`, [icon(iconName), el('span', undefined, [labelText])]) as HTMLButtonElement;
+			btn.type = 'button';
+			btn.title = titleText;
+			btn.addEventListener('click', () => {
+				this.options[key] = !this.options[key];
+				btn.classList.toggle('active', Boolean(this.options[key]));
+				state.save('searchOptions', this.options);
+				this.updateFilterBadge();
+				if (this.query !== '') this.runSearchNow();
+			});
+			return btn;
+		};
+		const modePills = el('div', 'search-mode-pills', [
+			makeModePill('onePerLine', 'list-flat', t('search.mode.onePerLine'), t('search.mode.onePerLineTitle')),
+			makeModePill('invertMatch', 'exclude', t('search.mode.invert'), t('search.mode.invertTitle'))
+		]);
+
+		// Context lines selector: 0 | ±1 | ±2 | ±3
+		const ctxBtns = new Map<number, HTMLButtonElement>();
+		const syncCtx = () => {
+			const cur = this.options.contextLines ?? 0;
+			for (const [n, b] of ctxBtns) b.classList.toggle('active', n === cur);
+		};
+		const ctxSeg = el('div', 'search-seg search-ctx-seg');
+		for (const n of [0, 1, 2, 3]) {
+			const btn = el('button', 'search-seg-btn', [n === 0 ? '0' : `±${n}`]) as HTMLButtonElement;
+			btn.type = 'button';
+			btn.title = t('search.context.title');
+			btn.addEventListener('click', () => {
+				this.options.contextLines = n;
+				syncCtx();
+				state.save('searchOptions', this.options);
+				this.updateFilterBadge();
+				if (this.query !== '') this.runSearchNow();
+			});
+			ctxBtns.set(n, btn);
+			ctxSeg.appendChild(btn);
+		}
+		syncCtx();
+
+		const advPanel = el('div', 'search-adv-panel', [
+			el('div', 'search-adv-row', [
+				el('span', 'search-adv-label', [t('search.scope.label')]),
+				scopeSeg
+			]),
+			el('div', 'search-adv-row', [
+				modePills,
+				el('div', 'search-ctx-group', [
+					el('span', 'search-adv-label', [t('search.context.label')]),
+					ctxSeg
+				])
+			])
+		]);
 
 		this.filterRows = el('div', 'search-filter-rows', [
 			el('div', 'search-filter-row', [
@@ -331,13 +436,40 @@ export class SearchView {
 			el('div', 'search-filter-row', [
 				el('h4', '', [t('search.exclude')]),
 				el('div', 'search-widget', [this.excludeInput])
-			])
+			]),
+			advPanel
 		]);
 
 		box.append(queryRow, replaceRow, filterButton, this.filterRows);
 		this.filterRows.style.display = this.showFilters ? '' : 'none';
 		this.applyReplaceVisibility();
+		this.updateFilterBadge();
 		this.content.appendChild(box);
+	}
+
+	private activeFilterCount(): number {
+		let count = 0;
+		if (this.options.include.trim() !== '') count++;
+		if (this.options.exclude.trim() !== '') count++;
+		if (this.options.skipComments || this.options.onlyComments) count++;
+		if (this.options.onePerLine) count++;
+		if (this.options.invertMatch) count++;
+		if ((this.options.contextLines ?? 0) > 0) count++;
+		return count;
+	}
+
+	private updateFilterBadge(): void {
+		const count = this.activeFilterCount();
+		this.filterButton?.classList.toggle('has-active', count > 0);
+		if (this.filterBadge) {
+			this.filterBadge.hidden = count === 0;
+			this.filterBadge.textContent = count > 0 ? String(count) : '';
+		}
+		if (this.filterButton) {
+			this.filterButton.title = count > 0
+				? `${tf('search.details.active', count)} (Ctrl+Shift+J)`
+				: 'Toggle Search Details (Ctrl+Shift+J)';
+		}
 	}
 
 	/** VS Code's "…": unfold the include / exclude fields (the command palette's Toggle
@@ -379,12 +511,14 @@ export class SearchView {
 			recall.edited();
 			this.options[key] = input.value;
 			state.save('searchOptions', this.options);
+			this.updateFilterBadge();
 			this.scheduleTypedSearch();
 		});
 		input.addEventListener('keydown', (event) => this.onInputKey(event, () => this.runSearchNow()));
 		this.attachRecall(input, recall, (text) => {
 			this.options[key] = text;
 			state.save('searchOptions', this.options);
+			this.updateFilterBadge();
 			this.scheduleTypedSearch();
 		});
 		return input;
@@ -564,7 +698,12 @@ export class SearchView {
 					caseSensitive: this.options.caseSensitive,
 					include: this.options.include,
 					exclude: this.options.exclude,
-					wordOnly: this.options.wholeWord
+					wordOnly: this.options.wholeWord,
+					skipComments: Boolean(this.options.skipComments),
+					onlyComments: Boolean(this.options.onlyComments),
+					onePerLine: Boolean(this.options.onePerLine),
+					invertMatch: Boolean(this.options.invertMatch),
+					contextLines: this.options.contextLines ?? 0
 				}, roots[rootIndex], onEvent);
 			} catch (err) {
 				if (id !== this.searchId) return;
@@ -653,7 +792,11 @@ export class SearchView {
 			wordOnly: this.options.wholeWord,
 			include: this.options.include,
 			exclude: this.options.exclude,
-			preserveCase: this.options.preserveCase
+			preserveCase: this.options.preserveCase,
+			...(this.options.skipComments ? { skipComments: true } : {}),
+			...(this.options.onlyComments ? { onlyComments: true } : {}),
+			...(this.options.onePerLine ? { onePerLine: true } : {}),
+			...(this.options.invertMatch ? { invertMatch: true } : {})
 		};
 	}
 
@@ -726,7 +869,7 @@ export class SearchView {
 		// confirms is exactly what gets replaced.
 		await this.flushPendingSearch();
 		if (this.query === '' || this.results.length === 0) return;
-		const count = this.results.reduce((sum, f) => sum + f.matches.length, 0);
+		const count = this.results.reduce((sum, f) => sum + this.hitCount(f.matches), 0);
 		// VS Code's confirmation and report, word for word — the dirty-buffer names appended
 		// when the targets include open editors with unsaved changes, all in the one dialog.
 		const occurrences = (n: number) => tf(n === 1 ? 'search.occurrence.one' : 'search.occurrence.many', n);
@@ -793,7 +936,7 @@ export class SearchView {
 			this.messageArea.appendChild(el('div', 'welcome-view', [el('p', '', [t('search.typeToSearch')])]));
 			return;
 		}
-		const total = this.results.reduce((sum, f) => sum + f.matches.length, 0);
+		const total = this.results.reduce((sum, f) => sum + this.hitCount(f.matches), 0);
 		if (total === 0 && !this.searching) {
 			// VS Code's no-results message: the hint sentence, then the Open Settings link.
 			const summary = el('div', 'search-summary');
@@ -816,6 +959,13 @@ export class SearchView {
 		if (this.truncated) {
 			this.messageArea.appendChild(el('div', 'search-warning', [t('search.truncated')]));
 		}
+	}
+
+	/** Honest hit count: excludes surrounding context lines (length === 0) unless invert-match mode is active. */
+	private hitCount(matches: SearchMatch[]): number {
+		if (this.options.invertMatch) return matches.length;
+		if ((this.options.contextLines ?? 0) > 0) return matches.filter((m) => m.length > 0).length;
+		return matches.length;
 	}
 
 	/** Redraw the whole result tree: a new search, a clear, or the rare batch that lands out
@@ -850,7 +1000,7 @@ export class SearchView {
 			icon('file-code'),
 			el('span', 'label', [basename(file.path)]),
 			folder ? el('span', 'description', [folder]) : null,
-			el('span', 'badge', [String(file.matches.length)]),
+			el('span', 'badge', [String(this.hitCount(file.matches))]),
 			fileReplace
 		]);
 		head.title = file.path;
@@ -869,18 +1019,23 @@ export class SearchView {
 	private renderMatchRow(file: FileMatches, match: SearchMatch): HTMLElement {
 		const line = renderMatchLine(match);
 		line.classList.add('row', 'search-match');
+		const isContext = match.length === 0 && !this.options.invertMatch;
+		const isInvert = match.length === 0 && Boolean(this.options.invertMatch);
+		if (isContext) line.classList.add('search-context-line');
+		else if (isInvert) line.classList.add('search-invert-line');
 		line.prepend(el('span', 'line-no', [String(match.line)]));
-		// The hover replace button (VS Code's per-result replace): exactly this occurrence
-		// is replaced, the row updated locally — the click never opens the file.
-		const replaceButton = el('button', 'match-replace', [icon('replace')]);
-		replaceButton.title = t('search.replaceMatch');
-		replaceButton.setAttribute('aria-label', t('search.replaceMatch'));
-		replaceButton.addEventListener('click', (event) => {
-			event.preventDefault();
-			event.stopPropagation();
-			void this.replaceOne(file, match);
-		});
-		line.appendChild(replaceButton);
+		// The hover replace button (VS Code's per-result replace): only on actual matches.
+		if (match.length > 0) {
+			const replaceButton = el('button', 'match-replace', [icon('replace')]);
+			replaceButton.title = t('search.replaceMatch');
+			replaceButton.setAttribute('aria-label', t('search.replaceMatch'));
+			replaceButton.addEventListener('click', (event) => {
+				event.preventDefault();
+				event.stopPropagation();
+				void this.replaceOne(file, match);
+			});
+			line.appendChild(replaceButton);
+		}
 		const trimmed = match.text.trim();
 		line.title = trimmed ? `${file.path}:${match.line}\n${trimmed}` : `${file.path}:${match.line}`;
 		line.addEventListener('click', () => this.onOpenMatch?.(file.path, match.line, match.column, file.root));
@@ -990,7 +1145,7 @@ export class SearchView {
 		const absolute = this.absolutePath(file);
 		const entries: MenuEntry[] = [
 			...(match ? [{ label: t('search.copy'), run: () => void writeText(match.text) }] : []),
-			...(match && this.showReplace ? [{ label: t('search.replaceMatch'), run: () => void this.replaceOne(file, match) }] : []),
+			...(match && match.length > 0 && this.showReplace ? [{ label: t('search.replaceMatch'), run: () => void this.replaceOne(file, match) }] : []),
 			...(match === null && this.showReplace ? [{ label: t('search.replaceAll'), run: () => void this.replaceFileAll(file) }] : []),
 			{ label: t('search.copyPath'), keybinding: 'Shift+Alt+C', run: () => void writeText(absolute) },
 			{ label: t('search.copyAll'), run: () => void writeText(this.results.map((result) => this.absolutePath(result)).join('\n')) },

@@ -205,6 +205,7 @@ pub fn dead_rows_streaming(
     }
     let mut called: HashSet<String> = HashSet::new();
     let mut exported: HashMap<(&str, &str), bool> = HashMap::new();
+    let cc_db = ggs_index::symbols::preprocessor::load_compile_commands_db(root);
     let mut paths: Vec<&str> = by_file.keys().copied().collect();
     paths.sort_unstable();
     for path in paths {
@@ -216,11 +217,19 @@ pub fn dead_rows_streaming(
         };
         let text = String::from_utf8_lossy(&bytes);
         let ext = path.rsplit_once('.').map(|(_, e)| e).unwrap_or("");
+        let active_text = if sites::lang_family(ext) == "c_cpp" {
+            ggs_index::symbols::preprocessor::strip_inactive_lines_in_project(
+                root, path, &text, &cc_db,
+            )
+        } else {
+            None
+        };
+        let scan_src = active_text.as_deref().unwrap_or(&text);
         let wanted: HashSet<&str> = by_file[path]
             .iter()
             .map(|candidate| candidate.name.as_str())
             .collect();
-        for site in sites::call_sites(ext, &text, &|name| wanted.contains(name)) {
+        for site in sites::call_sites(ext, scan_src, &|name| wanted.contains(name)) {
             let own = decl_spells
                 .get(&(path, site.name.as_str()))
                 .is_some_and(|spells| spells.contains(&(site.line, site.column)));
@@ -379,6 +388,20 @@ mod tests {
             rows.iter().all(|r| r.name != "again"),
             "the one-line recursion shields again: {rows:?}"
         );
+    }
+
+    #[test]
+    fn inactive_preprocessor_call_never_shields_dead_code() {
+        let dir = tempfile::tempdir().unwrap();
+        write(
+            dir.path(),
+            "a.c",
+            "static void orphan(void) {}\nint main(void) {\n#if 0\n    orphan();\n#endif\n    return 0;\n}\n",
+        );
+        let root = dir.path().display().to_string();
+        let rows = dead_rows(&root, &catalogue_of(&root), false);
+        let names: Vec<&str> = rows.iter().map(|r| r.name.as_str()).collect();
+        assert_eq!(names, vec!["orphan"]);
     }
 
     fn write(root: &std::path::Path, path: &str, text: &str) {

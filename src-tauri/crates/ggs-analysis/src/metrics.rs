@@ -137,6 +137,96 @@ pub fn enriched_rows(
     rows
 }
 
+/// Threshold and scope filter for code metrics reports (min/max bounds per metric,
+/// symbol kind, and repo-relative path prefix).
+#[derive(serde::Deserialize, Clone, Debug, Default, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct MetricsFilter {
+    pub min_complexity: Option<u32>,
+    pub max_complexity: Option<u32>,
+    pub min_cognitive: Option<u32>,
+    pub max_cognitive: Option<u32>,
+    pub min_nesting: Option<u32>,
+    pub max_nesting: Option<u32>,
+    pub min_lines: Option<usize>,
+    pub max_lines: Option<usize>,
+    pub min_params: Option<usize>,
+    pub max_params: Option<usize>,
+    pub min_refs: Option<usize>,
+    pub max_refs: Option<usize>,
+    pub min_mi: Option<u32>,
+    pub max_mi: Option<u32>,
+    pub kind: Option<String>,
+    pub path_prefix: Option<String>,
+}
+
+/// Filter a metrics report against [`MetricsFilter`] thresholds and scope criteria.
+pub fn filter_metric_rows(rows: Vec<MetricRow>, filter: &MetricsFilter) -> Vec<MetricRow> {
+    rows.into_iter()
+        .filter(|r| {
+            if filter.min_complexity.is_some_and(|min| r.complexity < min) {
+                return false;
+            }
+            if filter.max_complexity.is_some_and(|max| r.complexity > max) {
+                return false;
+            }
+            if filter
+                .min_cognitive
+                .is_some_and(|min| r.cognitive.unwrap_or(0) < min)
+            {
+                return false;
+            }
+            if filter
+                .max_cognitive
+                .is_some_and(|max| r.cognitive.unwrap_or(0) > max)
+            {
+                return false;
+            }
+            if filter.min_nesting.is_some_and(|min| r.nesting < min) {
+                return false;
+            }
+            if filter.max_nesting.is_some_and(|max| r.nesting > max) {
+                return false;
+            }
+            if filter.min_lines.is_some_and(|min| r.lines < min) {
+                return false;
+            }
+            if filter.max_lines.is_some_and(|max| r.lines > max) {
+                return false;
+            }
+            if filter.min_params.is_some_and(|min| r.params < min) {
+                return false;
+            }
+            if filter.max_params.is_some_and(|max| r.params > max) {
+                return false;
+            }
+            if filter.min_refs.is_some_and(|min| r.refs < min) {
+                return false;
+            }
+            if filter.max_refs.is_some_and(|max| r.refs > max) {
+                return false;
+            }
+            if filter.min_mi.is_some_and(|min| r.mi.unwrap_or(100) < min) {
+                return false;
+            }
+            if filter.max_mi.is_some_and(|max| r.mi.unwrap_or(0) > max) {
+                return false;
+            }
+            if let Some(ref kind) = filter.kind {
+                if !kind.is_empty() && !r.kind.eq_ignore_ascii_case(kind) {
+                    return false;
+                }
+            }
+            if let Some(ref prefix) = filter.path_prefix {
+                if !prefix.is_empty() && !r.path.starts_with(prefix.as_str()) {
+                    return false;
+                }
+            }
+            true
+        })
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -190,5 +280,24 @@ mod tests {
         // The plain path stays unmeasured — its callers opt in.
         let plain = metric_rows(&data, &|_| 0);
         assert_eq!(plain[0].cognitive, None);
+
+        // MetricsFilter narrows by complexity and path prefix.
+        let filtered = filter_metric_rows(
+            rows.clone(),
+            &MetricsFilter {
+                min_complexity: Some(2),
+                path_prefix: Some("src/".to_owned()),
+                ..Default::default()
+            },
+        );
+        assert_eq!(filtered.len(), 1);
+        let empty = filter_metric_rows(
+            rows,
+            &MetricsFilter {
+                min_complexity: Some(10),
+                ..Default::default()
+            },
+        );
+        assert!(empty.is_empty());
     }
 }

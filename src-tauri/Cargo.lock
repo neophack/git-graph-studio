@@ -2196,6 +2196,7 @@ name = "ggs-index"
 version = "0.0.0"
 dependencies = [
  "encoding_rs",
+ "fancy-regex",
  "ggs-base",
  "ggs-fs",
  "ggs-text",

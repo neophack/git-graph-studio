@@ -50,7 +50,7 @@ use std::collections::BinaryHeap;
 
 
 
-use ggs_analysis::metrics::{rows_for_file, MetricRow};
+use ggs_analysis::metrics::{filter_metric_rows, rows_for_file, MetricRow, MetricsFilter};
 use ggs_analysis::modules::{
     module_overview_from_store, prepare_edge_detail_from_store, prepare_import_scan_plan,
     scan_edge_detail, scan_import_edges, ModuleEdge, ModuleEdgeTypes,
@@ -59,10 +59,12 @@ use ggs_analysis::security::{scan_file, Finding, Severity};
 use ggs_analysis::{AnalysisData, Direction};
 use ggs_analysis::index::AnalysisIndex;
 use ggs_fs::walk_files;
-use ggs_index::scan::build_matcher;
-use ggs_index::search::search_files;
+use ggs_index::scan::build_text_matcher;
+use ggs_index::search::{search_files_with_options, SearchOptions};
 use ggs_index::symbols::index::{scan_references_bounded, SymbolIndex};
-use ggs_index::symbols::relations::{relation_children, RelationKind, RelationNode};
+use ggs_index::symbols::relations::{
+    relation_children, relation_graph_bounded, RelationGraphFilter, RelationKind, RelationNode,
+};
 
 /// The protocol revision we speak; a client asking for another is echoed its own (the
 /// tool surface here is stable across the revisions clients ship today).
@@ -702,21 +704,37 @@ impl McpServer {
     }
 
     fn tool_search(&self, args: &Value) -> Result<String, (i64, String)> {
-        let query = Self::arg_str(args, "query")?.to_lowercase();
+        let raw_query = Self::arg_str(args, "query")?;
+        let query = raw_query.to_lowercase();
         let kind = args
             .get("kind")
             .and_then(Value::as_str)
             .map(str::to_owned)
             .filter(|kind| !kind.is_empty());
         let (limit, offset) = Self::page_args(args, LIST_LIMIT_DEFAULT);
-        // The store answers with the top-100 matches — the name table is scanned once,
-        // at most one hundred hits copied out, never the whole workspace's symbols
-        // materialized to show a page. `offset` pages inside that window; deeper than
-        // it, the answer says to narrow rather than fetch.
-        let fetched = self
-            .index
-            .matching(&self.root, &query, LIST_LIMIT_MAX as usize)
-            .unwrap_or_default();
+        // Preserve exact index-order top-100 paging for plain substring queries, while
+        // routing camelCase/multi-token/abbreviation queries (or empty substring matches)
+        // through fragment-based symbol matching.
+        let has_mixed_case = raw_query.chars().any(|c| c.is_ascii_uppercase())
+            && raw_query.chars().any(|c| c.is_ascii_lowercase());
+        let has_separators = raw_query.contains(' ') || raw_query.contains('_');
+        let fetched = if has_mixed_case || has_separators {
+            self.index
+                .matching_fragments(&self.root, &raw_query, LIST_LIMIT_MAX as usize)
+                .unwrap_or_default()
+        } else {
+            let plain = self
+                .index
+                .matching(&self.root, &query, LIST_LIMIT_MAX as usize)
+                .unwrap_or_default();
+            if plain.is_empty() {
+                self.index
+                    .matching_fragments(&self.root, &raw_query, LIST_LIMIT_MAX as usize)
+                    .unwrap_or_default()
+            } else {
+                plain
+            }
+        };
         let filtered: Vec<_> = fetched
             .iter()
             .filter(|symbol| kind.as_deref().is_none_or(|want| symbol.kind == want))
@@ -860,8 +878,9 @@ impl McpServer {
         Ok(out)
     }
 
-    /// `search_text`: a literal, case-insensitive search across the repository's files —
-    /// the app's Workspace Search, paged like every list tool.
+    /// `search_text`: workspace text search supporting literal or PCRE regex patterns,
+    /// case/word matching, comment/string filtering, one-per-line, invert-match, and
+    /// context lines — paged like every list tool.
     fn tool_search_text(&self, args: &Value) -> Result<String, (i64, String)> {
         let query = Self::arg_str(args, "query")?;
         let prefix = args
@@ -869,34 +888,74 @@ impl McpServer {
             .and_then(Value::as_str)
             .unwrap_or_default()
             .replace('\\', "/");
+        let is_regex = args.get("isRegex").and_then(Value::as_bool).unwrap_or(false);
+        let case_sensitive = args
+            .get("caseSensitive")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let word_only = args.get("wordOnly").and_then(Value::as_bool).unwrap_or(false);
+        let skip_comments = args
+            .get("skipComments")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let only_comments = args
+            .get("onlyComments")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let one_per_line = args
+            .get("onePerLine")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let invert_match = args
+            .get("invertMatch")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let context_lines = args
+            .get("contextLines")
+            .and_then(Value::as_u64)
+            .unwrap_or(0)
+            .min(5) as usize;
         let (limit, offset) = Self::page_args(args, LIST_LIMIT_DEFAULT);
         let files: Vec<String> = walk_files(&self.root)
             .into_iter()
             .filter(|file| prefix.is_empty() || file.starts_with(&prefix))
             .collect();
-        // The streaming scan emits file batches; the collector keeps only the page's
-        // window (at most `limit` rows, one page by the ceiling) and counts the rest
-        // as they pass, so a common query on a huge tree never holds its whole match
-        // set. The total stays exact within the search's own match cap.
-        let matcher = build_matcher(&query, false, false, false)
+        let matcher = build_text_matcher(&query, is_regex, case_sensitive, word_only)
             .map_err(|error| (-32603, format!("search failed: {error}")))?;
+        let opts = SearchOptions {
+            is_regex,
+            case_sensitive,
+            word_only,
+            skip_comments,
+            only_comments,
+            one_per_line,
+            invert_match,
+            context_lines,
+        };
         let mut window: Vec<(String, usize, String)> = Vec::new(); // (path, line, text)
         let mut skipped = 0usize;
         let mut total = 0usize;
-        let outcome = search_files(&files, &self.root, &matcher, |batch| {
-            for file in batch {
-                for hit in file.matches {
-                    total += 1;
-                    if skipped < offset {
-                        skipped += 1;
-                        continue;
-                    }
-                    if window.len() < limit {
-                        window.push((file.path.clone(), hit.line, hit.text));
+        let outcome = search_files_with_options(
+            &files,
+            &self.root,
+            &matcher,
+            &opts,
+            |batch| {
+                for file in batch {
+                    for hit in file.matches {
+                        total += 1;
+                        if skipped < offset {
+                            skipped += 1;
+                            continue;
+                        }
+                        if window.len() < limit {
+                            window.push((file.path.clone(), hit.line, hit.text));
+                        }
                     }
                 }
-            }
-        }, || false);
+            },
+            || false,
+        );
         let (scanned, truncated, _) = outcome;
         if total == 0 {
             return Ok(format!(
@@ -1067,7 +1126,8 @@ impl McpServer {
     }
 
     /// `symbol_relations`: query any of the 13 Relation Graph directions over the
-    /// nine-volume store.
+    /// nine-volume store, optionally expanding multi-level BFS graphs (`maxDepth > 1`)
+    /// with cycle detection and symbol/macro/path exclusion filters.
     fn tool_symbol_relations(&self, args: &Value) -> Result<String, (i64, String)> {
         let name = Self::arg_str(args, "name")?;
         let direction_str = args
@@ -1083,6 +1143,26 @@ impl McpServer {
             .get("line")
             .and_then(Value::as_u64)
             .map(|l| l.saturating_sub(1) as usize);
+        let max_depth = args
+            .get("maxDepth")
+            .and_then(Value::as_u64)
+            .unwrap_or(1)
+            .clamp(1, 4) as usize;
+        let exclude_macros = args
+            .get("excludeMacros")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let exclude_symbols: Vec<String> = args
+            .get("excludeSymbols")
+            .and_then(Value::as_array)
+            .map(|arr| arr.iter().filter_map(Value::as_str).map(str::to_owned).collect())
+            .unwrap_or_default();
+        let exclude_paths: Vec<String> = args
+            .get("excludePaths")
+            .and_then(Value::as_array)
+            .map(|arr| arr.iter().filter_map(Value::as_str).map(|p| p.replace('\\', "/")).collect())
+            .unwrap_or_default();
+        let has_filter = exclude_macros || !exclude_symbols.is_empty() || !exclude_paths.is_empty();
         let (limit, offset) = Self::page_args(args, LIST_LIMIT_DEFAULT);
         self.with_store(|store| {
             let mut defs = store.lookup(&name);
@@ -1094,6 +1174,70 @@ impl McpServer {
             } else {
                 (asked_path.unwrap_or_default(), asked_line.unwrap_or(0))
             };
+            if max_depth > 1 || has_filter {
+                let filter = RelationGraphFilter {
+                    exclude_symbols,
+                    exclude_macros,
+                    exclude_paths,
+                };
+                let graph = match relation_graph_bounded(
+                    &self.root,
+                    store,
+                    None,
+                    &name,
+                    &subj_path,
+                    subj_line,
+                    kind,
+                    max_depth,
+                    &filter,
+                ) {
+                    Ok(g) => g,
+                    Err(e) => return format!("Relation query failed: {e}"),
+                };
+                if graph.entries.is_empty() {
+                    return format!("No {direction_str} relations found for '{name}'.");
+                }
+                let total = graph.entries.len();
+                let cycles_note = if graph.cycles_detected > 0 {
+                    format!(", {} cycle(s) detected", graph.cycles_detected)
+                } else {
+                    String::new()
+                };
+                let mut out = format!(
+                    "{total}{trunc} {direction_str} relation(s) for '{name}' (depth ≤ {max_depth}{cycles_note}):",
+                    trunc = if graph.truncated { "+" } else { "" }
+                );
+                let mut shown = 0usize;
+                for entry in graph.entries.iter().skip(offset).take(limit) {
+                    let node = &entry.node;
+                    let container = node
+                        .container
+                        .as_deref()
+                        .map(|c| format!("{c}.")) 
+                        .unwrap_or_default();
+                    let count = if node.edge_count > 1 {
+                        format!(", {} site(s)", node.edge_count)
+                    } else {
+                        String::new()
+                    };
+                    out.push_str(&format!(
+                        "\n  [d={depth}] {kind} {container}{name} — {path}:{line}  ({edge_kind} at {epath}:{eline}{count})",
+                        depth = entry.depth,
+                        kind = node.kind,
+                        name = node.name,
+                        path = node.path,
+                        line = node.line + 1,
+                        edge_kind = node.edge_kind,
+                        epath = node.edge_path,
+                        eline = node.edge_line + 1
+                    ));
+                    shown += 1;
+                }
+                if offset + shown < total {
+                    out.push_str(&Self::more_trailer(total, offset, shown));
+                }
+                return out;
+            }
             let answer = match relation_children(&self.root, store, &name, &subj_path, subj_line, kind) {
                 Ok(a) => a,
                 Err(e) => return format!("Relation query failed: {e}"),
@@ -1314,6 +1458,21 @@ impl McpServer {
             .and_then(Value::as_str)
             .unwrap_or_default()
             .replace('\\', "/");
+        let filter = MetricsFilter {
+            min_complexity: args.get("minComplexity").and_then(Value::as_u64).map(|v| v as u32),
+            max_complexity: args.get("maxComplexity").and_then(Value::as_u64).map(|v| v as u32),
+            min_cognitive: args.get("minCognitive").and_then(Value::as_u64).map(|v| v as u32),
+            max_cognitive: args.get("maxCognitive").and_then(Value::as_u64).map(|v| v as u32),
+            min_nesting: args.get("minNesting").and_then(Value::as_u64).map(|v| v as u32),
+            min_lines: args.get("minLines").and_then(Value::as_u64).map(|v| v as usize),
+            min_params: args.get("minParams").and_then(Value::as_u64).map(|v| v as usize),
+            min_refs: args.get("minRefs").and_then(Value::as_u64).map(|v| v as usize),
+            min_mi: args.get("minMi").and_then(Value::as_u64).map(|v| v as u32),
+            max_mi: args.get("maxMi").and_then(Value::as_u64).map(|v| v as u32),
+            kind: args.get("kind").and_then(Value::as_str).map(str::to_owned),
+            path_prefix: (!prefix.is_empty()).then(|| prefix.clone()),
+            ..Default::default()
+        };
         let _ = self.index.ensure_blocking(None, &self.root);
         let refs_of = |name: &str| self.index.ref_count(&self.root, name).unwrap_or(0);
         let data = self.analysis_data()?;
@@ -1335,7 +1494,7 @@ impl McpServer {
                 {
                     ggs_analysis::bca::enrich_file(ext, &text, &mut rows);
                 }
-                for row in rows {
+                for row in filter_metric_rows(rows, &filter) {
                     best.offer(row);
                 }
             }
@@ -2134,7 +2293,7 @@ fn tool_catalogue() -> Value {
         },
         {
             "name": "search_symbols",
-            "description": "Symbol names containing the query (case-insensitive), with kind, file and line; optional `kind` filters (function, method, class, struct, interface, enum, module, type, macro). The header states the total; `limit`/`offset` page.",
+            "description": "Symbol names matching the query (case-insensitive substring or camelCase/snake_case/abbreviation fragment matching), with kind, file and line; optional `kind` filters (function, method, class, struct, interface, enum, module, type, macro). The header states the total; `limit`/`offset` page.",
             "inputSchema": { "type": "object", "properties": {
                 "query": { "type": "string" },
                 "kind": { "type": "string", "description": "Only this symbol kind" },
@@ -2149,10 +2308,18 @@ fn tool_catalogue() -> Value {
         },
         {
             "name": "search_text",
-            "description": "A literal, case-insensitive text search across the repository's files — every hit as path:line: text. The header states the exact total; `limit`/`offset` page, `path` narrows the scan.",
+            "description": "Text or PCRE regex search across the repository's files — every hit as path:line: text. Supports case/word matching, comment/string filtering (`skipComments`/`onlyComments`), `onePerLine`, `invertMatch`, and `contextLines`. The header states the exact total; `limit`/`offset` page, `path` narrows the scan.",
             "inputSchema": { "type": "object", "properties": {
                 "query": { "type": "string" },
                 "path": { "type": "string", "description": "Repo-relative path prefix to narrow to" },
+                "isRegex": { "type": "boolean", "description": "Interpret query as a PCRE regular expression (default false)" },
+                "caseSensitive": { "type": "boolean", "description": "Match case (default false)" },
+                "wordOnly": { "type": "boolean", "description": "Match whole words only (default false)" },
+                "skipComments": { "type": "boolean", "description": "Skip matches inside comments and string literals (default false)" },
+                "onlyComments": { "type": "boolean", "description": "Keep only matches inside comments and string literals (default false)" },
+                "onePerLine": { "type": "boolean", "description": "Return at most one hit per line (default false)" },
+                "invertMatch": { "type": "boolean", "description": "Return non-matching lines (default false)" },
+                "contextLines": { "type": "number", "description": "Surrounding context lines per hit (0-5, default 0)" },
                 "limit": { "type": "number", "description": "Hits per page (1-100, default 50)" },
                 "offset": { "type": "number", "description": "Skip this many hits (paging)" }
             }, "required": ["query"] }
@@ -2201,10 +2368,21 @@ fn tool_catalogue() -> Value {
         },
         {
             "name": "analysis_metrics",
-            "description": "Functions ranked by hotspot (cyclomatic complexity × references): complexity, cognitive complexity, maintainability index, lines, parameters and nesting per function. Optional `path` scopes the ranking to one area.",
+            "description": "Functions ranked by hotspot (cyclomatic complexity × references): complexity, cognitive complexity, maintainability index, lines, parameters and nesting per function. Supports path scoping and threshold filters (`minComplexity`, `maxComplexity`, `minCognitive`, `minNesting`, `minLines`, `minParams`, `minRefs`, `minMi`, `maxMi`, `kind`).",
             "inputSchema": { "type": "object", "properties": {
-                "limit": { "type": "number", "description": "How many top functions to list (1-200, default 20)" },
-                "path": { "type": "string", "description": "Repo-relative path prefix to scope to" }
+                "limit": { "type": "number", "description": "How many top functions to list (1-100, default 20)" },
+                "path": { "type": "string", "description": "Repo-relative path prefix to scope to" },
+                "minComplexity": { "type": "number", "description": "Minimum cyclomatic complexity" },
+                "maxComplexity": { "type": "number", "description": "Maximum cyclomatic complexity" },
+                "minCognitive": { "type": "number", "description": "Minimum cognitive complexity" },
+                "maxCognitive": { "type": "number", "description": "Maximum cognitive complexity" },
+                "minNesting": { "type": "number", "description": "Minimum nesting depth" },
+                "minLines": { "type": "number", "description": "Minimum function line count" },
+                "minParams": { "type": "number", "description": "Minimum parameter count" },
+                "minRefs": { "type": "number", "description": "Minimum referencing files" },
+                "minMi": { "type": "number", "description": "Minimum maintainability index" },
+                "maxMi": { "type": "number", "description": "Maximum maintainability index" },
+                "kind": { "type": "string", "description": "Filter by symbol kind (e.g. function, method)" }
             } }
         },
         {
@@ -2254,12 +2432,16 @@ fn tool_catalogue() -> Value {
         },
         {
             "name": "symbol_relations",
-            "description": "Query any of the 13 Relation Graph directions for a symbol over the nine-volume store: calls, callers, callsAndCallers, referencedByFunctions, referencedByFiles, referencedByModules, contains, container, baseClasses, derivedClasses, memberTypes, memberClasses, typesUsed.",
+            "description": "Query any of the 13 Relation Graph directions for a symbol over the nine-volume store: calls, callers, callsAndCallers, referencedByFunctions, referencedByFiles, referencedByModules, contains, container, baseClasses, derivedClasses, memberTypes, memberClasses, typesUsed. Supports multi-level BFS expansion (`maxDepth` 1-4) with cycle detection and symbol/macro/path exclusion filters.",
             "inputSchema": { "type": "object", "properties": {
                 "name": { "type": "string", "description": "The exact symbol name" },
                 "direction": { "type": "string", "description": "Relation direction (default callers)" },
                 "path": { "type": "string", "description": "Repo-relative file path to disambiguate same-named symbols" },
                 "line": { "type": "number", "description": "1-based line number of the symbol declaration" },
+                "maxDepth": { "type": "number", "description": "Multi-level BFS expansion depth (1-4, default 1)" },
+                "excludeMacros": { "type": "boolean", "description": "Exclude macro nodes from multi-level expansion" },
+                "excludeSymbols": { "type": "array", "items": { "type": "string" }, "description": "Symbol names to exclude from expansion" },
+                "excludePaths": { "type": "array", "items": { "type": "string" }, "description": "Repo-relative path prefixes to exclude from expansion" },
                 "limit": { "type": "number", "description": "Rows per page (1-100, default 50)" },
                 "offset": { "type": "number", "description": "Skip this many rows (paging)" }
             }, "required": ["name"] }
@@ -3425,5 +3607,84 @@ mod tests {
             json!({ "query": "caller", "offset": 419 }),
         );
         assert!(last.contains("holds no page at offset 419"), "{last}");
+    }
+
+    #[test]
+    fn mcp_fragment_search_pcre_relations_depth_and_metrics_filter_work() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("src")).unwrap();
+        std::fs::create_dir_all(dir.path().join("vendor")).unwrap();
+        std::fs::write(
+            dir.path().join("src").join("motor.c"),
+            "\
+// target_word in comment
+int CalculateMotorSpeed(int rpm)
+{
+    int target_word = rpm;
+    if (rpm > 10) {
+        if (rpm > 100) {
+            return target_word * 2;
+        }
+    }
+    return target_word;
+}
+int mid_step(int x)
+{
+    return CalculateMotorSpeed(x);
+}
+int top_step(int x)
+{
+    return mid_step(x);
+}
+",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.path().join("vendor").join("noise.c"),
+            "int vendor_caller(int x)\n{\n    return CalculateMotorSpeed(x);\n}\n",
+        )
+        .unwrap();
+
+        let home = tempfile::tempdir().unwrap();
+        let index = Arc::new(SymbolIndex::with_home(home.path().to_owned()));
+        let root = dir.path().display().to_string();
+        index.build_blocking(None, &root, None).unwrap();
+        let analysis = Arc::new(AnalysisIndex::new());
+        analysis.build_blocking(None, &root, None).unwrap();
+        let log = tempfile::tempdir().unwrap();
+        let server = McpServer::with_parts(&root, index, analysis, log.path().join("mcp.log"));
+
+        // 1. Fragment search in search_symbols
+        let frag = call(&server, "search_symbols", json!({ "query": "CalcMotSpd" }));
+        assert!(frag.contains("CalculateMotorSpeed"), "{frag}");
+
+        // 2. PCRE + skipComments in search_text
+        let code_only = call(
+            &server,
+            "search_text",
+            json!({ "query": "target_word(?=\\s*=)", "isRegex": true, "skipComments": true }),
+        );
+        assert!(code_only.contains("1 occurrence(s)"), "{code_only}");
+        assert!(code_only.contains("src/motor.c:4:"), "{code_only}");
+
+        // 3. Multi-depth symbol_relations with excludePaths
+        let rel = call(
+            &server,
+            "symbol_relations",
+            json!({
+                "name": "CalculateMotorSpeed",
+                "direction": "callers",
+                "maxDepth": 2,
+                "excludePaths": ["vendor/"]
+            }),
+        );
+        assert!(rel.contains("[d=1]") && rel.contains("mid_step"), "{rel}");
+        assert!(rel.contains("[d=2]") && rel.contains("top_step"), "{rel}");
+        assert!(!rel.contains("vendor_caller"), "{rel}");
+
+        // 4. Metrics threshold filter in analysis_metrics
+        let high = call(&server, "analysis_metrics", json!({ "minComplexity": 3 }));
+        assert!(high.contains("CalculateMotorSpeed"), "{high}");
+        assert!(!high.contains("mid_step"), "{high}");
     }
 }

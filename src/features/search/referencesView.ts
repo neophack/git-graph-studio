@@ -65,10 +65,11 @@ export interface ResultsOptions {
 	fileNames: boolean;
 	lineNumbers: boolean;
 	lineText: boolean;
+	includeComments: boolean;
 	output: 'append' | 'replace' | 'ask';
 }
 
-const DEFAULT_OPTIONS: ResultsOptions = { containers: false, fileNames: false, lineNumbers: true, lineText: true, output: 'replace' };
+const DEFAULT_OPTIONS: ResultsOptions = { containers: false, fileNames: false, lineNumbers: true, lineText: true, includeComments: false, output: 'replace' };
 
 const OPTIONS_KEY = 'references.options';
 
@@ -202,6 +203,7 @@ export class ReferencesView {
 
 	private readonly body: HTMLElement;
 	private readonly pinButton: HTMLButtonElement;
+	private readonly commentButton: HTMLButtonElement;
 	private readonly optionsButton: HTMLButtonElement;
 	private readonly sortButton: HTMLButtonElement;
 	private readonly expandAllButton: HTMLButtonElement;
@@ -233,12 +235,28 @@ export class ReferencesView {
 		this.body = el('div', 'refs-body');
 		this.element = el('div', 'panel-body refs-panel', [this.body]);
 		this.element.hidden = true;
+		this.commentButton = actionButton('comment', this.commentToggleTitle(), () => this.toggleIncludeComments());
+		this.commentButton.classList.toggle('active', this.options.includeComments);
 		this.sortButton = actionButton('list-ordered', 'Sort files by reference count', () => this.toggleSort());
 		this.expandAllButton = actionButton('expand-all', 'Expand / Collapse all files', () => this.toggleExpandAll());
 		this.pinButton = actionButton('pin', t('references.pin'), () => this.togglePin());
 		this.optionsButton = actionButton('settings-gear', t('references.options'), (event) => this.showOptionsMenu(event));
-		this.actions = el('div', 'actions', [this.optionsButton, this.expandAllButton, this.sortButton, this.pinButton]);
+		this.actions = el('div', 'actions', [this.optionsButton, this.commentButton, this.expandAllButton, this.sortButton, this.pinButton]);
 		this.render();
+	}
+
+	private commentToggleTitle(): string {
+		return this.options.includeComments ? t('references.includeCommentsOn') : t('references.includeCommentsOff');
+	}
+
+	private toggleIncludeComments(): void {
+		this.options.includeComments = !this.options.includeComments;
+		save(OPTIONS_KEY, this.options);
+		const title = this.commentToggleTitle();
+		this.commentButton.classList.toggle('active', this.options.includeComments);
+		this.commentButton.title = title;
+		this.commentButton.setAttribute('aria-label', title);
+		if (this.subject) void this.load();
 	}
 
 	private toggleSort(): void {
@@ -322,7 +340,7 @@ export class ReferencesView {
 		this.render();
 		try {
 			const [refs, defs, stats] = await Promise.all([
-				symbolReferences(subject.name),
+				symbolReferences(subject.name, this.options.includeComments),
 				symbolLookup(subject.name),
 				symbolRefStats(subject.name).catch(() => null)
 			]);
@@ -431,6 +449,7 @@ export class ReferencesView {
 			{ label: t('references.optLineNumbers'), checked: this.options.lineNumbers, run: () => toggle('lineNumbers') },
 			{ label: t('references.optFileNames'), checked: this.options.fileNames, run: () => toggle('fileNames') },
 			{ label: t('references.optContainers'), checked: this.options.containers, run: () => toggle('containers') },
+			{ label: t('references.includeComments'), checked: this.options.includeComments, run: () => this.toggleIncludeComments() },
 			'separator',
 			{ label: t('references.optAppend'), checked: this.options.output === 'append', run: () => output('append') },
 			{ label: t('references.optReplace'), checked: this.options.output === 'replace', run: () => output('replace') },
@@ -509,8 +528,10 @@ export class ReferencesView {
 			titleRow.appendChild(bar);
 		}
 		if (section.commentFiles > 0) {
-			const commentChip = el('span', 'refs-comment-chip', [`+${section.commentFiles} docs`]);
-			commentChip.title = `${section.commentFiles} additional file(s) mention '${section.subject.name}' only in comments/strings (pruned by .ggs_xc)`;
+			const commentChip = el('button', `refs-comment-chip${this.options.includeComments ? ' active' : ''}`, [`+${section.commentFiles} docs`]) as HTMLButtonElement;
+			commentChip.type = 'button';
+			commentChip.title = tf('references.commentChipTitle', section.commentFiles, section.subject.name);
+			commentChip.addEventListener('click', () => this.toggleIncludeComments());
 			titleRow.appendChild(commentChip);
 		}
 		titleRow.appendChild(el('span', 'refs-summary', [tf('references.sites', filteredSites, filteredFiles.length)]));
