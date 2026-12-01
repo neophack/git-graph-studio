@@ -270,6 +270,29 @@ describe('the build wiring (module 15)', () => {
 	});
 });
 
+describe('the incremental frontend build (module 15)', () => {
+	it('rebuilds a stamped output when any required static asset is missing', async () => {
+		const { frontendOutputComplete } = await import('../scripts/vite-if-changed.mjs');
+		const root = mkdtempSync(join(tmpdir(), 'ggs-vite-output-'));
+		onTestFinished(() => rmSync(root, { recursive: true, force: true }));
+		const dist = join(root, 'target', 'studio', 'dist');
+		mkdirSync(dist, { recursive: true });
+		writeFileSync(join(dist, 'index.html'), '<html></html>');
+		expect(frontendOutputComplete(root)).toBe(false);
+
+		mkdirSync(join(dist, 'theme'), { recursive: true });
+		writeFileSync(join(dist, 'theme', 'dark-modern.css'), ':root{}');
+		expect(frontendOutputComplete(root)).toBe(false);
+
+		mkdirSync(join(dist, 'icons'), { recursive: true });
+		writeFileSync(join(dist, 'icons', 'icon.png'), 'icon');
+		expect(frontendOutputComplete(root)).toBe(true);
+
+		rmSync(join(dist, 'theme', 'dark-modern.css'));
+		expect(frontendOutputComplete(root)).toBe(false);
+	});
+});
+
 // The Windows uninstaller's cleanup outside the install directory (src-tauri/nsis-hooks.nsh,
 // 2026-10-12): the rules that make it safe are pinned here, since the NSIS itself only
 // runs on a real uninstall.
