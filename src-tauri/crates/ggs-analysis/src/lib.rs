@@ -1234,10 +1234,12 @@ mod tests {
             "src/app.c",
             "#include \"cfg.h\"\nvoid fast_fn(void) {}\nvoid slow_fn(void) {}\nint main(void) {\n#if ENABLE_FAST && defined(BUILD_A)\n    fast_fn();\n#else\n    slow_fn();\n#endif\n    return 0;\n}\n",
         );
-        let cc_json = format!(
-            r#"[{{"directory":"{}","file":"src/app.c","arguments":["cc","-DBUILD_A","-Iinclude","-c","src/app.c"]}}]"#,
-            dir.path().display()
-        );
+        let cc_json = serde_json::json!([{
+            "directory": dir.path(),
+            "file": "src/app.c",
+            "arguments": ["cc", "-DBUILD_A", "-Iinclude", "-c", "src/app.c"]
+        }])
+        .to_string();
         write(dir.path(), "compile_commands.json", &cc_json);
         let root = dir.path().display().to_string();
         let data = built(&root);

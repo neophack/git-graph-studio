@@ -746,7 +746,7 @@ fn extract_var_template_args(text: &str, cursor_line: usize) -> HashMap<String, 
         }
         let args: Vec<String> = head[lt + 1..gt]
             .split(',')
-            .filter_map(|a| normalize_type_name(a))
+            .filter_map(normalize_type_name)
             .collect();
         if args.is_empty() {
             continue;
