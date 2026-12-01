@@ -387,6 +387,7 @@ export const zhCn: typeof en = {
 	'search.more': '切换搜索详细信息',
 	'search.replaceAll': '全部替换',
 	'search.replaceAll.disabled': '全部替换（先执行搜索以启用）',
+	'search.replaceAll.invertDisabled': '全部替换（反向匹配时不可用）',
 	'search.noResults': '未找到结果。请检查配置的排除项和 gitignore 文件 - ',
 	'search.openSettings': '打开设置',
 	'search.noFolder': '尚未打开或指定文件夹。当前仅搜索已打开的文件 - ',

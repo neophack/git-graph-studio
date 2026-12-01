@@ -929,6 +929,27 @@ describe('Search view: the replace safety gates', () => {
 		expect(replace).toHaveBeenCalledTimes(1);
 	});
 
+	it('invert match disables every replace entry point instead of replacing the excluded matches', async () => {
+		streams([[{ path: 'a.txt', matches: [{ line: 2, column: 1, length: 0, text: 'keep this line' }] }]]);
+		const replace = vi.fn(async () => ({ files: 1, replacements: 1 }));
+		backend.on('replace_in_files', replace);
+		const view = new SearchView(document.createElement('div'));
+		type(view.container.querySelector('.query-row input') as HTMLInputElement, 'x');
+		click(view.container.querySelector('button[title="Show lines that do NOT match the pattern"]')!);
+		await view.runSearch();
+
+		const button = view.container.querySelector('.replace-row .action-btn[title*="Replace All"]') as HTMLButtonElement;
+		expect(button.disabled).toBe(true);
+		expect(button.title).toBe('Replace All (Unavailable with Invert Match)');
+		expect(view.container.querySelector('.file-replace')).toBeNull();
+		rightClick(view.container.querySelector('.search-file-head')!);
+		expect(menuLabels()).not.toContain('Replace All');
+		key(document, 'Escape');
+
+		await view.replaceAll();
+		expect(replace).not.toHaveBeenCalled();
+	});
+
 	it('a per-result replace mid-debounce flushes the pending search: never the new query at old coordinates', async () => {
 		const answers: Record<string, FileMatches[]> = {
 			x: [{ path: 'a.txt', matches: [{ line: 1, column: 1, length: 1, text: 'x' }] }],

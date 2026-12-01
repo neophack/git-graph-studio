@@ -387,6 +387,7 @@ export const en = {
 	'search.more': 'Toggle Search Details',
 	'search.replaceAll': 'Replace All',
 	'search.replaceAll.disabled': 'Replace All (Submit Search to Enable)',
+	'search.replaceAll.invertDisabled': 'Replace All (Unavailable with Invert Match)',
 	'search.noResults': 'No results found. Review your configured exclusions and check your gitignore files - ',
 	'search.openSettings': 'Open Settings',
 	'search.noFolder': 'You have not opened or specified a folder. Only open files are currently searched - ',

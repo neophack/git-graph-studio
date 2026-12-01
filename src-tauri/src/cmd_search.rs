@@ -13,7 +13,9 @@ use tauri::State;
 use ggs_fs::{cached_file_list, walk_files};
 use ggs_index::compare::{compare_roots, DirDiffEntry};
 use ggs_index::hexdiff::{hex_of, HexDiff};
-use ggs_index::replace::{replace_one_in_file, replace_root_with_options, ReplaceOutcome};
+use ggs_index::replace::{
+    replace_one_in_file_with_options, replace_root_with_options, ReplaceOutcome,
+};
 use ggs_index::scan::{build_text_matcher, select_paths, FileMatches, SearchMatch};
 use ggs_index::search::{
     search_files_with_options, search_root_with_options, SearchEvent, SearchOptions, SearchOutcome,
@@ -216,6 +218,8 @@ pub async fn replace_in_files(
     preserve_case: Option<bool>,
     skip_comments: Option<bool>,
     only_comments: Option<bool>,
+    one_per_line: Option<bool>,
+    invert_match: Option<bool>,
     files: Option<Vec<String>>,
 ) -> Result<ReplaceOutcome, String> {
     let root = repo
@@ -239,6 +243,8 @@ pub async fn replace_in_files(
         preserve_case.unwrap_or(false),
         skip_comments.unwrap_or(false),
         only_comments.unwrap_or(false),
+        one_per_line.unwrap_or(false),
+        invert_match.unwrap_or(false),
     )?;
     cache.invalidate();
     Ok(outcome)
@@ -264,7 +270,14 @@ pub async fn search_replace_one(
     repo: Option<String>,
     word_only: Option<bool>,
     preserve_case: Option<bool>,
+    skip_comments: Option<bool>,
+    only_comments: Option<bool>,
+    one_per_line: Option<bool>,
+    invert_match: Option<bool>,
 ) -> Result<Vec<SearchMatch>, String> {
+    if invert_match.unwrap_or(false) {
+        return Err("Replace is unavailable with Invert Match".into());
+    }
     if Path::new(&path).is_absolute() || path.split(['/', '\\']).any(|segment| segment == "..") {
         return Err(format!(
             "{path}: only a workspace-relative result path is accepted"
@@ -273,7 +286,7 @@ pub async fn search_replace_one(
     let root = repo
         .or_else(|| roots.inner().first())
         .ok_or_else(|| "No folder is open".to_string())?;
-    let outcome = replace_one_in_file(
+    let outcome = replace_one_in_file_with_options(
         &Path::new(&root).join(&path),
         line,
         column,
@@ -283,6 +296,9 @@ pub async fn search_replace_one(
         case_sensitive,
         word_only.unwrap_or(false),
         preserve_case.unwrap_or(false),
+        skip_comments.unwrap_or(false),
+        only_comments.unwrap_or(false),
+        one_per_line.unwrap_or(false),
     )?;
     cache.invalidate();
     Ok(outcome.matches)

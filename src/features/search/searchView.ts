@@ -845,6 +845,7 @@ export class SearchView {
 	 *  per-file replace; the dirty-buffer gate and the workspace Replace All's confirmation
 	 *  are the asks. */
 	private async replaceFileAll(file: FileMatches): Promise<void> {
+		if (this.options.invertMatch) return;
 		if (this.results.indexOf(file) === -1) return;
 		await this.flushPendingSearch();
 		if (this.results.indexOf(file) === -1) return;
@@ -862,6 +863,9 @@ export class SearchView {
 	 *  replacement runs with the same matcher across every root. One confirmation — the
 	 *  counts and, when open editors hold unsaved changes among the targets, their names. */
 	async replaceAll(): Promise<void> {
+		// Inverted rows are non-matches and carry no span to replace; never run the positive
+		// query against the lines this mode deliberately excluded.
+		if (this.options.invertMatch) return;
 		// The dialog's counts describe `this.results`, but the replacement runs `this.query`:
 		// a query edited within the typing pause (its search still on the debounce timer) or a
 		// search still streaming would have the dialog confirm one count while the backend
@@ -913,10 +917,12 @@ export class SearchView {
 	private render(error: string | null = null): void {
 		this.messageArea.innerHTML = '';
 		this.progress.classList.toggle('running', this.searching);
-		const replaceEnabled = this.results.length > 0;
+		const replaceEnabled = this.results.length > 0 && !this.options.invertMatch;
 		this.replaceAllButton.disabled = !replaceEnabled;
 		// VS Code's Replace All button title carries the disabled state's explanation.
-		this.replaceAllButton.title = replaceEnabled ? t('search.replaceAll') : t('search.replaceAll.disabled');
+		this.replaceAllButton.title = replaceEnabled
+			? t('search.replaceAll')
+			: t(this.options.invertMatch ? 'search.replaceAll.invertDisabled' : 'search.replaceAll.disabled');
 
 		if (error) {
 			this.messageArea.appendChild(el('div', 'search-error', [error]));
@@ -1001,7 +1007,7 @@ export class SearchView {
 			el('span', 'label', [basename(file.path)]),
 			folder ? el('span', 'description', [folder]) : null,
 			el('span', 'badge', [String(this.hitCount(file.matches))]),
-			fileReplace
+			this.options.invertMatch ? null : fileReplace
 		]);
 		head.title = file.path;
 		head.addEventListener('click', () => this.setCollapsed(file, !this.collapsed.has(this.fileKey(file))));
@@ -1145,8 +1151,8 @@ export class SearchView {
 		const absolute = this.absolutePath(file);
 		const entries: MenuEntry[] = [
 			...(match ? [{ label: t('search.copy'), run: () => void writeText(match.text) }] : []),
-			...(match && match.length > 0 && this.showReplace ? [{ label: t('search.replaceMatch'), run: () => void this.replaceOne(file, match) }] : []),
-			...(match === null && this.showReplace ? [{ label: t('search.replaceAll'), run: () => void this.replaceFileAll(file) }] : []),
+			...(match && match.length > 0 && this.showReplace && !this.options.invertMatch ? [{ label: t('search.replaceMatch'), run: () => void this.replaceOne(file, match) }] : []),
+			...(match === null && this.showReplace && !this.options.invertMatch ? [{ label: t('search.replaceAll'), run: () => void this.replaceFileAll(file) }] : []),
 			{ label: t('search.copyPath'), keybinding: 'Shift+Alt+C', run: () => void writeText(absolute) },
 			{ label: t('search.copyAll'), run: () => void writeText(this.results.map((result) => this.absolutePath(result)).join('\n')) },
 			'separator',

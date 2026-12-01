@@ -104,6 +104,7 @@ fn replace_per_line(
     preserve_case: bool,
     code_mask: Option<&crate::symbols::mask::CodeMask>,
     only_comments: bool,
+    one_per_line: bool,
 ) -> (Vec<u8>, usize) {
     let mut out = Vec::with_capacity(bytes.len());
     let mut count = 0usize;
@@ -126,6 +127,7 @@ fn replace_per_line(
             let line_text = (code_mask.is_some() || preserve_case)
                 .then(|| String::from_utf8_lossy(line).into_owned());
             let mut cursor = 0usize;
+            let mut replaced_on_line = false;
             for (ms, me, expanded) in hits {
                 if let Some(mask) = code_mask {
                     let col0 = line_text
@@ -140,7 +142,7 @@ fn replace_per_line(
                         continue;
                     }
                 }
-                if ms < cursor {
+                if ms < cursor || one_per_line && replaced_on_line {
                     continue;
                 }
                 out.extend_from_slice(&line[cursor..ms]);
@@ -153,6 +155,7 @@ fn replace_per_line(
                     out.extend_from_slice(&expanded);
                 }
                 cursor = me;
+                replaced_on_line = true;
             }
             out.extend_from_slice(&line[cursor..]);
         }
@@ -206,6 +209,39 @@ pub fn replace_one_in_file(
     word_only: bool,
     preserve_case: bool,
 ) -> Result<ReplaceOneOutcome, String> {
+    replace_one_in_file_with_options(
+        path,
+        line_no,
+        column,
+        query,
+        replacement,
+        is_regex,
+        case_sensitive,
+        word_only,
+        preserve_case,
+        false,
+        false,
+        false,
+    )
+}
+
+/// The single-match rewrite with the search view's display filters applied to the remaining
+/// rows it answers: a comment/string scope and one-match-per-line survive the local update.
+#[allow(clippy::too_many_arguments)]
+pub fn replace_one_in_file_with_options(
+    path: &Path,
+    line_no: usize,
+    column: usize,
+    query: &str,
+    replacement: &str,
+    is_regex: bool,
+    case_sensitive: bool,
+    word_only: bool,
+    preserve_case: bool,
+    skip_comments: bool,
+    only_comments: bool,
+    one_per_line: bool,
+) -> Result<ReplaceOneOutcome, String> {
     if query.is_empty() {
         return Err("an empty query replaces nothing".into());
     }
@@ -252,11 +288,25 @@ pub fn replace_one_in_file(
                 new_line.extend_from_slice(&line[..ms]);
                 new_line.extend_from_slice(done.as_bytes());
                 new_line.extend_from_slice(&line[me..]);
-                let remaining = line_matches(&new_line, &matcher, line_no);
+                let mut remaining = line_matches(&new_line, &matcher, line_no);
                 let mut bytes = Vec::with_capacity(text.len() - line.len() + new_line.len());
                 bytes.extend_from_slice(&text[..start]);
                 bytes.extend_from_slice(&new_line);
                 bytes.extend_from_slice(&text[line_end..]);
+                if skip_comments || only_comments {
+                    let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("");
+                    let mask = crate::symbols::mask::mask_for_ext(
+                        ext,
+                        &String::from_utf8_lossy(&bytes),
+                    );
+                    remaining.retain(|m| {
+                        let masked = mask.is_masked(line_no - 1, m.column.saturating_sub(1));
+                        if only_comments { masked } else { !masked }
+                    });
+                }
+                if one_per_line {
+                    remaining.truncate(1);
+                }
                 write_atomic(path, &encode_searchable(bytes, encoding))
                     .map_err(|e| format!("{}: {e}", path.display()))?;
                 return Ok(ReplaceOneOutcome { matches: remaining });
@@ -300,11 +350,14 @@ pub fn replace_root(
         preserve_case,
         false,
         false,
+        false,
+        false,
     )
 }
 
-/// Extended rewrite over a file list supporting PCRE regexes plus `skip_comments` and
-/// `only_comments` mask filtering.
+/// Extended rewrite over a file list supporting PCRE regexes, comment/string scope and the
+/// search view's one-match-per-line display limit. Inverted lines have no match span to
+/// replace, so an inverted rewrite is refused rather than rewriting the excluded matches.
 #[allow(clippy::too_many_arguments)]
 pub fn replace_root_with_options(
     files: Vec<String>,
@@ -317,7 +370,12 @@ pub fn replace_root_with_options(
     preserve_case: bool,
     skip_comments: bool,
     only_comments: bool,
+    one_per_line: bool,
+    invert_match: bool,
 ) -> Result<ReplaceOutcome, String> {
+    if invert_match {
+        return Err("Replace All is unavailable with Invert Match".into());
+    }
     // An empty query would match the empty string at every byte position; like the search,
     // it is a no-op.
     if query.is_empty() {
@@ -346,6 +404,7 @@ pub fn replace_root_with_options(
                 preserve_case,
                 code_mask.as_ref(),
                 only_comments,
+                one_per_line,
             );
             // Report a failed write instead of discarding the count, which would make the
             // replace look like it never matched anything.
@@ -819,6 +878,8 @@ mod tests {
             false,
             true,
             false,
+            false,
+            false,
         )
         .unwrap();
         assert_eq!(out.replacements, 1);
@@ -863,5 +924,77 @@ mod tests {
             std::fs::read_to_string(&file).unwrap(),
             "// target in comment\nint metric = 1;\nint dup_single = 2;\n"
         );
+    }
+
+    #[test]
+    fn replace_matches_the_displayed_scope_and_line_limit() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("demo.c");
+        let original = "int target = target; // target\n";
+        std::fs::write(&file, original).unwrap();
+        let root = dir.path().display().to_string();
+
+        let out = replace_root_with_options(
+            vec!["demo.c".to_owned()],
+            &root,
+            "target",
+            "value",
+            false,
+            true,
+            false,
+            false,
+            true,
+            false,
+            true,
+            false,
+        )
+        .unwrap();
+        assert_eq!(out.replacements, 1);
+        assert_eq!(
+            std::fs::read_to_string(&file).unwrap(),
+            "int value = target; // target\n"
+        );
+
+        std::fs::write(&file, original).unwrap();
+        let one = replace_one_in_file_with_options(
+            &file, 1, 5, "target", "value", false, true, false, false, true, false, true,
+        )
+        .unwrap();
+        assert_eq!(one.matches.len(), 1);
+        assert_eq!(one.matches[0].column, 13);
+        assert_eq!(one.matches[0].text, "int value = target; // target");
+        assert_eq!(
+            std::fs::read_to_string(&file).unwrap(),
+            "int value = target; // target\n"
+        );
+
+        std::fs::write(&file, original).unwrap();
+        let comment = replace_one_in_file_with_options(
+            &file, 1, 25, "target", "note", false, true, false, false, false, true, true,
+        )
+        .unwrap();
+        assert!(comment.matches.is_empty());
+        assert_eq!(
+            std::fs::read_to_string(&file).unwrap(),
+            "int target = target; // note\n"
+        );
+
+        std::fs::write(&file, original).unwrap();
+        let inverted = replace_root_with_options(
+            vec!["demo.c".to_owned()],
+            &root,
+            "target",
+            "value",
+            false,
+            true,
+            false,
+            false,
+            false,
+            false,
+            false,
+            true,
+        );
+        assert!(inverted.is_err());
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), original);
     }
 }
