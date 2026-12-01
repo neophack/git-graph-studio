@@ -203,8 +203,10 @@ export class RelationPage {
 	private syncHeader(): void {
 		const root = this.graph.getRoot();
 		const stats = this.graph.getStats();
+		const depthPart = stats.depth > 1 ? ` · D${stats.depth}` : '';
+		const cyclePart = stats.cyclesDetected > 0 ? ` · ↻${stats.cyclesDetected}` : '';
 		this.titleEl.textContent = root
-			? `${root.name} (${stats.nodes} · ${stats.edges})`
+			? `${root.name} (${stats.nodes} · ${stats.edges}${depthPart}${cyclePart})`
 			: t('relations.tabEmptyTitle');
 		this.titleEl.title = root ? `${root.name} (${root.kind})\n${root.path}:${root.line + 1}` : '';
 

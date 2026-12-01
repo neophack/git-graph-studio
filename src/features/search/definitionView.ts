@@ -3,7 +3,8 @@
 // as one coherent set): the file stands as a live read-only view — scrolled
 // to the declaration, the symbol's own line span marked as the selection — not a slice.
 // Enriched with:
-// - Back/Forward navigation history for chain-browsing identifiers inside the pane
+// - Back/Forward navigation history (toolbar + Alt+Left / Alt+Right) for chain-browsing
+// - Direct toolbar actions (Open in Editor, Copy Definition Code, Pin)
 // - Multi-definition switcher (declaration vs. implementation / overloads)
 // - Native 9-volume metadata bar (`.ggs_sym` effective lines, control-flow complexity,
 //   goto count, parameter count; `.ggs_xc`/`.ggs_xr` code vs. comment reference counts)
@@ -137,6 +138,8 @@ export class DefinitionView {
 	private readonly body: HTMLElement;
 	private readonly backButton: HTMLButtonElement;
 	private readonly forwardButton: HTMLButtonElement;
+	private readonly openButton: HTMLButtonElement;
+	private readonly copyCodeButton: HTMLButtonElement;
 	private readonly pinButton: HTMLButtonElement;
 
 	private pinned = false;
@@ -165,14 +168,34 @@ export class DefinitionView {
 
 	constructor() {
 		this.body = el('div', 'def-body');
+		this.body.tabIndex = 0;
 		this.body.addEventListener('click', this.onBodyClick);
 		this.body.addEventListener('contextmenu', this.onBodyContextMenu);
+		this.body.addEventListener('keydown', (event) => {
+			if (event.altKey && event.key === 'ArrowLeft') {
+				event.preventDefault();
+				this.goHistory(-1);
+			} else if (event.altKey && event.key === 'ArrowRight') {
+				event.preventDefault();
+				this.goHistory(1);
+			}
+		});
 		this.element = el('div', 'panel-body def-panel', [this.body]);
 		this.element.hidden = true;
 		this.backButton = actionButton('arrow-left', t('relations.back'), () => this.goHistory(-1));
 		this.forwardButton = actionButton('arrow-right', t('relations.forward'), () => this.goHistory(1));
+		this.openButton = actionButton('go-to-file', t('definition.openInEditor'), () => {
+			if (this.subject) this.onOpenDefinition?.(this.subject.path, this.subject.line + 1);
+		});
+		this.copyCodeButton = actionButton('copy', t('definition.copyCode'), () => this.copyCurrentSnippet());
 		this.pinButton = actionButton('pin', t('definition.pin'), () => this.togglePin());
-		this.actions = el('div', 'actions', [this.backButton, this.forwardButton, this.pinButton]);
+		this.actions = el('div', 'actions', [
+			this.backButton,
+			this.forwardButton,
+			this.openButton,
+			this.copyCodeButton,
+			this.pinButton
+		]);
 		this.headerInfo = el('button', 'def-header-info') as HTMLButtonElement;
 		this.headerInfo.type = 'button';
 		this.headerInfo.hidden = true;
@@ -183,10 +206,26 @@ export class DefinitionView {
 		onLocaleChange(() => {
 			this.pinButton.title = this.pinned ? t('definition.unpin') : t('definition.pin');
 			this.pinButton.setAttribute('aria-label', this.pinButton.title);
+			this.openButton.title = t('definition.openInEditor');
+			this.openButton.setAttribute('aria-label', this.openButton.title);
+			this.copyCodeButton.title = t('definition.copyCode');
+			this.copyCodeButton.setAttribute('aria-label', this.copyCodeButton.title);
 			this.paintHistoryButtons();
 			this.render();
 		});
 		this.render();
+	}
+
+	private copyCurrentSnippet(): void {
+		if (!this.subject || !this.fileLines) return;
+		const selEnd = this.selectionEnd(this.subject, this.fileLines);
+		copyText(this.fileLines.slice(this.subject.line, selEnd + 1).join('\n'));
+		this.copyCodeButton.innerHTML = '';
+		this.copyCodeButton.appendChild(icon('check'));
+		setTimeout(() => {
+			this.copyCodeButton.innerHTML = '';
+			this.copyCodeButton.appendChild(icon('copy'));
+		}, 900);
 	}
 
 	private paintHistoryButtons(): void {
@@ -358,11 +397,11 @@ export class DefinitionView {
 			);
 			const btn = el('button', 'def-meta-pill def-meta-action', [
 				icon('references'),
-				el('span', undefined, [`${curIdx + 1}/${this.siblingDefs.length} defs`]),
+				el('span', undefined, [tf('definition.defsCount', curIdx + 1, this.siblingDefs.length)]),
 				icon('chevron-down')
 			]) as HTMLButtonElement;
 			btn.type = 'button';
-			btn.title = 'Switch between definitions / declarations';
+			btn.title = t('definition.switchDef');
 			btn.addEventListener('click', (event) => {
 				const entries: MenuEntry[] = this.siblingDefs.map((d) => ({
 					label: `${d.kind} · ${splitDirAndBase(d.path).file}:${d.line + 1}`,
@@ -391,10 +430,10 @@ export class DefinitionView {
 
 		// Reference count (`.ggs_xc` code files + `.ggs_xr` \ `.ggs_xc` comment/doc files).
 		if (this.refStats && (this.refStats.files > 0 || (this.refStats.commentFiles ?? 0) > 0)) {
-			const commentPart = (this.refStats.commentFiles ?? 0) > 0 ? ` (+${this.refStats.commentFiles} docs)` : '';
+			const commentPart = (this.refStats.commentFiles ?? 0) > 0 ? tf('definition.docsExtra', this.refStats.commentFiles!) : '';
 			const refEl = el(this.onFindReferences ? 'button' : 'span', `def-meta-pill${this.onFindReferences ? ' def-meta-action' : ''}`, [
 				icon('search'),
-				el('span', undefined, [`${this.refStats.files} files${commentPart}`])
+				el('span', undefined, [`${tf('definition.filesCount', this.refStats.files)}${commentPart}`])
 			]);
 			if (this.onFindReferences) {
 				(refEl as HTMLButtonElement).type = 'button';
@@ -420,7 +459,7 @@ export class DefinitionView {
 		// Inline macro expansion banner for `#define` macros.
 		if (this.macroExpansion && this.macroExpansion.expanded) {
 			const box = el('div', 'def-macro-box', [
-				el('span', 'def-macro-tag', ['Macro']),
+				el('span', 'def-macro-tag', [t('definition.macro')]),
 				el('code', 'def-macro-val', [this.macroExpansion.expanded])
 			]);
 			host.appendChild(box);
@@ -436,6 +475,8 @@ export class DefinitionView {
 	private render(): void {
 		this.body.textContent = '';
 		this.metaHost = null;
+		this.openButton.disabled = this.subject === null;
+		this.copyCodeButton.disabled = this.subject === null || this.fileLines === null;
 		if (!this.subject) {
 			this.headerInfo.textContent = '';
 			this.headerInfo.title = '';
@@ -611,7 +652,7 @@ export class DefinitionView {
 				label: t('analysis.modules.copyPath'),
 				run: () => copyText(`${subject.path}:${subject.line + 1}`)
 			}, {
-				label: 'Copy Definition Code',
+				label: t('definition.copyCode'),
 				run: () => copyText(snippet)
 			});
 		}

@@ -88,3 +88,25 @@
 }
 .sw-sort:hover { background: var(--vscode-toolbar-hoverBackground); color: var(--vscode-sideBar-foreground); }
 .sw-sort > .codicon { font-size: 12px; }
+.sw-head-actions { display: inline-flex; align-items: center; gap: 2px; flex: none; }
+.sw-head-actions .action-btn { width: 20px; height: 20px; }
+.sw-head-actions .action-btn .codicon { font-size: 13px; }
+.sw-kind-bar {
+	display: flex; align-items: center; flex-wrap: wrap; gap: 4px; padding: 4px 10px; flex: none;
+	border-bottom: 1px solid color-mix(in srgb, var(--vscode-panel-border) 70%, transparent);
+	background: color-mix(in srgb, var(--vscode-editor-foreground, #888) 2.5%, transparent);
+}
+.sw-kind-pill {
+	display: inline-flex; align-items: center; gap: 4px; height: 19px; padding: 0 7px; border-radius: 999px;
+	font-size: 10.5px; cursor: pointer; white-space: nowrap;
+	border: 1px solid color-mix(in srgb, var(--vscode-editor-foreground, #888) 16%, transparent);
+	background: transparent; color: var(--vscode-descriptionForeground);
+	transition: background 120ms ease, border-color 120ms ease, color 120ms ease;
+}
+.sw-kind-pill:hover { color: var(--vscode-foreground); border-color: color-mix(in srgb, var(--vscode-focusBorder, #0078d4) 55%, transparent); }
+.sw-kind-pill.active {
+	background: var(--vscode-button-background, #0078d4); color: var(--vscode-button-foreground, #fff);
+	border-color: var(--vscode-button-background, #0078d4); font-weight: 500;
+}
+.sw-kind-count { opacity: 0.78; font-size: 10px; font-variant-numeric: tabular-nums; }
+.sw-kind-pill.active .sw-kind-count { opacity: 0.92; }

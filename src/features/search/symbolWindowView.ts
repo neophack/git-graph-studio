@@ -14,11 +14,10 @@ import { symbolFileOutline, symbolLocals } from '../../platform/ipc/symbols';
 
 import { t, type LocaleKey } from '../../platform/i18n';
 import { load, save } from '../../platform/state';
-import { notify, quickInput } from '../../platform/ui/index';
+import { actionButton, el, icon, notify, quickInput, relativeTo, showContextMenu, type MenuEntry } from '../../platform/ui/index';
 import { KIND_ICONS } from './contextView';
 import { RelationGraphView, type RelationRoot } from './relationGraph';
 import type { DefinitionSubject } from './definitionView';
-import { el, icon, relativeTo } from '../../platform/ui/index';
 
 import type { FileOutlineImport, FileOutlineSymbol, ScopeDefinition } from '../../platform/ipc/symbols';
 
@@ -54,16 +53,51 @@ function sameLocals(a: ScopeDefinition[] | null, b: ScopeDefinition[] | null): b
 }
 
 /** Lightweight structural fingerprint for the outline rows so unchanged refreshes skip DOM work. */
+type SymbolKindBucket = 'all' | 'fn' | 'type' | 'var' | 'macro';
+
+const KIND_BUCKETS: readonly { id: SymbolKindBucket; labelKey: LocaleKey }[] = [
+	{ id: 'all', labelKey: 'symbols.window.kind.all' },
+	{ id: 'fn', labelKey: 'symbols.window.kind.fn' },
+	{ id: 'type', labelKey: 'symbols.window.kind.type' },
+	{ id: 'var', labelKey: 'symbols.window.kind.var' },
+	{ id: 'macro', labelKey: 'symbols.window.kind.macro' }
+];
+
+function kindBucketOf(kind: string): Exclude<SymbolKindBucket, 'all'> {
+	switch (kind) {
+		case 'function':
+		case 'method':
+		case 'constructor':
+			return 'fn';
+		case 'class':
+		case 'struct':
+		case 'union':
+		case 'interface':
+		case 'enum':
+		case 'type':
+		case 'typedef':
+		case 'namespace':
+		case 'module':
+		case 'package':
+			return 'type';
+		case 'macro':
+			return 'macro';
+		default:
+			return 'var';
+	}
+}
+
 function outlineFingerprint(
 	path: string | null,
 	loaded: boolean,
 	failed: boolean,
 	sortMode: SymbolSortMode,
 	filter: string,
+	kindFilter: SymbolKindBucket,
 	collapsed: Set<string>,
 	symbols: FileOutlineSymbol[]
 ): string {
-	const head = `${path ?? ''}\u0001${loaded ? 1 : 0}\u0001${failed ? 1 : 0}\u0001${sortMode}\u0001${filter}\u0001${[...collapsed].sort().join(',')}`;
+	const head = `${path ?? ''}\u0001${loaded ? 1 : 0}\u0001${failed ? 1 : 0}\u0001${sortMode}\u0001${filter}\u0001${kindFilter}\u0001${[...collapsed].sort().join(',')}`;
 	const body = symbols.map((s) => `${s.kind}|${s.container ?? ''}|${s.name}|${s.line}|${s.endLine}`).join('\u0002');
 	return `${head}\u0000${body}`;
 }
@@ -241,6 +275,7 @@ export class SymbolWindowView {
 	private importsCollapsed = false;
 
 	private filterText = '';
+	private kindFilter: SymbolKindBucket = 'all';
 
 	/** The sort's state — the three states, persisted; only the line sort folds. */
 	private sortMode: SymbolSortMode = load<SymbolSortMode>('symbolWindow.sort', 'line');
@@ -251,6 +286,9 @@ export class SymbolWindowView {
 
 	/** The sort cycle's header button — the cycle command living on the head. */
 	private readonly sortButton: HTMLButtonElement;
+	private readonly collapseAllBtn: HTMLButtonElement;
+	private readonly expandAllBtn: HTMLButtonElement;
+	private readonly kindBar: HTMLElement;
 
 	/** The cursor line the highlight is painted for (0-based); -1 is none. */
 	private cursorLine = -1;
@@ -344,8 +382,18 @@ export class SymbolWindowView {
 		});
 		this.sortButton = el('button', 'sw-sort');
 		this.sortButton.addEventListener('click', () => this.cycleSort());
-		const header = el('div', 'sw-header', [icon('symbol-class'), this.title, this.filterInput, this.sortButton]);
+		this.collapseAllBtn = actionButton('collapse-all', t('symbols.window.collapseAll'), () => this.collapseAll());
+		this.expandAllBtn = actionButton('expand-all', t('symbols.window.expandAll'), () => this.expandAll());
+		const header = el('div', 'sw-header', [
+			icon('symbol-class'),
+			this.title,
+			this.filterInput,
+			this.sortButton,
+			el('div', 'sw-head-actions', [this.collapseAllBtn, this.expandAllBtn])
+		]);
 		this.paintSort();
+		this.kindBar = el('div', 'sw-kind-bar');
+		this.kindBar.hidden = true;
 
 		this.importsSlot = el('div', 'sw-slot-imports');
 		this.localsSlot = el('div', 'sw-slot-locals');
@@ -387,7 +435,7 @@ export class SymbolWindowView {
 		this.sash.setAttribute('role', 'separator');
 		this.sash.addEventListener('pointerdown', (event) => this.beginSashDrag(event));
 		this.graphSection.append(this.graphHead, this.graph.element);
-		container.append(header, this.body, this.sash, this.graphSection);
+		container.append(header, this.kindBar, this.body, this.sash, this.graphSection);
 		this.render();
 	}
 
@@ -520,6 +568,7 @@ export class SymbolWindowView {
 		}
 		// Switching to a different file: reset per-file fold & scroll state cleanly.
 		this.liveRootActive = false;
+		this.kindFilter = 'all';
 		this.collapsed.clear();
 		this.generation++;
 		this.loadedPath = null;
@@ -595,10 +644,46 @@ export class SymbolWindowView {
 	private render(): void {
 		this.title.textContent = this.targetPath === null ? '' : baseName(this.targetPath);
 		this.title.title = this.targetPath ?? '';
+		this.paintKindBar();
 		this.patchImports();
 		this.patchLocals();
 		this.patchOutline();
 		this.updateHighlight();
+	}
+
+	private paintKindBar(): void {
+		const hasSymbols = this.targetPath !== null && this.symbols.length > 0;
+		this.collapseAllBtn.disabled = !hasSymbols;
+		this.expandAllBtn.disabled = !hasSymbols;
+		this.kindBar.textContent = '';
+		if (!hasSymbols) {
+			this.kindBar.hidden = true;
+			return;
+		}
+		const counts: Record<SymbolKindBucket, number> = { all: this.symbols.length, fn: 0, type: 0, var: 0, macro: 0 };
+		for (const sym of this.symbols) counts[kindBucketOf(sym.kind)]++;
+		const nonEmpty = KIND_BUCKETS.filter((b) => b.id !== 'all' && counts[b.id] > 0);
+		if (nonEmpty.length <= 1) {
+			if (this.kindFilter !== 'all') this.kindFilter = 'all';
+			this.kindBar.hidden = true;
+			return;
+		}
+		this.kindBar.hidden = false;
+		for (const bucket of KIND_BUCKETS) {
+			if (bucket.id !== 'all' && counts[bucket.id] === 0) continue;
+			const pill = el('button', `sw-kind-pill${this.kindFilter === bucket.id ? ' active' : ''}`, [
+				t(bucket.labelKey),
+				el('span', 'sw-kind-count', [String(counts[bucket.id])])
+			]) as HTMLButtonElement;
+			pill.type = 'button';
+			pill.addEventListener('click', () => {
+				this.kindFilter = bucket.id;
+				this.paintKindBar();
+				this.patchOutline();
+				this.updateHighlight();
+			});
+			this.kindBar.appendChild(pill);
+		}
 	}
 
 	/** Patch ONLY `importsSlot` when imports or collapse state changed, compensating
@@ -642,6 +727,7 @@ export class SymbolWindowView {
 			this.failed,
 			this.sortMode,
 			this.filterText,
+			this.kindFilter,
 			this.collapsed,
 			this.symbols
 		);
@@ -662,7 +748,10 @@ export class SymbolWindowView {
 			return;
 		}
 		const query = this.filterText;
-		const rows = this.sortMode === 'line' ? outlineRows(this.symbols, query, this.collapsed) : flatRows(this.symbols, this.sortMode, query);
+		const source = this.kindFilter === 'all'
+			? this.symbols
+			: this.symbols.filter((s) => kindBucketOf(s.kind) === this.kindFilter);
+		const rows = this.sortMode === 'line' ? outlineRows(source, query, this.collapsed) : flatRows(source, this.sortMode, query);
 		const frag = document.createDocumentFragment();
 		for (const row of rows) frag.appendChild(this.symbolRow(row));
 		this.outlineSlot.appendChild(frag);
@@ -808,6 +897,37 @@ export class SymbolWindowView {
 			this.lastUserInteractAt = Date.now();
 			this.setLiveRoot({ kind: symbol.kind, name: symbol.name, path, line: symbol.line });
 			this.onOpen?.(path, symbol.line + 1);
+		});
+		row.addEventListener('contextmenu', (event) => {
+			event.preventDefault();
+			const repo = this.provideRepo?.() ?? null;
+			const relPath = repo && /^([a-zA-Z]:[\\/]|\\|\/)/.test(path) ? relativeTo(repo, path) : path;
+			const entries: MenuEntry[] = [
+				{
+					label: t('symbols.window.showDefinition'),
+					run: () => this.onShowDefinition?.({
+						kind: symbol.kind,
+						name: symbol.name,
+						path: relPath,
+						line: symbol.line,
+						endLine: symbol.endLine
+					})
+				},
+				{
+					label: t('definition.openInEditor'),
+					run: () => this.onOpen?.(path, symbol.line + 1)
+				},
+				{
+					label: t('symbols.window.pinRelation'),
+					run: () => this.openGraphRoot({ kind: symbol.kind, name: symbol.name, path: relPath, line: symbol.line })
+				},
+				'separator',
+				{
+					label: t('symbols.window.copyName'),
+					run: () => { try { void navigator.clipboard?.writeText(fullName); } catch { /* noop */ } }
+				}
+			];
+			showContextMenu(event.clientX, event.clientY, entries);
 		});
 		this.renderedRows.push(row);
 		this.renderedSymbols.push(symbol);

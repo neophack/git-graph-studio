@@ -966,12 +966,14 @@ export class RelationGraphView {
 		this.onSelectNode?.(null);
 	}
 
-	getStats(): { nodes: number; edges: number; kind: RelationKind; isolatedKey: string | null } {
+	getStats(): { nodes: number; edges: number; kind: RelationKind; isolatedKey: string | null; depth: number; cyclesDetected: number } {
 		return {
 			nodes: this.lastScene?.nodes.length ?? this.visibleNodes().length,
 			edges: this.lastScene?.edges.length ?? this.visibleEdgeList().length,
 			kind: this.kind,
-			isolatedKey: this.isolatedKey
+			isolatedKey: this.isolatedKey,
+			depth: this.graphDepth,
+			cyclesDetected: this.cyclesDetected
 		};
 	}
 

@@ -662,8 +662,15 @@ class MetricsPage extends ReportPage<MetricRow> {
 
 /* ---------- Dead Code ---------- */
 
+type DeadSortId = 'lines' | 'name' | 'path';
+
 class DeadCodePage extends ReportPage<DeadRow> {
 	private includeExported = false;
+	private kindFilter = '';
+	private sortMode: DeadSortId = 'lines';
+	private readonly ribbonEl: HTMLElement;
+	private readonly kindHost: HTMLElement;
+	private readonly kpiHost: HTMLElement;
 
 	constructor(container: HTMLElement) {
 		const checkbox = el('input') as HTMLInputElement;
@@ -674,7 +681,39 @@ class DeadCodePage extends ReportPage<DeadRow> {
 			void this.start();
 		});
 		const label = el('label', 'an-option', [checkbox, t('analysis.deadcode.includeExported')]);
-		super(container, 'deadcode', [label]);
+		const sortSelect = el('select', 'an-sort') as HTMLSelectElement;
+		sortSelect.setAttribute('aria-label', t('analysis.deadcode.sort'));
+		for (const [val, key] of [
+			['lines', 'analysis.deadcode.sort.lines'],
+			['name', 'analysis.deadcode.sort.name'],
+			['path', 'analysis.deadcode.sort.path']
+		] as const) {
+			const opt = el('option', undefined, [t(key)]) as HTMLOptionElement;
+			opt.value = val;
+			sortSelect.appendChild(opt);
+		}
+		sortSelect.value = 'lines';
+		sortSelect.addEventListener('change', () => {
+			this.sortMode = sortSelect.value as DeadSortId;
+			this.sortRows();
+			this.render();
+		});
+		super(container, 'deadcode', [sortSelect, label]);
+		this.kindHost = el('div', 'an-metrics-presets');
+		this.kpiHost = el('div', 'an-metrics-kpis');
+		this.ribbonEl = el('div', 'an-metrics-ribbon', [this.kindHost, this.kpiHost]);
+		this.ribbonEl.hidden = true;
+		this.list.before(this.ribbonEl);
+	}
+
+	private sortRows(): void {
+		if (this.sortMode === 'lines') {
+			this.rows.sort((a, b) => b.lines - a.lines || a.path.localeCompare(b.path) || a.line - b.line);
+		} else if (this.sortMode === 'name') {
+			this.rows.sort((a, b) => a.name.toLowerCase().localeCompare(b.name.toLowerCase()) || a.path.localeCompare(b.path));
+		} else {
+			this.rows.sort((a, b) => a.path.localeCompare(b.path) || a.line - b.line);
+		}
 	}
 
 	protected async fetch(run: number): Promise<void> {
@@ -689,6 +728,7 @@ class DeadCodePage extends ReportPage<DeadRow> {
 			}
 		};
 		await analysisDeadCode(this.includeExported, onEvent);
+		if (this.isCurrent(run)) this.sortRows();
 	}
 
 	protected doneTitle(): string {
@@ -696,10 +736,52 @@ class DeadCodePage extends ReportPage<DeadRow> {
 	}
 
 	protected matches(row: DeadRow): boolean {
+		if (this.kindFilter && row.kind !== this.kindFilter) return false;
 		if (!this.filter) return true;
 		return row.name.toLowerCase().includes(this.filter)
 			|| row.path.toLowerCase().includes(this.filter)
 			|| (row.container ?? '').toLowerCase().includes(this.filter);
+	}
+
+	override render(): void {
+		super.render();
+		if (!this.ribbonEl) return;
+		if (this.rows.length === 0) {
+			this.ribbonEl.hidden = true;
+			return;
+		}
+		this.ribbonEl.hidden = false;
+		const kindCounts = new Map<string, number>();
+		let privateCount = 0;
+		let exportedCount = 0;
+		for (const row of this.rows) {
+			kindCounts.set(row.kind, (kindCounts.get(row.kind) ?? 0) + 1);
+			if (row.exported) exportedCount++;
+			else privateCount++;
+		}
+		if (this.kindFilter && !kindCounts.has(this.kindFilter)) this.kindFilter = '';
+		this.kindHost.textContent = '';
+		const addPill = (id: string, text: string) => {
+			const btn = el('button', `an-preset-pill${this.kindFilter === id ? ' active' : ''}`, [text]) as HTMLButtonElement;
+			btn.type = 'button';
+			btn.addEventListener('click', () => {
+				this.kindFilter = id;
+				this.render();
+			});
+			this.kindHost.appendChild(btn);
+		};
+		addPill('', `${t('analysis.deadcode.kind.all')} (${this.rows.length})`);
+		for (const [kind, count] of [...kindCounts.entries()].sort((a, b) => b[1] - a[1]).slice(0, 6)) {
+			addPill(kind, `${kind} (${count})`);
+		}
+		const visible = this.rows.filter((r) => this.matches(r));
+		const reclaimable = visible.reduce((sum, r) => sum + r.lines, 0);
+		this.kpiHost.textContent = '';
+		this.kpiHost.append(
+			el('span', 'an-kpi-chip warn', [tf('analysis.deadcode.kpi.reclaimable', reclaimable.toLocaleString())]),
+			el('span', 'an-kpi-chip', [tf('analysis.deadcode.kpi.privateCount', privateCount)]),
+			...(exportedCount > 0 ? [el('span', 'an-kpi-chip', [tf('analysis.deadcode.kpi.exportedCount', exportedCount)])] : [])
+		);
 	}
 
 	protected renderRow(row: DeadRow): HTMLElement {
@@ -733,8 +815,19 @@ const SEVERITY_ICONS: Record<string, string> = { error: 'error', warning: 'warni
 const SEVERITY_ORDER: Record<string, number> = { error: 0, warning: 1, info: 2 };
 
 class SecurityPage extends ReportPage<Finding> {
+	private sevFilter: '' | 'error' | 'warning' | 'info' = '';
+	private ruleFilter = '';
+	private readonly ribbonEl: HTMLElement;
+	private readonly sevHost: HTMLElement;
+	private readonly ruleHost: HTMLElement;
+
 	constructor(container: HTMLElement) {
 		super(container, 'security');
+		this.sevHost = el('div', 'an-metrics-presets');
+		this.ruleHost = el('div', 'an-metrics-kpis');
+		this.ribbonEl = el('div', 'an-metrics-ribbon', [this.sevHost, this.ruleHost]);
+		this.ribbonEl.hidden = true;
+		this.list.before(this.ribbonEl);
 	}
 
 	protected async fetch(run: number): Promise<void> {
@@ -757,11 +850,58 @@ class SecurityPage extends ReportPage<Finding> {
 	}
 
 	protected matches(row: Finding): boolean {
+		if (this.sevFilter && row.severity !== this.sevFilter) return false;
+		if (this.ruleFilter && row.ruleId !== this.ruleFilter) return false;
 		if (!this.filter) return true;
 		return row.message.toLowerCase().includes(this.filter)
 			|| row.ruleId.toLowerCase().includes(this.filter)
 			|| row.path.toLowerCase().includes(this.filter)
 			|| row.cwe.toLowerCase().includes(this.filter);
+	}
+
+	override render(): void {
+		super.render();
+		if (!this.ribbonEl) return;
+		if (this.rows.length === 0) {
+			this.ribbonEl.hidden = true;
+			return;
+		}
+		this.ribbonEl.hidden = false;
+		let errors = 0;
+		let warnings = 0;
+		let infos = 0;
+		const ruleCounts = new Map<string, number>();
+		for (const r of this.rows) {
+			if (r.severity === 'error') errors++;
+			else if (r.severity === 'warning') warnings++;
+			else infos++;
+			ruleCounts.set(r.ruleId, (ruleCounts.get(r.ruleId) ?? 0) + 1);
+		}
+		this.sevHost.textContent = '';
+		const addSev = (val: '' | 'error' | 'warning' | 'info', label: string, tone = '') => {
+			const btn = el('button', `an-preset-pill${tone ? ` ${tone}` : ''}${this.sevFilter === val ? ' active' : ''}`, [label]) as HTMLButtonElement;
+			btn.type = 'button';
+			btn.addEventListener('click', () => {
+				this.sevFilter = val;
+				this.render();
+			});
+			this.sevHost.appendChild(btn);
+		};
+		addSev('', tf('analysis.security.sev.all', this.rows.length));
+		if (errors > 0) addSev('error', tf('analysis.security.sev.error', errors), 'an-pill-danger');
+		if (warnings > 0) addSev('warning', tf('analysis.security.sev.warning', warnings), 'an-pill-warn');
+		if (infos > 0) addSev('info', tf('analysis.security.sev.info', infos));
+
+		this.ruleHost.textContent = '';
+		for (const [ruleId, count] of [...ruleCounts.entries()].sort((a, b) => b[1] - a[1]).slice(0, 5)) {
+			const chip = el('button', `an-preset-pill${this.ruleFilter === ruleId ? ' active' : ''}`, [`${ruleId} (${count})`]) as HTMLButtonElement;
+			chip.type = 'button';
+			chip.addEventListener('click', () => {
+				this.ruleFilter = this.ruleFilter === ruleId ? '' : ruleId;
+				this.render();
+			});
+			this.ruleHost.appendChild(chip);
+		}
 	}
 
 	protected renderRow(row: Finding): HTMLElement {
@@ -773,6 +913,7 @@ class SecurityPage extends ReportPage<Finding> {
 				el('span', 'label', [row.message]),
 				el('span', 'description', [`${row.path}:${row.line + 1}`])
 			]),
+			...(row.cwe ? [el('span', 'an-chip an-chip-muted', [row.cwe])] : []),
 			el('span', 'an-chip', [row.ruleId])
 		);
 		element.addEventListener('click', () => this.showDefinition({
@@ -821,8 +962,11 @@ class ModulePage implements AnalysisPageView {
 	/** Enabled edge types: only function calls are enabled by default. */
 	private edgeTypes: ModuleEdgeTypes = { calls: true, typeRefs: false, baseRefs: false, imports: false };
 	private cyclesOnly = false;
+	private highInstOnly = false;
+	private hubsOnly = false;
 	/** Optional neighborhood isolation target node id. */
 	private focusedNodeId: string | null = null;
+	private readonly healthHost: HTMLElement = el('div', 'an-mod-health');
 	private selected: { kind: 'node' | 'edge'; id: string } | null = null;
 	private edgeDetailCache = new Map<string, ModuleEdgeDetail>();
 	private edgeDetailLoading = false;
@@ -1087,6 +1231,7 @@ class ModulePage implements AnalysisPageView {
 			});
 			bar.append(label);
 		}
+		bar.append(this.healthHost);
 		return bar;
 	}
 
@@ -1131,6 +1276,16 @@ class ModulePage implements AnalysisPageView {
 			const cycleIds = new Set(nodes.filter((n) => n.inCycle).map((n) => n.id));
 			nodes = nodes.filter((n) => cycleIds.has(n.id));
 			edges = edges.filter((e) => e.isCycle && cycleIds.has(e.from) && cycleIds.has(e.to));
+		}
+		if (this.highInstOnly) {
+			const instIds = new Set(nodes.filter((n) => n.instability >= 0.75).map((n) => n.id));
+			nodes = nodes.filter((n) => instIds.has(n.id));
+			edges = edges.filter((e) => instIds.has(e.from) && instIds.has(e.to));
+		}
+		if (this.hubsOnly) {
+			const hubIds = new Set(nodes.filter((n) => n.fanIn + n.fanOut >= 4).map((n) => n.id));
+			nodes = nodes.filter((n) => hubIds.has(n.id));
+			edges = edges.filter((e) => hubIds.has(e.from) && hubIds.has(e.to));
 		}
 		if (this.focusedNodeId) {
 			const fid = this.focusedNodeId;
@@ -1177,6 +1332,7 @@ class ModulePage implements AnalysisPageView {
 		this.cyclesBtn.hidden = cycleCount === 0;
 		this.cyclesBtn.textContent = tf('analysis.modules.cyclesOnly', cycleCount);
 		this.cyclesBtn.classList.toggle('on', this.cyclesOnly);
+		this.renderHealthStrip();
 
 		this.renderBreadcrumbs();
 		this.statusHost.textContent = '';
@@ -1223,6 +1379,41 @@ class ModulePage implements AnalysisPageView {
 		this.updateGraphbar();
 		this.renderInspector();
 		this.syncView();
+	}
+
+	private renderHealthStrip(): void {
+		this.healthHost.textContent = '';
+		const ov = this.overview;
+		if (this.loading || this.error || !ov || ov.nodes.length === 0) return;
+		const highInstCount = ov.nodes.filter((n) => n.instability >= 0.75).length;
+		const hubNodes = ov.nodes.filter((n) => n.fanIn + n.fanOut >= 4);
+		if (highInstCount === 0 && this.highInstOnly) this.highInstOnly = false;
+		if (hubNodes.length === 0 && this.hubsOnly) this.hubsOnly = false;
+		if (highInstCount > 0) {
+			const btn = el('button', `an-preset-pill${this.highInstOnly ? ' active' : ''}`, [tf('analysis.modules.health.highInst', highInstCount)]) as HTMLButtonElement;
+			btn.type = 'button';
+			btn.title = t('analysis.modules.health.highInstTitle');
+			btn.addEventListener('click', () => { this.highInstOnly = !this.highInstOnly; this.render(); });
+			this.healthHost.appendChild(btn);
+		}
+		if (hubNodes.length > 0) {
+			const btn = el('button', `an-preset-pill${this.hubsOnly ? ' active' : ''}`, [tf('analysis.modules.health.hubsOnly', hubNodes.length)]) as HTMLButtonElement;
+			btn.type = 'button';
+			btn.title = t('analysis.modules.health.hubsOnlyTitle');
+			btn.addEventListener('click', () => { this.hubsOnly = !this.hubsOnly; this.render(); });
+			this.healthHost.appendChild(btn);
+		}
+		const avgInst = ov.nodes.reduce((sum, n) => sum + n.instability, 0) / ov.nodes.length;
+		const instTone = avgInst >= 0.75 ? ' danger' : avgInst >= 0.45 ? ' warn' : ' ok';
+		this.healthHost.appendChild(el('span', `an-kpi-chip${instTone}`, [tf('analysis.modules.health.avgInst', avgInst.toFixed(2))]));
+		const topHub = ov.nodes.reduce((best, n) => (n.fanIn + n.fanOut > best.fanIn + best.fanOut ? n : best), ov.nodes[0]!);
+		if (topHub.fanIn + topHub.fanOut > 0) {
+			const hubBtn = el('button', 'an-kpi-chip an-kpi-link', [tf('analysis.modules.health.hub', moduleLabel(topHub.id))]) as HTMLButtonElement;
+			hubBtn.type = 'button';
+			hubBtn.title = tf('analysis.modules.health.hubTitle', topHub.fanIn, topHub.fanOut);
+			hubBtn.addEventListener('click', () => this.jumpTo(topHub.id));
+			this.healthHost.appendChild(hubBtn);
+		}
 	}
 
 	private renderBreadcrumbs(): void {
@@ -1907,7 +2098,12 @@ class ImportsPage implements AnalysisPageView {
 	 *  loading line names the build's live position. */
 	private buildStatus: AnalysisStatus | null = null;
 	private filter = '';
+	private cyclesOnly = false;
+	private hubFilter = '';
 	private readonly title: HTMLElement;
+	private readonly ribbonEl: HTMLElement;
+	private readonly hubHost: HTMLElement;
+	private readonly kpiHost: HTMLElement;
 	private readonly body: HTMLElement;
 	private readonly filterInput: HTMLInputElement;
 
@@ -1930,6 +2126,10 @@ class ImportsPage implements AnalysisPageView {
 				this.render();
 			}, 100);
 		});
+		this.hubHost = el('div', 'an-metrics-presets');
+		this.kpiHost = el('div', 'an-metrics-kpis');
+		this.ribbonEl = el('div', 'an-metrics-ribbon', [this.hubHost, this.kpiHost]);
+		this.ribbonEl.hidden = true;
 		this.body = el('div', 'an-list');
 		container.append(
 			el('div', 'an-header', [
@@ -1940,6 +2140,7 @@ class ImportsPage implements AnalysisPageView {
 					actionButton('refresh', t('analysis.page.rerun'), () => void this.load())
 				])
 			]),
+			this.ribbonEl,
 			this.body
 		);
 		this.render();
@@ -1952,6 +2153,8 @@ class ImportsPage implements AnalysisPageView {
 		const token = ++this.loadToken;
 		this.loading = true;
 		this.error = null;
+		this.cyclesOnly = false;
+		this.hubFilter = '';
 		this.render();
 		try {
 			const graph = await analysisImportGraph();
@@ -1991,18 +2194,62 @@ class ImportsPage implements AnalysisPageView {
 					? tf('analysis.imports.summary', this.graph.edges.length, this.graph.cycles.length)
 					: '');
 		if (this.loading) {
+			this.ribbonEl.hidden = true;
 			this.body.appendChild(el('div', 'an-empty', [this.buildStatus?.state === 'building'
 				? tf('analysis.page.building', this.buildStatus.done, this.buildStatus.total)
 				: `${t('analysis.page.loading')}…`]));
 			return;
 		}
 		if (this.error) {
+			this.ribbonEl.hidden = true;
 			this.body.appendChild(el('div', 'an-empty', [this.error]));
 			return;
 		}
 		const graph = this.graph;
-		if (!graph) return;
-		const matches = (path: string) => !this.filter || path.toLowerCase().includes(this.filter);
+		if (!graph) {
+			this.ribbonEl.hidden = true;
+			return;
+		}
+
+		// Compute unique files & fan-in hubs for KPI + quick hub filter ribbon.
+		const files = new Set<string>();
+		const fanIn = new Map<string, number>();
+		for (const [from, to] of graph.edges) {
+			files.add(from);
+			files.add(to);
+			fanIn.set(to, (fanIn.get(to) ?? 0) + 1);
+		}
+		const topHubs = [...fanIn.entries()].sort((a, b) => b[1] - a[1]).slice(0, 4);
+		this.ribbonEl.hidden = graph.edges.length === 0 && graph.cycles.length === 0;
+		this.hubHost.textContent = '';
+		if (graph.cycles.length > 0) {
+			const cycBtn = el('button', `an-preset-pill an-pill-danger${this.cyclesOnly ? ' active' : ''}`, [tf('analysis.imports.cyclesOnly', graph.cycles.length)]) as HTMLButtonElement;
+			cycBtn.type = 'button';
+			cycBtn.addEventListener('click', () => { this.cyclesOnly = !this.cyclesOnly; this.render(); });
+			this.hubHost.appendChild(cycBtn);
+		}
+		if (topHubs.length > 0) {
+			this.hubHost.appendChild(el('span', 'an-edge-filters-label', [t('analysis.imports.topHubs')]));
+			for (const [file, count] of topHubs) {
+				const hubBtn = el('button', `an-preset-pill${this.hubFilter === file ? ' active' : ''}`, [`${basename(file)} (${count})`]) as HTMLButtonElement;
+				hubBtn.type = 'button';
+				hubBtn.title = `${file} — ${tf('analysis.imports.hubTitle', count)}`;
+				hubBtn.addEventListener('click', () => {
+					this.hubFilter = this.hubFilter === file ? '' : file;
+					this.render();
+				});
+				this.hubHost.appendChild(hubBtn);
+			}
+		}
+		this.kpiHost.textContent = '';
+		this.kpiHost.append(
+			el('span', 'an-kpi-chip', [tf('analysis.imports.kpi.files', files.size)]),
+			el('span', `an-kpi-chip${graph.cycles.length > 0 ? ' danger' : ' ok'}`, [tf('analysis.imports.cycles', graph.cycles.length)])
+		);
+
+		const matches = (path: string) =>
+			(!this.filter || path.toLowerCase().includes(this.filter))
+			&& (!this.hubFilter || path === this.hubFilter);
 
 		this.body.appendChild(el('div', 'an-section', [tf('analysis.imports.cycles', graph.cycles.length)]));
 		const cycles = graph.cycles.filter((cycle) => cycle.some(matches));
@@ -2027,6 +2274,8 @@ class ImportsPage implements AnalysisPageView {
 				this.body.appendChild(row);
 			}
 		}
+
+		if (this.cyclesOnly) return;
 
 		this.body.appendChild(el('div', 'an-section', [tf('analysis.imports.edges', graph.edges.length)]));
 		const edges = graph.edges.filter(([from, to]) => matches(from) || matches(to));

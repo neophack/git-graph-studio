@@ -2434,6 +2434,41 @@ button.ggs-symbol-hover-relations:hover { text-decoration: underline; color: var
 	border: 1px solid var(--vscode-input-border, color-mix(in srgb, var(--vscode-editor-foreground, #888) 18%, transparent));
 }
 .an-mf-input:focus, .an-mf-select:focus { border-color: var(--vscode-focusBorder, #0078d4); outline: none; }
+.an-mod-health {
+	margin-left: auto; display: inline-flex; align-items: center; flex-wrap: wrap; gap: 5px;
+}
+.an-kpi-link {
+	border: 1px solid color-mix(in srgb, var(--vscode-focusBorder, #0078d4) 36%, transparent);
+	background: color-mix(in srgb, var(--vscode-focusBorder, #0078d4) 10%, transparent);
+	color: var(--vscode-textLink-foreground, #3794ff); cursor: pointer;
+	transition: background 120ms ease, border-color 120ms ease;
+}
+.an-kpi-link:hover {
+	background: color-mix(in srgb, var(--vscode-focusBorder, #0078d4) 20%, transparent);
+	border-color: var(--vscode-focusBorder, #0078d4);
+}
+.an-preset-pill.an-pill-danger {
+	color: var(--vscode-editorError-foreground, #f14c4c);
+	border-color: color-mix(in srgb, var(--vscode-editorError-foreground, #f14c4c) 38%, transparent);
+}
+.an-preset-pill.an-pill-danger.active {
+	background: var(--vscode-editorError-foreground, #f14c4c);
+	border-color: var(--vscode-editorError-foreground, #f14c4c);
+	color: #ffffff;
+}
+.an-preset-pill.an-pill-warn {
+	color: var(--vscode-charts-orange, #d18616);
+	border-color: color-mix(in srgb, var(--vscode-charts-orange, #d18616) 40%, transparent);
+}
+.an-preset-pill.an-pill-warn.active {
+	background: var(--vscode-charts-orange, #d18616);
+	border-color: var(--vscode-charts-orange, #d18616);
+	color: #ffffff;
+}
+.an-chip-muted {
+	background: color-mix(in srgb, var(--vscode-editor-foreground, #888) 12%, transparent);
+	color: var(--vscode-descriptionForeground);
+}
 .an-chip {
 	flex: none; font-size: 10px; padding: 1px 6px; border-radius: 8px;
 	background: var(--vscode-badge-background); color: var(--vscode-badge-foreground);
