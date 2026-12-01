@@ -6,7 +6,7 @@
 //! Cline, Cursor, …) launches servers with. The protocol surface is deliberately the
 //! small complete set: the `initialize` handshake, `ping`, `tools/list`, `tools/call`.
 //!
-//! Allowed dependencies: ggs-base, ggs-fs, ggs-index, ggs-analysis (§4.3 of
+//! Allowed dependencies: ggs-base, ggs-fs, ggs-git, ggs-index, ggs-analysis (§4.3 of
 //! docs/architecture-restructure-plan.md). No tauri — headless by design; the entry
 //! point stays in the app (`--mcp` dispatches to `ggs_mcp::run`), and the two page
 //! commands (`mcp_log` / `mcp_tools`) are the app adapter's over this crate's
@@ -1283,7 +1283,7 @@ impl McpServer {
 
     /// `git_status`: concise branch and working-tree status (read-only, bounded).
     pub(crate) fn tool_git_status(&self) -> Result<String, (i64, String)> {
-        let output = std::process::Command::new("git")
+        let output = ggs_git::locate::git_command()
             .args(["-C", &self.root, "status", "--short", "-b"])
             .output()
             .map_err(|e| (-32603, format!("git status failed: {e}")))?;
@@ -1313,7 +1313,7 @@ impl McpServer {
             .and_then(Value::as_str)
             .map(|p| p.replace('\\', "/")) 
             .filter(|p| !p.is_empty());
-        let mut cmd = std::process::Command::new("git");
+        let mut cmd = ggs_git::locate::git_command();
         cmd.args([
             "-C",
             &self.root,

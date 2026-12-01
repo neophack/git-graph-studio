@@ -2233,6 +2233,7 @@ dependencies = [
  "ggs-dts",
  "ggs-elf",
  "ggs-fs",
+ "ggs-git",
  "ggs-index",
  "serde",
  "serde_json",

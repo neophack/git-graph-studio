@@ -3,7 +3,6 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::Path;
-use std::process::Command;
 
 use serde_json::Value;
 
@@ -36,7 +35,7 @@ impl McpServer {
         // When no explicit paths are provided, ask git status for dirty files so the
         // analysis engine also updates every recently modified/added file.
         if paths.is_empty() {
-            if let Ok(output) = Command::new("git")
+            if let Ok(output) = ggs_git::locate::git_command()
                 .args(["-C", &self.root, "status", "--porcelain"])
                 .output()
             {
@@ -176,7 +175,7 @@ impl McpServer {
             .unwrap_or(2)
             .clamp(1, 4) as u32;
 
-        let mut cmd = Command::new("git");
+        let mut cmd = ggs_git::locate::git_command();
         cmd.args(["-C", &self.root]);
         match target {
             "working" | "" => {
@@ -348,7 +347,7 @@ impl McpServer {
         let start = def.line + 1;
         let end = (def.end_line + 1).max(start);
 
-        let output = Command::new("git")
+        let output = ggs_git::locate::git_command()
             .args([
                 "-C",
                 &self.root,
@@ -440,7 +439,7 @@ impl McpServer {
             .unwrap_or(120)
             .clamp(20, 400) as usize;
 
-        let mut cmd = Command::new("git");
+        let mut cmd = ggs_git::locate::git_command();
         cmd.args([
             "-C",
             &self.root,

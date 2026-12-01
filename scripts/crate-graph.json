@@ -68,6 +68,7 @@
   "ggs-mcp": [
    "ggs-base",
    "ggs-fs",
+   "ggs-git",
    "ggs-index",
    "ggs-analysis",
    "ggs-can",

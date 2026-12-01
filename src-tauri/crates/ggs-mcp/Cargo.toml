@@ -13,6 +13,7 @@ workspace = true
 [dependencies]
 ggs-base.workspace = true
 ggs-fs.workspace = true
+ggs-git.workspace = true
 ggs-index.workspace = true
 ggs-analysis.workspace = true
 ggs-can.workspace = true
