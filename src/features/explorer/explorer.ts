@@ -822,7 +822,10 @@ onModuleAnalysis: ((folders: string[]) => void) | null = null;
 			? this.selection.filter((p) => this.rowFor(p)?.dataset['dir'] === '1')
 			: [path];
 		return picked
-			.map((folder) => toPosix(relativeTo(this.rootPath!, folder)))
+			.map((folder) => {
+				const root = this.rootFor(folder) ?? this.rootPath!;
+				return toPosix(relativeTo(root, folder));
+			})
 			.filter((relative) => relative !== '');
 	}
 

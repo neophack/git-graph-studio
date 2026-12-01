@@ -52,7 +52,7 @@ const MAX_MERMAID_EDGES: usize = 250;
 /// Maximum top files embedded on each module node for instant Inspector display.
 const TOP_FILES_PER_NODE: usize = 8;
 /// Maximum top symbol names embedded on each module edge.
-const TOP_SYMBOLS_PER_EDGE: usize = 6;
+const TOP_SYMBOLS_PER_EDGE: usize = 12;
 /// Maximum tracked distinct file pairs per edge to bound memory on huge repositories.
 const MAX_TRACKED_FILE_PAIRS: usize = 4096;
 /// Prune per-edge symbol frequency maps when they exceed this many distinct names.
@@ -317,6 +317,18 @@ fn take_slash_prefix(path: &str, segments: usize) -> &str {
     path
 }
 
+/// Resolve the effective drill-down scope: when the user opened Module Analysis on a single
+/// folder (`folders.len() == 1`) without an explicit drill-down `scope`, analyze the modules
+/// *inside* that folder rather than collapsing the entire folder into one node.
+fn effective_scope(scope: Option<&str>, folders: &[String]) -> String {
+    let normalized = normalize_single_scope(scope);
+    if normalized.is_empty() && folders.len() == 1 {
+        folders[0].clone()
+    } else {
+        normalized
+    }
+}
+
 /// Group an internal file into a module or file node at `depth` (`1`, `2`, or `>=3` for file).
 /// Returns `(node_id, label, is_file)`.
 fn internal_group(path: &str, scope: &str, depth: u8, folders: &[String]) -> (String, String, bool) {
@@ -328,17 +340,23 @@ fn internal_group(path: &str, scope: &str, depth: u8, folders: &[String]) -> (St
     if dir_segments == 0 {
         return (path.to_owned(), rel.to_owned(), true);
     }
-    let min_folder_depth = if scope.is_empty() {
-        folders
+    let take = if scope.is_empty() && !folders.is_empty() {
+        // Multi-folder selection without a single scope: `depth` steps *inside* each
+        // selected folder so its internal submodules/files are shown instead of collapsing
+        // each selected folder into a single monolithic node.
+        let base_depth = folders
             .iter()
             .filter(|f| path == f.as_str() || path.starts_with(&format!("{f}/")))
             .map(|f| f.bytes().filter(|&b| b == b'/').count() + 1)
             .max()
-            .unwrap_or(1)
+            .unwrap_or(0);
+        if dir_segments <= base_depth {
+            return (path.to_owned(), rel.to_owned(), true);
+        }
+        (base_depth + depth as usize).min(dir_segments)
     } else {
-        1
+        (depth as usize).min(dir_segments)
     };
-    let take = (depth as usize).max(min_folder_depth).min(dir_segments);
     let rel_dir = take_slash_prefix(rel, take);
     let id = if scope.is_empty() {
         rel_dir.to_owned()
@@ -537,7 +555,7 @@ pub fn prepare_import_scan_plan(
     folders: &[String],
 ) -> ImportScanPlan {
     let folders = normalize_scope(folders);
-    let scope = normalize_single_scope(scope);
+    let scope = effective_scope(scope, &folders);
     let file_count = store.file_count();
     let mut all_paths = Vec::with_capacity(file_count);
     let mut scan_fids = Vec::new();
@@ -713,7 +731,7 @@ pub fn module_overview_from_store_with_cached_vols(
     import_edges: Option<&[(u32, u32)]>,
 ) -> ModuleOverview {
     let folders = normalize_scope(folders);
-    let scope = normalize_single_scope(scope);
+    let scope = effective_scope(scope, &folders);
     let file_count = store.file_count();
     let sym_vol_metrics: &[FileVolumeMetrics] = vol_metrics
         .map(|v| v.sym_metrics.as_slice())
@@ -1105,7 +1123,7 @@ pub fn module_overview_with_types(
     edge_types: ModuleEdgeTypes,
 ) -> ModuleOverview {
     let folders = normalize_scope(folders);
-    let scope = normalize_single_scope(scope);
+    let scope = effective_scope(scope, &folders);
     let file_count = facts.files.len();
     let effective_depth = pick_effective_depth_iter(
         facts.files.iter().map(String::as_str),
@@ -1582,7 +1600,7 @@ pub fn prepare_edge_detail_from_store_with_vols(
     folders: &[String],
 ) -> EdgeDetailPlan {
     let folders = normalize_scope(folders);
-    let scope = normalize_single_scope(scope);
+    let scope = effective_scope(scope, &folders);
     let file_count = store.file_count();
     let effective_depth = pick_effective_depth_iter(
         (0..file_count).filter_map(|fid| store.file_path(fid)),
@@ -2262,12 +2280,17 @@ mod tests {
     }
 
     #[test]
-    fn nested_folder_filter_keeps_internal_and_external_nodes_disjoint() {
+    fn nested_folder_filter_analyzes_modules_inside_folder_and_keeps_external_disjoint() {
         let dir = tempfile::tempdir().unwrap();
         write(
             dir.path(),
-            "src/features/a.ts",
-            "import { helper } from '../platform/b';\nexport function runA() { return helper(); }\n",
+            "src/features/editor/a.ts",
+            "import { helper } from '../../platform/b';\nimport { calc } from '../analysis/c';\nexport function runA() { return helper() + calc(); }\n",
+        );
+        write(
+            dir.path(),
+            "src/features/analysis/c.ts",
+            "export function calc() { return 2; }\n",
         );
         write(
             dir.path(),
@@ -2276,10 +2299,15 @@ mod tests {
         );
         let facts = facts_of(dir.path());
         let ov = module_overview(&facts, None, 0, &["src/features".to_owned()]);
+        assert_eq!(ov.scope, "src/features");
         assert!(ov
             .nodes
             .iter()
-            .any(|n| n.id == "src/features" && n.kind == "module"));
+            .any(|n| n.id == "src/features/editor" && n.label == "editor" && n.kind == "module"));
+        assert!(ov
+            .nodes
+            .iter()
+            .any(|n| n.id == "src/features/analysis" && n.label == "analysis" && n.kind == "module"));
         assert!(ov
             .nodes
             .iter()
@@ -2287,7 +2315,11 @@ mod tests {
         assert!(ov
             .edges
             .iter()
-            .any(|e| e.from == "src/features" && e.to == "src/platform"));
+            .any(|e| e.from == "src/features/editor" && e.to == "src/features/analysis"));
+        assert!(ov
+            .edges
+            .iter()
+            .any(|e| e.from == "src/features/editor" && e.to == "src/platform"));
     }
 
     #[test]

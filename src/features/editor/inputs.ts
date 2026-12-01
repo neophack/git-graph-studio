@@ -12,7 +12,8 @@ import type { DevTreeView } from '../devtree/types';
 import type { EditableDocView } from './docEditView';
 import type { TextDiffView } from './diffView';
 import type { FileHistoryView } from '../scm/types';
-import type { CallTreeView, WsSymbol } from '../search/types';
+import type { CallTreeView, RelationPage, RelationRoot, WsSymbol } from '../search/types';
+import type { RelationKind } from '../../platform/ipc/symbols';
 import type { FolderCompareView, MergeToolbar } from '../compare/types';
 import type { DiffSide } from './types';
 
@@ -50,6 +51,7 @@ export type EditorInput =
 	| { kind: 'content'; id: string; title: string; path: string; text: string }
 	| { kind: 'folders'; id: string; left: string; right: string }
 	| { kind: 'calltree'; id: string; symbol: WsSymbol }
+	| { kind: 'relation'; id: string; root?: RelationRoot | null; relationKind?: RelationKind }
 	| { kind: 'symboldb'; id: string }
 	| { kind: 'analysis'; id: string; tool: import('../analysis').AnalysisToolId; folders?: string[] }
 	| { kind: 'help'; help: 'welcome' | 'shortcuts' }
@@ -97,6 +99,7 @@ export interface Editor {
 	/** An address-aligned hex comparison of two binary files on disk. */
 	hexCompare?: HexCompareView;
 	callTree?: CallTreeView;
+	relationPage?: RelationPage;
 	symbolDatabase?: import('../search').SymbolDatabaseView;
 	/** A Code Analysis page (module 17) — the view the lazy analysisPages chunk mounts. */
 	analysis?: import('../analysis/types').AnalysisPageView;
@@ -174,6 +177,7 @@ export function inputId(input: EditorInput): string {
 		case 'extpage': return input.id;
 		case 'extdetail': return input.id;
 		case 'calltree': return 'calltree:' + input.id;
+		case 'relation': return 'relation:' + input.id;
 		case 'help': return 'help:' + input.help;
 		case 'selftest': return input.id;
 		case 'providers': return input.id;

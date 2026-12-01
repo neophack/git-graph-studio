@@ -275,6 +275,7 @@ export interface SyncedEditorArea {
 	openSymbolDatabase?(): Promise<void>;
 	openAnalysisPage?(tool: import('../features/analysis').AnalysisToolId, folders?: string[]): Promise<void>;
 	openCallTree?(symbol: import('../platform/ipc/search').WsSymbol): Promise<void>;
+	openRelationTab?(root?: import('../features/search/types').RelationRoot | null, relationKind?: import('../platform/ipc/symbols').RelationKind): Promise<void>;
 	openHelp?(help: 'welcome' | 'shortcuts'): void;
 	openSelfTest?(): void;
 	openProviders?(): void;
@@ -597,6 +598,7 @@ export function attachWorkbenchSync(
 			case 'symboldb': return editors.openSymbolDatabase?.();
 			case 'analysis': return editors.openAnalysisPage?.(input.tool, input.folders);
 			case 'calltree': return editors.openCallTree?.(input.symbol);
+			case 'relation': return editors.openRelationTab?.(input.root, input.relationKind);
 			case 'help': return editors.openHelp?.(input.help);
 			case 'selftest': return editors.openSelfTest?.();
 			case 'providers': return editors.openProviders?.();
@@ -625,6 +627,7 @@ export function attachWorkbenchSync(
 			case 'folders': return 'Folder Compare';
 			case 'symboldb': return 'Symbol Database';
 			case 'calltree': return input.symbol.name;
+			case 'relation': return input.root ? `Relations: ${input.root.name}` : 'Relation Graph';
 			case 'help': return input.help === 'welcome' ? 'Welcome' : 'Keyboard Shortcuts';
 			case 'selftest': return 'Module Self-Tests';
 			case 'providers': return 'Model Providers';

@@ -489,6 +489,20 @@ memory once idle — module 17's Code Analysis index follows the same lifetime.
   Contents, classes Derived Classes — re-applied only across categories, so a manual pick
   rides within one); and Expand Special expands a card's subtree an asked number of
   levels at once (the card menu's entry, the prompt asking the level count); 2026-11-20),
+  `src/features/search/relationPage.ts` (the Relation Graph as a full editor tab —
+  2026-12-01, module-analysis parity for the relation window: the sidebar graph's
+  "Open in Editor Tab" control and the `relations.openInTab` palette command open it
+  through the editor's `relation` input (`EditorGroup.openRelationTab`, mirrored by
+  the remote workbench sync); the graph mounts in `tabMode` — the floating zoombar
+  (stepped zoom, Fit, the LR/TB direction toggle, reset layout, the minimap switch),
+  the interactive minimap whose click/drag jumps the camera, draggable cards whose
+  custom positions reroute their incident edges live and reset from the zoombar,
+  neighborhood isolation, and the right-hand Properties Inspector drawer over the
+  selected node's reference sites and related symbols (one click shows the jump in
+  the Definition page like the sidebar's, double click opens the source) — while the
+  page head carries the workspace symbol search (a pick re-roots the graph), the
+  13-kind selector, Back/Forward and the Mermaid/SVG copy exports; the tab's label
+  follows the root),
   `src/features/search/definitionView.ts` + `definition.css` (the Definition panel page —
   2026-11-20, it replaces the relation tree the panel used to host: the clicked symbol's
   definition content, drawn from the index — the workbench resolves the cursor word
@@ -1991,8 +2005,13 @@ the cards out and answers every interaction locally.
   references and base-type inheritance edges, Tarjan SCC cycles with the back edges
   kept, Martin coupling/instability per node, condensed-DAG topological layers,
   external context nodes grouped and capped to the connected top 12, depth
-  auto-picked for the scope — and `module_edge_detail` reads one edge's L2 evidence,
-  the from-side files' exact resolved imports and call sites, only when inspected;
+  auto-picked for the scope; since 2026-12-01 the single picked folder is the
+  scope — `effective_scope` analyzes the modules *inside* the one folder Module
+  Analysis was opened on (a multi-folder pick without an explicit scope steps
+  `depth` inside each folder likewise) instead of collapsing it into one node —
+  and `module_edge_detail` reads one edge's L2 evidence,
+  the from-side files' exact resolved imports and call sites, only when inspected
+  (an edge's top-symbol list keeps 12 names, was 6);
   `overview_to_mermaid` renders the ready-to-copy `flowchart TD` source the payload
   carries for the page's Copy action),
   `imports.rs`, `bca.rs` the big-code-analysis

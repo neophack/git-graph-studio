@@ -6,7 +6,8 @@
 import type { EditorView } from '@codemirror/view';
 import { loadMergeEditor, loadSnippetRegistry } from '../../platform/lazy';
 import type { DefinitionSubject } from '../search';
-import type { WsSymbol } from '../search/types';
+import type { RelationRoot, WsSymbol } from '../search/types';
+import type { RelationKind } from '../../platform/ipc/symbols';
 import { SETTINGS_EVENT } from '../../platform/settings';
 import { el, type MenuEntry } from '../../platform/ui/index';
 import { editorState } from './editorState';
@@ -364,6 +365,8 @@ export class EditorGroup {
 	) => Promise<void> ;
 
 	declare openCallTree: (symbol: WsSymbol) => Promise<void> ;
+
+	declare openRelationTab: (root?: RelationRoot | null, relationKind?: RelationKind) => Promise<void> ;
 
 	declare openExtPage: (
 		input: Extract<EditorInput, { kind: 'extpage' }>,

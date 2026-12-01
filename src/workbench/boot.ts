@@ -258,6 +258,7 @@ export const bootMethods: ThisType<Workbench> = {
 		// The Symbol Window's and its relation graph's own commands: the relation
 		// window's three-view cycle, the outline tree's expand set and the sort cycle.
 		register({ id: 'relations.nextView', title: 'Next Relation Window View', category: 'View', run: () => this.symbolWindow.cycleRelationView() });
+		register({ id: 'relations.openInTab', title: 'Open Relation Graph in Editor Tab', category: 'View', enabled: hasRepo, run: () => void this.editors.openRelationTab() });
 		register({ id: 'symbols.outlineExpandAll', title: 'Expand All', category: 'View', run: () => this.symbolWindow.expandAll() });
 		register({ id: 'symbols.outlineCollapseAll', title: 'Collapse All', category: 'View', run: () => this.symbolWindow.collapseAll() });
 		register({ id: 'symbols.outlineExpandSpecial', title: 'Expand Special…', category: 'View', run: () => void this.symbolWindow.expandSpecial() });
@@ -268,6 +269,7 @@ export const bootMethods: ThisType<Workbench> = {
 			'Symbol Window': '符号窗口',
 			'Symbols (Alt+L)': '符号 (Alt+L)',
 			'Next Relation Window View': '下一个关系窗口视图',
+			'Open Relation Graph in Editor Tab': '在编辑器标签页中打开关系图',
 			'Expand All': '全部展开',
 			'Collapse All': '全部折叠',
 			'Expand Special…': '特殊展开…',
@@ -813,6 +815,7 @@ export const bootMethods: ThisType<Workbench> = {
 			this.panel.definition.setDefinition(subject);
 		};
 		this.symbolWindow.onShowDefinition = showInDefinition;
+		this.symbolWindow.onOpenRelationTab = (root, kind) => void this.editors.openRelationTab(root, kind);
 		this.editors.onShowDefinition = showInDefinition;
 		// The hover card's relations click: the card's symbol — the index's own
 		// { kind, name, path, line } vocabulary — becomes the Symbol Window's relation

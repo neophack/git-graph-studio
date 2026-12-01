@@ -881,7 +881,8 @@ export class SearchView {
 			void this.replaceOne(file, match);
 		});
 		line.appendChild(replaceButton);
-		line.title = `${file.path}:${match.line}`;
+		const trimmed = match.text.trim();
+		line.title = trimmed ? `${file.path}:${match.line}\n${trimmed}` : `${file.path}:${match.line}`;
 		line.addEventListener('click', () => this.onOpenMatch?.(file.path, match.line, match.column, file.root));
 		line.addEventListener('contextmenu', (event) => {
 			event.preventDefault();

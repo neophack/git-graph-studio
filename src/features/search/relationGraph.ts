@@ -31,6 +31,34 @@ export interface RelationRoot {
 	line: number;
 }
 
+/** Detailed snapshot of a selected node in the Relation Graph, consumed by the
+ *  full-tab RelationPage inspector drawer. */
+export interface RelationSelectedInfo {
+	key: string;
+	kind: string;
+	name: string;
+	container: string | null;
+	path: string;
+	line: number;
+	isRoot: boolean;
+	hasChildren: boolean;
+	expanded: boolean;
+	edgePath: string;
+	edgeKind: string;
+	edgeCount: number;
+	edgeLines: number[];
+	access?: 'read' | 'write' | 'call' | 'readWrite';
+	metrics?: SymSlotMetrics;
+	incoming: { key: string; name: string; container: string | null; kind: string; path: string; line: number; count: number; access?: string }[];
+	outgoing: { key: string; name: string; container: string | null; kind: string; path: string; line: number; count: number; access?: string }[];
+}
+
+export interface RelationGraphOptions {
+	/** Full editor-tab mode: adds floating zoombar, interactive minimap, SVG/Mermaid export
+	 *  support, and omits the redundant "Open in Editor Tab" button. */
+	tabMode?: boolean;
+}
+
 /** Base card height: header title row + file:line subtitle row. Multi-site detail rows
  *  grow downward below a subtle divider. */
 const NODE_H = 44;
@@ -57,7 +85,7 @@ const EXPANDER_OFF = 13;
 const MOVE_MS = 220;
 const ARROW_PAN = 48;
 
-const PICKER_KINDS: { kind: RelationKind; label: LocaleKey }[] = [
+export const RELATION_KINDS: { kind: RelationKind; label: LocaleKey }[] = [
 	{ kind: 'calls', label: 'relations.kind.calls' },
 	{ kind: 'callers', label: 'relations.kind.callers' },
 	{ kind: 'callsAndCallers', label: 'relations.kind.callsAndCallers' },
@@ -72,6 +100,8 @@ const PICKER_KINDS: { kind: RelationKind; label: LocaleKey }[] = [
 	{ kind: 'memberClasses', label: 'relations.kind.memberClasses' },
 	{ kind: 'typesUsed', label: 'relations.kind.typesUsed' }
 ];
+
+const PICKER_KINDS = RELATION_KINDS;
 
 const EMPTY_VERDICTS: Partial<Record<RelationKind, LocaleKey>> = {
 	calls: 'relations.empty.calls',
@@ -606,8 +636,12 @@ export class RelationGraphView {
 	onShowDefinition?: (subject: DefinitionSubject) => void;
 	onPinChange?: (pinned: boolean) => void;
 	onRootChange?: (root: RelationRoot | null) => void;
+	onOpenInTab?: (root: RelationRoot | null, kind: RelationKind) => void;
+	onSelectNode?: (info: RelationSelectedInfo | null) => void;
+	onStateChange?: () => void;
 	resolvePath?: (path: string) => string;
 
+	private readonly tabMode: boolean;
 	private readonly stage: HTMLElement;
 	private readonly summaryBar: HTMLElement;
 	private readonly board: SVGSVGElement;
@@ -617,6 +651,16 @@ export class RelationGraphView {
 	private readonly cardLayer: SVGGElement;
 	private readonly hint: HTMLElement;
 	private sideFilter: 'all' | 'callers' | 'calls' = 'all';
+	private isolatedKey: string | null = null;
+	private readonly customPositions = new Map<string, { x: number; y: number }>();
+	private suppressNextCardClick = false;
+
+	private zoomPctEl: HTMLElement | null = null;
+	private dirToggleBtn: HTMLButtonElement | null = null;
+	private resetPosBtn: HTMLButtonElement | null = null;
+	private minimapBtn: HTMLButtonElement | null = null;
+	private minimapHost: HTMLElement | null = null;
+	private minimapVisible = true;
 
 	private root: RelationRoot | null = null;
 	private kind: RelationKind = 'refsTo';
@@ -655,6 +699,7 @@ export class RelationGraphView {
 	private outEdgesByNode = new Map<string, GraphEdge[]>();
 	private inEdgesByNode = new Map<string, GraphEdge[]>();
 	private activeHoverEls: SVGElement[] = [];
+	private lastScene: Scene | null = null;
 
 	private readonly kindButton: HTMLButtonElement;
 	private readonly pinButton: HTMLButtonElement;
@@ -673,7 +718,8 @@ export class RelationGraphView {
 	private historying = false;
 	private lastCategory = '';
 
-	constructor() {
+	constructor(options?: RelationGraphOptions) {
+		this.tabMode = options?.tabMode === true;
 		this.stage = el('div', 'rg-stage');
 		this.summaryBar = el('div', 'rg-summary-bar');
 		this.summaryBar.hidden = true;
@@ -691,8 +737,9 @@ export class RelationGraphView {
 		this.world.append(defs, this.bandLayer, this.edgeLayer, this.cardLayer);
 		this.board.appendChild(this.world);
 		this.hint = el('div', 'rg-hint rg-hint-overlay');
-		this.element = el('div', 'rg-root', [this.stage, this.outline, this.hint]);
+		this.element = el('div', this.tabMode ? 'rg-root rg-tab-mode' : 'rg-root', [this.stage, this.outline, this.hint]);
 		this.stage.append(this.board, this.summaryBar);
+		if (this.tabMode) this.mountTabOverlays();
 		this.applyViewSurface();
 
 		this.board.addEventListener('wheel', this.onWheel, { passive: false });
@@ -716,10 +763,61 @@ export class RelationGraphView {
 		fit.addEventListener('click', () => this.fit());
 		this.pinButton = el('button', 'rg-dir rg-pin') as HTMLButtonElement;
 		this.pinButton.addEventListener('click', () => this.togglePin());
-		this.controls = el('div', 'rg-controls', [this.kindButton, this.backButton, this.forwardButton, this.viewButton, this.pinButton, fit]);
+		const controlList: HTMLElement[] = [this.kindButton, this.backButton, this.forwardButton, this.viewButton, this.pinButton, fit];
+		if (!this.tabMode) {
+			const openTab = el('button', 'rg-dir rg-open-tab', [icon('link-external')]) as HTMLButtonElement;
+			openTab.title = t('relations.openInTab');
+			openTab.setAttribute('aria-label', openTab.title);
+			openTab.addEventListener('click', () => this.onOpenInTab?.(this.root, this.kind));
+			controlList.push(openTab);
+		}
+		this.controls = el('div', 'rg-controls', controlList);
 		this.paintControls();
 
 		this.render();
+	}
+
+	private mountTabOverlays(): void {
+		const btn = (ico: string, title: string, onClick: () => void, extraCls = ''): HTMLButtonElement => {
+			const b = el('button', `rg-zb-btn${extraCls ? ` ${extraCls}` : ''}`, [icon(ico)]) as HTMLButtonElement;
+			b.type = 'button';
+			b.title = title;
+			b.setAttribute('aria-label', title);
+			b.addEventListener('click', (ev) => {
+				ev.stopPropagation();
+				onClick();
+			});
+			return b;
+		};
+		this.zoomPctEl = el('span', 'rg-zb-pct', ['100%']);
+		this.dirToggleBtn = el('button', 'rg-zb-btn rg-zb-dir', [this.viewMode === 'graphHorizontal' ? 'LR' : 'TB']) as HTMLButtonElement;
+		this.dirToggleBtn.type = 'button';
+		this.dirToggleBtn.title = t('relations.view.next');
+		this.dirToggleBtn.addEventListener('click', (ev) => {
+			ev.stopPropagation();
+			this.setViewMode(this.viewMode === 'graphHorizontal' ? 'graphVertical' : 'graphHorizontal');
+		});
+		this.resetPosBtn = btn('debug-restart', t('relations.resetLayout'), () => this.resetPositions());
+		this.resetPosBtn.hidden = true;
+		this.minimapBtn = btn('map', t('relations.minimap'), () => {
+			this.minimapVisible = !this.minimapVisible;
+			this.minimapBtn?.classList.toggle('active', this.minimapVisible);
+			if (this.minimapHost) this.minimapHost.hidden = !this.minimapVisible || !this.lastScene || this.lastScene.nodes.length === 0;
+			this.paintMinimap();
+		}, 'active');
+		const zoombar = el('div', 'rg-zoombar', [
+			btn('zoom-out', '-', () => this.stepZoom(1 / 1.18)),
+			this.zoomPctEl,
+			btn('zoom-in', '+', () => this.stepZoom(1.18)),
+			btn('screen-full', t('symbols.graph.fit'), () => this.fit()),
+			el('span', 'rg-zb-sep'),
+			this.dirToggleBtn,
+			this.resetPosBtn,
+			this.minimapBtn
+		]);
+		this.minimapHost = el('div', 'rg-minimap');
+		this.minimapHost.hidden = true;
+		this.stage.append(zoombar, this.minimapHost);
 	}
 
 	dispose(): void {
@@ -774,12 +872,185 @@ export class RelationGraphView {
 		void this.loadRoot();
 	}
 
-	private setKind(kind: RelationKind): void {
+	setKind(kind: RelationKind): void {
 		if (this.kind === kind) return;
 		this.kind = kind;
 		const entry = this.history[this.historyAt];
 		if (entry) entry.kind = kind;
 		void this.loadRoot();
+	}
+
+	getRoot(): RelationRoot | null {
+		return this.root ? { ...this.root } : null;
+	}
+
+	getKind(): RelationKind {
+		return this.kind;
+	}
+
+	getViewMode(): RelationViewMode {
+		return this.viewMode;
+	}
+
+	canGoBack(): boolean {
+		return this.historyAt > 0;
+	}
+
+	canGoForward(): boolean {
+		return this.historyAt < this.history.length - 1;
+	}
+
+	goBack(): void {
+		this.goHistory(-1);
+	}
+
+	goForward(): void {
+		this.goHistory(1);
+	}
+
+	refresh(): void {
+		void this.loadRoot();
+	}
+
+	getIsolatedKey(): string | null {
+		return this.isolatedKey;
+	}
+
+	isolateNode(key: string | null): void {
+		const next = key && key === this.isolatedKey ? null : key;
+		if (next === this.isolatedKey) return;
+		this.isolatedKey = next;
+		this.render();
+		this.fit();
+		this.onStateChange?.();
+	}
+
+	resetPositions(): void {
+		if (this.customPositions.size === 0) return;
+		this.customPositions.clear();
+		this.render();
+		this.fit();
+	}
+
+	focusNode(key: string): void {
+		if (!this.nodes.has(key)) return;
+		this.selectKey(key);
+		if (this.viewMode === 'outline') return;
+		const spot = this.layout.get(key);
+		if (!spot) return;
+		const width = this.stage.clientWidth || 600;
+		const height = this.stage.clientHeight || 400;
+		this.camX = width / 2 - (spot.x + spot.w / 2) * this.camScale;
+		this.camY = height / 2 - (spot.y + spot.h / 2) * this.camScale;
+		this.applyCamera();
+	}
+
+	async toggleExpandNode(key: string): Promise<void> {
+		await this.toggleExpand(key);
+		if (this.selectedKey === key) this.onSelectNode?.(this.getNodeInfo(key));
+	}
+
+	clearSelection(): void {
+		if (!this.selectedKey) return;
+		this.cardEls.get(this.selectedKey)?.classList.remove('rg-selected');
+		this.selectedKey = null;
+		this.onSelectNode?.(null);
+	}
+
+	getStats(): { nodes: number; edges: number; kind: RelationKind; isolatedKey: string | null } {
+		return {
+			nodes: this.lastScene?.nodes.length ?? this.visibleNodes().length,
+			edges: this.lastScene?.edges.length ?? this.visibleEdgeList().length,
+			kind: this.kind,
+			isolatedKey: this.isolatedKey
+		};
+	}
+
+	getNodeInfo(key: string): RelationSelectedInfo | null {
+		const node = this.nodes.get(key);
+		if (!node) return null;
+		const edges = this.visibleEdgeList();
+		const incoming: RelationSelectedInfo['incoming'] = [];
+		const outgoing: RelationSelectedInfo['outgoing'] = [];
+		for (const e of edges) {
+			if (e.to === key && e.from !== key) {
+				const peer = this.nodes.get(e.from);
+				if (peer) incoming.push({ key: peer.key, name: peer.name, container: peer.container, kind: peer.kind, path: peer.path, line: peer.line, count: e.count, access: e.access });
+			} else if (e.from === key && e.to !== key) {
+				const peer = this.nodes.get(e.to);
+				if (peer) outgoing.push({ key: peer.key, name: peer.name, container: peer.container, kind: peer.kind, path: peer.path, line: peer.line, count: e.count, access: e.access });
+			}
+		}
+		return {
+			key: node.key,
+			kind: node.kind,
+			name: node.name,
+			container: node.container,
+			path: node.path,
+			line: node.line,
+			isRoot: node.parentKey === null,
+			hasChildren: node.hasChildren,
+			expanded: node.expanded,
+			edgePath: node.edgePath,
+			edgeKind: node.edgeKind,
+			edgeCount: node.edgeCount,
+			edgeLines: [...node.edgeLines],
+			access: node.access,
+			metrics: node.parentKey === null ? (this.rootMetrics ?? node.metrics) : node.metrics,
+			incoming,
+			outgoing
+		};
+	}
+
+	exportMermaid(): string {
+		const visible = this.visibleNodes();
+		const edges = this.visibleEdgeList();
+		if (visible.length === 0) return '';
+		const dir = this.viewMode === 'graphHorizontal' ? 'LR' : 'TD';
+		const ids = new Map<string, string>();
+		const lines: string[] = [`flowchart ${dir}`];
+		visible.forEach((node, idx) => {
+			const id = `N${idx}`;
+			ids.set(node.key, id);
+			const safe = relationLabel(node).replace(/"/g, "'");
+			lines.push(`	${id}["${safe}"]`);
+		});
+		for (const edge of edges) {
+			const fromId = ids.get(edge.from);
+			const toId = ids.get(edge.to);
+			if (!fromId || !toId) continue;
+			const tag = edge.count > 1 ? `|×${edge.count}|` : '';
+			lines.push(`	${fromId} -->${tag} ${toId}`);
+		}
+		return lines.join('\n');
+	}
+
+	exportSvg(): string {
+		const scene = this.lastScene;
+		if (!scene || scene.nodes.length === 0) return '';
+		const box = this.bounds;
+		const pad = 28;
+		const x = Math.floor(box.minX - pad);
+		const y = Math.floor(box.minY - pad);
+		const w = Math.ceil(Math.max(200, box.maxX - box.minX + pad * 2));
+		const h = Math.ceil(Math.max(120, box.maxY - box.minY + pad * 2));
+		const dark = document.documentElement.classList.contains('vscode-dark');
+		const bg = dark ? '#1e1e1e' : '#ffffff';
+		const clone = this.world.cloneNode(true) as SVGGElement;
+		clone.removeAttribute('transform');
+		const svg = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
+		svg.setAttribute('xmlns', 'http://www.w3.org/2000/svg');
+		svg.setAttribute('viewBox', `${x} ${y} ${w} ${h}`);
+		svg.setAttribute('width', String(w));
+		svg.setAttribute('height', String(h));
+		const bgRect = document.createElementNS('http://www.w3.org/2000/svg', 'rect');
+		bgRect.setAttribute('x', String(x));
+		bgRect.setAttribute('y', String(y));
+		bgRect.setAttribute('width', String(w));
+		bgRect.setAttribute('height', String(h));
+		bgRect.setAttribute('fill', bg);
+		svg.append(bgRect, clone);
+		return new XMLSerializer().serializeToString(svg);
 	}
 
 	private showKindPicker(event: MouseEvent): void {
@@ -824,6 +1095,9 @@ export class RelationGraphView {
 		const root = this.root;
 		this.clearHoverHighlight();
 		this.selectedKey = null;
+		this.isolatedKey = null;
+		this.customPositions.clear();
+		this.onSelectNode?.(null);
 		this.sideFilter = 'all';
 		this.rootMetrics = undefined;
 		this.nodes.clear();
@@ -1067,6 +1341,20 @@ export class RelationGraphView {
 			}
 		};
 		collect(this.rootKey);
+		if (this.isolatedKey && list.some((n) => n.key === this.isolatedKey)) {
+			const iso = this.isolatedKey;
+			const keep = new Set<string>([iso]);
+			const isoNode = this.nodes.get(iso);
+			if (isoNode) {
+				if (isoNode.parentKey) keep.add(isoNode.parentKey);
+				if (isoNode.expanded) for (const c of isoNode.children) keep.add(c);
+			}
+			for (const e of this.crossEdges) {
+				if (e.from === iso) keep.add(e.to);
+				if (e.to === iso) keep.add(e.from);
+			}
+			return list.filter((n) => keep.has(n.key));
+		}
 		return list;
 	}
 
@@ -1143,7 +1431,7 @@ export class RelationGraphView {
 		const titleW = estimateLabelWidth(relationLabel(node)) + 34 + badgeW;
 		const metrics = node.parentKey === null ? (this.rootMetrics ?? node.metrics) : node.metrics;
 		const subW = estimateLabelWidth(cardSubtitle(node, metrics)) * 0.88 + 26;
-		return Math.max(140, Math.min(340, Math.ceil(Math.max(titleW, subW))));
+		return Math.max(150, Math.min(680, Math.ceil(Math.max(titleW, subW))));
 	}
 
 	private nodeHeight(node: GraphNode): number {
@@ -1310,6 +1598,22 @@ export class RelationGraphView {
 			}
 		}
 
+		if (this.customPositions.size > 0) {
+			for (const [key, pos] of this.customPositions) {
+				const spot = this.layout.get(key);
+				if (!spot) continue;
+				const dx = pos.x - spot.x;
+				const dy = pos.y - spot.y;
+				spot.x = pos.x;
+				spot.y = pos.y;
+				const exp = this.layoutExp.get(key);
+				if (exp) {
+					exp.x += dx;
+					exp.y += dy;
+				}
+			}
+		}
+		if (this.resetPosBtn) this.resetPosBtn.hidden = this.customPositions.size === 0;
 		this.computeBounds();
 		const nodes: Scene['nodes'] = [];
 		const expanders: Scene['expanders'] = [];
@@ -1371,14 +1675,19 @@ export class RelationGraphView {
 			this.hint.appendChild(el('span', undefined, [t(EMPTY_VERDICTS[this.kind] ?? 'relations.empty.refsFrom')]));
 			this.hint.hidden = false;
 		}
+		if (this.dirToggleBtn) this.dirToggleBtn.textContent = this.viewMode === 'graphHorizontal' ? 'LR' : 'TB';
 		if (this.viewMode === 'outline') {
 			this.summaryBar.hidden = true;
+			this.lastScene = null;
 			this.paintOutline();
 		} else {
 			const scene = this.buildScene();
+			this.lastScene = scene;
 			this.paintBoard(scene);
 			this.paintSummaryBar(scene);
+			this.paintMinimap();
 		}
+		this.onStateChange?.();
 	}
 
 	private paintSummaryBar(scene: Scene): void {
@@ -1490,8 +1799,8 @@ export class RelationGraphView {
 		const file = el('span', 'rg-ol-file', [baseName(node.path)]);
 		const line = el('span', 'rg-ol-line', [String(node.line + 1)]);
 		row.append(twist, name, count, file, line);
-		row.title = `${node.path}:${node.line + 1}`;
-		row.addEventListener('click', () => this.showInDefinition(node, node.path, node.line));
+		row.title = `${relationLabel(node)} (${node.kind})\n${node.path}:${node.line + 1}`;
+		row.addEventListener('click', () => this.onCardClick(node.key));
 		row.addEventListener('dblclick', () => this.onOpen?.(node.path, node.line + 1));
 		row.addEventListener('contextmenu', (event) => {
 			event.preventDefault();
@@ -1516,6 +1825,11 @@ export class RelationGraphView {
 		this.edgeEnds.clear();
 		this.outEdgesByNode.clear();
 		this.inEdgesByNode.clear();
+		this.lastScene = null;
+		if (this.minimapHost) {
+			this.minimapHost.hidden = true;
+			this.minimapHost.textContent = '';
+		}
 		this.applyCamera();
 	}
 
@@ -1755,9 +2069,70 @@ export class RelationGraphView {
 		const details = document.createElementNS('http://www.w3.org/2000/svg', 'g');
 		details.classList.add('rg-details');
 
-		g.append(rect, header, accent, label, sub, badgeBg, badgeText, details);
+		const titleEl = document.createElementNS('http://www.w3.org/2000/svg', 'title');
+		g.append(titleEl, rect, header, accent, label, sub, badgeBg, badgeText, details);
+
+		g.addEventListener('pointerdown', (event) => {
+			if (event.button !== 0) return;
+			if ((event.target as Element).closest('.rg-expander, .rg-detail-row')) return;
+			const id = nodeIdOf(g);
+			const startSpot = this.layout.get(id);
+			if (!startSpot) return;
+			const startClientX = event.clientX;
+			const startClientY = event.clientY;
+			const origX = startSpot.x;
+			const origY = startSpot.y;
+			const origExp = this.layoutExp.get(id) ? { ...this.layoutExp.get(id)! } : null;
+			let dragging = false;
+			const onMove = (moveEvent: PointerEvent) => {
+				const dxPx = moveEvent.clientX - startClientX;
+				const dyPx = moveEvent.clientY - startClientY;
+				if (!dragging && Math.hypot(dxPx, dyPx) < 4) return;
+				if (!dragging) {
+					dragging = true;
+					this.stopMoves();
+					g.classList.add('rg-dragging');
+				}
+				const nx = origX + dxPx / this.camScale;
+				const ny = origY + dyPx / this.camScale;
+				startSpot.x = nx;
+				startSpot.y = ny;
+				this.customPositions.set(id, { x: nx, y: ny });
+				this.painted.set(id, { x: nx, y: ny });
+				this.placeCard(g, nx, ny);
+				if (origExp) {
+					const ex = origExp.x + (nx - origX);
+					const ey = origExp.y + (ny - origY);
+					this.layoutExp.set(id, { x: ex, y: ey });
+					const expId = `${id}\u0000+`;
+					const expEl = this.cardEls.get(expId);
+					if (expEl) {
+						this.painted.set(expId, { x: ex, y: ey });
+						this.placeCard(expEl, ex, ey);
+					}
+				}
+				this.rerouteIncidentEdges(id);
+				if (this.resetPosBtn) this.resetPosBtn.hidden = false;
+			};
+			const onUp = () => {
+				window.removeEventListener('pointermove', onMove);
+				window.removeEventListener('pointerup', onUp);
+				window.removeEventListener('pointercancel', onUp);
+				if (dragging) {
+					g.classList.remove('rg-dragging');
+					this.suppressNextCardClick = true;
+					window.setTimeout(() => { this.suppressNextCardClick = false; }, 0);
+					this.computeBounds();
+					this.paintMinimap();
+				}
+			};
+			window.addEventListener('pointermove', onMove);
+			window.addEventListener('pointerup', onUp);
+			window.addEventListener('pointercancel', onUp);
+		});
 
 		g.addEventListener('click', (event) => {
+			if (this.suppressNextCardClick) return;
 			if ((event.target as Element).closest('.rg-expander, .rg-detail-row')) return;
 			this.onCardClick(node.id);
 		});
@@ -1790,6 +2165,11 @@ export class RelationGraphView {
 
 		if (label.textContent !== node.label) label.textContent = node.label;
 		if (sub.textContent !== node.subtitle) sub.textContent = node.subtitle;
+		const titleEl = g.querySelector(':scope > title');
+		const live = this.nodes.get(node.id);
+		if (titleEl && live) {
+			titleEl.textContent = `${node.label} (${live.kind})\n${live.path}:${live.line + 1}`;
+		}
 		rect.setAttribute('width', String(node.w));
 		rect.setAttribute('height', String(node.h));
 		header.setAttribute(
@@ -1924,8 +2304,27 @@ export class RelationGraphView {
 		label.setAttribute('font-family', uiFontFamily());
 		label.setAttribute('fill', palette.text);
 		badge.append(pill, label);
-		g.append(path, badge);
+		const titleEl = document.createElementNS('http://www.w3.org/2000/svg', 'title');
+		g.append(titleEl, path, badge);
 		return g;
+	}
+
+	private rerouteIncidentEdges(nodeId: string): void {
+		const horizontal = this.viewMode === 'graphHorizontal';
+		for (const [edgeId, ends] of this.edgeEnds) {
+			if (ends.from !== nodeId && ends.to !== nodeId) continue;
+			const eg = this.edgeEls.get(edgeId);
+			const from = this.layout.get(ends.from);
+			const to = this.layout.get(ends.to);
+			if (!eg || !from || !to) continue;
+			const bi = this.lastPairSet.has(`${ends.to}\u0000${ends.from}`);
+			const routed = routeRelationEdge(from, to, horizontal, this.lastOutOffset.get(edgeId) ?? 0, this.lastInOffset.get(edgeId) ?? 0, bi, ends.from, ends.to);
+			eg.querySelector('path')?.setAttribute('d', routed.d);
+			const badge = eg.querySelector('g.rg-edge-badge') as SVGGElement | null;
+			if (badge && badge.style.display !== 'none') {
+				badge.setAttribute('transform', `translate(${routed.mx}, ${routed.my})`);
+			}
+		}
 	}
 
 	private paintEdge(
@@ -1938,6 +2337,13 @@ export class RelationGraphView {
 		const from = this.layout.get(edge.from);
 		const to = this.layout.get(edge.to);
 		if (!from || !to) return;
+		const titleEl = g.querySelector(':scope > title');
+		if (titleEl) {
+			const fn = this.nodes.get(edge.from);
+			const tn = this.nodes.get(edge.to);
+			const accessNote = edge.access ? ` [${edge.access}]` : '';
+			titleEl.textContent = `${fn ? relationLabel(fn) : edge.from} → ${tn ? relationLabel(tn) : edge.to}${edge.count > 1 ? ` (×${edge.count})` : ''}${accessNote}`;
+		}
 		const path = g.querySelector('path')!;
 		const badge = g.querySelector('g.rg-edge-badge') as SVGGElement;
 		const pill = badge.querySelector('rect')!;
@@ -2128,6 +2534,101 @@ export class RelationGraphView {
 		const gridStep = Math.max(12, Math.min(40, 20 * this.camScale));
 		this.stage.style.backgroundSize = `${gridStep}px ${gridStep}px`;
 		this.stage.style.backgroundPosition = `${this.camX % gridStep}px ${this.camY % gridStep}px`;
+		if (this.zoomPctEl) this.zoomPctEl.textContent = `${Math.round(this.camScale * 100)}%`;
+		this.updateMinimapViewport();
+	}
+
+	private paintMinimap(): void {
+		if (!this.tabMode || !this.minimapHost) return;
+		const scene = this.lastScene;
+		if (!this.minimapVisible || !scene || scene.nodes.length === 0) {
+			this.minimapHost.hidden = true;
+			this.minimapHost.textContent = '';
+			return;
+		}
+		this.minimapHost.hidden = false;
+		const mmW = 160;
+		const mmH = 104;
+		const pad = 16;
+		const minX = this.bounds.minX - pad;
+		const minY = this.bounds.minY - pad;
+		const spanW = Math.max(1, this.bounds.maxX - this.bounds.minX + pad * 2);
+		const spanH = Math.max(1, this.bounds.maxY - this.bounds.minY + pad * 2);
+		const s = Math.min(mmW / spanW, mmH / spanH);
+		const ox = (mmW - spanW * s) / 2 - minX * s;
+		const oy = (mmH - spanH * s) / 2 - minY * s;
+		const svg = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
+		svg.setAttribute('viewBox', `0 0 ${mmW} ${mmH}`);
+		svg.setAttribute('width', String(mmW));
+		svg.setAttribute('height', String(mmH));
+		for (const node of scene.nodes) {
+			const spot = this.layout.get(node.id);
+			if (!spot) continue;
+			const r = document.createElementNS('http://www.w3.org/2000/svg', 'rect');
+			r.setAttribute('x', String(spot.x * s + ox));
+			r.setAttribute('y', String(spot.y * s + oy));
+			r.setAttribute('width', String(Math.max(3, spot.w * s)));
+			r.setAttribute('height', String(Math.max(2, spot.h * s)));
+			r.setAttribute('rx', '1.5');
+			r.classList.add('rg-mm-node');
+			if (node.root) r.classList.add('root');
+			if (this.selectedKey === node.id) r.classList.add('selected');
+			svg.appendChild(r);
+		}
+		const vp = document.createElementNS('http://www.w3.org/2000/svg', 'rect');
+		vp.classList.add('rg-mm-vp');
+		svg.appendChild(vp);
+		svg.dataset['s'] = String(s);
+		svg.dataset['ox'] = String(ox);
+		svg.dataset['oy'] = String(oy);
+		const jump = (ev: PointerEvent) => {
+			const rect = svg.getBoundingClientRect();
+			if (rect.width <= 0 || rect.height <= 0) return;
+			const mx = ((ev.clientX - rect.left) / rect.width) * mmW;
+			const my = ((ev.clientY - rect.top) / rect.height) * mmH;
+			const wx = (mx - ox) / s;
+			const wy = (my - oy) / s;
+			const sw = this.stage.clientWidth || 600;
+			const sh = this.stage.clientHeight || 400;
+			this.camX = sw / 2 - wx * this.camScale;
+			this.camY = sh / 2 - wy * this.camScale;
+			this.applyCamera();
+		};
+		svg.addEventListener('pointerdown', (ev) => {
+			if (ev.button !== 0) return;
+			ev.stopPropagation();
+			jump(ev);
+			const onMove = (m: PointerEvent) => jump(m);
+			const onUp = () => {
+				window.removeEventListener('pointermove', onMove);
+				window.removeEventListener('pointerup', onUp);
+			};
+			window.addEventListener('pointermove', onMove);
+			window.addEventListener('pointerup', onUp);
+		});
+		this.minimapHost.textContent = '';
+		this.minimapHost.appendChild(svg);
+		this.updateMinimapViewport();
+	}
+
+	private updateMinimapViewport(): void {
+		if (!this.minimapHost || this.minimapHost.hidden) return;
+		const svg = this.minimapHost.querySelector('svg');
+		const vp = svg?.querySelector('rect.rg-mm-vp');
+		if (!svg || !vp) return;
+		const s = Number(svg.dataset['s'] ?? '1');
+		const ox = Number(svg.dataset['ox'] ?? '0');
+		const oy = Number(svg.dataset['oy'] ?? '0');
+		const sw = this.stage.clientWidth || 600;
+		const sh = this.stage.clientHeight || 400;
+		const left = -this.camX / this.camScale;
+		const top = -this.camY / this.camScale;
+		const viewW = sw / this.camScale;
+		const viewH = sh / this.camScale;
+		vp.setAttribute('x', String(left * s + ox));
+		vp.setAttribute('y', String(top * s + oy));
+		vp.setAttribute('width', String(Math.max(8, viewW * s)));
+		vp.setAttribute('height', String(Math.max(8, viewH * s)));
 	}
 
 	private stepZoom(factor: number): void {
@@ -2153,8 +2654,7 @@ export class RelationGraphView {
 		else if (event.key === 'ArrowDown') { this.camY -= ARROW_PAN; this.applyCamera(); }
 		else if (event.key === 'Escape') {
 			if (this.selectedKey) {
-				this.cardEls.get(this.selectedKey)?.classList.remove('rg-selected');
-				this.selectedKey = null;
+				this.clearSelection();
 			}
 		} else return;
 		event.preventDefault();
@@ -2243,12 +2743,18 @@ export class RelationGraphView {
 
 	/* ---------- Card Handlers ---------- */
 
-	private onCardClick(key: string): void {
+	private selectKey(key: string): void {
 		if (this.selectedKey && this.selectedKey !== key) {
 			this.cardEls.get(this.selectedKey)?.classList.remove('rg-selected');
 		}
 		this.selectedKey = key;
 		this.cardEls.get(key)?.classList.add('rg-selected');
+		this.onSelectNode?.(this.getNodeInfo(key));
+		this.paintMinimap();
+	}
+
+	private onCardClick(key: string): void {
+		this.selectKey(key);
 		const node = this.nodes.get(key);
 		if (node) this.showInDefinition(node, node.path, node.line);
 	}
@@ -2269,6 +2775,7 @@ export class RelationGraphView {
 			entries.push({ label: t('relations.expandSpecial'), run: () => void this.expandSpecialPrompt(key) });
 		}
 		entries.push(
+			{ label: this.isolatedKey === key ? t('relations.clearFocus') : t('relations.isolate'), run: () => this.isolateNode(key) },
 			{ label: t('relations.reRoot'), run: () => this.setRoot({ kind: node.kind, name: node.name, path: node.path, line: node.line }) },
 			{ label: t('relations.openDef'), run: () => this.onOpen?.(node.path, node.line + 1) }
 		);

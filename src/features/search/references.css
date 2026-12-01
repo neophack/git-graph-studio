@@ -19,8 +19,8 @@
 .refs-file:hover { background: var(--vscode-list-hoverBackground); }
 .refs-file:focus-visible { outline: 1px solid var(--vscode-focusBorder); }
 .refs-file > .twistie { font-size: 12px; flex: none; color: var(--vscode-descriptionForeground); }
-.refs-file-name { font-weight: 600; font-size: 12px; }
-.refs-file-path { color: var(--vscode-descriptionForeground); font-size: 11px; overflow: hidden; text-overflow: ellipsis; }
+.refs-file-name { font-weight: 600; font-size: 12px; flex: none; }
+.refs-file-path { color: var(--vscode-descriptionForeground); font-size: 11px; flex: 1 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; }
 .refs-file-count {
 	margin-left: auto; flex: none; color: var(--vscode-descriptionForeground); font-size: 11px;
 	background: var(--vscode-badge-background); color: var(--vscode-badge-foreground);

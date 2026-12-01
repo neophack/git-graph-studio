@@ -637,8 +637,9 @@ body.no-folder #statusbar { background: var(--vscode-statusBar-noFolderBackgroun
 }
 .sd-row:hover { background: var(--vscode-list-hoverBackground); }
 .sd-row .twistie { width: 16px; flex: none; font-size: 14px; display: inline-flex; justify-content: center; }
-.sd-row .description { color: var(--vscode-descriptionForeground); font-size: 11px; overflow: hidden; text-overflow: ellipsis; }
-.sd-row .tail { margin-left: auto; color: var(--vscode-descriptionForeground); font-size: 11px; }
+.sd-row .label { flex: 0 0 auto; max-width: 72%; overflow: hidden; text-overflow: ellipsis; }
+.sd-row .description { flex: 1 1 auto; min-width: 0; color: var(--vscode-descriptionForeground); font-size: 11px; overflow: hidden; text-overflow: ellipsis; }
+.sd-row .tail { margin-left: auto; flex: none; color: var(--vscode-descriptionForeground); font-size: 11px; }
 .sd-row:not(.container):hover .label { color: var(--vscode-textLink-foreground); }
 
 /* ---------- Context window (M4 4.7) ---------- */
@@ -1502,6 +1503,8 @@ button.ggs-symbol-hover-relations:hover { text-decoration: underline; color: var
 .ct-root { font-weight: 600; }
 .ct-list { padding-top: 6px; }
 .ct-row { cursor: pointer; }
+.ct-row .label { flex: 0 0 auto; max-width: 70%; overflow: hidden; text-overflow: ellipsis; }
+.ct-row .description { flex: 1 1 auto; min-width: 0; }
 .ct-empty { padding: 10px; font-size: 12px; color: var(--vscode-descriptionForeground, #999); }
 .ct-children { margin-left: 16px; }
 
@@ -2239,9 +2242,72 @@ button.ggs-symbol-hover-relations:hover { text-decoration: underline; color: var
 }
 .an-title { font-size: 12px; color: var(--vscode-descriptionForeground); white-space: nowrap; }
 .an-filter {
-	flex: 1; max-width: 260px; height: 24px; padding: 0 8px; border-radius: 4px;
+	flex: 0 1 180px; min-width: 110px; max-width: 220px; height: 24px; padding: 0 8px; border-radius: 4px;
 	background: var(--vscode-input-background); color: var(--vscode-input-foreground);
 	border: 1px solid var(--vscode-input-border, transparent); font-size: 12px;
+}
+.an-sym-search-wrap {
+	position: relative; flex: 1 1 210px; min-width: 150px; max-width: 320px;
+	display: flex; align-items: center;
+}
+.an-sym-search-wrap > .codicon {
+	position: absolute; left: 7px; font-size: 13px; pointer-events: none;
+	color: var(--vscode-descriptionForeground);
+}
+.an-sym-search {
+	width: 100%; height: 24px; padding: 0 8px 0 24px; border-radius: 4px;
+	background: var(--vscode-input-background); color: var(--vscode-input-foreground);
+	border: 1px solid var(--vscode-input-border, transparent); font-size: 12px;
+}
+.an-sym-search:focus { border-color: var(--vscode-focusBorder); outline: none; }
+.an-sym-dropdown {
+	position: absolute; top: calc(100% + 4px); left: 0; min-width: 340px; max-width: min(560px, 75vw);
+	max-height: 360px; overflow-y: auto; z-index: 40;
+	background: var(--vscode-editorWidget-background, #252526);
+	border: 1px solid var(--vscode-editorWidget-border, #454545);
+	border-radius: 6px; padding: 4px 0;
+	box-shadow: 0 8px 24px color-mix(in srgb, #000 32%, transparent);
+}
+.an-sym-empty { padding: 8px 12px; font-size: 12px; color: var(--vscode-descriptionForeground); }
+.an-sym-item {
+	display: flex; align-items: flex-start; gap: 8px; padding: 5px 10px; cursor: pointer;
+	font-size: 12px; color: var(--vscode-foreground);
+}
+.an-sym-item:hover { background: var(--vscode-list-hoverBackground); }
+.an-sym-item > .codicon { margin-top: 2px; flex: none; color: var(--vscode-symbolIcon-functionForeground, var(--vscode-textLink-foreground)); }
+.an-sym-item-main { display: flex; flex-direction: column; gap: 1px; flex: 1 1 auto; min-width: 0; }
+.an-sym-item-name { font-weight: 500; white-space: normal; overflow-wrap: anywhere; word-break: break-word; line-height: 1.35; }
+.an-sym-item-path { font-size: 11px; color: var(--vscode-descriptionForeground); white-space: normal; overflow-wrap: anywhere; word-break: break-word; }
+.an-sym-item-mod {
+	flex: none; font-size: 10px; padding: 1px 6px; border-radius: 999px; margin-top: 1px;
+	background: color-mix(in srgb, var(--vscode-focusBorder, #3794ff) 16%, transparent);
+	color: var(--vscode-textLink-foreground);
+}
+.an-sym-match-banner {
+	margin: 2px 12px 10px; padding: 8px 10px; border-radius: 6px;
+	background: color-mix(in srgb, var(--vscode-focusBorder, #3794ff) 11%, transparent);
+	border: 1px solid color-mix(in srgb, var(--vscode-focusBorder, #3794ff) 36%, transparent);
+	display: flex; flex-direction: column; gap: 4px;
+}
+.an-sym-match-head { display: flex; align-items: center; gap: 6px; font-size: 11px; color: var(--vscode-textLink-foreground); font-weight: 600; }
+.an-sym-match-kind {
+	margin-left: auto; font-size: 10px; font-weight: 500; padding: 0 6px; border-radius: 8px;
+	background: color-mix(in srgb, var(--vscode-editor-foreground, #888) 12%, transparent);
+	color: var(--vscode-descriptionForeground);
+}
+.an-sym-match-name {
+	font-size: 12.5px; font-weight: 600; font-family: var(--vscode-editor-font-family, monospace);
+	white-space: normal; overflow-wrap: anywhere; word-break: break-word;
+}
+.an-sym-match-path {
+	font-size: 11px; color: var(--vscode-descriptionForeground);
+	white-space: normal; overflow-wrap: anywhere; word-break: break-word;
+}
+.an-sym-match-actions { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 4px; }
+.an-sym-match-actions .button { height: 22px; padding: 0 8px; font-size: 11px; border-radius: 4px; }
+.an-legend-flow {
+	padding-left: 8px; border-left: 1px solid color-mix(in srgb, var(--vscode-editor-foreground, #888) 16%, transparent);
+	color: var(--vscode-foreground); font-weight: 500;
 }
 .an-option { display: inline-flex; align-items: center; gap: 4px; font-size: 11px; color: var(--vscode-descriptionForeground); white-space: nowrap; }
 .an-progress { height: 2px; flex: none; background: transparent; }
@@ -2268,6 +2334,22 @@ button.ggs-symbol-hover-relations:hover { text-decoration: underline; color: var
 .an-row .label { overflow: hidden; text-overflow: ellipsis; }
 .an-row .description { color: var(--vscode-descriptionForeground); font-size: 11px; overflow: hidden; text-overflow: ellipsis; }
 .an-row .tail { margin-left: auto; color: var(--vscode-descriptionForeground); font-size: 11px; flex: none; }
+.an-row.an-mcp-tool, .an-row.an-mcp-entry, .an-row.an-report-row {
+	height: auto; min-height: 28px; padding: 5px 20px;
+	align-items: flex-start; white-space: normal; overflow: visible;
+}
+.an-row.an-mcp-tool > .codicon, .an-row.an-mcp-entry > .codicon, .an-row.an-report-row > .codicon { margin-top: 2px; flex: none; }
+.an-mcp-stack, .an-report-main { display: flex; flex-direction: column; gap: 2px; flex: 1 1 auto; min-width: 0; }
+.an-row.an-mcp-tool .label, .an-row.an-mcp-entry .label, .an-row.an-report-row .label {
+	overflow: visible; text-overflow: clip; white-space: normal; overflow-wrap: anywhere; word-break: break-word; line-height: 1.35; font-weight: 500;
+}
+.an-row.an-mcp-tool .description, .an-row.an-mcp-entry .description, .an-row.an-report-row .description {
+	overflow: visible; text-overflow: clip; white-space: normal; overflow-wrap: anywhere; word-break: break-word; line-height: 1.4;
+}
+.an-cycle-chain { display: flex; flex-wrap: wrap; align-items: center; gap: 4px; flex: 1 1 auto; min-width: 0; }
+.an-cycle-chain .label, .an-cycle-chain .an-cycle-step {
+	overflow: visible; text-overflow: clip; white-space: normal; overflow-wrap: anywhere; word-break: break-word; line-height: 1.35;
+}
 .an-metrics { display: inline-flex; gap: 8px; margin-left: auto; color: var(--vscode-descriptionForeground); font-size: 11px; flex: none; }
 .an-metrics .an-hot { color: var(--vscode-charts-orange, var(--vscode-descriptionForeground)); }
 .an-chip {
@@ -2627,7 +2709,7 @@ button.ggs-symbol-hover-relations:hover { text-decoration: underline; color: var
 
 /* Floating hover tooltip (GPU-composited transform, no backdrop-filter to avoid WKWebView tile tearing) */
 .an-hover-tip {
-	position: absolute; left: 0; top: 0; z-index: 6; pointer-events: none; max-width: 288px;
+	position: absolute; left: 0; top: 0; z-index: 6; pointer-events: none; max-width: min(460px, 80vw);
 	padding: 8px 11px; border-radius: 8px; font-size: 11.5px;
 	background: var(--vscode-editorHoverWidget-background, #252526);
 	color: var(--vscode-editorHoverWidget-foreground, var(--vscode-foreground));
@@ -2636,14 +2718,14 @@ button.ggs-symbol-hover-relations:hover { text-decoration: underline; color: var
 	display: flex; flex-direction: column; gap: 4px;
 	will-change: transform;
 }
-.an-tip-head { display: flex; align-items: center; gap: 6px; font-weight: 600; }
-.an-tip-dot { width: 8px; height: 8px; border-radius: 50%; flex: none; background: var(--dg-in); }
+.an-tip-head { display: flex; align-items: flex-start; gap: 6px; font-weight: 600; }
+.an-tip-dot { width: 8px; height: 8px; border-radius: 50%; flex: none; margin-top: 4px; background: var(--dg-in); }
 .an-tip-dot.kind-file { background: var(--dg-out); }
 .an-tip-dot.kind-external { background: var(--dg-ext); }
 .an-tip-dot.cycle { background: var(--dg-cycle); }
-.an-tip-title { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.an-tip-title { white-space: normal; overflow-wrap: anywhere; word-break: break-word; line-height: 1.35; }
 .an-tip-badge {
-	margin-left: auto; font-size: 10px; padding: 1px 6px; border-radius: 5px;
+	margin-left: auto; flex: none; font-size: 10px; padding: 1px 6px; border-radius: 5px;
 	background: color-mix(in srgb, var(--vscode-editor-foreground, #888) 10%, transparent);
 	color: var(--vscode-descriptionForeground);
 	font-family: var(--vscode-editor-font-family, monospace);
@@ -2651,7 +2733,7 @@ button.ggs-symbol-hover-relations:hover { text-decoration: underline; color: var
 .an-tip-grid { display: flex; flex-direction: column; gap: 2px; font-size: 11px; color: var(--vscode-descriptionForeground); }
 .an-tip-syms {
 	font-size: 10.5px; font-family: var(--vscode-editor-font-family, monospace);
-	color: var(--vscode-textLink-foreground); overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+	color: var(--vscode-textLink-foreground); white-space: normal; overflow-wrap: anywhere; word-break: break-word; line-height: 1.4;
 }
 .an-tip-warn { font-size: 10.5px; font-weight: 600; color: var(--dg-cycle); }
 
@@ -2684,23 +2766,23 @@ button.ggs-symbol-hover-relations:hover { text-decoration: underline; color: var
 .an-insp-sash:hover, .an-insp-sash.active { background: var(--vscode-sash-hoverBorder, var(--vscode-focusBorder, #0078d4)); }
 
 .an-inspector {
-	width: 340px; min-width: 260px; max-width: 52%; flex: none;
+	width: 360px; min-width: 260px; max-width: 72%; flex: none;
 	display: flex; flex-direction: column; min-height: 0;
 	border-left: 1px solid var(--vscode-panel-border);
 	background: var(--vscode-sideBar-background, var(--vscode-editor-background));
 	--an-cycle-accent: color-mix(in srgb, var(--vscode-charts-orange, #d18616) 72%, var(--vscode-editorError-foreground, #f14c4c));
 }
 .an-insp-head {
-	display: flex; align-items: center; gap: 8px; padding: 10px 10px 10px 14px; flex: none;
+	display: flex; align-items: flex-start; gap: 8px; padding: 10px 10px 10px 14px; flex: none;
 	border-bottom: 1px solid var(--vscode-panel-border); font-weight: 600; font-size: 12.5px;
 	background: color-mix(in srgb, var(--vscode-editor-foreground, #888) 2.5%, transparent);
 }
 .an-insp-head.cycle { border-bottom-color: color-mix(in srgb, var(--an-cycle-accent) 42%, transparent); }
-.an-insp-dot { width: 8px; height: 8px; border-radius: 50%; flex: none; background: var(--vscode-charts-blue, #3794ff); }
+.an-insp-dot { width: 8px; height: 8px; border-radius: 50%; flex: none; margin-top: 4px; background: var(--vscode-charts-blue, #3794ff); }
 .an-insp-dot.kind-file { background: var(--vscode-charts-green, #73c991); }
 .an-insp-dot.kind-external { background: var(--vscode-charts-purple, #b180d7); }
 .an-insp-dot.cycle { background: var(--an-cycle-accent); }
-.an-insp-title { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.an-insp-title { flex: 1; min-width: 0; white-space: normal; overflow-wrap: anywhere; word-break: break-word; line-height: 1.35; }
 .an-insp-body { flex: 1; min-height: 0; overflow-y: auto; padding: 8px 0 16px; }
 .an-insp-meta { padding: 0 12px 8px; font-size: 11px; color: var(--vscode-descriptionForeground); }
 .an-insp-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; padding: 2px 12px 10px; }
@@ -2732,7 +2814,7 @@ button.ggs-symbol-hover-relations:hover { text-decoration: underline; color: var
 .an-prop-key { color: var(--vscode-descriptionForeground); flex: none; }
 .an-prop-val {
 	color: var(--vscode-foreground); font-family: var(--vscode-editor-font-family, monospace);
-	font-size: 11px; text-align: right; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+	font-size: 11px; text-align: right; white-space: normal; overflow-wrap: anywhere; word-break: break-word;
 }
 .an-prop-inst { display: inline-flex; align-items: center; gap: 6px; }
 .an-inst-bar {
@@ -2750,32 +2832,61 @@ button.ggs-symbol-hover-relations:hover { text-decoration: underline; color: var
 	display: flex; align-items: center; gap: 6px; padding: 2px 12px 10px; flex-wrap: wrap;
 }
 .an-endpoint-pill {
-	display: inline-flex; align-items: center; gap: 5px; max-width: 132px;
-	height: 24px; padding: 0 8px; border-radius: 999px; font-size: 11.5px; cursor: pointer;
+	display: inline-flex; align-items: center; gap: 5px; max-width: 100%;
+	min-height: 24px; height: auto; padding: 3px 8px; border-radius: 12px; font-size: 11.5px; cursor: pointer;
 	background: color-mix(in srgb, var(--vscode-focusBorder, #3794ff) 14%, transparent);
 	color: var(--vscode-foreground);
 	border: 1px solid color-mix(in srgb, var(--vscode-focusBorder, #3794ff) 40%, transparent);
 }
 .an-endpoint-pill:hover { background: color-mix(in srgb, var(--vscode-focusBorder, #3794ff) 26%, transparent); }
-.an-endpoint-pill span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.an-endpoint-pill span { white-space: normal; overflow-wrap: anywhere; word-break: break-word; text-align: left; line-height: 1.3; }
 
-.an-insp-row { padding: 0 10px 0 14px; }
+.an-insp-row {
+	height: auto; min-height: 24px; padding: 4px 10px 4px 14px;
+	align-items: flex-start; white-space: normal; overflow: visible;
+}
+.an-insp-row > .codicon { margin-top: 2px; flex: none; }
+.an-insp-stack { display: flex; flex-direction: column; gap: 2px; flex: 1 1 auto; min-width: 0; }
+.an-insp-row .label {
+	flex: 1 1 auto; min-width: 0;
+	overflow: visible; text-overflow: clip; white-space: normal;
+	overflow-wrap: anywhere; word-break: break-word; line-height: 1.35;
+}
+.an-insp-row .description {
+	overflow: visible; text-overflow: clip; white-space: normal;
+	overflow-wrap: anywhere; word-break: break-word; line-height: 1.3;
+}
 .an-insp-row .action-btn { opacity: 0; transition: opacity 100ms ease; flex: none; }
 .an-insp-row:hover .action-btn, .an-insp-row:focus-within .action-btn { opacity: 1; }
 .an-weight-pill {
-	margin-left: auto; font-size: 10.5px; padding: 0 6px; border-radius: 999px; flex: none;
+	margin-left: auto; margin-top: 1px; font-size: 10.5px; padding: 0 6px; border-radius: 999px; flex: none;
 	font-family: var(--vscode-editor-font-family, monospace);
 	background: color-mix(in srgb, var(--vscode-editor-foreground, #888) 12%, transparent);
 	color: var(--vscode-descriptionForeground);
 }
 .an-file-bar {
-	margin-left: auto; width: 34px; height: 4px; border-radius: 2px; overflow: hidden; flex: none;
+	margin-left: auto; margin-top: 6px; width: 34px; height: 4px; border-radius: 2px; overflow: hidden; flex: none;
 	background: color-mix(in srgb, var(--vscode-editor-foreground, #888) 12%, transparent);
 }
 .an-file-bar > i { display: block; height: 100%; background: var(--vscode-charts-blue, #3794ff); border-radius: 2px; }
 .an-insp-row .an-file-bar + .tail { margin-left: 6px; min-width: 22px; text-align: right; }
 
 .an-insp-chips { display: flex; flex-wrap: wrap; gap: 4px; padding: 4px 12px 6px; }
+.an-insp-chips .an-chip {
+	max-width: 100%; white-space: normal; overflow-wrap: anywhere; word-break: break-word;
+	line-height: 1.35; padding: 2px 7px; font-family: var(--vscode-editor-font-family, monospace);
+}
+
+.an-row.an-branch {
+	height: auto; min-height: 28px; padding: 5px 20px;
+	align-items: flex-start; white-space: normal; overflow: visible;
+}
+.an-row.an-branch > .codicon { margin-top: 2px; }
+.an-branch-stack { display: flex; flex-direction: column; gap: 2px; flex: 1 1 auto; min-width: 0; }
+.an-row.an-branch .label, .an-row.an-branch .description {
+	overflow: visible; text-overflow: clip; white-space: normal;
+	overflow-wrap: anywhere; word-break: break-word; line-height: 1.35;
+}
 .an-insp-note { padding: 8px 12px; font-size: 11.5px; color: var(--vscode-descriptionForeground); font-style: italic; }
 .an-chip-cycle { background: var(--an-cycle-accent); color: #ffffff; }
 .an-cycle-row > .codicon { color: var(--an-cycle-accent); }

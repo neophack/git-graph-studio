@@ -14,7 +14,7 @@
 
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 
-import { RelationGraphView, SymbolWindowView } from '../src/features/search';
+import { RelationGraphView, RelationPage, SymbolWindowView } from '../src/features/search';
 import { updateSetting } from '../src/platform/settings';
 import { backend } from './tauriMock';
 import { click, flush, menuLabels, menuItem, until } from './helpers';
@@ -966,5 +966,64 @@ describe("the visited roots' history and the category rules", () => {
 		expect(cards().length).toBe(4);
 		expect(edgePairs().length).toBeGreaterThan(3);
 		view.dispose();
+	});
+});
+
+describe('Relation Graph Editor Tab (RelationPage)', () => {
+	beforeEach(() => {
+		localStorage.clear();
+		backend.reset();
+		updateSetting('locale', 'en');
+		scriptEngine();
+	});
+
+	it('sidebar mode offers an Open in Editor Tab button that forwards root and kind', async () => {
+		const view = mountView();
+		const opened: Array<{ name: string | null; kind: string }> = [];
+		view.onOpenInTab = (root, kind) => opened.push({ name: root?.name ?? null, kind });
+		view.setRoot({ ...ROOT });
+		await untilCards(4);
+		const btn = view.controls.querySelector<HTMLButtonElement>('.rg-open-tab')!;
+		expect(btn).toBeTruthy();
+		btn.click();
+		expect(opened).toEqual([{ name: 'alpha', kind: 'callsAndCallers' }]);
+		view.dispose();
+	});
+
+	it('RelationPage renders zoombar, minimap, symbol search, inspector, isolation, and Mermaid/SVG exports', async () => {
+		backend.on('workspace_symbols', () => [
+			{ name: 'alpha', kind: 'function', container: null, path: 'src/a.c', line: 0 }
+		]);
+		const rootEl = document.createElement('div');
+		document.body.appendChild(rootEl);
+		const page = new RelationPage(rootEl, { ...ROOT });
+		await vi.waitFor(() => {
+			if (rootEl.querySelectorAll('.rg-card').length !== 4) throw new Error('waiting for cards');
+		});
+		expect(rootEl.querySelector('.rg-zoombar')).toBeTruthy();
+		expect(rootEl.querySelector('.rg-minimap')).toBeTruthy();
+		expect(rootEl.querySelectorAll('.rg-page-kind option').length).toBe(13);
+		// Card SVG <title> carries full symbol & path info.
+		const cardTitle = rootEl.querySelector('.rg-card > title')?.textContent ?? '';
+		expect(cardTitle).toContain('alpha');
+		expect(cardTitle).toContain('src/a.c:1');
+		// Clicking a card opens the right-hand Properties Inspector.
+		const gammaCard = [...rootEl.querySelectorAll<SVGGElement>('.rg-card')].find((c) => c.textContent?.includes('gamma'))!;
+		gammaCard.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+		const inspector = rootEl.querySelector<HTMLElement>('.an-inspector')!;
+		expect(inspector.hidden).toBe(false);
+		expect(inspector.textContent).toContain('gamma');
+		expect(inspector.textContent).toContain('src/c.c:2');
+		// Export Mermaid and SVG both produce valid output.
+		expect(page.graph.exportMermaid()).toContain('flowchart');
+		expect(page.graph.exportSvg()).toContain('<svg');
+		// Workspace symbol search dropdown works in RelationPage.
+		const search = rootEl.querySelector<HTMLInputElement>('.an-sym-search')!;
+		search.value = 'alpha';
+		search.dispatchEvent(new Event('input', { bubbles: true }));
+		await new Promise((resolve) => setTimeout(resolve, 180));
+		expect(rootEl.querySelector('.an-sym-dropdown .an-sym-item')?.textContent).toContain('alpha');
+		page.dispose();
+		rootEl.remove();
 	});
 });

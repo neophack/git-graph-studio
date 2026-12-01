@@ -34,9 +34,9 @@
 	color: var(--vscode-sideBar-foreground);
 }
 .sw-row:hover { background: var(--vscode-list-hoverBackground); }
-.sw-row .sw-container { color: var(--vscode-descriptionForeground); font-size: 11px; }
-.sw-row .sw-name { overflow: hidden; text-overflow: ellipsis; }
-.sw-row .sw-line { margin-left: auto; color: var(--vscode-descriptionForeground); font-size: 11px; }
+.sw-row .sw-container { color: var(--vscode-descriptionForeground); font-size: 11px; flex: 0 2 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+.sw-row .sw-name { flex: 1 0 auto; max-width: 85%; overflow: hidden; text-overflow: ellipsis; }
+.sw-row .sw-line { margin-left: auto; flex: none; color: var(--vscode-descriptionForeground); font-size: 11px; }
 .sw-row:hover .sw-name { color: var(--vscode-textLink-foreground); }
 .sw-row.current { background: var(--vscode-list-activeSelectionBackground); color: var(--vscode-list-activeSelectionForeground); }
 /* The current function's section: a static label head (not a toggle) over rows indented

@@ -126,7 +126,9 @@ export class CallTreeView {
 		const callees = el('button', 'button' + (this.direction === 'callees' ? ' primary' : ''), ['Callees']);
 		callers.addEventListener('click', () => { this.direction = 'callers'; void this.reload().then(() => this.render()); });
 		callees.addEventListener('click', () => { this.direction = 'callees'; void this.reload().then(() => this.render()); });
-		header.append(icon('git-merge'), el('span', 'ct-root', [`${root.name} — ${root.path}:${root.line + 1}`]), callers, callees);
+		const rootLabel = el('span', 'ct-root', [`${root.name} — ${root.path}:${root.line + 1}`]);
+		rootLabel.title = `${root.name}\n${root.path}:${root.line + 1}`;
+		header.append(icon('git-merge'), rootLabel, callers, callees);
 		container.appendChild(header);
 		this.list = el('div', 'ct-list');
 		container.appendChild(this.list);
@@ -198,12 +200,14 @@ export class CallTreeView {
 		for (const node of nodes) {
 			const key = `${parentKey}>${node.path}:${node.line}`;
 			const expanded = this.expanded.has(key);
+			const loc = `${node.path}:${node.line + 1}`;
 			const row = el('div', 'row ct-row', [
 				icon(depth >= this.maxDepth ? 'circle-filled' : expanded ? 'chevron-down' : 'chevron-right', 'twistie'),
 				icon('symbol-method'),
 				el('span', 'label', [node.name]),
-				el('span', 'description', [`${node.path}:${node.line + 1}`])
+				el('span', 'description', [loc])
 			]);
+			row.title = node.detail && node.detail !== loc ? `${node.name}\n${loc}\n${node.detail}` : `${node.name}\n${loc}`;
 			row.addEventListener('click', () => this.onOpen?.(absolute(node.path), node.line + 1));
 			container.appendChild(row);
 			if (expanded) {

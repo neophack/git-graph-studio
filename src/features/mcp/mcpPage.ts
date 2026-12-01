@@ -118,12 +118,14 @@ export class McpPage implements AnalysisPageView {
 		if (status === null) {
 			this.body.appendChild(el('div', 'an-empty', [t(`mcp.${kind}.unknown`)]));
 		} else if (status.registered && status.folder) {
-			const row = el('div', 'an-row');
-			row.title = t(`mcp.${kind}.registered.hint`);
+			const row = el('div', 'an-row an-mcp-entry');
+			row.title = `${t(`mcp.${kind}.registered`)}: ${status.folder}\n${t(`mcp.${kind}.registered.hint`)}`;
 			row.append(
 				icon('check'),
-				el('span', 'label', [t(`mcp.${kind}.registered`)]),
-				el('span', 'description', [status.folder]),
+				el('div', 'an-mcp-stack', [
+					el('span', 'label', [t(`mcp.${kind}.registered`)]),
+					el('span', 'description', [status.folder])
+				]),
 				el('span', 'tail', [t('mcp.claude.serverName')])
 			);
 			this.body.appendChild(row);
@@ -176,12 +178,14 @@ export class McpPage implements AnalysisPageView {
 
 		this.body.appendChild(el('div', 'an-section', [tf('mcp.tools', this.tools.length)]));
 		for (const tool of this.tools) {
-			const row = el('div', 'an-row');
-			row.title = tool.description;
+			const row = el('div', 'an-row an-mcp-tool');
+			row.title = `${tool.name}\n${tool.description}`;
 			row.append(
 				icon('tools'),
-				el('span', 'label', [tool.name]),
-				el('span', 'description', [tool.description])
+				el('div', 'an-mcp-stack', [
+					el('span', 'label', [tool.name]),
+					el('span', 'description', [tool.description])
+				])
 			);
 			this.body.appendChild(row);
 		}
@@ -192,13 +196,17 @@ export class McpPage implements AnalysisPageView {
 			return;
 		}
 		for (const entry of this.log) {
-			const row = el('div', `an-row ${entry.ok ? '' : 'an-sev-error'}`);
-			row.title = entry.args;
+			const when = McpPage.when(entry.time);
+			const dur = tf('mcp.ms', entry.ms);
+			const row = el('div', `an-row an-mcp-entry ${entry.ok ? '' : 'an-sev-error'}`);
+			row.title = `${entry.tool} (${dur}) — ${when}${entry.args ? `\n${entry.args}` : ''}`;
 			row.append(
 				icon(entry.ok ? 'check' : 'error'),
-				el('span', 'label', [entry.tool]),
-				el('span', 'description', [McpPage.when(entry.time)]),
-				el('span', 'tail', [tf('mcp.ms', entry.ms)])
+				el('div', 'an-mcp-stack', [
+					el('span', 'label', [entry.tool]),
+					el('span', 'description', [entry.args ? `${when} · ${entry.args}` : when])
+				]),
+				el('span', 'tail', [dur])
 			);
 			this.body.appendChild(row);
 		}

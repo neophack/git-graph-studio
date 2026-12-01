@@ -7,6 +7,7 @@ export * from './callTree';
 export * from './contextView';
 export * from './definitionView';
 export * from './relationGraph';
+export * from './relationPage';
 export * from './renameView';
 export * from './referencesView';
 export * from './symbolDbView';

@@ -101,7 +101,7 @@ const FILE_CAP = 100;
 const SITE_CAP = 500;
 
 /** A site row's text is trimmed to this many characters. */
-const TEXT_MAX = 240;
+const TEXT_MAX = 1000;
 
 /** How many lookups the page accumulates before the oldest section retires — the page
  *  keeps a recent window rather than growing without bound. */
@@ -573,7 +573,7 @@ export class ReferencesView {
 			header.appendChild(bar);
 		}
 		header.appendChild(el('span', 'refs-file-count', [String(file.matches.length)]));
-		header.title = file.path;
+		header.title = `${file.path} (${file.matches.length})`;
 		const toggle = (): void => {
 			if (open) this.openGroups.delete(key);
 			else this.openGroups.add(key);
@@ -662,12 +662,14 @@ export class ReferencesView {
 			// 0-based — the site row shows the line as the backend named it.
 			row.appendChild(el('span', 'refs-site-num', [String(match.line)]));
 		}
+		const rawLine = (data?.lines?.[match.line - 1] ?? '').trimEnd();
 		if (this.options.lineText) {
-			const lines = data?.lines ?? [];
-			const at = match.line - 1;
-			row.appendChild(this.paintLineText((lines[at] ?? '').trimEnd(), extOf(file.path), section.subject.name));
+			row.appendChild(this.paintLineText(rawLine, extOf(file.path), section.subject.name));
 		}
-		row.title = t('references.siteTitle');
+		const accessTag = match.access ? ` [${match.access}]` : '';
+		row.title = rawLine.trim()
+			? `${file.path}:${match.line}${accessTag}\n${rawLine.trim()}\n${t('references.siteTitle')}`
+			: `${file.path}:${match.line}${accessTag}\n${t('references.siteTitle')}`;
 		row.addEventListener('click', () => this.onOpen?.(file.path, match.line, match.column));
 		row.addEventListener('keydown', (event) => {
 			if (event.key === 'Enter') {

@@ -23,9 +23,11 @@ export function moduleLabel(name: string): string {
 
 const SVG_NS = 'http://www.w3.org/2000/svg';
 const CARD_W = 236;
+const CARD_MAX_W = 460;
 const CARD_H = 92;
 const CARD_RX = 12;
 const HEADER_H = 30;
+const TITLE_LINE_H = 16;
 const TB_COL_GAP = 36;
 const TB_ROW_GAP = 80;
 const TB_SUBROW_GAP = 28;
@@ -62,9 +64,76 @@ function svgEl<K extends keyof SVGElementTagNameMap>(
 	return node;
 }
 
-function truncate(text: string, max: number): string {
-	if (text.length <= max) return text;
-	return `${text.slice(0, Math.max(1, max - 1))}…`;
+function estimateCharPx(ch: string): number {
+	const code = ch.codePointAt(0) ?? 0;
+	if (code > 0x2e80) return 13;
+	if (ch === 'i' || ch === 'l' || ch === 'I' || ch === '1' || ch === '.' || ch === '/' || ch === ':') return 4.5;
+	if (ch === 'm' || ch === 'w' || ch === 'M' || ch === 'W') return 10.5;
+	return 7.5;
+}
+
+function estimateTextPx(text: string): number {
+	let total = 0;
+	for (const ch of text) total += estimateCharPx(ch);
+	return total;
+}
+
+/** Wrap a long label into lines that fit `maxPx` without ever ellipsizing characters. */
+function wrapTitleLines(text: string, maxPx: number): string[] {
+	if (estimateTextPx(text) <= maxPx) return [text];
+	const lines: string[] = [];
+	let current = '';
+	let currentPx = 0;
+	let lastBreakIdx = -1;
+	for (const ch of text) {
+		const px = estimateCharPx(ch);
+		if (current.length > 0 && currentPx + px > maxPx) {
+			if (lastBreakIdx > 0 && lastBreakIdx >= Math.floor(current.length * 0.4)) {
+				lines.push(current.slice(0, lastBreakIdx));
+				current = current.slice(lastBreakIdx) + ch;
+				currentPx = estimateTextPx(current);
+				lastBreakIdx = -1;
+				continue;
+			}
+			lines.push(current);
+			current = ch;
+			currentPx = px;
+			lastBreakIdx = -1;
+			continue;
+		}
+		current += ch;
+		currentPx += px;
+		if (ch === '/' || ch === '_' || ch === '-' || ch === '.' || ch === ' ') {
+			lastBreakIdx = current.length;
+		}
+	}
+	if (current.length > 0) lines.push(current);
+	return lines.length > 0 ? lines : [text];
+}
+
+/** Compute dynamic card dimensions so every module/file name renders in full without truncation. */
+function measureNodeCard(node: ModuleNode): { w: number; h: number; headerH: number; titleLines: string[] } {
+	const title = node.label || t('analysis.modules.root');
+	const rightPad = node.expandable ? 28 : (node.kind === 'external' || node.kind === 'file') ? 48 : 16;
+	const sidePad = 21 + rightPad;
+	const textPx = estimateTextPx(title);
+	const idealW = Math.ceil(textPx + sidePad);
+	if (idealW <= CARD_MAX_W) {
+		return {
+			w: Math.max(CARD_W, idealW),
+			h: CARD_H,
+			headerH: HEADER_H,
+			titleLines: [title]
+		};
+	}
+	const titleLines = wrapTitleLines(title, CARD_MAX_W - sidePad);
+	const extraH = Math.max(0, titleLines.length - 1) * TITLE_LINE_H;
+	return {
+		w: CARD_MAX_W,
+		h: CARD_H + extraH,
+		headerH: HEADER_H + extraH,
+		titleLines
+	};
 }
 
 export interface DiagramViewCallbacks {
@@ -84,6 +153,8 @@ interface PlacedNode {
 	y: number;
 	w: number;
 	h: number;
+	headerH: number;
+	titleLines: string[];
 	baseX: number;
 	baseY: number;
 }
@@ -202,9 +273,11 @@ function layoutGraph(
 	if (nodes.length === 0) return { placed, bands, width: 640, height: 360 };
 
 	const { layerKeys, byLayer } = orderLayers(nodes, edges);
+	const measured = new Map<string, ReturnType<typeof measureNodeCard>>();
+	for (const node of nodes) measured.set(node.id, measureNodeCard(node));
 
 	if (direction === 'TB') {
-		const rows: { layer: number; items: ModuleNode[]; gapAbove: number; firstInLayer: boolean }[] = [];
+		const rows: { layer: number; items: ModuleNode[]; gapAbove: number; firstInLayer: boolean; rowWidth: number; rowHeight: number }[] = [];
 		let maxRowWidth = CARD_W;
 		for (const layer of layerKeys) {
 			const items = byLayer.get(layer)!;
@@ -212,13 +285,16 @@ function layoutGraph(
 			const cols = Math.min(MAX_PER_BAND, Math.max(1, Math.ceil(items.length / numSubRows)));
 			for (let i = 0; i < items.length; i += cols) {
 				const chunk = items.slice(i, i + cols);
-				const rowWidth = chunk.length * CARD_W + (chunk.length - 1) * TB_COL_GAP;
+				const rowWidth = chunk.reduce((sum, n) => sum + measured.get(n.id)!.w, 0) + (chunk.length - 1) * TB_COL_GAP;
+				const rowHeight = Math.max(...chunk.map((n) => measured.get(n.id)!.h));
 				if (rowWidth > maxRowWidth) maxRowWidth = rowWidth;
 				rows.push({
 					layer,
 					items: chunk,
 					gapAbove: rows.length === 0 ? 0 : i === 0 ? TB_ROW_GAP : TB_SUBROW_GAP,
-					firstInLayer: i === 0
+					firstInLayer: i === 0,
+					rowWidth,
+					rowHeight
 				});
 			}
 		}
@@ -230,17 +306,18 @@ function layoutGraph(
 			cursorY += row.gapAbove;
 			if (row.firstInLayer) {
 				if (activeBand) bands.push(activeBand);
-				activeBand = { layer: row.layer, start: cursorY - 14, end: cursorY + CARD_H + 14 };
+				activeBand = { layer: row.layer, start: cursorY - 14, end: cursorY + row.rowHeight + 14 };
 			} else if (activeBand) {
-				activeBand.end = cursorY + CARD_H + 14;
+				activeBand.end = cursorY + row.rowHeight + 14;
 			}
-			const rowWidth = row.items.length * CARD_W + (row.items.length - 1) * TB_COL_GAP;
-			let cursorX = (totalWidth - rowWidth) / 2;
+			let cursorX = (totalWidth - row.rowWidth) / 2;
 			for (const node of row.items) {
-				placed.set(node.id, { node, x: cursorX, y: cursorY, w: CARD_W, h: CARD_H, baseX: cursorX, baseY: cursorY });
-				cursorX += CARD_W + TB_COL_GAP;
+				const m = measured.get(node.id)!;
+				const y = cursorY + (row.rowHeight - m.h) / 2;
+				placed.set(node.id, { node, x: cursorX, y, w: m.w, h: m.h, headerH: m.headerH, titleLines: m.titleLines, baseX: cursorX, baseY: y });
+				cursorX += m.w + TB_COL_GAP;
 			}
-			cursorY += CARD_H;
+			cursorY += row.rowHeight;
 		}
 		if (activeBand) bands.push(activeBand);
 		const totalHeight = Math.max(360, cursorY + PAD_Y);
@@ -248,7 +325,7 @@ function layoutGraph(
 	}
 
 	// Horizontal Left-to-Right (LR) layout: layers advance left-to-right.
-	const cols: { layer: number; items: ModuleNode[]; gapLeft: number; firstInLayer: boolean }[] = [];
+	const cols: { layer: number; items: ModuleNode[]; gapLeft: number; firstInLayer: boolean; colWidth: number; colHeight: number }[] = [];
 	let maxColHeight = CARD_H;
 	for (const layer of layerKeys) {
 		const items = byLayer.get(layer)!;
@@ -256,13 +333,16 @@ function layoutGraph(
 		const perCol = Math.min(MAX_PER_BAND, Math.max(1, Math.ceil(items.length / numSubCols)));
 		for (let i = 0; i < items.length; i += perCol) {
 			const chunk = items.slice(i, i + perCol);
-			const colHeight = chunk.length * CARD_H + (chunk.length - 1) * LR_ROW_GAP;
+			const colWidth = Math.max(...chunk.map((n) => measured.get(n.id)!.w));
+			const colHeight = chunk.reduce((sum, n) => sum + measured.get(n.id)!.h, 0) + (chunk.length - 1) * LR_ROW_GAP;
 			if (colHeight > maxColHeight) maxColHeight = colHeight;
 			cols.push({
 				layer,
 				items: chunk,
 				gapLeft: cols.length === 0 ? 0 : i === 0 ? LR_COL_GAP : LR_SUBCOL_GAP,
-				firstInLayer: i === 0
+				firstInLayer: i === 0,
+				colWidth,
+				colHeight
 			});
 		}
 	}
@@ -274,17 +354,18 @@ function layoutGraph(
 		cursorX += col.gapLeft;
 		if (col.firstInLayer) {
 			if (activeBand) bands.push(activeBand);
-			activeBand = { layer: col.layer, start: cursorX - 16, end: cursorX + CARD_W + 16 };
+			activeBand = { layer: col.layer, start: cursorX - 16, end: cursorX + col.colWidth + 16 };
 		} else if (activeBand) {
-			activeBand.end = cursorX + CARD_W + 16;
+			activeBand.end = cursorX + col.colWidth + 16;
 		}
-		const colHeight = col.items.length * CARD_H + (col.items.length - 1) * LR_ROW_GAP;
-		let cursorY = (totalHeight - colHeight) / 2;
+		let cursorY = (totalHeight - col.colHeight) / 2;
 		for (const node of col.items) {
-			placed.set(node.id, { node, x: cursorX, y: cursorY, w: CARD_W, h: CARD_H, baseX: cursorX, baseY: cursorY });
-			cursorY += CARD_H + LR_ROW_GAP;
+			const m = measured.get(node.id)!;
+			const x = cursorX + (col.colWidth - m.w) / 2;
+			placed.set(node.id, { node, x, y: cursorY, w: m.w, h: m.h, headerH: m.headerH, titleLines: m.titleLines, baseX: x, baseY: cursorY });
+			cursorY += m.h + LR_ROW_GAP;
 		}
-		cursorX += CARD_W;
+		cursorX += col.colWidth;
 	}
 	if (activeBand) bands.push(activeBand);
 	const totalWidth = Math.max(520, cursorX + PAD_X);
@@ -311,14 +392,15 @@ function computePortOffsets(
 
 	const outOffset = new Map<string, number>();
 	const inOffset = new Map<string, number>();
-	const span = direction === 'TB' ? CARD_W * 0.64 : CARD_H * 0.56;
 
 	const assign = (groups: Map<string, ModuleEdge[]>, targetMap: Map<string, number>, isOut: boolean) => {
-		for (const [, list] of groups) {
+		for (const [nodeId, list] of groups) {
 			if (list.length <= 1) {
 				if (list.length === 1) targetMap.set(list[0].id, 0);
 				continue;
 			}
+			const self = placed.get(nodeId);
+			const span = direction === 'TB' ? (self?.w ?? CARD_W) * 0.64 : (self?.h ?? CARD_H) * 0.56;
 			list.sort((a, b) => {
 				const otherA = placed.get(isOut ? a.to : a.from)!;
 				const otherB = placed.get(isOut ? b.to : b.from)!;
@@ -474,6 +556,7 @@ export class DiagramView {
 	private readonly content: HTMLElement;
 	private readonly zoomLevel: HTMLElement;
 	private readonly dirBtn: HTMLButtonElement;
+	private readonly edgeSymbolsBtn: HTMLButtonElement;
 	private readonly minimapBtn: HTMLButtonElement;
 	private readonly resetBtn: HTMLButtonElement;
 	private readonly minimap: HTMLElement;
@@ -481,6 +564,7 @@ export class DiagramView {
 	private resizeObserver: ResizeObserver | null = null;
 	private view: ViewState | null = null;
 	private direction: DiagramDirection = 'TB';
+	private showEdgeSymbols = true;
 	private minimapVisible = true;
 	private hasCustomPositions = false;
 	private hasSelection = false;
@@ -552,6 +636,18 @@ export class DiagramView {
 		this.dirBtn = actionButton('split-horizontal', t('analysis.modules.layoutLR'), () => {
 			this.setDirection(this.direction === 'TB' ? 'LR' : 'TB');
 		}) as HTMLButtonElement;
+		this.edgeSymbolsBtn = actionButton('symbol-method', t('analysis.modules.edgeLabels'), () => {
+			this.showEdgeSymbols = !this.showEdgeSymbols;
+			this.edgeSymbolsBtn.classList.toggle('active', this.showEdgeSymbols);
+			if (this.currentNodes.length > 0) {
+				const hadSelection = this.hasSelection;
+				const nodeStates = this.lastNodeStates;
+				const edgeStates = this.lastEdgeStates;
+				this.setGraph(this.currentNodes, this.currentEdges);
+				if (hadSelection) this.setStates(nodeStates, edgeStates);
+			}
+		}) as HTMLButtonElement;
+		this.edgeSymbolsBtn.classList.add('active');
 		this.minimapBtn = actionButton('map', t('analysis.modules.minimap'), () => {
 			this.minimapVisible = !this.minimapVisible;
 			this.minimapBtn.classList.toggle('active', this.minimapVisible);
@@ -581,6 +677,7 @@ export class DiagramView {
 		this.host.append(el('div', 'an-zoombar', [
 			el('div', 'pill an-tools-pill', [
 				this.dirBtn,
+				this.edgeSymbolsBtn,
 				this.minimapBtn,
 				this.resetBtn,
 				exportBtn
@@ -782,7 +879,15 @@ export class DiagramView {
 		// Subtle architectural layer guide bands (L0, L1, L2...) behind edges & nodes.
 		const bandsLayer = svgEl('g', { class: 'an-bands-layer' });
 		if (bands.length > 1) {
+			const minLayer = bands[0]!.layer;
+			const maxLayer = bands[bands.length - 1]!.layer;
+			const bandTitle = (layer: number): string => {
+				if (layer === minLayer) return tf('analysis.modules.layer.entry', layer);
+				if (layer === maxLayer) return tf('analysis.modules.layer.core', layer);
+				return tf('analysis.modules.layer.middle', layer);
+			};
 			for (const band of bands) {
+				const label = bandTitle(band.layer);
 				if (this.direction === 'TB') {
 					bandsLayer.append(
 						svgEl('rect', {
@@ -793,7 +898,7 @@ export class DiagramView {
 							height: Math.max(0, band.end - band.start),
 							rx: 14
 						}),
-						svgEl('text', { class: 'an-layer-tag', x: 26, y: band.start + 16 }, [`L${band.layer}`])
+						svgEl('text', { class: 'an-layer-tag', x: 26, y: band.start + 16 }, [label])
 					);
 				} else {
 					bandsLayer.append(
@@ -805,14 +910,14 @@ export class DiagramView {
 							height: Math.max(0, height - 32),
 							rx: 14
 						}),
-						svgEl('text', { class: 'an-layer-tag', x: band.start + 12, y: 32 }, [`L${band.layer}`])
+						svgEl('text', { class: 'an-layer-tag', x: band.start + 12, y: 32 }, [label])
 					);
 				}
 			}
 		}
 
 		const { outOffset, inOffset } = computePortOffsets(edges, placed, this.direction);
-		const showAllLabels = edges.length <= 32;
+		const showAllLabels = edges.length <= 40;
 		const skipHiddenBadges = edges.length > 120;
 
 		const edgesLayer = svgEl('g', { class: 'an-edges-layer' });
@@ -836,6 +941,9 @@ export class DiagramView {
 				class: `an-mod-edge${edge.isCycle ? ' cycle' : ''}`,
 				'data-edge-id': edge.id
 			});
+			const edgeTitleLines = [`${moduleLabel(edge.from)} → ${moduleLabel(edge.to)} (${tf('analysis.modules.calls', edge.weight)})`];
+			if (edge.topSymbols.length > 0) edgeTitleLines.push(edge.topSymbols.join(', '));
+			g.append(svgEl('title', {}, [edgeTitleLines.join('\n')]));
 			const hit = svgEl('path', { d: routed.d, class: 'an-edge-hit' });
 			const path = svgEl('path', {
 				d: routed.d,
@@ -848,8 +956,11 @@ export class DiagramView {
 			g.append(hit, path);
 			let badge: SVGGElement | null = null;
 			if (!skipHiddenBadges || edge.isCycle) {
-				const badgeText = edge.isCycle ? `⟳ ${edge.weight}` : String(edge.weight);
-				const pillW = Math.max(edge.isCycle ? 34 : 24, badgeText.length * 6.2 + 12);
+				const firstSym = this.showEdgeSymbols && edge.topSymbols.length > 0 ? edge.topSymbols[0] : null;
+				const badgeText = firstSym
+					? (edge.isCycle ? `⟳ ${firstSym} · ${edge.weight}` : `${firstSym} · ${edge.weight}`)
+					: (edge.isCycle ? `⟳ ${edge.weight}` : String(edge.weight));
+				const pillW = Math.max(edge.isCycle ? 34 : 24, Math.ceil(estimateTextPx(badgeText) * 0.86) + 14);
 				badge = svgEl('g', {
 					class: `an-edge-badge${showAllLabels || edge.isCycle ? '' : ' auto-hide'}`,
 					transform: `translate(${routed.mx}, ${routed.my})`
@@ -864,10 +975,11 @@ export class DiagramView {
 		}
 
 		// Clean Apple/Google/VS Code inspired vector cards with soft ambient depth and precision ports.
-		const headerPath = `M ${CARD_RX} 0 H ${CARD_W - CARD_RX} A ${CARD_RX} ${CARD_RX} 0 0 1 ${CARD_W} ${CARD_RX} V ${HEADER_H} H 0 V ${CARD_RX} A ${CARD_RX} ${CARD_RX} 0 0 1 ${CARD_RX} 0 Z`;
 		const nodesLayer = svgEl('g', { class: 'an-nodes-layer' });
 		for (const item of placed.values()) {
-			const { node, x, y, w, h } = item;
+			const { node, x, y, w, h, headerH, titleLines } = item;
+			const bodyDy = headerH - HEADER_H;
+			const headerPath = `M ${CARD_RX} 0 H ${w - CARD_RX} A ${CARD_RX} ${CARD_RX} 0 0 1 ${w} ${CARD_RX} V ${headerH} H 0 V ${CARD_RX} A ${CARD_RX} ${CARD_RX} 0 0 1 ${CARD_RX} 0 Z`;
 			const classes = ['an-mod-node', `kind-${node.kind}`];
 			if (node.inCycle) classes.push('cycle');
 			if (node.expandable) classes.push('expandable');
@@ -876,6 +988,11 @@ export class DiagramView {
 				'data-node-id': node.id,
 				transform: `translate(${x}, ${y})`
 			});
+			const sub = node.kind === 'file'
+				? tf('analysis.modules.card.statsFile', node.symbols)
+				: tf('analysis.modules.card.statsModule', node.files, node.symbols);
+			const coupling = tf('analysis.modules.card.coupling', node.fanIn, node.fanOut);
+			g.append(svgEl('title', {}, [`${node.id || node.label || t('analysis.modules.root')}\n${sub} · ${coupling}`]));
 
 			// Pure-vector two-layer ambient shadow + focus halo + crisp rounded card shell.
 			g.append(svgEl('rect', { class: 'an-node-shadow-far', x: -0.5, y: 4.5, width: w + 1, height: h, rx: CARD_RX + 0.5 }));
@@ -883,12 +1000,13 @@ export class DiagramView {
 			g.append(svgEl('rect', { class: 'an-node-halo', x: -3, y: -3, width: w + 6, height: h + 6, rx: CARD_RX + 2.5 }));
 			g.append(svgEl('rect', { class: 'an-node-card', x: 0, y: 0, width: w, height: h, rx: CARD_RX }));
 			g.append(svgEl('path', { class: 'an-node-header', d: headerPath }));
-			g.append(svgEl('line', { class: 'an-node-divider', x1: 0, y1: HEADER_H, x2: w, y2: HEADER_H }));
+			g.append(svgEl('line', { class: 'an-node-divider', x1: 0, y1: headerH, x2: w, y2: headerH }));
 
-			// Header content: sleek semantic accent bar + title + drill/kind badge.
-			g.append(svgEl('rect', { class: 'an-node-kind-dot', x: 11, y: (HEADER_H - 14) / 2, width: 3.5, height: 14, rx: 1.75 }));
-			const titleLabel = truncate(node.label || t('analysis.modules.root'), node.expandable ? 22 : 24);
-			g.append(svgEl('text', { class: 'an-node-title', x: 21, y: 19.5 }, [titleLabel]));
+			// Header content: sleek semantic accent bar + full (wrapped if needed) title + drill/kind badge.
+			g.append(svgEl('rect', { class: 'an-node-kind-dot', x: 11, y: (headerH - 14) / 2, width: 3.5, height: 14, rx: 1.75 }));
+			titleLines.forEach((line, idx) => {
+				g.append(svgEl('text', { class: 'an-node-title', x: 21, y: 19.5 + idx * TITLE_LINE_H }, [line]));
+			});
 			if (node.expandable) {
 				g.append(svgEl('text', { class: 'an-node-drill', x: w - 12, y: 19.5, 'text-anchor': 'end' }, ['▸']));
 			} else if (node.kind === 'external' || node.kind === 'file') {
@@ -901,35 +1019,38 @@ export class DiagramView {
 			}
 
 			// Body row 1: files/symbols summary + subtle layer pill.
-			const sub = node.kind === 'file'
-				? `${node.symbols} syms`
-				: `${node.files} files · ${node.symbols} syms`;
-			g.append(svgEl('text', { class: 'an-node-sub', x: 13, y: 51 }, [sub]));
+			g.append(svgEl('text', { class: 'an-node-sub', x: 13, y: 51 + bodyDy }, [sub]));
 			const layerLabel = `L${node.layer}`;
 			const layerW = Math.max(24, layerLabel.length * 6.5 + 10);
 			g.append(
-				svgEl('rect', { class: 'an-node-layer-bg', x: w - 12 - layerW, y: 39.5, width: layerW, height: 16, rx: 5 }),
-				svgEl('text', { class: 'an-node-layer', x: w - 12 - layerW / 2, y: 50.5, 'text-anchor': 'middle' }, [layerLabel])
+				svgEl('rect', { class: 'an-node-layer-bg', x: w - 12 - layerW, y: 39.5 + bodyDy, width: layerW, height: 16, rx: 5 }),
+				svgEl('text', { class: 'an-node-layer', x: w - 12 - layerW / 2, y: 50.5 + bodyDy, 'text-anchor': 'middle' }, [layerLabel])
 			);
 
-			// Body row 2: fan-in/fan-out + visual instability bar + value.
-			const coupling = `↓${node.fanIn}  ↑${node.fanOut}`;
-			g.append(svgEl('text', { class: 'an-node-meta', x: 13, y: 76 }, [coupling]));
+			// Body row 2: human-readable fan-in/fan-out + visual instability bar + semantic label.
+			g.append(svgEl('text', { class: 'an-node-meta', x: 13, y: 76 + bodyDy }, [coupling]));
 
-			const barW = 38;
-			const barX = w - 13 - barW - 46;
-			const barY = 70.5;
 			const instClamped = Math.max(0, Math.min(1, node.instability));
 			const instTier = node.inCycle ? 'cycle' : instClamped >= 0.75 ? 'high' : instClamped >= 0.35 ? 'mid' : 'low';
+			const instLabel = node.inCycle
+				? `⟳ ${t('analysis.modules.legend.cycle')}`
+				: instClamped >= 0.75
+					? t('analysis.modules.inspector.unstable')
+					: instClamped >= 0.35
+						? t('analysis.modules.inspector.balanced')
+						: t('analysis.modules.inspector.stable');
+			const labelPx = Math.ceil(estimateTextPx(instLabel) * 0.85);
+			const barW = 30;
+			const barX = w - 13 - labelPx - 8 - barW;
+			const barY = 70.5 + bodyDy;
 			g.append(
 				svgEl('rect', { class: 'an-inst-track', x: barX, y: barY, width: barW, height: 3.5, rx: 1.75 }),
 				svgEl('rect', { class: `an-inst-fill ${instTier}`, x: barX, y: barY, width: Math.max(3, barW * instClamped), height: 3.5, rx: 1.75 })
 			);
-			const instLabel = node.inCycle ? `⟳ ${node.instability.toFixed(2)}` : `I=${node.instability.toFixed(2)}`;
 			g.append(svgEl('text', {
 				class: `an-node-inst${node.inCycle ? ' cycle' : ''}`,
 				x: w - 13,
-				y: 76,
+				y: 76 + bodyDy,
 				'text-anchor': 'end'
 			}, [instLabel]));
 
@@ -1340,7 +1461,7 @@ export class DiagramView {
 				])
 			);
 			if (edge.topSymbols.length > 0) {
-				this.tooltip.append(el('div', 'an-tip-syms', [edge.topSymbols.slice(0, 5).join(', ')]));
+				this.tooltip.append(el('div', 'an-tip-syms', [edge.topSymbols.join(', ')]));
 			}
 			if (edge.isCycle) {
 				this.tooltip.append(el('div', 'an-tip-warn', [t('analysis.modules.inspector.cycleTag')]));

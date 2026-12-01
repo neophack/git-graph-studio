@@ -160,7 +160,8 @@ describe('the report pages', () => {
 		expect(chips.filter((text) => text.startsWith('MI '))).toEqual(['MI 62']);
 		const rows = [...document.querySelectorAll<HTMLElement>('.an-row')];
 		expect(rows[0].title).toContain('Halstead volume 210', 'the tooltip carries the full detail');
-		expect(rows[1].title).toBe('src/plain.sh', 'an unmeasured row keeps the plain path tooltip');
+		expect(rows[1].title).toContain('plain');
+		expect(rows[1].title).toContain('src/plain.sh:1');
 	});
 
 	it('metrics re-sorts the rows by the picked dimension', async () => {
@@ -462,14 +463,44 @@ describe('the graph pages', () => {
 		expect(backend.clipboard.at(-1)).toContain('flowchart TD');
 	});
 
-	it('scopes to folders and shows empty state when no modules exist', async () => {
+	it('scopes to folders with immediate subfolder scope and shows empty state when no modules exist', async () => {
 		await modules();
 		backend.on('analysis_module_overview', () => overviewAnswer({ nodes: [], edges: [], cycles: [] }));
 		const root = host();
 		createAnalysisPage('modules', root, ['src/editor']);
 		await flush(6);
-		expect(backend.callsTo('analysis_module_overview')[0]).toMatchObject({ folders: ['src/editor'] });
+		expect(backend.callsTo('analysis_module_overview')[0]).toMatchObject({ scope: 'src/editor', folders: ['src/editor'] });
 		expect(texts('.an-empty', root)[0]).toContain('No modules');
+	});
+
+	it('renders full long module and symbol names without ellipsis truncation', async () => {
+		await modules();
+		const longModuleName = 'very_long_subsystem_controller_module_name_without_truncation';
+		const longFnName = 'compute_full_trajectory_kalman_update_without_ellipsis';
+		backend.on('analysis_module_overview', () => overviewAnswer({
+			nodes: [
+				{ id: longModuleName, label: longModuleName, kind: 'module', expandable: true, files: 2, symbols: 12, fanIn: 0, fanOut: 1, instability: 1.0, inCycle: false, layer: 0, topFiles: [] },
+				{ id: 'core', label: 'core', kind: 'module', expandable: true, files: 1, symbols: 5, fanIn: 1, fanOut: 0, instability: 0.0, inCycle: false, layer: 1, topFiles: [] }
+			],
+			edges: [
+				{ id: `${longModuleName}→core`, from: longModuleName, to: 'core', weight: 3, symbolRefs: 3, callRefs: 3, typeRefs: 0, baseRefs: 0, importRefs: 0, filePairs: 1, topSymbols: [longFnName, 'sym2', 'sym3', 'sym4', 'sym5', 'sym6'], isCycle: false }
+			],
+			cycles: []
+		}));
+		const root = host();
+		createAnalysisPage('modules', root);
+		await flush(6);
+
+		const titleText = texts(`g.an-mod-node[data-node-id="${longModuleName}"] text.an-node-title`, root).join('');
+		expect(titleText).toBe(longModuleName);
+		expect(titleText).not.toContain('…');
+
+		// List view displays all topSymbols without slicing to 3.
+		const toggles = [...root.querySelectorAll<HTMLElement>('.an-toggle')];
+		toggles[1].click();
+		const listDesc = texts('.an-list .an-branch .description', root)[0];
+		expect(listDesc).toContain(longFnName);
+		expect(listDesc).toContain('sym6');
 	});
 
 	it('zooms from the toolbar, wheel and keyboard', async () => {
@@ -841,5 +872,47 @@ describe('the graph pages', () => {
 			{ kind: 'file', name: 'c.ts', path: 'src/c.ts', line: 0 }
 		]);
 		expect(impOpened).toEqual([]);
+	});
+
+	it('MCP page displays full tool names and descriptions without truncation and sets full title tooltips', async () => {
+		await modules();
+		const longDesc = 'Detailed MCP tool description explaining every parameter, return shape and behavior without any ellipsis truncation.';
+		backend.on('mcp_tools', () => [
+			{ name: 'analysis_module_edge_detail_with_full_name', description: longDesc }
+		]);
+		backend.on('mcp_log', () => []);
+		backend.on('claude_mcp_status', () => ({ registered: false, folder: null, command: null }));
+		backend.on('kimi_mcp_status', () => ({ registered: false, folder: null, command: null }));
+		backend.on('antigravity_mcp_status', () => ({ registered: false, folder: null, command: null }));
+		const root = host();
+		createAnalysisPage('mcp', root);
+		await flush(8);
+		const row = root.querySelector<HTMLElement>('.an-row.an-mcp-tool')!;
+		expect(row).toBeTruthy();
+		expect(row.querySelector('.label')?.textContent).toBe('analysis_module_edge_detail_with_full_name');
+		expect(row.querySelector('.description')?.textContent).toBe(longDesc);
+		expect(row.title).toContain('analysis_module_edge_detail_with_full_name');
+		expect(row.title).toContain(longDesc);
+	});
+
+	it('Module Analysis workspace symbol search locates the owning module and shows the matched symbol banner', async () => {
+		await modules();
+		backend.on('analysis_module_overview', () => overviewAnswer());
+		backend.on('workspace_symbols', () => [
+			{ name: 'runCore', kind: 'function', container: 'Engine', path: 'core/engine.ts', line: 14, endLine: 28 }
+		]);
+		const root = host();
+		createAnalysisPage('modules', root);
+		await flush(6);
+		const input = root.querySelector<HTMLInputElement>('.an-sym-search')!;
+		input.value = 'runCore';
+		input.dispatchEvent(new Event('input', { bubbles: true }));
+		await new Promise((resolve) => setTimeout(resolve, 180));
+		const item = root.querySelector<HTMLElement>('.an-sym-dropdown .an-sym-item')!;
+		expect(item).toBeTruthy();
+		expect(item.textContent).toContain('Engine.runCore');
+		item.click();
+		expect(nodeEl(root, 'core').classList.contains('selected')).toBe(true);
+		expect(root.querySelector('.an-sym-match-banner')?.textContent).toContain('Engine.runCore');
 	});
 });

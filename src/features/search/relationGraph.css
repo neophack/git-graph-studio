@@ -402,3 +402,87 @@
 	border-color: var(--vscode-button-background);
 }
 .rg-card-badge-text { user-select: none; pointer-events: none; font-weight: 600; }
+.rg-card.rg-dragging { cursor: grabbing; opacity: 0.92; }
+
+/* Full-tab floating zoombar & interactive minimap (aligned with Module Analysis) */
+.rg-zoombar {
+	position: absolute;
+	right: 14px;
+	bottom: 14px;
+	z-index: 4;
+	display: inline-flex;
+	align-items: center;
+	gap: 2px;
+	padding: 3px 5px;
+	border-radius: 8px;
+	background: color-mix(in srgb, var(--vscode-sideBar-background, #1e1e1e) 90%, transparent);
+	backdrop-filter: blur(8px);
+	border: 1px solid color-mix(in srgb, var(--vscode-panel-border, #3e4a5c) 80%, transparent);
+	box-shadow: 0 3px 12px rgba(0, 0, 0, 0.25);
+}
+.rg-zb-btn {
+	background: none;
+	border: 1px solid transparent;
+	border-radius: 5px;
+	color: var(--vscode-foreground);
+	padding: 3px 6px;
+	font-size: 11px;
+	cursor: pointer;
+	display: inline-flex;
+	align-items: center;
+	justify-content: center;
+}
+.rg-zb-btn:hover { background: var(--vscode-toolbar-hoverBackground); }
+.rg-zb-btn.active {
+	background: var(--vscode-button-background);
+	color: var(--vscode-button-foreground);
+}
+.rg-zb-dir { font-weight: 600; min-width: 28px; }
+.rg-zb-pct {
+	font-size: 11px;
+	color: var(--vscode-descriptionForeground);
+	min-width: 38px;
+	text-align: center;
+	user-select: none;
+}
+.rg-zb-sep {
+	width: 1px;
+	height: 14px;
+	background: var(--vscode-panel-border, #3e4a5c);
+	margin: 0 3px;
+}
+
+.rg-minimap {
+	position: absolute;
+	left: 14px;
+	bottom: 14px;
+	z-index: 4;
+	border-radius: 8px;
+	overflow: hidden;
+	background: color-mix(in srgb, var(--vscode-sideBar-background, #1e1e1e) 88%, transparent);
+	backdrop-filter: blur(6px);
+	border: 1px solid color-mix(in srgb, var(--vscode-panel-border, #3e4a5c) 80%, transparent);
+	box-shadow: 0 3px 12px rgba(0, 0, 0, 0.22);
+	cursor: crosshair;
+}
+.rg-minimap[hidden] { display: none; }
+.rg-minimap svg { display: block; }
+.rg-mm-node { fill: rgba(148, 163, 184, 0.55); }
+.rg-mm-node.root { fill: #4fc1ff; }
+.rg-mm-node.selected { fill: #f59e0b; }
+.rg-mm-vp {
+	fill: rgba(79, 193, 255, 0.14);
+	stroke: #4fc1ff;
+	stroke-width: 1;
+	pointer-events: none;
+}
+
+/* Full-tab Relation Page tweaks */
+.rg-page-kind { max-width: 190px; }
+.rg-page-nav { display: inline-flex; align-items: center; gap: 2px; }
+.rg-page-workspace { flex: 1; min-height: 0; }
+.rg-tab-mode .rg-outline { padding: 4px 10px; }
+.rg-tab-mode .rg-ol-head,
+.rg-tab-mode .rg-ol-row {
+	grid-template-columns: 20px minmax(200px, 2fr) 56px minmax(140px, 1fr) 54px;
+}

@@ -16,7 +16,7 @@ import { t, type LocaleKey } from '../../platform/i18n';
 import { load, save } from '../../platform/state';
 import { notify, quickInput } from '../../platform/ui/index';
 import { KIND_ICONS } from './contextView';
-import { RelationGraphView } from './relationGraph';
+import { RelationGraphView, type RelationRoot } from './relationGraph';
 import type { DefinitionSubject } from './definitionView';
 import { el, icon, relativeTo } from '../../platform/ui/index';
 
@@ -327,6 +327,9 @@ export class SymbolWindowView {
 	 *  current cursor position (used when unpinning, expanding, or revealing the view). */
 	onNeedRelationRoot?: () => void;
 
+	/** Open the Relation Graph in an independent full-featured Editor Tab. */
+	onOpenRelationTab?: (root: RelationRoot | null, kind: import('../../platform/ipc/symbols').RelationKind) => void;
+
 	constructor(private readonly container: HTMLElement) {
 		container.classList.add('symbol-window');
 		this.title = el('span', 'sw-title');
@@ -355,6 +358,7 @@ export class SymbolWindowView {
 		this.graph = new RelationGraphView();
 		this.graph.onOpen = (path, line) => this.onOpen?.(path, line);
 		this.graph.onShowDefinition = (subject) => this.onShowDefinition?.(subject);
+		this.graph.onOpenInTab = (root, kind) => this.onOpenRelationTab?.(root, kind);
 		this.graph.resolvePath = (path) => {
 			const repo = this.provideRepo?.() ?? null;
 			if (repo === null || /^([a-zA-Z]:[\\/]|\\|\/)/.test(path)) return path;
@@ -746,7 +750,7 @@ export class SymbolWindowView {
 		for (const entry of this.imports) {
 			const row = el('div', 'sw-import-row', [icon('file-code'), el('span', 'sw-name', [entry.name])]);
 			const line = (entry.line ?? 0) + 1;
-			row.title = `${path}:${line}`;
+			row.title = `${entry.name}\n${path}:${line}`;
 			row.addEventListener('click', () => this.onOpen?.(path, line));
 			section.appendChild(row);
 		}
@@ -765,6 +769,7 @@ export class SymbolWindowView {
 				el('span', 'sw-name', [def.name]),
 				el('span', 'sw-line', [String(def.line + 1)])
 			]);
+			row.title = `${def.name} (${def.kind})\n${path}:${def.line + 1}`;
 			row.addEventListener('click', () => {
 				this.lastUserInteractAt = Date.now();
 				this.setLiveRoot({ kind: def.kind, name: def.name, path, line: def.line });
@@ -792,6 +797,8 @@ export class SymbolWindowView {
 		} else {
 			row.appendChild(el('span', 'twistie sw-fold-space'));
 		}
+		const fullName = symbol.container ? `${symbol.container}.${symbol.name}` : symbol.name;
+		row.title = `${fullName} (${symbol.kind})\n${path}:${symbol.line + 1}`;
 		row.append(icon(KIND_ICONS[symbol.kind] ?? 'symbol-variable'));
 		if (symbol.container) row.appendChild(el('span', 'sw-container', [`${symbol.container}·`]));
 		row.appendChild(el('span', 'sw-name', [symbol.name]));

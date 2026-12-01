@@ -424,6 +424,8 @@ export class SymbolDatabaseView {
 		row.style.setProperty('--depth', String(depth));
 		row.setAttribute('role', 'treeitem');
 		if (spec.container) row.setAttribute('aria-expanded', this.isOpen(spec.key) ? 'true' : 'false');
+		const parts = [spec.label, spec.description, spec.tail].filter((part): part is string => Boolean(part));
+		if (parts.length > 0) row.title = parts.join('\n');
 		const twistie = el('span', 'twistie', [icon(spec.container ? (this.isOpen(spec.key) ? 'chevron-down' : 'chevron-right') : 'none')]);
 		twistie.tabIndex = -1;
 		row.append(twistie, icon(spec.glyph), el('span', 'label', [spec.label]));

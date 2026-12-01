@@ -34,6 +34,7 @@ import {
 	type SecurityEvent
 } from '../../platform/ipc/analysis';
 import { writeText } from '@tauri-apps/plugin-clipboard-manager';
+import { workspaceSymbols, type WsSymbol } from '../../platform/ipc/search';
 
 import { t, tf } from '../../platform/i18n';
 import { KIND_ICONS, type DefinitionSubject } from '../search';
@@ -313,15 +314,18 @@ class MetricsPage extends ReportPage<MetricRow> {
 	}
 
 	protected renderRow(row: MetricRow): HTMLElement {
-		const element = el('div', 'an-row');
-		element.title = row.cognitive === undefined
-			? row.path
-			: `${row.path}\n${tf('analysis.metrics.rich', row.cognitive, row.lloc ?? 0, row.halstead ?? 0, row.mi ?? 0)}`;
 		const label = row.container ? `${row.container}.${row.name}` : row.name;
+		const metricsSummary = `C ${row.complexity} · L ${row.lines} · P ${row.params} · N ${row.nesting} · R ${row.refs} · H ${row.hotspot}`;
+		const element = el('div', 'an-row an-report-row');
+		element.title = row.cognitive === undefined
+			? `${label}\n${row.path}:${row.line + 1}\n${metricsSummary}`
+			: `${label}\n${row.path}:${row.line + 1}\n${metricsSummary}\n${tf('analysis.metrics.rich', row.cognitive, row.lloc ?? 0, row.halstead ?? 0, row.mi ?? 0)}`;
 		element.append(
 			icon(KIND_ICONS[row.kind] ?? 'symbol-method'),
-			el('span', 'label', [label]),
-			el('span', 'description', [row.path]),
+			el('div', 'an-report-main', [
+				el('span', 'label', [label]),
+				el('span', 'description', [`${row.path}:${row.line + 1}`])
+			]),
 			el('span', 'an-metrics', [
 				el('span', 'an-hot', [`C ${row.complexity}`]),
 				...(row.cognitive !== undefined ? [el('span', undefined, [`Co ${row.cognitive}`])] : []),
@@ -387,13 +391,16 @@ class DeadCodePage extends ReportPage<DeadRow> {
 	}
 
 	protected renderRow(row: DeadRow): HTMLElement {
-		const element = el('div', 'an-row');
-		element.title = row.exported ? t('analysis.deadcode.exported') : t('analysis.deadcode.private');
 		const label = row.container ? `${row.container}.${row.name}` : row.name;
+		const scopeNote = row.exported ? t('analysis.deadcode.exported') : t('analysis.deadcode.private');
+		const element = el('div', 'an-row an-report-row');
+		element.title = `${label} (${row.kind})\n${row.path}:${row.line + 1} · ${row.lines} ln\n${scopeNote}`;
 		element.append(
 			icon(KIND_ICONS[row.kind] ?? 'symbol-method'),
-			el('span', 'label', [label]),
-			el('span', 'description', [row.path]),
+			el('div', 'an-report-main', [
+				el('span', 'label', [label]),
+				el('span', 'description', [`${row.path}:${row.line + 1}`])
+			]),
 			...(row.exported ? [el('span', 'an-chip', ['exported'])] : []),
 			el('span', 'tail', [`${row.lines} ln`])
 		);
@@ -446,13 +453,15 @@ class SecurityPage extends ReportPage<Finding> {
 	}
 
 	protected renderRow(row: Finding): HTMLElement {
-		const element = el('div', `an-row an-sev-${row.severity}`);
-		element.title = row.cwe;
+		const element = el('div', `an-row an-report-row an-sev-${row.severity}`);
+		element.title = `[${row.severity.toUpperCase()}] ${row.ruleId}${row.cwe ? ` (${row.cwe})` : ''}\n${row.message}\n${row.path}:${row.line + 1}`;
 		element.append(
 			icon(SEVERITY_ICONS[row.severity] ?? 'info'),
-			el('span', 'label', [row.message]),
-			el('span', 'an-chip', [row.ruleId]),
-			el('span', 'description', [`${row.path}:${row.line + 1}`])
+			el('div', 'an-report-main', [
+				el('span', 'label', [row.message]),
+				el('span', 'description', [`${row.path}:${row.line + 1}`])
+			]),
+			el('span', 'an-chip', [row.ruleId])
 		);
 		element.addEventListener('click', () => this.showDefinition({
 			kind: 'file',
@@ -507,8 +516,11 @@ class ModulePage implements AnalysisPageView {
 	private edgeDetailLoading = false;
 	private edgeDetailToken = 0;
 	private loadToken = 0;
-	private inspectorWidth = 340;
+	private inspectorWidth = 360;
 	private readonly folders: string[];
+	private symbolSearchToken = 0;
+	private symbolResults: WsSymbol[] = [];
+	private matchedSymbol: WsSymbol | null = null;
 
 	private readonly drawing: DiagramView;
 	private readonly title: HTMLElement;
@@ -521,6 +533,8 @@ class ModulePage implements AnalysisPageView {
 	private readonly inspector: HTMLElement;
 	private readonly graphbar: HTMLElement;
 	private readonly filterInput: HTMLInputElement;
+	private readonly symbolInput: HTMLInputElement;
+	private readonly symbolDropdown: HTMLElement;
 	private readonly depthSelect: HTMLSelectElement;
 	private readonly cyclesBtn: HTMLButtonElement;
 	private readonly toggles: { graph: HTMLElement; list: HTMLElement };
@@ -530,6 +544,11 @@ class ModulePage implements AnalysisPageView {
 
 	constructor(container: HTMLElement, folders: string[]) {
 		this.folders = folders;
+		// When opened via right-click on a single folder, immediately scope into that
+		// folder so the overview analyzes the modules *inside* it.
+		if (folders.length === 1) {
+			this.scope = folders[0]!;
+		}
 		container.classList.add('an-page', 'an-graph');
 		this.title = el('span', 'an-title');
 		this.filterInput = el('input', 'an-filter') as HTMLInputElement;
@@ -617,10 +636,53 @@ class ModulePage implements AnalysisPageView {
 		this.inspector.style.width = `${this.inspectorWidth}px`;
 		this.workspace = el('div', 'an-mod-workspace', [this.drawing.host, this.body, this.inspectorSash, this.inspector]);
 
+		this.symbolInput = el('input', 'an-sym-search') as HTMLInputElement;
+		this.symbolInput.type = 'search';
+		this.symbolInput.placeholder = t('analysis.modules.symbolSearch');
+		this.symbolInput.setAttribute('aria-label', t('analysis.modules.symbolSearch'));
+		this.symbolDropdown = el('div', 'an-sym-dropdown');
+		this.symbolDropdown.hidden = true;
+		const symbolWrap = el('div', 'an-sym-search-wrap', [
+			icon('search'),
+			this.symbolInput,
+			this.symbolDropdown
+		]);
+		let symTimer: ReturnType<typeof setTimeout> | null = null;
+		this.symbolInput.addEventListener('input', () => {
+			if (symTimer !== null) clearTimeout(symTimer);
+			const q = this.symbolInput.value.trim();
+			if (!q) {
+				this.symbolResults = [];
+				this.symbolDropdown.hidden = true;
+				return;
+			}
+			symTimer = setTimeout(() => {
+				symTimer = null;
+				void this.runSymbolSearch(q);
+			}, 140);
+		});
+		this.symbolInput.addEventListener('focus', () => {
+			if (this.symbolInput.value.trim() && this.symbolResults.length > 0) {
+				this.symbolDropdown.hidden = false;
+			}
+		});
+		this.symbolInput.addEventListener('keydown', (event) => {
+			if (event.key === 'Escape') {
+				this.symbolDropdown.hidden = true;
+			} else if (event.key === 'Enter' && this.symbolResults.length > 0) {
+				event.preventDefault();
+				this.selectSearchedSymbol(this.symbolResults[0]!);
+			}
+		});
+		document.addEventListener('pointerdown', (event) => {
+			if (!symbolWrap.contains(event.target as Node)) this.symbolDropdown.hidden = true;
+		});
+
 		container.append(
 			el('div', 'an-header', [
 				icon('symbol-module'),
 				this.title,
+				symbolWrap,
 				this.filterInput,
 				this.depthSelect,
 				this.cyclesBtn,
@@ -643,7 +705,8 @@ class ModulePage implements AnalysisPageView {
 		let startX = 0;
 		let startW = this.inspectorWidth;
 		const onMove = (event: PointerEvent) => {
-			const next = Math.max(260, Math.min(640, startW + (startX - event.clientX)));
+			const maxW = Math.max(640, Math.floor(window.innerWidth * 0.72));
+			const next = Math.max(260, Math.min(maxW, startW + (startX - event.clientX)));
 			this.inspectorWidth = next;
 			this.inspector.style.width = `${next}px`;
 		};
@@ -858,6 +921,27 @@ class ModulePage implements AnalysisPageView {
 			return;
 		}
 		this.breadcrumbsBar.hidden = false;
+		if (this.folders.length === 1) {
+			const baseFolder = this.folders[0]!;
+			const baseSegments = baseFolder.split('/').filter(Boolean);
+			const extraCrumbs = crumbs.length >= baseSegments.length && baseSegments.every((s, i) => crumbs[i] === s)
+				? crumbs.slice(baseSegments.length)
+				: [];
+			const rootBtn = el('button', extraCrumbs.length === 0 ? 'an-crumb active' : 'an-crumb', [baseFolder]);
+			rootBtn.addEventListener('click', () => this.drillInto(baseFolder));
+			this.breadcrumbsBar.append(rootBtn);
+			let acc = baseFolder;
+			extraCrumbs.forEach((seg, idx) => {
+				acc = `${acc}/${seg}`;
+				const target = acc;
+				this.breadcrumbsBar.append(icon('chevron-right'));
+				const btn = el('button', idx === extraCrumbs.length - 1 ? 'an-crumb active' : 'an-crumb', [seg]);
+				btn.addEventListener('click', () => this.drillInto(target));
+				this.breadcrumbsBar.append(btn);
+			});
+			this.breadcrumbsBar.append(el('span', 'an-crumb-scope', [tf('analysis.modules.scopeChip', baseFolder)]));
+			return;
+		}
 		const rootBtn = el('button', 'an-crumb', [t('analysis.modules.workspaceRoot')]);
 		rootBtn.addEventListener('click', () => this.drillInto(null));
 		this.breadcrumbsBar.append(rootBtn);
@@ -898,11 +982,91 @@ class ModulePage implements AnalysisPageView {
 	private clearSelection(): void {
 		if (!this.selected) return;
 		this.selected = null;
+		this.matchedSymbol = null;
 		this.edgeDetailToken++;
 		this.edgeDetailLoading = false;
 		this.drawing.setStates({}, {});
 		this.updateGraphbar();
 		this.renderInspector();
+	}
+
+	private findOwnerNode(filePath: string): ModuleNode | null {
+		const nodes = this.overview?.nodes ?? [];
+		const normalized = filePath.replaceAll('\\', '/').replace(/^\/+/, '');
+		const exact = nodes.find((n) => n.id === normalized);
+		if (exact) return exact;
+		let best: ModuleNode | null = null;
+		for (const node of nodes) {
+			if (!node.id) continue;
+			const prefix = node.id.endsWith('/') ? node.id : `${node.id}/`;
+			if (normalized.startsWith(prefix) && (!best || node.id.length > best.id.length)) {
+				best = node;
+			}
+		}
+		if (best) return best;
+		return nodes.find((n) => n.id === '') ?? null;
+	}
+
+	private async runSymbolSearch(query: string): Promise<void> {
+		const token = ++this.symbolSearchToken;
+		const rows = await workspaceSymbols(query, 60).catch(() => null);
+		if (token !== this.symbolSearchToken) return;
+		const activePrefix = this.scope ? `${this.scope.replace(/\/+$/, '')}/` : null;
+		const folderPrefixes = this.folders.map((f) => `${f.replace(/\/+$/, '')}/`);
+		const filtered = (rows ?? []).filter((sym) => {
+			const p = sym.path.replaceAll('\\', '/');
+			if (activePrefix && !p.startsWith(activePrefix) && p !== this.scope) return false;
+			if (!activePrefix && folderPrefixes.length > 0 && !folderPrefixes.some((fp) => p.startsWith(fp))) return false;
+			return true;
+		});
+		this.symbolResults = filtered;
+		this.renderSymbolDropdown();
+	}
+
+	private renderSymbolDropdown(): void {
+		this.symbolDropdown.textContent = '';
+		if (this.symbolResults.length === 0) {
+			this.symbolDropdown.append(el('div', 'an-sym-empty', [t('analysis.modules.symbolSearchEmpty')]));
+			this.symbolDropdown.hidden = false;
+			return;
+		}
+		for (const sym of this.symbolResults.slice(0, 40)) {
+			const fullName = sym.container ? `${sym.container}.${sym.name}` : sym.name;
+			const owner = this.findOwnerNode(sym.path);
+			const item = el('div', 'an-sym-item', [
+				icon(KIND_ICONS[sym.kind] ?? 'symbol-method'),
+				el('div', 'an-sym-item-main', [
+					el('span', 'an-sym-item-name', [fullName]),
+					el('span', 'an-sym-item-path', [`${sym.path}:${sym.line + 1}`])
+				]),
+				...(owner ? [el('span', 'an-sym-item-mod', [moduleLabel(owner.id)])] : [])
+			]);
+			item.title = `${fullName} (${sym.kind})\n${sym.path}:${sym.line + 1}${owner ? `\nModule: ${moduleLabel(owner.id)}` : ''}`;
+			item.addEventListener('click', () => this.selectSearchedSymbol(sym));
+			this.symbolDropdown.append(item);
+		}
+		this.symbolDropdown.hidden = false;
+	}
+
+	private selectSearchedSymbol(sym: WsSymbol): void {
+		this.symbolDropdown.hidden = true;
+		this.matchedSymbol = sym;
+		const owner = this.findOwnerNode(sym.path);
+		if (owner) {
+			if (this.filter) {
+				this.filter = '';
+				this.filterInput.value = '';
+				this.render();
+			}
+			this.jumpTo(owner.id);
+		} else {
+			const fullName = sym.container ? `${sym.container}.${sym.name}` : sym.name;
+			if (this.onShowDefinition) {
+				this.onShowDefinition({ kind: sym.kind, name: fullName, path: sym.path, line: sym.line, ...(sym.endLine !== undefined && { endLine: sym.endLine }) });
+			} else {
+				this.onOpen?.(sym.path, sym.line + 1);
+			}
+		}
 	}
 
 	private applySelectionStates(nodes: ModuleNode[], edges: ModuleEdge[]): void {
@@ -1086,12 +1250,38 @@ class ModulePage implements AnalysisPageView {
 
 			const outEdges = ov.edges.filter((e) => e.from === node.id).sort((a, b) => b.weight - a.weight);
 			const inEdges = ov.edges.filter((e) => e.to === node.id).sort((a, b) => b.weight - a.weight);
-			const body = el('div', 'an-insp-body', [
+			const matched = this.matchedSymbol && this.findOwnerNode(this.matchedSymbol.path)?.id === node.id ? this.matchedSymbol : null;
+			const bodyChildren: HTMLElement[] = [];
+			if (matched) {
+				const fullSymName = matched.container ? `${matched.container}.${matched.name}` : matched.name;
+				const previewBtn = el('button', 'button', [icon('go-to-file'), t('analysis.modules.previewDef')]);
+				previewBtn.addEventListener('click', () => {
+					if (this.onShowDefinition) {
+						this.onShowDefinition({ kind: matched.kind, name: fullSymName, path: matched.path, line: matched.line, ...(matched.endLine !== undefined && { endLine: matched.endLine }) });
+					} else {
+						this.onOpen?.(matched.path, matched.line + 1);
+					}
+				});
+				const openSrcBtn = el('button', 'button secondary', [icon('file-code'), t('analysis.modules.openSource')]);
+				openSrcBtn.addEventListener('click', () => this.onOpen?.(matched.path, matched.line + 1));
+				bodyChildren.push(el('div', 'an-sym-match-banner', [
+					el('div', 'an-sym-match-head', [
+						icon(KIND_ICONS[matched.kind] ?? 'symbol-method'),
+						el('span', 'an-sym-match-tag', [t('analysis.modules.symbolMatched')]),
+						el('span', 'an-sym-match-kind', [matched.kind])
+					]),
+					el('div', 'an-sym-match-name', [fullSymName]),
+					el('div', 'an-sym-match-path', [`${matched.path}:${matched.line + 1}`]),
+					el('div', 'an-sym-match-actions', [previewBtn, openSrcBtn])
+				]));
+			}
+			bodyChildren.push(
 				actions,
 				this.renderInspectorSection(t('analysis.modules.inspector.properties'), [
 					el('div', 'an-prop-grid', propRows)
 				])
-			]);
+			);
+			const body = el('div', 'an-insp-body', bodyChildren);
 
 			if (outEdges.length > 0) {
 				body.append(this.renderInspectorSection(
@@ -1189,10 +1379,12 @@ class ModulePage implements AnalysisPageView {
 				const impRows = detail.imports.slice(0, 50).map((imp) => {
 					const row = el('div', 'an-row an-insp-row', [
 						icon('references'),
-						el('span', 'label', [`${basename(imp.fromFile)} → ${basename(imp.toFile)}`]),
-						el('span', 'description', [imp.specifier])
+						el('div', 'an-insp-stack', [
+							el('span', 'label', [`${imp.fromFile} → ${imp.toFile}`]),
+							el('span', 'description', [imp.specifier])
+						])
 					]);
-					row.title = `${imp.fromFile} → ${imp.toFile}`;
+					row.title = `${imp.fromFile} → ${imp.toFile} (${imp.specifier})`;
 					row.addEventListener('click', () => this.onOpen?.(imp.fromFile, 1));
 					return row;
 				});
@@ -1209,10 +1401,12 @@ class ModulePage implements AnalysisPageView {
 						const label = site.receiver ? `${site.receiver}.${site.symbol}` : site.symbol;
 						const row = el('div', 'an-row an-insp-row', [
 							icon('symbol-method'),
-							el('span', 'label', [label]),
-							el('span', 'description', [`${pair.fromFile}:${site.line + 1}`])
+							el('div', 'an-insp-stack', [
+								el('span', 'label', [label]),
+								el('span', 'description', [`${pair.fromFile}:${site.line + 1}`])
+							])
 						]);
-						row.title = `${pair.fromFile}:${site.line + 1} → ${pair.toFile}`;
+						row.title = `${label} — ${pair.fromFile}:${site.line + 1} → ${pair.toFile}`;
 						row.addEventListener('click', () => {
 							if (this.onShowDefinition) {
 								this.onShowDefinition({
@@ -1269,8 +1463,10 @@ class ModulePage implements AnalysisPageView {
 			locateBtn.addEventListener('click', (ev) => ev.stopPropagation());
 			const row = el('div', `an-row an-branch${edge.isCycle ? ' an-cycle-row' : ''}`, [
 				icon(edge.isCycle ? 'sync' : 'arrow-right'),
-				el('span', 'label', [moduleLabel(edge.from), el('span', 'an-arrow', ['→']), moduleLabel(edge.to)]),
-				el('span', 'description', [edge.topSymbols.slice(0, 3).join(', ')]),
+				el('div', 'an-branch-stack', [
+					el('span', 'label', [moduleLabel(edge.from), el('span', 'an-arrow', [' → ']), moduleLabel(edge.to)]),
+					...(edge.topSymbols.length > 0 ? [el('span', 'description', [edge.topSymbols.join(', ')])] : [])
+				]),
 				el('span', 'tail', [`${tf('analysis.modules.calls', edge.weight)} · ${tf('analysis.modules.filePairs', edge.filePairs)}`]),
 				locateBtn
 			]);
@@ -1297,7 +1493,8 @@ class ModulePage implements AnalysisPageView {
 			el('span', 'an-legend-item', [el('i', 'an-legend-dot kind-module'), t('analysis.modules.legend.module')]),
 			el('span', 'an-legend-item', [el('i', 'an-legend-dot kind-file'), t('analysis.modules.legend.file')]),
 			el('span', 'an-legend-item', [el('i', 'an-legend-dot kind-external'), t('analysis.modules.legend.external')]),
-			el('span', 'an-legend-item', [el('i', 'an-legend-dot cycle'), t('analysis.modules.legend.cycle')])
+			el('span', 'an-legend-item', [el('i', 'an-legend-dot cycle'), t('analysis.modules.legend.cycle')]),
+			el('span', 'an-legend-item an-legend-flow', [t('analysis.modules.legend.flow')])
 		]);
 		this.graphbar.appendChild(legend);
 
@@ -1501,18 +1698,19 @@ class ImportsPage implements AnalysisPageView {
 			this.body.appendChild(el('div', 'an-empty', [t('analysis.imports.noCycles')]));
 		} else {
 			for (const cycle of cycles.slice(0, 200)) {
-				const row = el('div', 'an-row an-cycle');
-				const parts: Node[] = [icon('sync')];
+				const row = el('div', 'an-row an-cycle an-report-row');
+				row.title = cycle.join(' → ');
+				const chain = el('div', 'an-cycle-chain');
 				cycle.forEach((file, index) => {
 					const step = el('span', index === 0 ? 'label' : 'an-cycle-step', [file]);
 					step.addEventListener('click', (event) => {
 						event.stopPropagation();
 						this.showDefinition(file);
 					});
-					parts.push(step);
-					if (index < cycle.length - 1) parts.push(el('span', 'an-arrow', ['→']));
+					chain.appendChild(step);
+					if (index < cycle.length - 1) chain.appendChild(el('span', 'an-arrow', ['→']));
 				});
-				row.append(...parts);
+				row.append(icon('sync'), chain);
 				row.addEventListener('click', () => this.showDefinition(cycle[0]));
 				this.body.appendChild(row);
 			}
@@ -1521,11 +1719,14 @@ class ImportsPage implements AnalysisPageView {
 		this.body.appendChild(el('div', 'an-section', [tf('analysis.imports.edges', graph.edges.length)]));
 		const edges = graph.edges.filter(([from, to]) => matches(from) || matches(to));
 		for (const [from, to] of edges.slice(0, 2000)) {
-			const row = el('div', 'an-row');
+			const row = el('div', 'an-row an-report-row');
+			row.title = `${from} → ${to}`;
 			row.append(
 				icon('arrow-right'),
-				el('span', 'label', [from]),
-				el('span', 'description', [to])
+				el('div', 'an-report-main', [
+					el('span', 'label', [from]),
+					el('span', 'description', [`→ ${to}`])
+				])
 			);
 			row.addEventListener('click', () => this.showDefinition(from));
 			this.body.appendChild(row);

@@ -238,6 +238,7 @@ export class EditorArea {
 			case 'folders': return (group) => group.openFolderCompare(input);
 			case 'symboldb': return (group) => group.openSymbolDatabase();
 			case 'analysis': return (group) => group.openAnalysisPage(input.tool, input.folders);
+			case 'relation': return (group) => void group.openRelationTab(input.root, input.relationKind);
 			case 'markdown': return (group) => void group.openMarkdownPreview(input.path);
 			case 'history': return (group) => void group.openFileHistory(input.path);
 			case 'hex': return (group) => void group.openHex(input.path);
@@ -1422,6 +1423,7 @@ export class EditorArea {
 	peekDefinition = () => this.activeGroup.peekDefinition();
 	findReferences = () => this.activeGroup.findReferences();
 	openCallTreeAtCursor = () => this.activeGroup.openCallTreeAtCursor();
+	openRelationTab = (root?: import('../search/types').RelationRoot | null, relationKind?: import('../../platform/ipc/symbols').RelationKind) => this.activeGroup.openRelationTab(root, relationKind);
 	openSymbolDatabase = () => this.activeGroup.openSymbolDatabase();
 	openAnalysisPage = (tool: import('../analysis').AnalysisToolId, folders?: string[]) => this.activeGroup.openAnalysisPage(tool, folders);
 	/** An extension page tab (module 12): mounts through the active group, like every other

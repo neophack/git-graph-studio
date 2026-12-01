@@ -79,6 +79,7 @@ export const loadFolderCompare = once(() => import('../features/compare/folderCo
 export const loadMergeEditor = once(() => import('../features/compare/mergeEditor'));
 export const loadFileHistory = once(() => import('../features/scm/fileHistory'));
 export const loadCallTree = once(() => import('../features/search/callTree'));
+export const loadRelationPage = once(() => import('../features/search/relationPage'));
 export const loadSymbolDbView = once(() => import('../features/search/symbolDbView'));
 export const loadSnippetRegistry = once(() => import('../features/editor/snippetRegistry'));
 

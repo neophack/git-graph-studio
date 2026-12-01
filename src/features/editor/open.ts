@@ -9,10 +9,11 @@ import { scmBlame, scmDiff, scmOpenDiff, type DiffHunkData, type LineDiffData } 
 import { symbolLookup, symbolMemberLookup, symbolScopeLookup } from '../../platform/ipc/symbols';
 import { hasBookmark } from './bookmarks';
 import { samePath, contextUri, defaultCustomEditorForFile, menuSection, resourceContext } from '../extensions';
-import { loadAnalysisPages, loadCanViews, loadCallTree, loadDataViews, loadDbcView, loadDevTreeView, loadDumpViews, loadElfView, loadFileHistory, loadFolderCompare, loadHexCompare, loadDiffView, loadSymbolDbView, loadTextEditor } from '../../platform/lazy';
+import { loadAnalysisPages, loadCanViews, loadCallTree, loadDataViews, loadDbcView, loadDevTreeView, loadDumpViews, loadElfView, loadFileHistory, loadFolderCompare, loadHexCompare, loadDiffView, loadRelationPage, loadSymbolDbView, loadTextEditor } from '../../platform/lazy';
 import { imageMime, mediaMime, renderMarkdown } from '../../platform/markdown';
 import type { BlameLine } from '../scm/types';
-import type { WsSymbol } from '../search/types';
+import type { RelationRoot, WsSymbol } from '../search/types';
+import type { RelationKind } from '../../platform/ipc/symbols';
 import { commands } from '../../platform/commands';
 import { t, trText } from '../../platform/i18n';
 import { basename, el, icon, joinPath, notify, relativeTo, type MenuEntry } from '../../platform/ui/index';
@@ -1784,6 +1785,40 @@ export const openMethods: ThisType<EditorGroup> = {
 		CallTreeView.repoRoot = this.rootPath;
 		editor.callTree = new CallTreeView(editor.pane, symbol);
 		editor.callTree.onOpen = (path, line) => void this.openFile(path, { line });
+		this.add(editor, true, intent);
+	},
+
+	async openRelationTab(root?: RelationRoot | null, relationKind?: RelationKind): Promise<void> {
+		const key = root ? `${root.path}:${root.line}:${root.name}` : 'workspace';
+		const id = 'relation:' + key;
+		const existing = this.open.find((e) => e.id === id);
+		if (existing) {
+			this.activate(existing);
+			if (root && existing.relationPage) existing.relationPage.setRoot(root, relationKind);
+			return;
+		}
+		const intent = this.beginOpen();
+		const { RelationPage } = await loadRelationPage();
+		const editor: Editor = {
+			input: { kind: 'relation', id: key, root: root ?? null, relationKind },
+			id,
+			label: root ? `Relations: ${root.name}` : 'Relation Graph',
+			iconClass: 'graph',
+			pane: el('div', 'editor-pane'),
+			dirty: false
+		};
+		const page = new RelationPage(editor.pane, root ?? null, relationKind);
+		page.onOpen = (path, line) => {
+			const abs = /^([a-zA-Z]:[\\/]|\\|\/)/.test(path) || !this.rootPath ? path : joinPath(this.rootPath, path);
+			void this.openFile(abs, { line });
+		};
+		page.onShowDefinition = (subject) => this.onShowDefinition?.(subject);
+		page.onTitleChange = (title) => {
+			editor.label = title;
+			this.renderTabs();
+		};
+		editor.relationPage = page;
+		editor.onClose = () => page.dispose();
 		this.add(editor, true, intent);
 	},
 
