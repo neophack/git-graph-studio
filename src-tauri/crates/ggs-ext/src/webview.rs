@@ -1193,6 +1193,35 @@ mod tests {
     use super::*;
     use std::io::Read;
 
+    /// One loopback GET as a patient HTTP client. The staged host's and the proxy's idle
+    /// handlers drop a quiet connection after their read timeout, and Windows answers a
+    /// drop that leaves request bytes unread with a reset rather than a FIN — so a raw
+    /// one-shot socket can see `ConnectionReset` where every real webview's stack
+    /// quietly re-connects. Retry the idempotent GET before concluding the server broke.
+    fn loopback_get(address: &str, request: &str) -> String {
+        let mut last = "no attempt".to_owned();
+        for attempt in 0..4 {
+            if attempt > 0 {
+                std::thread::sleep(Duration::from_millis(300));
+            }
+            let Ok(mut stream) = TcpStream::connect(address) else {
+                last = "the connect failed".to_owned();
+                continue;
+            };
+            if write!(stream, "{request}").is_err() {
+                last = "the request write failed".to_owned();
+                continue;
+            }
+            let mut answer = String::new();
+            match stream.read_to_string(&mut answer) {
+                Ok(_) if !answer.is_empty() => return answer,
+                Ok(_) => last = "the connection closed without an answer".to_owned(),
+                Err(error) => last = error.to_string(),
+            }
+        }
+        panic!("loopback GET {address} never answered — {last}");
+    }
+
     #[test]
     fn a_staged_document_loads_from_loopback_and_keeps_its_url_across_replacement() {
         let owner = format!("test webview {}", std::process::id());
@@ -1204,14 +1233,10 @@ mod tests {
 
         let url = first.strip_prefix("http://").unwrap();
         let (address, path) = url.split_once('/').unwrap();
-        let mut stream = TcpStream::connect(address).unwrap();
-        write!(
-            stream,
-            "GET /{path} HTTP/1.1\r\nHost: {address}\r\nConnection: close\r\n\r\n"
-        )
-        .unwrap();
-        let mut answer = String::new();
-        stream.read_to_string(&mut answer).unwrap();
+        let answer = loopback_get(
+            address,
+            &format!("GET /{path} HTTP/1.1\r\nHost: {address}\r\nConnection: close\r\n\r\n"),
+        );
         assert!(answer.starts_with("HTTP/1.1 200 OK\r\n"));
         assert!(answer.ends_with("<html>second</html>"));
         assert!(
@@ -1250,14 +1275,10 @@ mod tests {
         );
         let url = asset_url.strip_prefix("http://").unwrap();
         let (address, path) = url.split_once('/').unwrap();
-        let mut stream = TcpStream::connect(address).unwrap();
-        write!(
-            stream,
-            "GET /{path} HTTP/1.1\r\nHost: {address}\r\nConnection: close\r\n\r\n"
-        )
-        .unwrap();
-        let mut answer = String::new();
-        stream.read_to_string(&mut answer).unwrap();
+        let answer = loopback_get(
+            address,
+            &format!("GET /{path} HTTP/1.1\r\nHost: {address}\r\nConnection: close\r\n\r\n"),
+        );
         assert!(answer.starts_with("HTTP/1.1 200 OK\r\n"), "{answer}");
         assert!(
             answer.ends_with("window.antigravityBridge = true;\n"),
@@ -1266,14 +1287,10 @@ mod tests {
 
         let url = document_url.strip_prefix("http://").unwrap();
         let (address, path) = url.split_once('/').unwrap();
-        let mut stream = TcpStream::connect(address).unwrap();
-        write!(
-            stream,
-            "GET /{path} HTTP/1.1\r\nHost: {address}\r\nConnection: close\r\n\r\n"
-        )
-        .unwrap();
-        let mut document = String::new();
-        stream.read_to_string(&mut document).unwrap();
+        let document = loopback_get(
+            address,
+            &format!("GET /{path} HTTP/1.1\r\nHost: {address}\r\nConnection: close\r\n\r\n"),
+        );
         assert!(document.contains(&asset_url), "{document}");
         assert!(!document.contains("ggs://localhost"), "{document}");
     }
@@ -1322,14 +1339,10 @@ mod tests {
         // Fetch the staged document and confirm the iframe URL was rewritten to a proxy port.
         let stripped = doc_url.strip_prefix("http://").unwrap();
         let (address, path) = stripped.split_once('/').unwrap();
-        let mut stream = TcpStream::connect(address).unwrap();
-        write!(
-            stream,
-            "GET /{path} HTTP/1.1\r\nHost: {address}\r\nConnection: close\r\n\r\n"
-        )
-        .unwrap();
-        let mut doc = String::new();
-        stream.read_to_string(&mut doc).unwrap();
+        let doc = loopback_get(
+            address,
+            &format!("GET /{path} HTTP/1.1\r\nHost: {address}\r\nConnection: close\r\n\r\n"),
+        );
         let upstream_origin = format!("http://127.0.0.1:{upstream_port}");
         assert!(
             !doc.contains(&upstream_origin),
@@ -1345,14 +1358,10 @@ mod tests {
 
         // Request the proxied page and verify frame-ancestors & X-Frame-Options are gone
         // while other CSP directives and the body survive intact.
-        let mut pstream = TcpStream::connect(&proxy_addr).unwrap();
-        write!(
-            pstream,
-            "GET /?extensionView=true HTTP/1.1\r\nHost: {proxy_addr}\r\nConnection: close\r\n\r\n"
-        )
-        .unwrap();
-        let mut proxied = String::new();
-        pstream.read_to_string(&mut proxied).unwrap();
+        let proxied = loopback_get(
+            &proxy_addr,
+            &format!("GET /?extensionView=true HTTP/1.1\r\nHost: {proxy_addr}\r\nConnection: close\r\n\r\n"),
+        );
         assert!(proxied.starts_with("HTTP/1.1 200 OK\r\n"), "{proxied}");
         assert!(
             !proxied.to_ascii_lowercase().contains("frame-ancestors"),
@@ -1464,25 +1473,19 @@ mod tests {
         .unwrap();
         let stripped = doc_url.strip_prefix("http://").unwrap();
         let (address, path) = stripped.split_once('/').unwrap();
-        let mut stream = TcpStream::connect(address).unwrap();
-        write!(
-            stream,
-            "GET /{path} HTTP/1.1\r\nHost: {address}\r\nConnection: close\r\n\r\n"
-        )
-        .unwrap();
-        let mut doc = String::new();
-        stream.read_to_string(&mut doc).unwrap();
+        let doc = loopback_get(
+            address,
+            &format!("GET /{path} HTTP/1.1\r\nHost: {address}\r\nConnection: close\r\n\r\n"),
+        );
         let proxy_start = doc.find("src=\"http://127.0.0.1:").unwrap() + "src=\"http://".len();
         let proxy_addr = doc[proxy_start..].split('/').next().unwrap().to_owned();
 
-        let mut pstream = TcpStream::connect(&proxy_addr).unwrap();
-        write!(
-            pstream,
-            "GET /c/test-id HTTP/1.1\r\nHost: {proxy_addr}\r\nAccept: text/html\r\nAccept-Encoding: gzip, deflate\r\nConnection: close\r\n\r\n"
-        )
-        .unwrap();
-        let mut proxied = String::new();
-        pstream.read_to_string(&mut proxied).unwrap();
+        let proxied = loopback_get(
+            &proxy_addr,
+            &format!(
+                "GET /c/test-id HTTP/1.1\r\nHost: {proxy_addr}\r\nAccept: text/html\r\nAccept-Encoding: gzip, deflate\r\nConnection: close\r\n\r\n"
+            ),
+        );
         let expected_body = "<!doctype html><head><meta name=\"viewport\" content=\"width=device-width, initial-scale=1\"></head><body>ok</body>";
         assert!(!proxied.contains("interactive-widget"), "{proxied}");
         assert!(
@@ -1534,11 +1537,10 @@ mod tests {
             .unwrap()
             .to_owned();
         let get = |target: &str| {
-            let mut stream = TcpStream::connect(&address).unwrap();
-            write!(stream, "GET {target} HTTP/1.1\r\nHost: {address}\r\nConnection: close\r\n\r\n").unwrap();
-            let mut answer = String::new();
-            stream.read_to_string(&mut answer).unwrap();
-            answer
+            loopback_get(
+                &address,
+                &format!("GET {target} HTTP/1.1\r\nHost: {address}\r\nConnection: close\r\n\r\n"),
+            )
         };
         // The asset URL the document carries is on the nested server's listener, not the
         // document host's own port.
