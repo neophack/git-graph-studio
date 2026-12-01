@@ -86,6 +86,20 @@ describe('editor group', () => {
 		expect(states.at(-1)).toBe('none');
 	});
 
+	it('a relation tab keeps its id while its input follows a re-root and a kind change', async () => {
+		const group = new EditorGroup(document.getElementById('editorGroup')!);
+		const alpha = { kind: 'function', name: 'alpha', path: 'src/a.c', line: 0 };
+		const beta = { kind: 'function', name: 'beta', path: 'src/b.c', line: 2 };
+		await group.openRelationTab(alpha, 'callsAndCallers');
+		const editor = group.activeEditor!;
+		const id = editor.id;
+
+		editor.relationPage!.setRoot(beta, 'callers');
+
+		expect(editor.id).toBe(id);
+		expect(editor.input).toMatchObject({ kind: 'relation', root: beta, relationKind: 'callers' });
+	});
+
 	it('clears the dirty mark when an undo returns the text to the saved content', async () => {
 		files({ 'C:\\repo\\a.txt': 'one\ntwo\n' });
 		const group = new EditorGroup(document.getElementById('editorGroup')!);

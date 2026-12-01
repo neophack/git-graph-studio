@@ -1788,8 +1788,8 @@ export const openMethods: ThisType<EditorGroup> = {
 		this.add(editor, true, intent);
 	},
 
-	async openRelationTab(root?: RelationRoot | null, relationKind?: RelationKind): Promise<void> {
-		const key = root ? `${root.path}:${root.line}:${root.name}` : 'workspace';
+	async openRelationTab(root?: RelationRoot | null, relationKind?: RelationKind, tabKey?: string): Promise<void> {
+		const key = tabKey ?? (root ? `${root.path}:${root.line}:${root.name}` : 'workspace');
 		const id = 'relation:' + key;
 		const existing = this.open.find((e) => e.id === id);
 		if (existing) {
@@ -1816,6 +1816,15 @@ export const openMethods: ThisType<EditorGroup> = {
 		page.onTitleChange = (title) => {
 			editor.label = title;
 			this.renderTabs();
+		};
+		page.onStateChange = () => {
+			if (editor.input.kind !== 'relation') return;
+			const currentRoot = page.graph.getRoot();
+			const currentKind = page.graph.getStats().kind;
+			if (editor.input.root === currentRoot && editor.input.relationKind === currentKind) return;
+			editor.input.root = currentRoot;
+			editor.input.relationKind = currentKind;
+			this.onTabsChange?.();
 		};
 		editor.relationPage = page;
 		editor.onClose = () => page.dispose();

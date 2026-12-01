@@ -275,7 +275,7 @@ export interface SyncedEditorArea {
 	openSymbolDatabase?(): Promise<void>;
 	openAnalysisPage?(tool: import('../features/analysis').AnalysisToolId, folders?: string[]): Promise<void>;
 	openCallTree?(symbol: import('../platform/ipc/search').WsSymbol): Promise<void>;
-	openRelationTab?(root?: import('../features/search/types').RelationRoot | null, relationKind?: import('../platform/ipc/symbols').RelationKind): Promise<void>;
+	openRelationTab?(root?: import('../features/search/types').RelationRoot | null, relationKind?: import('../platform/ipc/symbols').RelationKind, tabKey?: string): Promise<void>;
 	openHelp?(help: 'welcome' | 'shortcuts'): void;
 	openSelfTest?(): void;
 	openProviders?(): void;
@@ -363,7 +363,9 @@ export function attachWorkbenchSync(
 		return tabs;
 	};
 	const openTabIds = (): Set<string> => new Set([...editors.openExtPageIds(), ...syncedTabs().keys()]);
+	const tabFingerprint = (input: SyncedTabInput): string => JSON.stringify(input);
 	let announcedTabs = openTabIds();
+	let announcedTabInputs = new Map([...syncedTabs()].map(([id, input]) => [id, tabFingerprint(input)]));
 	/** Tab ids whose remote `openTab` is still in flight: pre-marked announced, tab not landed. */
 	const applyingTabs = new Set<string>();
 	let activeKey = activeKeyOf(editors.activeInput);
@@ -551,7 +553,10 @@ export function attachWorkbenchSync(
 			applyingTabs.add(own.addTab);
 		}
 		if (own.remove !== undefined) announced.delete(own.remove);
-		if (own.removeTab !== undefined) announcedTabs.delete(own.removeTab);
+		if (own.removeTab !== undefined) {
+			announcedTabs.delete(own.removeTab);
+			announcedTabInputs.delete(own.removeTab);
+		}
 		beginApply();
 		let failed = false;
 		try {
@@ -577,9 +582,11 @@ export function attachWorkbenchSync(
 				applyingTabs.delete(own.addTab);
 				if (failed) {
 					announcedTabs.delete(own.addTab);
+					announcedTabInputs.delete(own.addTab);
 					pendingTabCloses.delete(own.addTab);
 				} else if (pendingTabCloses.delete(own.addTab)) {
 					announcedTabs.delete(own.addTab);
+					announcedTabInputs.delete(own.addTab);
 					void closeTabNow(own.addTab);
 				}
 			}
@@ -590,6 +597,7 @@ export function attachWorkbenchSync(
 	 *  `.blf`/`.asc` to the statistics view, unwrapped so it never re-announces. The
 	 *  landing check (`run`) is the authority on whether the tab came up. */
 	const openSyncedTab = (input: SyncedTabInput): unknown => {
+		announcedTabInputs.set(inputId(input), tabFingerprint(input));
 		switch (input.kind) {
 			case 'diff': return editors.openDiff?.(input);
 			case 'history': return editors.openFileHistory?.(input.path);
@@ -600,7 +608,7 @@ export function attachWorkbenchSync(
 			case 'symboldb': return editors.openSymbolDatabase?.();
 			case 'analysis': return editors.openAnalysisPage?.(input.tool, input.folders);
 			case 'calltree': return editors.openCallTree?.(input.symbol);
-			case 'relation': return editors.openRelationTab?.(input.root, input.relationKind);
+			case 'relation': return editors.openRelationTab?.(input.root, input.relationKind, input.id);
 			case 'help': return editors.openHelp?.(input.help);
 			case 'selftest': return editors.openSelfTest?.();
 			case 'providers': return editors.openProviders?.();
@@ -720,7 +728,11 @@ export function attachWorkbenchSync(
 			// A diff or a file history opened here (a Source Control change clicked, a history
 			// entry): the other side opens the same tab. An extension page's tab needs no
 			// message — its create mirror opened it everywhere.
-			for (const [id, input] of synced) if (!announcedTabs.has(id)) deps.send({ by, k: 'openTab', input });
+			for (const [id, input] of synced) {
+				if (!announcedTabs.has(id) || announcedTabInputs.get(id) !== tabFingerprint(input)) {
+					deps.send({ by, k: 'openTab', input });
+				}
+			}
 			for (const id of tabCloses) deps.send({ by, k: 'closeTab', id });
 		} else if (live && !quiet) {
 			// The gate is shut (K11): opens and switches stay home — the next catch-up's
@@ -763,6 +775,9 @@ export function attachWorkbenchSync(
 		if (cleared) saveDeferredCloses(deferred);
 		announced = new Map([...now, ...[...applyingOpens].map((key) => [key, announced.get(key) ?? key] as [string, string])]);
 		announcedTabs = new Set([...nowTabs, ...applyingTabs]);
+		const nextTabInputs = new Map([...synced].map(([id, input]) => [id, tabFingerprint(input)]));
+		for (const id of applyingTabs) if (!nextTabInputs.has(id)) nextTabInputs.set(id, announcedTabInputs.get(id) ?? '');
+		announcedTabInputs = nextTabInputs;
 		// The gate may have opened with this very change (a roster word arriving between two
 		// tabs changes): a recorded close never waits for the next one.
 		tryFlushDeferred();
@@ -870,7 +885,8 @@ export function attachWorkbenchSync(
 			}
 			for (const input of message.tabs) {
 				const id = inputId(input);
-				if (openTabIds().has(id) || applyingTabs.has(id)) continue;
+				const current = syncedTabs().get(id);
+				if (current !== undefined && tabFingerprint(current) === tabFingerprint(input) || applyingTabs.has(id)) continue;
 				if (deferred.tabs[id] !== undefined) continue;
 				// A whole tab from a remote answerer carries disk paths the same way its
 				// files do: the union's opens get the same confinement.

@@ -366,7 +366,7 @@ export class EditorGroup {
 
 	declare openCallTree: (symbol: WsSymbol) => Promise<void> ;
 
-	declare openRelationTab: (root?: RelationRoot | null, relationKind?: RelationKind) => Promise<void> ;
+	declare openRelationTab: (root?: RelationRoot | null, relationKind?: RelationKind, tabKey?: string) => Promise<void> ;
 
 	declare openExtPage: (
 		input: Extract<EditorInput, { kind: 'extpage' }>,

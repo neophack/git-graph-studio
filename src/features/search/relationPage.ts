@@ -26,6 +26,7 @@ export class RelationPage {
 	onOpen: ((path: string, line: number) => void) | null = null;
 	onShowDefinition: ((subject: DefinitionSubject) => void) | null = null;
 	onTitleChange: ((title: string) => void) | null = null;
+	onStateChange: (() => void) | null = null;
 
 	private readonly titleEl: HTMLElement;
 	private readonly symbolInput: HTMLInputElement;
@@ -125,8 +126,12 @@ export class RelationPage {
 		this.graph.onRootChange = (root) => {
 			if (root) this.onTitleChange?.(tf('relations.tabTitle', root.name));
 			else this.onTitleChange?.(t('relations.tabEmptyTitle'));
+			this.onStateChange?.();
 		};
-		this.graph.onStateChange = () => this.syncHeader();
+		this.graph.onStateChange = () => {
+			this.syncHeader();
+			this.onStateChange?.();
+		};
 
 		this.inspectorSash = el('div', 'an-insp-sash');
 		this.inspectorSash.hidden = true;

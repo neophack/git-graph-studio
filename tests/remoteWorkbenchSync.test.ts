@@ -16,7 +16,7 @@
 
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
-import { EditorArea } from '../src/features/editor';
+import { EditorArea, type EditorInput } from '../src/features/editor';
 import { Workbench } from '../src/workbench';
 import { commands } from '../src/platform/commands';
 import { attachWorkbenchSync, DEFERRED_CLOSES_KEY, WORKBENCH_SYNC_EVENT, type SyncedEditorArea, type SyncPresence, type SyncedWorkbench, type WorkbenchSyncMessage } from '../src/remote/workbenchSync';
@@ -612,6 +612,43 @@ describe('the sync core over a shared bus', () => {
 		channel.sent.length = 0;
 		pc.close(NOTES);
 		expect(channel.sent).toEqual([{ by: 'main', k: 'close', path: NOTES }]);
+	});
+
+	it('re-sends a relation tab when the same id changes root or relation kind', async () => {
+		const channel = bus();
+		const pc = fakeWorkbench();
+		const phone = fakeWorkbench();
+		const pcInputs = new Map<string, EditorInput>();
+		const phoneInputs = new Map<string, EditorInput>();
+		const install = (workbench: SyncedWorkbench, inputs: Map<string, EditorInput>): void => {
+			workbench.editors.openTabInputs = () => [...inputs].map(([id, input]) => ({ id, input }));
+			workbench.editors.openRelationTab = async (root, relationKind, tabKey) => {
+				const key = tabKey ?? (root ? `${root.path}:${root.line}:${root.name}` : 'workspace');
+				inputs.set(`relation:${key}`, { kind: 'relation', id: key, root: root ?? null, relationKind });
+				workbench.editors.onTabsChange?.();
+			};
+		};
+		install(pc, pcInputs);
+		install(phone, phoneInputs);
+		attachWorkbenchSync(pc, channel.deps, 'main');
+		attachWorkbenchSync(phone, channel.deps, 'remote/1');
+		const alpha = { kind: 'function', name: 'alpha', path: 'src/a.c', line: 0 };
+		const beta = { kind: 'function', name: 'beta', path: 'src/b.c', line: 2 };
+		const id = 'relation:src/a.c:0:alpha';
+		await pc.editors.openRelationTab!(alpha, 'callsAndCallers');
+		await until(() => phoneInputs.get(id)?.kind === 'relation');
+		channel.sent.length = 0;
+
+		const changed = pcInputs.get(id)!;
+		if (changed.kind !== 'relation') throw new Error('relation input missing');
+		changed.root = beta;
+		changed.relationKind = 'callers';
+		pc.editors.onTabsChange?.();
+		await until(() => phoneInputs.get(id)?.kind === 'relation' && phoneInputs.get(id)!.root?.name === 'beta');
+		await flush();
+		expect(phoneInputs.get(id)).toMatchObject({ root: beta, relationKind: 'callers' });
+		expect(channel.by('main')).toEqual([{ by: 'main', k: 'openTab', input: changed }]);
+		expect(channel.by('remote/1')).toEqual([]);
 	});
 
 	it('closes an extension page on the other side — a copy closed on a phone closes the PC panel', async () => {
