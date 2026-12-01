@@ -2872,10 +2872,12 @@ y z w
         let (_, err, status) = run_in(dir.path(), "echo ${MISSING_XYZ:?custom error}");
         assert_ne!(status, 0);
         assert!(err.contains("custom error"), "{err}");
-        // ${!prefix*} / ${!prefix@} and ${var@Q/U/u/L/A/a}
+        // ${!prefix*} / ${!prefix@} and ${var@Q/U/u/L/A/a} — any ambient variable the
+        // prefix would honestly match is unset first (the CI's backend step exports
+        // GGS_PERF_FILES, and the Windows job is the one that runs this suite).
         let (out, _, _) = run_in(
             dir.path(),
-            "GGS_P1=1; GGS_P2=2; echo ${!GGS_P*}; s='hi world'; echo \"${s@U}|${s@u}|${s@L}|${s@Q}\"",
+            "unset ${!GGS_P@}; GGS_P1=1; GGS_P2=2; echo ${!GGS_P*}; s='hi world'; echo \"${s@U}|${s@u}|${s@L}|${s@Q}\"",
         );
         assert_eq!(out, "GGS_P1 GGS_P2\nHI WORLD|Hi world|hi world|'hi world'\n");
         // function name { ... } without () & implicit for x; do over "$@"
