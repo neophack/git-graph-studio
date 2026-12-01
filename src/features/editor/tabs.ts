@@ -1,7 +1,6 @@
 import type { EditorView } from '@codemirror/view';
 import { toggleBookmark } from './bookmarks';
-import { samePath, commandIconContent, contextUri, menuSection, resolvedMenuEntries, resourceContext, runMenuEntry } from '../extensions';
-import { extFileDataUrl } from '../../platform/extAssets';
+import { samePath, contextUri, menuEntriesFor, menuSection, resolvedMenuEntries, resourceContext, titleActionButton } from '../extensions';
 import { t, trText } from '../../platform/i18n';
 import { basename, el, icon, notify, relativeTo, showContextMenu, showMenuBelow, type MenuEntry } from '../../platform/ui/index';
 import { fileIconColor, isCanLog } from '../../platform/fileIcons';
@@ -380,17 +379,16 @@ export const tabsMethods: ThisType<EditorGroup> = {
 		}
 		if (active?.input.kind === 'file') {
 			const path = active.input.path;
-			const entries = resolvedMenuEntries('editor/title', resourceContext(path));
+			const context = resourceContext(path);
+			const entries = resolvedMenuEntries('editor/title', context);
 			if (entries.length > 0) {
 				const args = [contextUri(path), [contextUri(path)]];
-				for (const entry of entries.filter((candidate) => candidate.group === 'navigation')) {
-					const button = el('button', 'markdown-preview-button ext-editor-action', commandIconContent(entry, entry.label, extFileDataUrl));
-					button.title = entry.label;
-					button.addEventListener('click', (event) => {
-						event.stopPropagation();
-						runMenuEntry(entry, args);
-					});
-					actions.push(button);
+				// The navigation group: a command's button, and a placed submenu's — which opens
+				// its items, with the separators between their groups.
+				for (const entry of entries) {
+					if (entry.group !== 'navigation') continue;
+					const button = titleActionButton(entry, args, context, 'markdown-preview-button ext-editor-action');
+					if (button) actions.push(button);
 				}
 				const rest = entries.filter((candidate) => candidate.group !== 'navigation');
 				if (rest.length > 0) {
@@ -398,7 +396,7 @@ export const tabsMethods: ThisType<EditorGroup> = {
 					more.title = '…';
 					more.addEventListener('click', (event) => {
 						event.stopPropagation();
-						showMenuBelow(more, rest.map((entry) => ({ label: entry.label, run: () => runMenuEntry(entry, args) })));
+						showMenuBelow(more, menuEntriesFor(rest, args, context));
 					});
 					actions.push(more);
 				}

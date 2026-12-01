@@ -1,7 +1,7 @@
 // The row interactions: file rows, open-change navigation, discard (file and all), and path helpers.
 
 
-import { contextUri, resolvedMenuEntries } from '../extensions';
+import { contextUri, menuEntriesFor, resolvedMenuEntries } from '../extensions';
 import type { DiffRequest } from '../editor/types';
 import { fileIcon, fileIconColor } from '../../platform/fileIcons';
 import { readFile, writeFile, renamePath, deletePath } from '../../platform/ipc/fs';
@@ -200,12 +200,15 @@ export const rowActionsMethods: ThisType<SourceControlView> = {
 			// declares: the right-clicked resource rides along as VS Code's own menu argument —
 			// a SourceControlResourceState, whose `resourceUri` is what a "filter by this
 			// file" command reads. With a multi-selection every picked resource rides along,
-			// one argument per file.
+			// one argument per file. A placed submenu (`{ submenu }` in the manifest) opens as a
+			// nested submenu, the same resources riding each of its commands.
+			const resources = () => this.targetsFor(key, file, ['merge', 'staged', 'changes']).map((f) => ({ resourceUri: contextUri(this.absolute(f.path)) }));
 			for (const entry of resolvedMenuEntries('scm/resourceState/context')) {
-				entries.push('separator', {
-					label: entry.label,
-					run: () => this.onExtensionCommand?.(entry.command, this.targetsFor(key, file, ['merge', 'staged', 'changes']).map((f) => ({ resourceUri: contextUri(this.absolute(f.path)) })))
-				});
+				if (entry.kind === 'submenu') {
+					entries.push('separator', { label: entry.label, submenu: menuEntriesFor([entry], resources()) });
+					continue;
+				}
+				entries.push('separator', { label: entry.label, run: () => this.onExtensionCommand?.(entry.command, resources()) });
 			}
 			showContextMenu(event.clientX, event.clientY, entries);
 		});
@@ -312,8 +315,13 @@ export const rowActionsMethods: ThisType<SourceControlView> = {
 				];
 			// Same extension contribution the main repository's rows offer (fileRow), scoped
 			// to this submodule's absolute path as the resource state's `resourceUri`.
+			const resources = () => [{ resourceUri: contextUri(absolute(file.path)) }];
 			for (const entry of resolvedMenuEntries('scm/resourceState/context')) {
-				entries.push('separator', { label: entry.label, run: () => this.onExtensionCommand?.(entry.command, [{ resourceUri: contextUri(absolute(file.path)) }]) });
+				if (entry.kind === 'submenu') {
+					entries.push('separator', { label: entry.label, submenu: menuEntriesFor([entry], resources()) });
+					continue;
+				}
+				entries.push('separator', { label: entry.label, run: () => this.onExtensionCommand?.(entry.command, resources()) });
 			}
 			showContextMenu(event.clientX, event.clientY, entries);
 		});

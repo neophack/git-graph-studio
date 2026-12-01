@@ -1289,6 +1289,37 @@ where
     let _ = visitor.visit(node.into());
 }
 
+/// GGS-patch (the hole upstream fixed on main after 0.21.1, 2026-12-01): the index
+/// pass for a [`FunctionExpression`] the `Function` constructor compiles — the one
+/// function `FunctionExpression::analyze_scope` serves, and it never ran this pass.
+/// Without it a `new Function` body keeps the depth-derived index every scope is born
+/// with, which counts the scopes the register-local analysis later elides: one
+/// `for (let i = 0; …)` nobody captures inside the body shifts every environment
+/// declared after it by one, and the first closure past it panics the VM
+/// (`environment index must be in range`). Kimi Code 0.9.0's Ajv compiles its JSON
+/// Schema validators through `new Function(self, scope, source)` on the send path, and
+/// its chat stalled after one round exactly so.
+///
+/// The `Function` constructor always pushes a function scope at runtime (the byte
+/// compiler forces it), so the visitor must count that one too.
+pub(crate) fn optimize_scope_indicies_function_constructor(
+    node: &mut FunctionExpression,
+    scope: &Scope,
+) {
+    let mut visitor = ScopeIndexVisitor {
+        index: scope.scope_index(),
+    };
+    let _ = visitor.visit_function_like_forced(
+        &mut node.body,
+        &mut node.parameters,
+        &mut node.scopes,
+        &mut node.name_scope,
+        false,
+        false,
+        true,
+    );
+}
+
 struct ScopeIndexVisitor {
     index: u32,
 }
@@ -1556,14 +1587,20 @@ impl<'ast> VisitorMut<'ast> for ScopeIndexVisitor {
                 ControlFlow::Continue(())
             }
             ClassElement::StaticBlock(node) => {
-                let contains_direct_eval = contains(node.statements(), ContainsSymbol::DirectEval);
+                // GGS-patch (upstream fixed this on main after 0.21.1, 2026-12-01): the
+                // byte compiler ALWAYS pushes a static block's function scope
+                // (`bytecompiler/class.rs` sets `HAS_FUNCTION_SCOPE` and pushes it
+                // unconditionally), so the visitor must always count it. Counting it only
+                // for a direct eval left every scope a static block declares one below
+                // its runtime position — the first closure over a block-scoped binding
+                // inside `static { … }` read the static block's own (empty) environment.
                 self.visit_function_like(
                     &mut node.body,
                     &mut FormalParameterList::default(),
                     &mut node.scopes,
                     &mut None,
                     false,
-                    contains_direct_eval,
+                    true,
                 )
             }
         }

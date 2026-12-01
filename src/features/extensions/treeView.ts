@@ -11,7 +11,7 @@
 // The header carries the view's `view/title` actions, its description and badge; the
 // view's `message` shows above the rows.
 
-import { commandIconContent, menuSection, resolvedMenuEntries, runMenuEntry, type ResolvedMenuEntry } from './contributions';
+import { commandIconContent, menuEntriesFor, menuSection, resolvedMenuEntries, runMenuEntry, titleActionButton, type ResolvedCommandEntry } from './contributions';
 import { extFileDataUrl } from '../../platform/extAssets';
 import { el, icon, labelWithIcons, showContextMenu, showMenuBelow } from '../../platform/ui/index';
 
@@ -113,28 +113,34 @@ export class ExtensionTreeView {
 		return { $treeViewId: this.host.viewId, $treeItemHandle: row.handle };
 	}
 
-	/** The header's `view/title` actions: the `navigation` group as icon buttons, the rest
-	 *  behind "…" (VS Code's layout). */
+	/** The header's `view/title` actions: the `navigation` group as icon buttons — a command's,
+	 *  and a placed submenu's, which opens its items — the rest behind "…" with the separators
+	 *  between their groups (VS Code's layout). */
 	private renderTitleActions(): void {
 		this.titleActions.replaceChildren();
 		if (!this.host.viewId) return;
-		const entries = resolvedMenuEntries('view/title', this.viewContext());
-		for (const entry of entries.filter((candidate) => candidate.group === 'navigation')) this.titleActions.appendChild(this.actionButton(entry, []));
+		const context = this.viewContext();
+		const entries = resolvedMenuEntries('view/title', context);
+		for (const entry of entries) {
+			if (entry.group !== 'navigation') continue;
+			const button = titleActionButton(entry, [], context);
+			if (button) this.titleActions.appendChild(button);
+		}
 		const rest = entries.filter((candidate) => candidate.group !== 'navigation');
 		if (rest.length > 0) {
 			const more = el('button', 'action-btn', [icon('ellipsis')]);
 			more.title = '…';
 			more.addEventListener('click', (event) => {
 				event.stopPropagation();
-				showMenuBelow(more, rest.map((entry) => ({ label: entry.label, run: () => runMenuEntry(entry, []) })));
+				showMenuBelow(more, menuEntriesFor(rest, [], context));
 			});
 			this.titleActions.appendChild(more);
 		}
 	}
 
-	/** One action as a button: its manifest icon (a codicon, or the package image), else
-	 *  its label. */
-	private actionButton(entry: ResolvedMenuEntry, args: unknown[]): HTMLElement {
+	/** One inline action as a button: its manifest icon (a codicon, or the package image),
+	 *  else its label. */
+	private actionButton(entry: ResolvedCommandEntry, args: unknown[]): HTMLElement {
 		const button = el('button', 'action-btn', commandIconContent(entry, entry.label, extFileDataUrl));
 		button.title = entry.label;
 		button.setAttribute('aria-label', entry.label);
@@ -245,7 +251,7 @@ export class ExtensionTreeView {
 		if (item.tooltip) rowEl.title = item.tooltip;
 		// The `inline` group of the item menu: icon buttons at the row's end.
 		if (this.host.viewId) {
-			const inline = resolvedMenuEntries('view/item/context', this.viewContext(item)).filter((entry) => entry.group === 'inline');
+			const inline = resolvedMenuEntries('view/item/context', this.viewContext(item)).filter((entry): entry is ResolvedCommandEntry => entry.group === 'inline' && entry.kind === 'command');
 			if (inline.length > 0) rowEl.appendChild(el('span', 'ext-tree-inline-actions', inline.map((entry) => this.actionButton(entry, [this.itemArgument(row)]))));
 		}
 		rowEl.addEventListener('click', () => {

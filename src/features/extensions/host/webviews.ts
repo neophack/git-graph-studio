@@ -10,7 +10,7 @@ import { extLog, extLogOnce } from '../extLog';
 import { extWebviewDocument, extWebviewHosted } from '../../../platform/ipc/extProcess';
 import { hook } from '../../../platform/hooks';
 import { el, showContextMenu, type MenuEntry } from '../../../platform/ui/index';
-import { menuItems } from '../contributions';
+import { extensionViewContributions, menuItems } from '../contributions';
 import { readText, writeText } from '@tauri-apps/plugin-clipboard-manager';
 
 export const WEBVIEW_OPEN_PENDING_MS = 15_000;
@@ -812,12 +812,17 @@ export const webviewsMethods: ThisType<ExtensionHost> = {
 	 *  label the first time the override lands. A description renders dimmed beside the
 	 *  title, the tree views' header shape, in an element the header carries only once a
 	 *  description arrives. Values set before the mount wait in the record; the mount
-	 *  calls this to apply them. */
+	 *  calls this to apply them. A mounted frame with no section above it is the view
+	 *  sitting in its editor tab ("Open in New Tab", workbench/layout.ts): there the tab
+	 *  label carries the title. */
 	applyWebviewViewChrome(viewId: string): void {
 		const record = this.webviewViews.get(viewId);
 		if (!record) return;
 		const header = record.frame?.closest('.ext-view-section')?.querySelector('.sidebar-title');
-		if (!header) return;
+		if (!header) {
+			if (record.frame) this.onRenameWebviewViewTab?.(viewId, this.webviewViewTitle(viewId) ?? viewId);
+			return;
+		}
 		const label = header.querySelector<HTMLElement>('.label');
 		if (label) {
 			if (record.title !== undefined) {
@@ -998,6 +1003,21 @@ export const webviewsMethods: ThisType<ExtensionHost> = {
 
 	webviewTabId(extId: string, panelId: number): string {
 		return `webview:${extId}:${panelId}`;
+	},
+
+	/** The tab id of a webview view opened in the editor ("Open in New Tab",
+	 *  workbench/layout.ts): the view has ONE page, so at most one such tab — its id names
+	 *  the view, and never collides with a panel's (`webview:<extId>:<panelId>`). */
+	webviewViewTabId(extId: string, viewId: string): string {
+		return `webview-view:${extId}:${viewId}`;
+	},
+
+	/** A webview view's display title: the runtime title the extension set
+	 *  (`webviewView.title`), else the manifest's name — what the editor tab carrying the
+	 *  view is labelled by. */
+	webviewViewTitle(viewId: string): string | undefined {
+		const declared = extensionViewContributions().find((contribution) => contribution.views.some((view) => view.viewId === viewId))?.views.find((view) => view.viewId === viewId);
+		return this.webviewViews.get(viewId)?.title ?? declared?.name;
 	},
 
 	sharesWebviews(extId: string): boolean {

@@ -4,7 +4,7 @@
 import { invoke } from '../../platform/ipc/core';
 import { openUrl } from '@tauri-apps/plugin-opener';
 import { writeText } from '@tauri-apps/plugin-clipboard-manager';
-import { resolvedMenuEntries } from '../extensions';
+import { menuEntriesFor, resolvedMenuEntries, type ResolvedMenuEntry } from '../extensions';
 import { gerritInstallHook, gerritPushRef, scmAbortMerge, scmAbortRebase, scmAmendLastCommit, scmBranches, scmBranchMerged, scmCheckout, scmCherryPick, scmCreateBranch, scmDeleteRemoteBranch, scmDeleteRemoteTag, scmFetch, scmOperationState, scmPull, scmPush, scmPushBranch, scmPushTags, scmRevertCommit, scmResetRef, scmRemotes, scmResetToRemote, scmSync, scmTags } from '../../platform/ipc/scm';
 import { repoHead } from '../../platform/ipc/revision';
 import * as state from '../../platform/state';
@@ -21,21 +21,19 @@ export const menusMethods: ThisType<SourceControlView> = {
 		const toggleView: MenuEntry = { label: this.viewMode === 'tree' ? 'View as List' : 'View as Tree', run: () => this.setViewMode(this.viewMode === 'tree' ? 'list' : 'tree') };
 		// The installed extensions' scm/title entries not in the "navigation" group (those
 		// render as title-bar icons instead, see render()) — the extension's own commands,
-		// whichever locale variant its manifest's `when` currently selects.
-		const graphTitleMenu: MenuEntry[] = resolvedMenuEntries('scm/title')
-			.filter((entry) => entry.group !== 'navigation')
-			.map((entry) => ({
+		// whichever locale variant its manifest's `when` currently selects. A placed submenu
+		// (`{ submenu }` in the manifest) opens as a nested submenu of its own.
+		const extensionRow = (entry: ResolvedMenuEntry): MenuEntry => entry.kind === 'submenu'
+			? { label: entry.label, submenu: menuEntriesFor([entry]) }
+			: {
 				label: entry.label,
 				disabled: this.commands ? !this.commands.isEnabled(entry.command) : true,
 				run: () => void this.commands?.execute(entry.command)
-			}));
+			};
+		const graphTitleMenu: MenuEntry[] = resolvedMenuEntries('scm/title').filter((entry) => entry.group !== 'navigation').map(extensionRow);
 		// Its git.pullpush entries (the Gerrit `refs/for/` push) sit in the Pull, Push submenu,
 		// the placement VS Code's own sync menu gives them.
-		const pullPushMenu: MenuEntry[] = resolvedMenuEntries('git.pullpush').map((entry) => ({
-			label: entry.label,
-			disabled: this.commands ? !this.commands.isEnabled(entry.command) : true,
-			run: () => void this.commands?.execute(entry.command)
-		}));
+		const pullPushMenu: MenuEntry[] = resolvedMenuEntries('git.pullpush').map(extensionRow);
 		return [
 			toggleView,
 			{

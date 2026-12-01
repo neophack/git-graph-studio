@@ -490,6 +490,31 @@ export function registerSelfTestSuites(workbench: Workbench): void {
 				}
 			},
 			{
+				id: 'viewHome',
+				name: 'every extension webview view sits in exactly one of its two homes — its side bar section or its editor tab',
+				run: async () => {
+					// Structural by design: moving a page re-makes it, and a live session's
+					// conversation is never touched for a check — the move itself is
+					// tests/workbenchLifecycle.test.ts's. What a check may assert is the state
+					// the views are in right now.
+					const views = [...workbench.extWebviewViewHomes.keys()];
+					if (views.length === 0) return 'no extension webview view is mounted';
+					for (const viewId of views) {
+						const home = workbench.extWebviewViewHomes.get(viewId)!;
+						const inTab = workbench.extWebviewViewTabs.has(viewId);
+						if (inTab !== (home.moved !== null)) throw new Error(`${viewId}: ${inTab ? 'in its editor tab, but its section does not say so' : 'in its section, but the section still says it is in a tab'}`);
+						if (inTab !== !home.section.contains(home.pane)) throw new Error(`${viewId}: its pane is ${inTab ? 'still in its section while a tab hosts the page' : 'still in its tab while its section hosts the page'}`);
+						if (home.pane.querySelector('iframe') === null) throw new Error(`${viewId}: its pane mounts no page — neither its section nor a tab holds it`);
+						if (inTab) {
+							const tabId = workbench.extWebviewViewTabs.get(viewId)!;
+							if (!workbench.editors.groups().some((group) => group.hasEditor(tabId))) throw new Error(`${viewId}: its tab is gone and its page never came home`);
+						}
+						const button = workbench.extWebviewViewTabButtons.get(viewId);
+						if (button && button.getAttribute('aria-pressed') !== String(inTab)) throw new Error(`${viewId}: its title button shows the wrong home`);
+					}
+				}
+			},
+			{
 				id: 'providers',
 				name: 'the AI provider store answers profiles and names its bridged extension',
 				run: async () => {

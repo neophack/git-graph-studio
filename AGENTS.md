@@ -156,7 +156,22 @@ guarantees the window is never a blank dark rectangle.
   shell — fields, constructor, quick open, the editor/extension command surfaces, the
   context-symbol cluster and the keyboard handlers; every layout/menu/boot/lifecycle method
   is declared here and lives in its concern file), `src/workbench/layout.ts` (activity bar,
-  sidebar/sash, extension views), `src/workbench/menus.ts`, `src/workbench/boot.ts` (first
+  sidebar/sash, extension views — and the webview views' two homes: **Open in New Tab**
+  (2026-12-01, the owner's direction) is the title-bar button every webview view carries
+  whose page this frontend hosts; it moves the view's ONE page from its side bar section into
+  an editor tab the way VS Code's "Move View → Editor" does — the mount is re-made, never
+  re-parented (a moved iframe reloads its document): the section's mount is released, the
+  tab's own mount paints the record's retained html, and the visible note sent again resolves
+  the provider afresh; the section says where the page went, closing the tab moves it back,
+  the button is the toggle ("Move to Side Bar" while the tab hosts the page), the view's
+  `view/title` actions keep working off the section header, and the extension's
+  `webviewView.visible` follows whichever of the two is showing (`syncExtViewVisibility`: the
+  side bar view's sections plus the editor tab that is the one its group shows,
+  `EditorArea.isTabShowing`). A section rebuild moves nothing; a view whose extension
+  deactivated (its page is gone) or that left the manifests goes home by closing its tab. A
+  remote copy, which hosts no page of its own, carries no button, and an extension
+  contributing its own tab opener to the title — Kimi Code's `kimi.openInTab` — keeps that
+  button alone), `src/workbench/menus.ts`, `src/workbench/boot.ts` (first
   paint, command registration, the wiring pass incl. the window-level drag-drop routing),
   `src/workbench/lifecycle.ts` (folder open/close, snapshots, fs-change refreshes; the menus' folder opens — Open Folder, Open Recent — win a NEW window once the current one shows something, `openElsewhere`, the drop's rule; an empty window or a mirror viewer driving keeps it in place; the deferred services' start rides the painted frame on a visible page and the microtask queue on a hidden one — a hidden page's rAF is suspended, and a start that waited for it would leave the watcher uninstalled and the status bar's dot gray forever),
   `src/workbench/index.ts` (the facade that Object.assigns the concerns onto the prototype —
@@ -712,7 +727,7 @@ with on-demand language support, windowed editing of large files over the backen
 completion (document words, snippets, paths), the find/replace widget, bracket-pair
 colouring, sticky scroll, minimap, bookmarks, markdown preview.
 
-- Frontend: `src/features/editor/group.ts` (the EditorGroup class shell — fields, constructor, the group-lifetime methods, the rest declared and assigned onto the prototype by the module facade), `src/features/editor/open.ts` (the open orchestration: files, diffs, revisions, previews, history, analysis/ext pages), `src/features/editor/mount.ts` (the viewer mounts and fast-view swaps), `src/features/editor/tabs.ts` (tabs + back/forward navigation), `src/features/editor/breadcrumbs.ts`, `src/features/editor/navigate.ts` (go-to-definition, references, goto symbol/line, the Alt+F12 peek-definition popup over `src/features/editor/peek.ts` — the definition shown in place through the symbol index, several definitions picked from a list, Escape or an outside click dismissing, the Open button jumping through the same go-to-definition seam; the scope half rides first in both: a name declared inside the cursor's enclosing function jumps to or peeks that local — `symbolScopeLookup` over the live buffer — and only a site outside every local's scope reaches the global index), `src/features/editor/dirty.ts` (save/close lifecycle, autosave, backups, encodings; and the §7.3 save conflict, 2026-10-16/S1: a watcher batch naming a file this tab holds DIRTY reads the disk — equal to the saved baseline or the buffer it is the save's own echo — else the three-button conflict bar: compare (a disk-vs-mine diff tab), use the disk version, keep mine; a clean external reload flashes the tab instead), `src/features/editor/inputs.ts` (the input vocabulary: EditorInput, Editor, inputId), `src/features/editor/{shared,editorState}.ts` (leaf helpers/state, R5), `src/features/editor/editorArea.ts` (split grid),
+- Frontend: `src/features/editor/group.ts` (the EditorGroup class shell — fields, constructor, the group-lifetime methods, the rest declared and assigned onto the prototype by the module facade), `src/features/editor/open.ts` (the open orchestration: files, diffs, revisions, previews, history, analysis/ext pages), `src/features/editor/mount.ts` (the viewer mounts and fast-view swaps), `src/features/editor/tabs.ts` (tabs + back/forward navigation), `src/features/editor/breadcrumbs.ts`, `src/features/editor/navigate.ts` (go-to-definition, references, goto symbol/line, the Alt+F12 peek-definition popup over `src/features/editor/peek.ts` — the definition shown in place through the symbol index, several definitions picked from a list, Escape or an outside click dismissing, the Open button jumping through the same go-to-definition seam; the scope half rides first in both: a name declared inside the cursor's enclosing function jumps to or peeks that local — `symbolScopeLookup` over the live buffer — and only a site outside every local's scope reaches the global index), `src/features/editor/dirty.ts` (save/close lifecycle, autosave, backups, encodings; and the §7.3 save conflict, 2026-10-16/S1: a watcher batch naming a file this tab holds DIRTY reads the disk — equal to the saved baseline or the buffer it is the save's own echo — else the three-button conflict bar: compare (a disk-vs-mine diff tab), use the disk version, keep mine; a clean external reload flashes the tab instead), `src/features/editor/inputs.ts` (the input vocabulary: EditorInput, Editor, inputId; `EXT_PAGE_WEBVIEW_VIEW` is the `pageId` of the tab a side bar webview view moved into — "Open in New Tab" — which Remote Access's tab sync and the extension pages' id set both leave alone), `src/features/editor/{shared,editorState}.ts` (leaf helpers/state, R5), `src/features/editor/editorArea.ts` (split grid; `isTabShowing` answers whether an open tab is the one its group shows — the editor-tab webview views' visibility follows it),
   `src/features/editor/textEditor.ts` (CodeMirror host), `src/features/editor/expandSelection.ts` (the selection ladder: expand/shrink climbs word → bracket-pair content → bracket pair → indentation block, shrinking back down the remembered path), `src/features/editor/comments.ts` (VS Code's comment toggles),
   `src/features/editor/docEditView.ts` (windowed large-file editor, scrolling on module 7's `src/scroll/`),
   `src/features/editor/docFind.ts` (the whole-file find/replace bar the windowed editor and the Fast Viewer
@@ -1402,7 +1417,20 @@ page shows the integration's state (`claude_mcp_status`).
   surface `contributes.views` declares and `createTreeView` feeds),
   `src/features/extensions/contributions.ts` (manifest contributions merged into the workbench; the manifest
   shapes VS Code accepts — `configuration` as object or array, `keybindings` as object or
-  array, views with `type: "webview"` — normalize on read); the surfaces it
+  array, views with `type: "webview"` — normalize on read; and VS Code's **submenus**:
+  `contributes.submenus` declares a menu under its own id and a `{ submenu: id }` placement
+  opens it (2026-12-01, the owner's report: the Antigravity view was missing buttons — the
+  `submenu` shape was not read, so such a placement named no command and was skipped as
+  undeclared, the "More Actions..." button beside New Conversation was gone, and so were the
+  editor's and the terminal's context submenus). `resolvedMenuEntries` answers a placement as
+  a command or a submenu (`kind`); a `navigation` submenu is the title bar's own icon button
+  (`titleActionButton`, the submenu's icon) opening its items below itself — resolved at each
+  click, so their `when` clauses read the context as it stands then (the account rows follow
+  a `setContext` key the extension flips while the view is open); a context menu's is a
+  nested submenu; a submenu with no visible item is not placed at all, and one naming an
+  undeclared id is dropped. `menuEntriesFor` lays a menu's body out as VS Code does — a
+  separator between primary groups, each command's keybinding and enablement — the form every
+  title bar's "…" menu opens); the surfaces it
   reaches into: `src/workbench/statusbar.ts` (extension items), `src/workbench/panel.ts` (the Output view's
   channel dropdown), `src/platform/ui/` (`progressToast`)
 - Backend: the `ggs-ext` crate (`src-tauri/crates/ggs-ext/`: `store` — the install /
@@ -1678,7 +1706,14 @@ page shows the integration's state (`claude_mcp_status`).
   `tests/claudeChatInject.test.ts` (the
   host's chat driver against a stand-in composer: type, send, interrupt, the model
   picker, the AskUserQuestion card, the permission card and the permission-mode menu),
-  `tests/editor.test.ts` (the extpage tab),
+  `tests/editor.test.ts` (the extpage tab), `tests/contributions.test.ts` (the manifest
+  contributions: `when` clauses, the title-bar icons, submenus — the placement, the layout
+  with its separators and keybinding, the account row read at each click, the dropped and
+  self-placing ones), `tests/workbenchLifecycle.test.ts` (the webview view's title actions
+  and "Open in New Tab": the submenu button beside the contributed ones, the page's move into
+  its tab and back — the frame that receives the extension's html and title, the resolves
+  and visibility notes, a background tab — the rebuild that keeps the tab, the uninstall that
+  closes it, the own-tab-opener dedupe),
   `tests/editorServices.test.ts` (the diagnostics store and the document-formatting
   registry, booted through the frame bootstrap),
   `src-tauri/crates/ggs-node/tests/it/node_runtime.rs` (the pretend Node runtime: a package's JS entry served
@@ -3042,7 +3077,8 @@ optimize the traffic toward the minimum —
   a diff or file-history tab (a Source Control change clicked, a history entry — its input
   crossing whole, revisions and paths only, so its tab id is the same on both sides and its
   focus and close key like an extension page's; a diff of an extension's provider text
-  stays local)
+  stays local — and so does the tab a side bar webview view moved into, "Open in New Tab":
+  its page exists on one frontend alone, so no close or switch of it crosses)
   — each as one `studio://workbench-sync` message (paths only, well under 200 bytes; a
   mirror-mode page subscribes to nothing and pays nothing) landing on the other side's own
   workbench through `src/remote/workbenchSync.ts`: the open facade and the change hooks

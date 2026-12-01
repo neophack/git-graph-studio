@@ -1,8 +1,10 @@
-import { beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 
 import { commands } from '../src/platform/commands';
-import { applyContributions, commandIconContent, contextUri, evaluateWhen, extensionViewContributions, menuItems, menuSection, normalizeKeybinding, registerContextProvider, removeContributions, type ManifestContributes } from '../src/features/extensions';
+import { closeContextMenu } from '../src/platform/ui/index';
+import { applyContributions, commandIconContent, contextUri, evaluateWhen, extensionViewContributions, menuEntriesFor, menuItems, menuSection, normalizeKeybinding, registerContextProvider, removeContributions, resolvedMenuEntries, titleActionButton, type ManifestContributes, type ResolvedCommandEntry, type ResolvedSubmenuEntry } from '../src/features/extensions';
 import { saveExtSetting } from '../src/platform/state';
+import { click, menuLabels, menuItem, texts } from './helpers';
 
 const manifest: ManifestContributes = {
 	commands: [
@@ -178,5 +180,144 @@ describe('commandIconContent: the icon a title-bar navigation button carries', (
 		await flush();
 		expect(holder.textContent).toBe('Open');
 		expect(holder.querySelector('img')).toBeNull();
+	});
+});
+
+describe('submenus: the menu a `{ submenu }` placement opens', () => {
+	const EXT = 'acme.agent';
+
+	/** Google Antigravity 1.13.0's own shape under a neutral id: a "More Actions..." submenu
+	 *  placed in the view title's navigation group beside its New Conversation button, its
+	 *  items in three groups, the account row following a context key the extension sets. */
+	const manifest = (): ManifestContributes => ({
+		commands: [
+			{ command: 'acme.startNewConversation', title: 'New Conversation', icon: '$(add)' },
+			{ command: 'acme.openSettings', title: 'Open Settings' },
+			{ command: 'acme.openChangelog', title: 'Open Changelog' },
+			{ command: 'acme.signIn', title: 'Sign In' },
+			{ command: 'acme.signOut', title: 'Sign Out' },
+			{ command: 'acme.addSelection', title: 'Add Selection to Chat' }
+		],
+		keybindings: [{ command: 'acme.openSettings', key: 'ctrl+shift+,' }],
+		submenus: [
+			{ id: 'acme.panelMoreSubmenu', label: 'More Actions...', icon: '$(ellipsis)' },
+			{ id: 'acme.editorContextSubmenu', label: 'Acme' }
+		],
+		menus: {
+			'view/title': [
+				{ command: 'acme.startNewConversation', group: 'navigation@1', when: 'view == acme.panel' },
+				{ submenu: 'acme.panelMoreSubmenu', group: 'navigation@9', when: 'view == acme.panel' }
+			],
+			'acme.panelMoreSubmenu': [
+				{ command: 'acme.openSettings', group: '1_settings@1' },
+				{ command: 'acme.openChangelog', group: '2_help@1' },
+				{ command: 'acme.signIn', group: '3_account@1', when: '!acme.signedIn' },
+				{ command: 'acme.signOut', group: '3_account@1', when: 'acme.signedIn' }
+			],
+			'editor/context': [{ submenu: 'acme.editorContextSubmenu' }],
+			'acme.editorContextSubmenu': [{ command: 'acme.addSelection', when: 'editorHasSelection' }]
+		}
+	});
+
+	const apply = (run?: (command: string) => void): void => applyContributions(EXT, manifest(), {}, run ?? (() => undefined), () => true);
+	const more = (): ResolvedSubmenuEntry => resolvedMenuEntries('view/title', { view: 'acme.panel' }).find((entry): entry is ResolvedSubmenuEntry => entry.kind === 'submenu')!;
+
+	afterEach(() => {
+		removeContributions(EXT);
+		registerContextProvider('acme.signedIn', () => false);
+		closeContextMenu();
+	});
+
+	it('is placed under its declared label and icon, as one entry of the group it was placed in', () => {
+		apply();
+		const entries = resolvedMenuEntries('view/title', { view: 'acme.panel' });
+		expect(entries.map((entry) => (entry.kind === 'submenu' ? `submenu ${entry.label}` : entry.command))).toEqual(['acme.startNewConversation', 'submenu More Actions...']);
+		expect(more()).toEqual({ kind: 'submenu', submenu: 'acme.panelMoreSubmenu', label: 'More Actions...', group: 'navigation', extId: EXT, icon: '$(ellipsis)' });
+		// The placement's own `when` is the view's: in any other view the submenu is not placed.
+		expect(resolvedMenuEntries('view/title', { view: 'another.view' })).toEqual([]);
+	});
+
+	it('is laid out as VS Code lays a menu out: a separator per group, the keybinding, and the account row the context picks', () => {
+		apply();
+		const rows = menuEntriesFor(resolvedMenuEntries(more().submenu));
+		expect(rows).toEqual([
+			{ label: 'Open Settings', keybinding: 'Ctrl+Shift+,', disabled: false, run: expect.any(Function) },
+			'separator',
+			{ label: 'Open Changelog', keybinding: undefined, disabled: false, run: expect.any(Function) },
+			'separator',
+			{ label: 'Sign In', keybinding: undefined, disabled: false, run: expect.any(Function) }
+		]);
+		// The context menu's own form carries no separators — the host menu places its own.
+		expect(menuItems('acme.panelMoreSubmenu').map((item) => item.label)).toEqual(['Open Settings', 'Open Changelog', 'Sign In']);
+		// The extension signed the user in while the view stood open: the same placement now shows Sign Out.
+		registerContextProvider('acme.signedIn', () => true);
+		expect(menuItems('acme.panelMoreSubmenu').map((item) => item.label)).toEqual(['Open Settings', 'Open Changelog', 'Sign Out']);
+	});
+
+	it('opens inside a context menu as a nested submenu, its items under the menu\'s own context', () => {
+		apply();
+		// No selection in the editor (the context the editor's menu passes): the submenu has no
+		// visible item and is not placed at all — no empty "Acme" row, no separator.
+		expect(menuSection('editor/context', undefined, { editorHasSelection: false })).toEqual([]);
+		expect(menuSection('editor/context', undefined, { editorHasSelection: true })).toEqual([
+			'separator',
+			{ label: 'Acme', submenu: [{ label: 'Add Selection to Chat', keybinding: undefined, disabled: false, run: expect.any(Function) }] }
+		]);
+	});
+
+	it('is not placed while nothing in it is visible, nor when the manifest never declared it, nor when it places itself', () => {
+		applyContributions(EXT, {
+			commands: [{ command: 'acme.hidden', title: 'Hidden', enablement: 'false' }],
+			submenus: [{ id: 'acme.empty', label: 'Empty' }, { id: 'acme.self', label: 'Self' }],
+			menus: {
+				'view/title': [
+					{ submenu: 'acme.empty', group: 'navigation@1' },
+					{ submenu: 'acme.neverDeclared', group: 'navigation@2' },
+					{ submenu: 'acme.self', group: 'navigation@3' }
+				],
+				'acme.empty': [{ command: 'acme.unknown', when: 'false' }],
+				'acme.self': [{ submenu: 'acme.self' }]
+			}
+		}, {}, () => undefined, () => true);
+		expect(resolvedMenuEntries('view/title', { view: 'acme.panel' })).toEqual([]);
+	});
+
+	it('is the title bar\'s own icon button: it opens its items below itself, read afresh at each click', () => {
+		const ran: string[] = [];
+		apply((command) => ran.push(command));
+		const [newChat] = resolvedMenuEntries('view/title', { view: 'acme.panel' }) as [ResolvedCommandEntry, ResolvedSubmenuEntry];
+		const newButton = titleActionButton(newChat, undefined, { view: 'acme.panel' })!;
+		expect(newButton.className).toBe('action-btn');
+		expect(newButton.querySelector('.codicon-add')).not.toBeNull();
+		expect(newButton.getAttribute('aria-label')).toBe('New Conversation');
+		click(newButton);
+		expect(ran).toEqual(['acme.startNewConversation']);
+
+		const moreButton = titleActionButton(more(), undefined, { view: 'acme.panel' })!;
+		expect(moreButton.querySelector('.codicon-ellipsis')).not.toBeNull();
+		expect(moreButton.getAttribute('aria-label')).toBe('More Actions...');
+		expect(document.querySelector('.context-menu')).toBeNull();
+		click(moreButton);
+		expect(menuLabels()).toEqual(['Open Settings', 'Open Changelog', 'Sign In']);
+		expect(texts('.context-menu .keybinding')).toEqual(['Ctrl+Shift+,']);
+		expect(document.querySelectorAll('.context-menu .separator')).toHaveLength(2);
+		// A row runs its command like any contributed entry.
+		click(menuItem('Open Settings'));
+		expect(ran).toEqual(['acme.startNewConversation', 'acme.openSettings']);
+		expect(document.querySelector('.context-menu')).toBeNull();
+		// The account row follows the context at the click, never at the button's build.
+		registerContextProvider('acme.signedIn', () => true);
+		click(moreButton);
+		expect(menuLabels()).toEqual(['Open Settings', 'Open Changelog', 'Sign Out']);
+		closeContextMenu();
+		// A submenu nothing places a visible item in is no placement at all — the parent menu
+		// lists nothing, and a button asked for one answers null (VS Code shows none).
+		applyContributions(EXT, {
+			commands: [{ command: 'acme.gone', title: 'Gone' }],
+			submenus: [{ id: 'acme.gone', label: 'Gone' }],
+			menus: { 'view/title': [{ submenu: 'acme.gone', group: 'navigation' }], 'acme.gone': [{ command: 'acme.gone', when: 'false' }] }
+		}, {}, () => undefined, () => true);
+		expect(resolvedMenuEntries('view/title')).toEqual([]);
+		expect(titleActionButton({ kind: 'submenu', submenu: 'acme.gone', label: 'Gone', group: 'navigation', extId: EXT })).toBeNull();
 	});
 });

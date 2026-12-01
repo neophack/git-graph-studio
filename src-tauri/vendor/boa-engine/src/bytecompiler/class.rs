@@ -94,6 +94,7 @@ impl ByteCompiler<'_> {
 
         // The new span is not the same as the parent `ByteCompiler` have.
         let spanned_source_text = self.spanned_source_text.clone_only_source();
+        let scope_site = self.current_scope_index();
         let mut compiler = ByteCompiler::new(
             class_name.clone(),
             true,
@@ -108,6 +109,7 @@ impl ByteCompiler<'_> {
             self.source_path.clone(),
         );
 
+        compiler.scope_site(scope_site);
         compiler.code_block_flags |= CodeBlockFlags::IS_CLASS_CONSTRUCTOR;
 
         let value = compiler.register_allocator.alloc();
@@ -185,6 +187,9 @@ impl ByteCompiler<'_> {
         );
         self.register_allocator.dealloc(prototype_register);
 
+        // GGS-patch (the scope-index check): every element is defined here, with the
+        // class name scope innermost.
+        let element_site = self.current_scope_index();
         let mut name_indices = ThinVec::new();
         for element in class.elements {
             match element {
@@ -405,6 +410,7 @@ impl ByteCompiler<'_> {
                             self.compile_expr(expr, &name);
                         }
                     }
+                    let scope_site = element_site;
                     let mut field_compiler = ByteCompiler::new(
                         js_string!(),
                         true,
@@ -421,6 +427,7 @@ impl ByteCompiler<'_> {
 
                     // Function environment
                     field_compiler.code_block_flags |= CodeBlockFlags::HAS_FUNCTION_SCOPE;
+                    field_compiler.scope_site(scope_site);
                     let _ = field_compiler.push_scope(field.scope());
                     let value = field_compiler.register_allocator.alloc();
                     let is_anonymous_function = if let Some(node) = &field.initializer() {
@@ -456,6 +463,7 @@ impl ByteCompiler<'_> {
                 }
                 ClassElement::PrivateFieldDefinition(field) => {
                     let name_index = self.get_or_insert_private_name(*field.name());
+                    let scope_site = element_site;
                     let mut field_compiler = ByteCompiler::new(
                         class_name.clone(),
                         true,
@@ -470,6 +478,7 @@ impl ByteCompiler<'_> {
                         self.source_path.clone(),
                     );
                     field_compiler.code_block_flags |= CodeBlockFlags::HAS_FUNCTION_SCOPE;
+                    field_compiler.scope_site(scope_site);
                     let _ = field_compiler.push_scope(field.scope());
                     let value = field_compiler.register_allocator.alloc();
                     if let Some(node) = field.initializer() {
@@ -508,6 +517,7 @@ impl ByteCompiler<'_> {
                             StaticFieldName::Register(name_register)
                         }
                     };
+                    let scope_site = element_site;
                     let mut field_compiler = ByteCompiler::new(
                         class_name.clone(),
                         true,
@@ -522,6 +532,7 @@ impl ByteCompiler<'_> {
                         self.source_path.clone(),
                     );
                     field_compiler.code_block_flags |= CodeBlockFlags::HAS_FUNCTION_SCOPE;
+                    field_compiler.scope_site(scope_site);
                     let _ = field_compiler.push_scope(field.scope());
                     let value = field_compiler.register_allocator.alloc();
                     let is_anonymous_function = if let Some(node) = &field.initializer() {
@@ -552,6 +563,7 @@ impl ByteCompiler<'_> {
                 }
                 ClassElement::PrivateStaticFieldDefinition(field) => {
                     let name_index = self.get_or_insert_private_name(*field.name());
+                    let scope_site = element_site;
                     let mut field_compiler = ByteCompiler::new(
                         class_name.clone(),
                         true,
@@ -566,6 +578,7 @@ impl ByteCompiler<'_> {
                         self.source_path.clone(),
                     );
                     field_compiler.code_block_flags |= CodeBlockFlags::HAS_FUNCTION_SCOPE;
+                    field_compiler.scope_site(scope_site);
                     let _ = field_compiler.push_scope(field.scope());
                     let value = field_compiler.register_allocator.alloc();
                     let is_anonymous_function = if let Some(node) = &field.initializer() {
@@ -595,6 +608,7 @@ impl ByteCompiler<'_> {
                     });
                 }
                 ClassElement::StaticBlock(block) => {
+                    let scope_site = element_site;
                     let mut compiler = ByteCompiler::new(
                         Sym::EMPTY_STRING.to_js_string(self.interner()),
                         true,
@@ -608,6 +622,7 @@ impl ByteCompiler<'_> {
                         self.spanned_source_text.clone_only_source(),
                         self.source_path.clone(),
                     );
+                    compiler.scope_site(scope_site);
                     compiler.code_block_flags |= CodeBlockFlags::HAS_FUNCTION_SCOPE;
                     let _ = compiler.push_scope(block.scopes().function_scope());
 

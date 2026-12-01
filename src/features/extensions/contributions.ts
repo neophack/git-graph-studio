@@ -15,10 +15,22 @@
 // an item — it just stops narrowing it); compared against a literal it is `undefined`. The
 // exception is a key in the extension's own namespace (its package name, its command-id
 // prefixes): the extension runs here and sets those itself, so unset reads false.
+//
+// A placement is a command or a SUBMENU: `contributes.submenus` declares it (id, label, icon)
+// and a `{ submenu: id }` item places it. A submenu is a menu under its own id, reached
+// recursively — the title bar's `navigation` submenu is the icon button that opens it
+// (Antigravity's "More Actions..." beside its New Conversation button), a context menu's is a
+// nested submenu. Until 2026-12-01 the `submenu` shape was not read at all: such a placement
+// named no command and was skipped as undeclared, and every button and menu riding one was
+// missing. A submenu's own items resolve when its menu opens, never when its button is built:
+// their `when` clauses read the context as it stands then (the account rows follow a
+// `setContext` key the extension flips while the view is open).
 
 import { extSettings } from '../../platform/state';
-import { commands } from '../../platform/commands';
-import { el, icon, type MenuEntry, type MenuItem } from '../../platform/ui/index';
+import { commands, effectiveBinding } from '../../platform/commands';
+import { trText } from '../../platform/i18n';
+import { extFileDataUrl } from '../../platform/extAssets';
+import { el, icon, showMenuBelow, type MenuEntry, type MenuItem } from '../../platform/ui/index';
 
 /** The menu locations Studio surfaces. `git.pullpush` is VS Code's SCM sync menu — where
  * a Gerrit `refs/for/` push goes — rendered inside the Source Control "..."
@@ -27,20 +39,24 @@ import { el, icon, type MenuEntry, type MenuItem } from '../../platform/ui/index
 export const SUPPORTED_MENU_LOCATIONS = ['explorer/context', 'editor/context', 'editor/title', 'editor/title/context', 'scm/title', 'scm/resourceState/context', 'git.pullpush', 'view/title', 'view/item/context', 'webview/context'] as const;
 export type MenuLocation = (typeof SUPPORTED_MENU_LOCATIONS)[number];
 
+/** An icon as a manifest declares it: package-relative light / dark paths, a single path, or a
+ *  `$(codicon)` reference. */
+export type DeclaredIcon = { light?: string; dark?: string } | string;
+
 interface DeclaredCommand {
 	id: string;
 	title: string;
 	category?: string;
 	/** The manifest's own icon for this command (VS Code renders it in title-bar navigation
-	 *  groups): package-relative paths, or a `$(codicon)` reference. */
-	icon?: { light?: string; dark?: string } | string;
+	 *  groups). */
+	icon?: DeclaredIcon;
 	/** The `enablement` clause: the command runs (and its menu entries enable) only while
 	 *  it holds. */
 	enablement?: string;
 }
 
 /** A command icon's codicon name when the manifest spells it `$(name)`, else undefined. */
-export function codiconOf(icon: DeclaredCommand['icon']): string | undefined {
+export function codiconOf(icon: DeclaredIcon | undefined): string | undefined {
 	if (typeof icon !== 'string') return undefined;
 	return /^\$\(([\w-]+)(?:~[\w-]+)?\)$/.exec(icon.trim())?.[1];
 }
@@ -69,7 +85,10 @@ export function commandIconContent(entry: ResolvedMenuEntry, fallbackLabel: stri
 }
 
 interface MenuPlacement {
-	command: string;
+	/** The command the item runs — absent when the item places a submenu. */
+	command?: string;
+	/** A submenu `contributes.submenus` declares, placed here: it opens under its own label. */
+	submenu?: string;
 	/** VS Code's `when` clause. A bare JSON `false` is the "never" spelling (VS Code's own
 	 *  manifests use it to keep a command out of the palette); it normalizes through
 	 *  `whenText` before evaluation. */
@@ -79,9 +98,23 @@ interface MenuPlacement {
 	group?: string;
 }
 
+/** One `contributes.submenus` entry: a menu declared under its own id, which a
+ *  `{ submenu: id }` placement opens under this label. */
+interface DeclaredSubmenu {
+	id: string;
+	label: string;
+	icon?: DeclaredIcon;
+}
+
 interface ExtensionContributions {
 	commands: Map<string, DeclaredCommand>;
-	menus: Partial<Record<MenuLocation, MenuPlacement[]>>;
+	/** The manifest's placements by location: the ones Studio surfaces, plus every declared
+	 *  submenu (its id is the location its own items resolve under). */
+	menus: Partial<Record<string, MenuPlacement[]>>;
+	/** The declared submenus by id. */
+	submenus: Map<string, DeclaredSubmenu>;
+	/** The manifest's `package.nls.json`, for the submenu labels' `%key%` spellings. */
+	nls: Record<string, string>;
 	/** Runs one of this extension's commands with arguments — what a menu entry calls when
 	 *  its location hands the command its context (the clicked file, the selection). */
 	dispatch: (command: string, args?: unknown[]) => void;
@@ -359,8 +392,10 @@ export function localize(text: string | undefined, nls: Record<string, string>):
 }
 
 export interface ManifestContributes {
-	commands?: { command: string; title?: string | { value?: string; original?: string }; category?: string | { value?: string; original?: string }; icon?: { light?: string; dark?: string } | string; enablement?: string }[];
+	commands?: { command: string; title?: string | { value?: string; original?: string }; category?: string | { value?: string; original?: string }; icon?: DeclaredIcon; enablement?: string }[];
 	menus?: Record<string, MenuPlacement[] | undefined>;
+	/** VS Code's `contributes.submenus`: the menus a `{ submenu: id }` placement opens. */
+	submenus?: DeclaredSubmenu[];
 	/** VS Code's own shape allows a single binding object as well as the array; the single
 	 *  form is normalized to the array on read. */
 	keybindings?: ManifestKeybinding | ManifestKeybinding[];
@@ -758,7 +793,7 @@ export function applyContributions(extId: string, contributes: ManifestContribut
 	applyExtensionCustomEditors(extId, contributes, nls);
 	registerDeclaredLanguages(extId, contributes?.languages ?? []);
 	if (!contributes) return;
-	const registered: ExtensionContributions = { commands: new Map(), menus: {}, dispatch };
+	const registered: ExtensionContributions = { commands: new Map(), menus: {}, submenus: new Map(), nls, dispatch };
 	byExtension.set(extId, registered);
 
 	// One registry keybinding per command: the first declared binding whose platform key
@@ -802,7 +837,12 @@ export function applyContributions(extId: string, contributes: ManifestContribut
 		});
 	}
 
-	for (const location of SUPPORTED_MENU_LOCATIONS) {
+	for (const submenu of contributes.submenus ?? []) {
+		if (typeof submenu?.id === 'string' && submenu.id !== '') registered.submenus.set(submenu.id, submenu);
+	}
+	// The locations Studio surfaces, and every declared submenu: a submenu is a menu under its
+	// own id, its items reached through the placement that opens it.
+	for (const location of new Set<string>([...SUPPORTED_MENU_LOCATIONS, ...registered.submenus.keys()])) {
 		const items = contributes.menus?.[location] ?? [];
 		if (items.length > 0) registered.menus[location] = items;
 	}
@@ -828,65 +868,180 @@ export function declaredCommand(id: string): DeclaredCommand | undefined {
 	return undefined;
 }
 
-/** One manifest-declared menu entry, resolved against the current settings/context: its
- *  (localized) label and the group VS Code would place it in - `navigation` renders as a
- *  title-bar icon for `scm/title`; everything else goes inside "...". `when`-excluded entries
- *  are simply absent. */
-export interface ResolvedMenuEntry {
-	command: string;
+/** What both kinds of placement share once resolved. */
+interface MenuEntryFields {
+	/** The label the placement shows: the command's (localized) title, or the submenu's declared one. */
 	label: string;
+	/** The placement's group without its `@order` suffix (`navigation`, `1_settings`, ``) — VS
+	 *  Code renders `navigation` as title-bar icons and everything else inside "...". */
 	group: string;
-	/** The contributing extension, for resolving its package-relative icon. */
+	/** The contributing extension: resolves its package-relative icon, and dispatches its
+	 *  command with the location's arguments. */
 	extId?: string;
-	/** The declared command's icon (paths or a `$(codicon)`), when the manifest has one. */
-	icon?: { light?: string; dark?: string } | string;
+	/** The icon the manifest declares for the placement — the command's own, the submenu's. */
+	icon?: DeclaredIcon;
 }
 
+/** A manifest placement that runs a command, resolved against the current settings/context. */
+export interface ResolvedCommandEntry extends MenuEntryFields {
+	kind: 'command';
+	command: string;
+}
+
+/** A manifest placement of a declared submenu (`contributes.submenus`), resolved. Its items
+ *  are a location of their own — `resolvedMenuEntries(entry.submenu, context)` — resolved
+ *  under the context the submenu was placed in, each time its menu opens. */
+export interface ResolvedSubmenuEntry extends MenuEntryFields {
+	kind: 'submenu';
+	/** The submenu's declared id. */
+	submenu: string;
+	extId: string;
+}
+
+/** One manifest-declared menu placement, resolved against the current settings/context.
+ *  `when`-excluded entries are simply absent. */
+export type ResolvedMenuEntry = ResolvedCommandEntry | ResolvedSubmenuEntry;
+
+/** A menu location Studio surfaces, or a declared submenu's id (a location of its own). */
+export type AnyMenuLocation = MenuLocation | (string & {});
+
+/** The submenu placements being resolved right now (`<ext id>\0<submenu id>`): a submenu that
+ *  places itself, directly or through another, would otherwise resolve forever. */
+const resolving = new Set<string>();
+
 /** Every location's declared entries that currently apply, in declaration order — sorted
- *  by group, then by the `@order` suffix, as VS Code lays menus out. `context` carries the
- *  location's own `when` keys (`view`, `viewItem`, `resourceLangId`, …). */
-export function resolvedMenuEntries(location: MenuLocation, context?: Record<string, unknown>): ResolvedMenuEntry[] {
+ *  by group, then by the `@order` suffix, as VS Code lays menus out (within one group the
+ *  commands come before the placed submenus). `context` carries the location's own `when`
+ *  keys (`view`, `viewItem`, `resourceLangId`, …). A submenu with no visible item is not
+ *  placed at all — VS Code shows no such button; a placement naming a submenu the manifest
+ *  never declared is dropped, as VS Code drops it. */
+export function resolvedMenuEntries(location: AnyMenuLocation, context?: Record<string, unknown>): ResolvedMenuEntry[] {
 	const out: (ResolvedMenuEntry & { order: number; index: number })[] = [];
 	for (const [extId, contribution] of byExtension) {
 		for (const entry of contribution.menus[location] ?? []) {
 			if (!evaluateWhen(extId, whenText(entry.when), context)) continue;
+			const [group, order] = (entry.group ?? '').split('@');
+			if (entry.submenu !== undefined) {
+				const declaredSubmenu = contribution.submenus.get(entry.submenu);
+				const key = `${extId}\u0000${entry.submenu}`;
+				if (!declaredSubmenu || resolving.has(key)) continue;
+				resolving.add(key);
+				let placed: boolean;
+				try {
+					placed = resolvedMenuEntries(entry.submenu, context).length > 0;
+				} finally {
+					resolving.delete(key);
+				}
+				if (!placed) continue;
+				out.push({ kind: 'submenu', submenu: entry.submenu, label: localize(declaredSubmenu.label, contribution.nls) || declaredSubmenu.id, group: group ?? '', extId, icon: declaredSubmenu.icon, order: Number(order) || 0, index: out.length });
+				continue;
+			}
+			if (entry.command === undefined) continue; // neither a command nor a submenu: nothing to show
 			const declared = contribution.commands.get(entry.command) ?? declaredCommand(entry.command);
 			if (!declared) continue; // a menu entry whose command is not declared: nothing to show
-			const [group, order] = (entry.group ?? '').split('@');
-			out.push({ command: entry.command, label: declared.title, group: group ?? '', extId, icon: declared.icon, order: Number(order) || 0, index: out.length });
+			out.push({ kind: 'command', command: entry.command, label: declared.title, group: group ?? '', extId, icon: declared.icon, order: Number(order) || 0, index: out.length });
 		}
 	}
 	// Grouped entries keep declaration order within equal (group, order) — a stable sort.
 	return out
-		.sort((a, b) => (a.group === b.group ? a.order - b.order || a.index - b.index : a.group === 'navigation' ? -1 : b.group === 'navigation' ? 1 : a.group.localeCompare(b.group)))
+		.sort((a, b) => (a.group === b.group ? Number(a.kind === 'submenu') - Number(b.kind === 'submenu') || a.order - b.order || a.index - b.index : a.group === 'navigation' ? -1 : b.group === 'navigation' ? 1 : a.group.localeCompare(b.group)))
 		.map(({ order: _order, index: _index, ...entry }) => entry);
 }
 
-/** Contributed entries for one of Studio's context menus; empty when nothing applies. */
-export function menuItems(location: MenuLocation, args?: unknown[], context?: Record<string, unknown>): MenuItem[] {
-	return resolvedMenuEntries(location, context).map((entry) => {
+/** The keybinding a menu row shows for a command: the user's own binding when they remade it
+ *  (none when they unbound it), else the registry's default — the palette's rule. */
+function keybindingLabel(command: string): string | undefined {
+	const registered = commands.get(command);
+	return registered ? effectiveBinding(registered.id, registered.keybinding) ?? undefined : undefined;
+}
+
+/** The resolved placements as menu rows: a command with its keybinding and enablement, a
+ *  placed submenu as a submenu (its items resolved now). Each row keeps the primary group it
+ *  came from (`1_settings`, the text before `/`), the unit VS Code separates menus by. */
+function menuRows(entries: ResolvedMenuEntry[], args?: unknown[], context?: Record<string, unknown>): { item: MenuItem; primary: string }[] {
+	const rows: { item: MenuItem; primary: string }[] = [];
+	for (const entry of entries) {
+		const primary = entry.group.split('/')[0] ?? '';
+		if (entry.kind === 'submenu') {
+			const nested = menuItemsFor(resolvedMenuEntries(entry.submenu, context), args, context);
+			if (nested.length > 0) rows.push({ item: { label: entry.label, submenu: nested }, primary });
+			continue;
+		}
 		// VS Code hands a menu's command the context it was opened on (the Explorer: the
 		// clicked resource and the whole selection); a location that passes `args` does the
 		// same through the contributing extension's own dispatch.
 		const dispatch = entry.extId !== undefined && args !== undefined ? byExtension.get(entry.extId)?.dispatch : undefined;
-		return {
-			label: entry.label,
-			disabled: !commands.isEnabled(entry.command),
-			run: dispatch ? () => dispatch(entry.command, args) : () => void commands.execute(entry.command)
-		};
-	});
+		rows.push({
+			primary,
+			item: {
+				label: entry.label,
+				keybinding: keybindingLabel(entry.command),
+				disabled: !commands.isEnabled(entry.command),
+				run: dispatch ? () => dispatch(entry.command, args) : () => void commands.execute(entry.command)
+			}
+		});
+	}
+	return rows;
+}
+
+/** The resolved placements as flat menu rows, a placed submenu as a submenu. */
+function menuItemsFor(entries: ResolvedMenuEntry[], args?: unknown[], context?: Record<string, unknown>): MenuItem[] {
+	return menuRows(entries, args, context).map((row) => row.item);
+}
+
+/** The resolved placements as VS Code lays a menu's body out: a separator wherever the primary
+ *  group changes (`1_settings` → `2_help`) — the menu a title bar's "..." button opens. `args`
+ *  is the location's context for every command in the tree (see `menuItems`). */
+export function menuEntriesFor(entries: ResolvedMenuEntry[], args?: unknown[], context?: Record<string, unknown>): MenuEntry[] {
+	const out: MenuEntry[] = [];
+	let primary: string | undefined;
+	for (const row of menuRows(entries, args, context)) {
+		if (out.length > 0 && row.primary !== primary) out.push('separator');
+		primary = row.primary;
+		out.push(row.item);
+	}
+	return out;
+}
+
+/** Contributed entries for one of Studio's context menus — a placed submenu as a submenu of
+ *  its own; empty when nothing applies. `args` is the location's context for the commands. */
+export function menuItems(location: AnyMenuLocation, args?: unknown[], context?: Record<string, unknown>): MenuItem[] {
+	return menuItemsFor(resolvedMenuEntries(location, context), args, context);
 }
 
 /** Run one contributed menu entry with its location's arguments (a title-bar button). */
-export function runMenuEntry(entry: ResolvedMenuEntry, args?: unknown[]): void {
+export function runMenuEntry(entry: ResolvedCommandEntry, args?: unknown[]): void {
 	const dispatch = entry.extId !== undefined && args !== undefined ? byExtension.get(entry.extId)?.dispatch : undefined;
 	if (dispatch) dispatch(entry.command, args);
 	else void commands.execute(entry.command);
 }
 
+/** One `navigation` placement as its title-bar button: a command runs when clicked, a placed
+ *  submenu opens its items below itself — resolved at each click, so their `when` clauses read
+ *  the context as it stands then, and laid out with the separators between groups. The button
+ *  carries the manifest's icon, else its label. Answers null for a submenu nothing currently
+ *  places a visible item in (VS Code shows no such button). */
+export function titleActionButton(entry: ResolvedMenuEntry, args?: unknown[], context?: Record<string, unknown>, className = 'action-btn'): HTMLElement | null {
+	if (entry.kind === 'submenu' && resolvedMenuEntries(entry.submenu, context).length === 0) return null;
+	const label = trText(entry.label);
+	const button = el('button', className, commandIconContent(entry, entry.label, extFileDataUrl));
+	button.title = label;
+	button.setAttribute('aria-label', label);
+	button.addEventListener('click', (event) => {
+		event.stopPropagation();
+		if (entry.kind === 'command') {
+			runMenuEntry(entry, args);
+			return;
+		}
+		const items = menuEntriesFor(resolvedMenuEntries(entry.submenu, context), args, context);
+		if (items.length > 0) showMenuBelow(button, items);
+	});
+	return button;
+}
+
 /** Menu entries for a location, prefixed with a separator when non-empty. `args` is the
  *  location's context for the commands (see `menuItems`). */
-export function menuSection(location: MenuLocation, args?: unknown[], context?: Record<string, unknown>): MenuEntry[] {
+export function menuSection(location: AnyMenuLocation, args?: unknown[], context?: Record<string, unknown>): MenuEntry[] {
 	const items = menuItems(location, args, context);
 	return items.length > 0 ? ['separator', ...items] : [];
 }

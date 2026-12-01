@@ -239,6 +239,9 @@ impl Script {
             spanned_source_text,
             self.path().map(Path::to_owned).into(),
         );
+        // GGS-patch (the scope-index check): a script's numbering starts at the global
+        // scope — the `ScopeIndexVisitor`'s base for a script.
+        compiler.scope_site(self.inner.realm.scope().scope_index().into());
 
         #[cfg(feature = "annex-b")]
         {

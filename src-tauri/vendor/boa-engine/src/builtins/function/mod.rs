@@ -662,6 +662,9 @@ impl BuiltInFunctionObject {
             .r#async(r#async)
             .in_with(in_with)
             .force_function_scope(true)
+            // GGS-patch (the scope-index check): the body's numbering starts at the global
+            // scope, its `analyze_scope` base.
+            .scope_site(context.realm().scope().scope_index().into())
             .compile(
                 function.parameters(),
                 function.body(),

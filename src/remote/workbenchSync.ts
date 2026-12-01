@@ -42,7 +42,7 @@
 import { emit as tauriEmit, invoke, listen as tauriListen } from '../platform/ipc/core';
 import { hook } from '../platform/hooks';
 import { load as loadState, save as saveState } from '../platform/state';
-import { inputId, ANALYSIS_PAGE_LABELS, type EditorInput } from '../features/editor';
+import { inputId, ANALYSIS_PAGE_LABELS, EXT_PAGE_WEBVIEW_VIEW, type EditorInput } from '../features/editor';
 import type { EditorPlacement } from '../features/editor/types';
 import type { ActiveEditorInfo, EditorArea } from '../features/editor';
 import { frontendId, remoteEnv } from './session';
@@ -314,10 +314,12 @@ export interface AttachedWorkbenchSync {
 /** The active tab's sync key: `file:<path>` for a file, `tab:<id>` for an extension page
  *  or a tab that crosses whole (whose tab id is the same on every frontend), null while
  *  anything else (a content tab, the welcome) holds the focus — those keep their
- *  frontend's own layout, they do not sync. */
-function activeKeyOf(input: { kind: string; path?: string; id?: string } | null): string | null {
+ *  frontend's own layout, they do not sync. A webview view moved into a tab ("Open in New
+ *  Tab") is one frontend's own page — the tab exists nowhere else, so its activation has
+ *  nothing to land on there — and stays out like the rest. */
+function activeKeyOf(input: { kind: string; path?: string; id?: string; pageId?: string } | null): string | null {
 	if (input?.kind === 'file') return input.path ? `file:${input.path}` : null;
-	if (input?.kind === 'extpage') return input.id ? `tab:${input.id}` : null;
+	if (input?.kind === 'extpage') return input.id && input.pageId !== EXT_PAGE_WEBVIEW_VIEW ? `tab:${input.id}` : null;
 	const synced = input ? syncedTabInput(input as EditorInput) : null;
 	return synced ? `tab:${inputId(synced)}` : null;
 }
@@ -772,9 +774,10 @@ export function attachWorkbenchSync(
 	const prevOnActiveChange = editors.onActiveChange;
 	editors.onActiveChange = (editor) => {
 		prevOnActiveChange?.(editor);
-		// A diff or history reports its tab id, not its input: its key is read off the full
-		// input the area holds, the one form `activeKeyOf` keys it by.
-		const key = editor?.kind === 'diff' || editor?.kind === 'history' ? activeKeyOf(editors.activeInput) : activeKeyOf(editor);
+		// A diff, a history or an extension page reports its tab id, not its input: its key is
+		// read off the full input the area holds, the one form `activeKeyOf` keys it by (and
+		// the one telling a panel's copy tab from a webview view's own).
+		const key = editor?.kind === 'diff' || editor?.kind === 'history' || editor?.kind === 'extpage' ? activeKeyOf(editors.activeInput) : activeKeyOf(editor);
 		if (key !== null && key.startsWith('file:')) {
 			// The open's own activation is consumed silently; either way this activation
 			// superseded every other in-flight open's implied one (the editor's openIntent

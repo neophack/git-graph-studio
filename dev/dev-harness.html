@@ -2327,6 +2327,68 @@
 						await waitFor(() => extLogEntries().some((entry) => entry.message.includes('webview view:' + ANTIGRAVITY + '/antigravity.panel: load event fired')), 90000);
 						return frame.src + ' with one nested agent frame';
 					});
+					// The view's title against the REAL manifest. Its "More Actions..." is a placed
+					// submenu (contributes.submenus), which named no command to the host until
+					// 2026-12-01 and was dropped as undeclared — the "…" button was missing beside
+					// New Conversation. It is its own button now, opening its items below itself.
+					await check('antigravity', 'the view title carries New Conversation and its More Actions... submenu button, which opens the items', async () => {
+						const wb = (await import('/src/workbench/workbench.ts')).currentWorkbench;
+						const container = wb.extContainers.get('ext-container:' + ANTIGRAVITY + '.antigravity-sidebar');
+						const actions = container && container.element.querySelector('.ext-webview-view-section .ext-tree-title-actions');
+						if (!actions) throw new Error('the Antigravity section has no title actions');
+						const glyphs = [...actions.querySelectorAll('.codicon')].map((node) => (node.className.match(/codicon-(\S+)/) || [])[1]);
+						if (!glyphs.includes('add')) throw new Error('no New Conversation button: ' + glyphs.join(','));
+						if (!glyphs.includes('ellipsis')) throw new Error('no More Actions... button: ' + glyphs.join(','));
+						click(actions.querySelector('.codicon-ellipsis').closest('button'));
+						const rows = await waitFor(() => {
+							const menu = [...document.querySelectorAll('.context-menu')].pop();
+							return menu && menu.querySelectorAll('.item').length >= 3 ? menu : null;
+						}, 5000);
+						if (!rows) throw new Error('the More Actions... menu did not open');
+						const labels = [...rows.querySelectorAll('.item .label')].map((node) => node.textContent.trim());
+						const groups = rows.querySelectorAll('.separator').length;
+						document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
+						// The manifest puts its items in three groups: at least two separators.
+						if (groups < 2) throw new Error('the menu shows no separators between its groups (' + labels.join(' | ') + ')');
+						return labels.join(' | ');
+					});
+					// The page's move between its two homes, in a real webview: a mount is never
+					// re-parented (a moved iframe reloads), so both ways re-make the page — the
+					// loopback outer document and its nested agent frame must load again in the
+					// editor tab, and once more when the tab gives the page back. The view's pane
+					// moves with the page and must fill the tab (a real layout, the thing jsdom
+					// cannot show).
+					await check('antigravity', 'Open in New Tab moves the page into an editor tab, nested agent frame included, and Move to Side Bar brings it home', async () => {
+						const wb = (await import('/src/workbench/workbench.ts')).currentWorkbench;
+						const viewId = 'antigravity.panel';
+						const title = ANTIGRAVITY + ': ' + viewId;
+						const frameOf = (root) => [...root.querySelectorAll('iframe.ext-page-frame')].find((node) => node.title === title) ?? null;
+						const loaded = (frame) => !!frame && /^http:\/\/127\.0\.0\.1:\d+\/webview\/[a-f0-9]{48}$/.test(frame.getAttribute('src') || '') && !!frame.contentWindow && frame.contentWindow.length >= 1;
+						const home = wb.extWebviewViewHomes.get(viewId);
+						if (!home) throw new Error('the view has no side bar home');
+						const tabButton = wb.extWebviewViewTabButtons.get(viewId);
+						if (!tabButton) throw new Error('the view carries no Open in New Tab button');
+						const editorPart = document.getElementById('editorPart');
+						const pane = home.pane;
+						if (!home.section.contains(pane) || !frameOf(pane)) throw new Error('the page is not mounted in its section');
+						click(tabButton);
+						const tabFrame = await waitFor(() => frameOf(editorPart), 30000);
+						if (!tabFrame) throw new Error('no editor tab took the page');
+						if (!editorPart.contains(pane) || home.section.contains(pane)) throw new Error('the view\'s pane did not move into the tab with its page');
+						if (frameOf(home.section)) throw new Error('the section still mounts a page beside the tab');
+						if (!home.section.querySelector('.ext-webview-view-moved')) throw new Error('the section does not say where the page went');
+						if (!(await waitFor(() => loaded(tabFrame), 90000))) throw new Error('the page did not load in its editor tab');
+						const box = tabFrame.getBoundingClientRect();
+						if (box.width <= 0 || box.height <= 0) throw new Error('the tab\'s frame has no layout size');
+						if (tabButton.getAttribute('aria-pressed') !== 'true') throw new Error('the title button still offers Open in New Tab while the tab hosts the page');
+						const backLabel = tabButton.getAttribute('aria-label');
+						click(tabButton);
+						if (!(await waitFor(() => home.section.contains(pane) && frameOf(pane) && !frameOf(editorPart), 30000))) throw new Error('the page did not return to its section');
+						if (home.section.querySelector('.ext-webview-view-moved')) throw new Error('the section still says the page is in a tab');
+						if (wb.extWebviewViewTabs.size !== 0) throw new Error('a tab is still recorded for the view');
+						if (!(await waitFor(() => loaded(frameOf(pane)), 90000))) throw new Error('the returned page did not load in its section');
+						return 'loaded in its tab at ' + Math.round(box.width) + '×' + Math.round(box.height) + ' and back ("' + backLabel + '")';
+					});
 					report.push({ group: 'antigravity', name: 'pass complete', status: 'pass', ms: 0, detail: 'antigravity mode: the other extension phases are out of scope' });
 					postReport(true);
 					await new Promise(() => undefined);

@@ -728,3 +728,134 @@ fn a_use_before_declaration_trips_the_register_guard_and_the_fallback_runs() {
         .expect("n");
     assert_eq!(n.to_number(&mut context).expect("number") as i64, 10);
 }
+
+fn eval_string(source: &str) -> String {
+    let mut context = Context::default();
+    context
+        .eval(Source::from_bytes(source.as_bytes()))
+        .expect("the scope regression snippet evaluates")
+        .to_string(&mut context)
+        .expect("the result is a string")
+        .to_std_string_escaped()
+}
+
+/// The `Function` constructor must run the same scope-index pass as every other compile
+/// path. This is the validator Ajv generates for
+/// `{ type: "number", minimum: 0, maximum: 100, exclusiveMinimum: 0.5, multipleOf: 3,
+/// nullable: true }` in Kimi Code 0.9.0's MCP SDK, with only its error payloads shortened.
+/// Before `FunctionExpression::analyze_scope` ran `ScopeIndexVisitor`, the nested blocks'
+/// depth-derived indices survived compilation and this ordinary validator panicked with
+/// `environment index must be in range`.
+#[test]
+fn function_constructor_compiles_an_ajv_generated_validator() {
+    assert_eq!(
+        eval_string(
+            r#"
+            const validate = new Function("scope", `
+                const schema1 = scope.schema[1];
+                return function validate1(data, {instancePath="", parentData, parentDataProperty, rootData=data}={}) {
+                    let vErrors = null;
+                    let errors = 0;
+                    if ((!(typeof data == "number")) && (data !== null)) {
+                        const err0 = {keyword: "type"};
+                        if (vErrors === null) { vErrors = [err0]; }
+                        else { vErrors.push(err0); }
+                        errors++;
+                    }
+                    if (typeof data == "number") {
+                        if (data > 100 || isNaN(data)) {
+                            const err1 = {keyword: "maximum"};
+                            if (vErrors === null) { vErrors = [err1]; }
+                            else { vErrors.push(err1); }
+                            errors++;
+                        }
+                        if (data < 0 || isNaN(data)) {
+                            const err2 = {keyword: "minimum"};
+                            if (vErrors === null) { vErrors = [err2]; }
+                            else { vErrors.push(err2); }
+                            errors++;
+                        }
+                        if (data <= 0.5 || isNaN(data)) {
+                            const err3 = {keyword: "exclusiveMinimum"};
+                            if (vErrors === null) { vErrors = [err3]; }
+                            else { vErrors.push(err3); }
+                            errors++;
+                        }
+                        let res0;
+                        if ((3 === 0 || (res0 = data/3, res0 !== parseInt(res0)))) {
+                            const err4 = {keyword: "multipleOf"};
+                            if (vErrors === null) { vErrors = [err4]; }
+                            else { vErrors.push(err4); }
+                            errors++;
+                        }
+                    }
+                    validate1.errors = vErrors;
+                    return errors === 0;
+                }
+            `)({schema: [{}, {type: "number"}]});
+            [validate(3), validate(4), validate(0), validate(null), validate("3"), validate(102)].join(",")
+            "#,
+        ),
+        "true,false,false,true,false,false"
+    );
+}
+
+/// The two numbering positions the Ajv shape reduces to: an elided lexical environment
+/// before a closure, and an elided environment inside a nested closure with another
+/// environment after it. Both must be renumbered against the environments the byte
+/// compiler really pushes, not their syntactic depths.
+#[test]
+fn function_constructor_reindexes_elided_scopes_around_closures() {
+    assert_eq!(
+        eval_string(
+            r#"
+            const make = new Function("a", "b", `
+                let r = 0;
+                for (let i = 0; i < a; i++) { r += i; }
+                return () => r + b;
+            `);
+            make(4, 2)()
+            "#,
+        ),
+        "8"
+    );
+    assert_eq!(
+        eval_string(
+            r#"
+            const make = new Function("n", `
+                const run = () => {
+                    let acc = 0;
+                    for (let i = 0; i < n; i++) { acc += i; }
+                    const inner = () => { let loc = acc; return loc * 2; };
+                    return inner();
+                };
+                return run;
+            `);
+            make(5)()
+            "#,
+        ),
+        "20"
+    );
+}
+
+/// A class static block always pushes its function scope, even without a direct eval.
+/// Its closures therefore need the block counted in their locators as well.
+#[test]
+fn class_static_blocks_count_their_forced_function_scope() {
+    assert_eq!(
+        eval_string(
+            r#"
+            const keep = [];
+            class A {
+                static {
+                    let y = 41;
+                    keep.push(() => y + 1);
+                    { let z = 39; keep.push(() => z + 3); }
+                }
+            }
+            [keep[0](), keep[1]()].join(",")
+            "#,
+        ),
+        "42,42"
+    );
+}

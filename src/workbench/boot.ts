@@ -669,6 +669,9 @@ export const bootMethods: ThisType<Workbench> = {
 			this.scheduleSnapshot();
 			// A focus move between groups changes `tabGroups`' active group without a tab change.
 			this.extensionHost.noteTabsChanged();
+			// A webview view hosted in an editor tab ("Open in New Tab") is visible while its
+			// tab is the one its group shows: the extension's `webviewView.visible` follows.
+			this.syncExtViewVisibility();
 			this.statusBar.setEditor(editor);
 			const symbolPath = this.editors.activeInput
 				? this.symbolFilePathForInput(this.editors.activeInput)
@@ -718,6 +721,9 @@ export const bootMethods: ThisType<Workbench> = {
 		this.editors.onTabsChange = () => {
 			this.scheduleSnapshot();
 			this.extensionHost.noteTabsChanged();
+			// A tab opened, closed, moved between groups, or a group maximized: which editor-tab
+			// webview views are showing may have changed with it.
+			this.syncExtViewVisibility();
 		};
 		this.explorer.onExpandedChange = () => this.scheduleSnapshot();
 		this.editors.onWillSaveFile = (path, text) => this.extensionHost.notifyWillSaveDocument(path, text);

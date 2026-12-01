@@ -45,6 +45,12 @@ export const ENCODING_LABELS: Record<string, string> = {
 };
 
 
+/** The `pageId` of an extension page tab hosting a webview VIEW — the side bar view an
+ *  extension's "Open in New Tab" moved into the editor (module 12, `workbench/layout.ts`'s
+ *  `openWebviewViewInTab`). Unlike a webview panel's tab (`pageId: 'webview'`, one live page
+ *  per panel on every frontend) this page belongs to its own frontend alone. */
+export const EXT_PAGE_WEBVIEW_VIEW = 'webview-view';
+
 export type EditorInput =
 	| { kind: 'file'; path: string }
 	| { kind: 'diff'; id: string; title: string; repo?: string; binaryNotice?: boolean; left: DiffSide; right: DiffSide }

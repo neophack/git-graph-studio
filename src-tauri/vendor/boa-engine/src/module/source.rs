@@ -1694,6 +1694,9 @@ impl SourceTextModule {
                 spanned_source_text,
                 self.code.path.clone().into(),
             );
+            // GGS-patch (the scope-index check): the module's numbering starts at its own
+            // scope — the `ScopeIndexVisitor`'s base for a module.
+            compiler.scope_site(Some(self.code.source.scope().scope_index()));
             compiler.async_handler = Some(compiler.push_handler());
 
             for entry in &self.code.import_entries {

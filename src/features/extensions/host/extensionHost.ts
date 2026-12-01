@@ -204,6 +204,11 @@ export class ExtensionHost {
 
 	onRenameWebviewTab: ((tabId: string, title: string) => void) | null = null;
 
+	/** Workbench hook: a webview view's runtime title changed while the view sits in its
+	 *  editor tab ("Open in New Tab") — the tab label is the title's surface there, the
+	 *  section header being gone. */
+	onRenameWebviewViewTab: ((viewId: string, title: string) => void) | null = null;
+
 	/** Workbench hook: the editor area's tab strips, in visual order — what the frames'
 	 *  `window.tabGroups` reports (pushes.ts turns it into the wire snapshot). */
 	tabGroupsSource: (() => EditorGroupSummary[]) | null = null;
@@ -482,6 +487,13 @@ export class ExtensionHost {
 	declare runProcessCommand: (extId: string, command: string, args?: unknown[]) => Promise<void>;
 
 	declare webviewTabId: (extId: string, panelId: number) => string ;
+
+	/** The tab id of a webview view opened in the editor ("Open in New Tab", webviews.ts). */
+	declare webviewViewTabId: (extId: string, viewId: string) => string ;
+
+	/** A webview view's display title — the runtime title the extension set, else its
+	 *  manifest's name (webviews.ts). */
+	declare webviewViewTitle: (viewId: string) => string | undefined ;
 
 	declare deliverPendingWebviewMessages: (view: WebviewDelivery, owner: string) => void ;
 

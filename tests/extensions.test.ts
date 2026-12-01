@@ -2581,7 +2581,7 @@ describe('the extension host command wiring', () => {
 		expect(resolvedMenuEntries('scm/title')).toEqual([]);
 		await host.activateInstalled();
 		expect(resolvedMenuEntries('scm/title')).toEqual([
-			{ command: 'acme.view', label: 'View Acme', group: 'navigation', extId: 'acme.ggxdemo', icon: undefined }
+			{ kind: 'command', command: 'acme.view', label: 'View Acme', group: 'navigation', extId: 'acme.ggxdemo', icon: undefined }
 		]);
 		expect(extensionSettingDefs().some((def) => def.extId === 'acme.ggxdemo')).toBe(true);
 	});

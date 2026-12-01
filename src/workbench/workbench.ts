@@ -136,6 +136,22 @@ function desktopMounts(): WorkbenchMounts {
 	};
 }
 
+/** A webview view's home (layout.ts's `applyExtensionViews` fills `extWebviewViewHomes`
+ *  with them): its side bar section, and the pane that hosts the page. The pane is the
+ *  page's home in both of the view's places — in the section, or moved into the editor tab
+ *  hosting the page ("Open in New Tab", `extWebviewViewTabs`) — so whatever the host built
+ *  around the page stays with it. `dispose` releases the live mount (null while the tab
+ *  hosts the page); `moved` is the note standing in the section meanwhile. */
+export interface WebviewViewHome {
+	extId: string;
+	/** The view's manifest name — the tab's label until a runtime title lands. */
+	name: string;
+	section: HTMLElement;
+	pane: HTMLElement;
+	dispose: (() => void) | null;
+	moved: HTMLElement | null;
+}
+
 export class Workbench {
 	public openFolders(): string[] {
 		return this.explorer.roots();
@@ -172,6 +188,20 @@ export class Workbench {
 	readonly extBuiltinSections: HTMLElement[] = [];
 
 	readonly extWebviewViewDisposers: (() => void)[] = [];
+
+	/** The side bar sections hosting webview views, by view id — each view's page lives in
+	 *  its section, or in the editor tab `extWebviewViewTabs` names. */
+	readonly extWebviewViewHomes = new Map<string, WebviewViewHome>();
+
+	/** The webview views opened in an editor tab ("Open in New Tab", the title-bar button
+	 *  every webview view carries): the tab hosting each. A view has ONE page — VS Code's
+	 *  view moved to the editor area, never a second instance: while the tab stands it hosts
+	 *  the page, the section says where the page went, and closing the tab moves it back. */
+	readonly extWebviewViewTabs = new Map<string, string>();
+
+	/** Their title-bar buttons, by view id: "Open in New Tab" while the view sits in its
+	 *  section, "Move to Side Bar" while the tab hosts it. */
+	readonly extWebviewViewTabButtons = new Map<string, HTMLButtonElement>();
 
 	readonly titleBar: TitleBar;
 
@@ -287,6 +317,12 @@ export class Workbench {
 		}));
 		this.extensionHost.onCloseTab = (tabId) => this.editors.closeById(tabId);
 		this.extensionHost.onRenameWebviewTab = (tabId, title) => this.editors.renameById(tabId, title);
+		// A webview view's runtime title lands on its editor tab while the tab hosts the view
+		// ("Open in New Tab"); in its section the header shows it, and the tab is gone.
+		this.extensionHost.onRenameWebviewViewTab = (viewId, title) => {
+			const tabId = this.extWebviewViewTabs.get(viewId);
+			if (tabId !== undefined) this.editors.renameById(tabId, title);
+		};
 		this.extensionHost.onStatusBarItems = (items) => this.statusBar.setExtensionItems(items);
 		this.statusBar.onExtensionCommand = (command, args) => void this.extensionHost.executeCommand(command, args ?? []);
 		this.extensionHost.onOutputChannels = (channels) => this.panel.output.setExtensionChannels(channels);
@@ -612,7 +648,39 @@ export class Workbench {
 
 	declare showView: (view: ViewId | string, focus?: boolean) => void;
 
+	/** The extension views of the side bar view that shows — its container's view ids, as
+	 *  `showView` finds them. `syncExtViewVisibility` reads them and leaves out the ones an
+	 *  editor tab hosts: their showing is the tab's own. */
+	sideBarExtViews: string[] = [];
+
 	lastVisibleExtViews: string[] = [];
+
+	/** Which extension views are on screen, and the notes their change sends the host —
+	 *  VS Code's `view.visible` (`syncExtViewVisibility`). `again` names views whose notes
+	 *  are re-sent although their showing state did not change: a rebuilt section is a new
+	 *  mount whose provider must resolve again, as a view moved into or out of its tab is. */
+	declare syncExtViewVisibility: (again?: ReadonlySet<string>) => void ;
+
+	/** The title-bar button moving a webview view between its side bar section and an
+	 *  editor tab (layout.ts), and the face it wears for the view's current home. */
+	declare webviewViewTabButton: (viewId: string) => HTMLButtonElement ;
+
+	declare setWebviewViewTabButton: (viewId: string) => HTMLButtonElement | null ;
+
+	/** A webview view's section while an editor tab hosts its page — the pane carries the
+	 *  note saying so (layout.ts). */
+	declare showWebviewViewMoved: (viewId: string) => void ;
+
+	/** "Open in New Tab": the view's page leaves its section for an editor tab, or the
+	 *  open tab is revealed when it already left. */
+	declare openWebviewViewInTab: (viewId: string) => void ;
+
+	/** The tab hosting a webview view closed: the page returns to its section. */
+	declare webviewViewTabClosed: (viewId: string, tabId: string) => void ;
+
+	/** Mount a webview view's page into its side bar section — on the section's build, and
+	 *  when the tab that hosted it closed. */
+	declare mountWebviewViewSection: (viewId: string) => void ;
 
 	seedSearchQuery(): void {
 		const view = this.editors.seedableView;

@@ -9,6 +9,7 @@ mod function;
 mod jump_control;
 mod module;
 mod register;
+pub mod scope_check;
 mod statement;
 mod utils;
 
@@ -578,6 +579,14 @@ pub struct ByteCompiler<'ctx> {
     pub(crate) interner: &'ctx mut Interner,
     spanned_source_text: SpannedSourceText,
 
+    /// GGS-patch (the scope-index check, see `scope_check`): the scope-index numbering
+    /// position at this code block's definition site — the `ScopeIndexVisitor`'s `index`
+    /// where the enclosing compiler created this function — when the enclosing compiler
+    /// knows it.
+    scope_site: Option<u32>,
+    /// GGS-patch: the index of the first scope this code block pushed.
+    scope_first: Option<u32>,
+
     #[cfg(feature = "annex-b")]
     pub(crate) annex_b_function_names: Vec<Sym>,
 }
@@ -673,6 +682,8 @@ impl<'ctx> ByteCompiler<'ctx> {
             interner,
             spanned_source_text,
             source_path,
+            scope_site: None,
+            scope_first: None,
 
             #[cfg(feature = "annex-b")]
             annex_b_function_names: Vec::new(),
@@ -772,6 +783,7 @@ impl<'ctx> ByteCompiler<'ctx> {
             return kind;
         }
 
+        self.note_binding(binding.locator());
         if let Some(index) = self.bindings_map.get(&binding.locator()) {
             return BindingKind::Stack(*index);
         }
@@ -805,6 +817,7 @@ impl<'ctx> ByteCompiler<'ctx> {
             ));
         }
 
+        self.note_binding(binding.locator());
         if let Some(index) = self.bindings_map.get(&binding.locator()) {
             return BindingKind::Stack(*index);
         }
@@ -1857,6 +1870,7 @@ impl<'ctx> ByteCompiler<'ctx> {
             .in_with(self.in_with)
             .name_scope(name_scope.cloned())
             .source_path(self.source_path.clone())
+            .scope_site(self.current_scope_index())
             .compile(
                 parameters,
                 body,
@@ -1938,6 +1952,7 @@ impl<'ctx> ByteCompiler<'ctx> {
             .in_with(self.in_with)
             .name_scope(name_scope.cloned())
             .source_path(self.source_path.clone())
+            .scope_site(self.current_scope_index())
             .compile(
                 parameters,
                 body,
@@ -1988,6 +2003,7 @@ impl<'ctx> ByteCompiler<'ctx> {
             .in_with(self.in_with)
             .name_scope(function.name_scope.cloned())
             .source_path(self.source_path.clone())
+            .scope_site(self.current_scope_index())
             .compile(
                 parameters,
                 body,

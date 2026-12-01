@@ -10,7 +10,7 @@
 import { EditorGroup } from './group';
 import { askToSaveMany } from './dirty';
 import { tabDrag } from './tabs';
-import type { Editor, EditorInput } from './inputs';
+import { EXT_PAGE_WEBVIEW_VIEW, type Editor, type EditorInput } from './inputs';
 import type { EditorPlacement } from './types';
 import { setDecorationRanges } from './editorDecorations';
 import type { EditorGridCell } from '../../platform/state';
@@ -1223,9 +1223,26 @@ export class EditorArea {
 
 	/** The open extension-page tabs' input ids (`webview:<extId>:<panelId>` — one live page
 	 *  per panel, the PC's real tab or a remote frontend's copy): Remote Access's
-	 *  cross-frontend close sync (module 19) watches this set. */
+	 *  cross-frontend close sync (module 19) watches this set. A webview view hosted in a tab
+	 *  ("Open in New Tab", `EXT_PAGE_WEBVIEW_VIEW`) is not among them: its page belongs to
+	 *  this frontend alone, and no other frontend holds a copy of that tab. */
 	openExtPageIds(): string[] {
-		return this.groups().flatMap((g) => g.openIdsOfKind('extpage'));
+		return this.groups()
+			.flatMap((g) => g.openTabInputs())
+			.flatMap(({ id, input }) => (input.kind === 'extpage' && input.pageId !== EXT_PAGE_WEBVIEW_VIEW ? [id] : []));
+	}
+
+	/** Whether an open tab is the one its group shows and that group is showing: the area
+	 *  hides the panes of background tabs (they keep running — `retainContextWhenHidden`),
+	 *  and a maximized group the other groups. What a hosted page's visibility follows (a
+	 *  webview view the extension sees through `webviewView.visible`). */
+	isTabShowing(id: string): boolean {
+		for (const leaf of this.leaves()) {
+			const group = leaf.box.group;
+			if (!group.hasEditor(id)) continue;
+			return group.active?.id === id && (this.maximized === null || this.maximized === leaf.box);
+		}
+		return false;
 	}
 
 	/** Every group's open tabs as input id + input, in visual order: Remote Access's

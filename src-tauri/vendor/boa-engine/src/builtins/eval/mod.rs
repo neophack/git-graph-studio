@@ -285,6 +285,10 @@ impl Eval {
             SourcePath::Eval,
         );
 
+        // GGS-patch (the scope-index check): eval's own lexical scope is pushed by hand
+        // below, past `push_scope` — note it the same way, on the visitor's base.
+        compiler.scope_site(Some(lexical_scope.scope_index()));
+        compiler.note_scope_push(&lexical_scope);
         compiler.current_open_environments_count += 1;
 
         let scope_index = compiler.constants.len() as u32;

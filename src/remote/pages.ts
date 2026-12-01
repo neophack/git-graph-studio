@@ -11,7 +11,7 @@
 // and the launchers are whatever an installed manifest places in `scm/title`'s navigation
 // group — the same entries Source Control renders as its header buttons.
 import { commands } from '../platform/commands';
-import { codiconOf, resolvedMenuEntries, runMenuEntry, type ResolvedMenuEntry } from '../features/extensions';
+import { codiconOf, resolvedMenuEntries, runMenuEntry, type ResolvedCommandEntry } from '../features/extensions';
 import { extFileDataUrl } from '../platform/extAssets';
 import { t } from '../platform/i18n';
 import { revealEditorPageNow as revealEditorPage, dismissFullScreenSideView } from './nav';
@@ -42,7 +42,7 @@ export interface Launcher {
 	id: PageId;
 	label: string;
 	extId: string | undefined;
-	entry: ResolvedMenuEntry;
+	entry: ResolvedCommandEntry;
 }
 
 /** The extension containers, mirrored off the activity bar the workbench keeps (hidden on a
@@ -68,7 +68,9 @@ export function launchers(): Launcher[] {
 	const seen = new Set<string>();
 	const out: Launcher[] = [];
 	for (const entry of resolvedMenuEntries('scm/title')) {
-		if (entry.group !== 'navigation' || seen.has(entry.command)) continue;
+		// A command opens its extension's page; a navigation submenu (a "More Actions..."
+		// button) is no launcher.
+		if (entry.group !== 'navigation' || entry.kind !== 'command' || seen.has(entry.command)) continue;
 		seen.add(entry.command);
 		out.push({ id: `launch:${entry.command}`, label: launcherLabel(entry.label), extId: entry.extId, entry });
 	}

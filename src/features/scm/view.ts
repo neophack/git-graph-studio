@@ -5,7 +5,7 @@
 
 import { invoke } from '../../platform/ipc/core';
 import type { CommandRegistry } from '../../platform/commands';
-import { commandIconContent, contextUri, resolvedMenuEntries } from '../extensions';
+import { commandIconContent, contextUri, resolvedMenuEntries, titleActionButton } from '../extensions';
 import { extFileDataUrl } from '../../platform/extAssets';
 import type { DiffRequest } from '../editor/types';
 import type { BranchInfo, RemoteInfo, ScmChange, StashInfo, StatusMap } from '../../platform/ipc/scm';
@@ -643,6 +643,13 @@ export class SourceControlView {
 		const buttons: HTMLElement[] = [];
 		for (const entry of resolvedMenuEntries('scm/title')) {
 			if (entry.group !== 'navigation') continue;
+			// A navigation submenu ("More Actions..." beside the buttons) opens its items below
+			// its own icon button.
+			if (entry.kind === 'submenu') {
+				const submenu = titleActionButton(entry);
+				if (submenu) buttons.push(submenu);
+				continue;
+			}
 			const button = actionButton('', entry.label, () => this.onExtensionCommand?.(entry.command, [{ rootUri: contextUri(repoPath) }]));
 			buttons.push(button);
 			// The manifest's own icon (a `$(codicon)`, else the package image), the title

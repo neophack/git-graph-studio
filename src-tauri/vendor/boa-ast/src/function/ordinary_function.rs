@@ -5,7 +5,9 @@ use crate::{
     join_nodes,
     operations::{ContainsSymbol, contains},
     scope::{FunctionScopes, Scope},
-    scope_analyzer::{analyze_binding_escapes, collect_bindings},
+    scope_analyzer::{
+        analyze_binding_escapes, collect_bindings, optimize_scope_indicies_function_constructor,
+    },
     visitor::{VisitWith, Visitor, VisitorMut},
 };
 use boa_interner::{Interner, ToIndentedString};
@@ -281,7 +283,12 @@ impl FunctionExpression {
         interner: &Interner,
     ) -> Result<(), &'static str> {
         collect_bindings(self, strict, false, scope, interner)?;
-        analyze_binding_escapes(self, false, scope.clone(), interner)
+        analyze_binding_escapes(self, false, scope.clone(), interner)?;
+        // GGS-patch (upstream fixed this on main after 0.21.1): the scope-index pass the
+        // `Function` constructor's body never got — see
+        // `optimize_scope_indicies_function_constructor` for the panic its absence caused.
+        optimize_scope_indicies_function_constructor(self, scope);
+        Ok(())
     }
 }
 

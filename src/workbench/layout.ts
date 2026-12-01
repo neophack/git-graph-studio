@@ -7,12 +7,21 @@ import { getCurrentWebview } from '@tauri-apps/api/webview';
 import { mountProviderSwitcher } from '../features/providers';
 import { mountProviderPaneGate } from '../features/providers';
 import { commands } from '../platform/commands';
-import { tf } from '../platform/i18n';
+import { t, tf } from '../platform/i18n';
 import * as state from '../platform/state';
 import { el, icon, showMenuBelow, tooltip } from '../platform/ui/index';
-import { ExtensionTreeView, commandIconContent, evaluateWhen, extensionViewContributions, resolvedMenuEntries, runMenuEntry } from '../features/extensions';
+import { ExtensionTreeView, evaluateWhen, extensionViewContributions, menuEntriesFor, resolvedMenuEntries, titleActionButton, type ResolvedMenuEntry } from '../features/extensions';
 import { extFileDataUrl } from '../platform/extAssets';
+import { EXT_PAGE_WEBVIEW_VIEW } from '../features/editor';
 import { ViewId } from './workbench';
+
+/** Whether a resolved placement is the extension's OWN "open in a tab" command (Kimi Code's
+ *  `kimi.openInTab`, a chat's `openChatInNewTab`): its button is the view's, and the host adds
+ *  no second one beside it. */
+function isTabOpener(entry: ResolvedMenuEntry): boolean {
+	return entry.kind === 'command'
+		&& (/openintab|innewtab|openineditor|movebetweeneditor/i.test(entry.command.replace(/[^a-z]/gi, '')) || /in (?:(?:a|the) )?new tab|in (?:the )?editor/i.test(entry.label));
+}
 
 /* ---------- Zen mode ---------- */
 
@@ -155,10 +164,12 @@ export const layoutMethods: ThisType<Workbench> = {
 			if (!hidden) visibleExtViews = container.viewIds;
 		}
 		for (const [id, item] of Object.entries(this.activityItems)) if (id === 'explorer' || id === 'search' || id === 'scm' || id === 'analysis' || id === 'symbolWindow' || id === 'extensions' || this.isExtensionView(id)) item.classList.toggle('active', id === view);
-		// The views of the container just left stop being visible; the selected one's start.
-		for (const viewId of this.lastVisibleExtViews) this.extensionHost.noteViewVisible(viewId, false);
-		for (const viewId of visibleExtViews) this.extensionHost.noteViewVisible(viewId, true);
-		this.lastVisibleExtViews = visibleExtViews;
+		// The extension views of the side bar view just left stop being visible; the selected
+		// one's start — beside a webview view an editor tab shows, which keeps its own note
+		// (`syncExtViewVisibility`). Every shown view's notes go out again, as they always
+		// did: a rebuilt section is a new mount whose provider must resolve again.
+		this.sideBarExtViews = visibleExtViews;
+		this.syncExtViewVisibility(new Set(visibleExtViews.filter((viewId) => !this.extWebviewViewTabs.has(viewId))));
 		state.saveLayout();
 		if (view === 'scm') void this.scm.refresh();
 		if (view === 'extensions') void this.extensions.refresh();
@@ -303,6 +314,27 @@ export const layoutMethods: ThisType<Workbench> = {
 		this.extTreeViews.clear();
 		this.extBuiltinSections.length = 0;
 		this.extWebviewViewDisposers.length = 0;
+		// The webview views' section mounts go with their sections, and their homes with
+		// them: a tab closed just below finds no section to return to until the sections are
+		// rebuilt further down. The PANE of a view an editor tab hosts outlives the teardown:
+		// it is the page's home and sits in the tab, not in the section going away — the
+		// rebuilt section takes the same one back.
+		const keptPanes = new Map<string, HTMLElement>();
+		for (const [viewId, home] of this.extWebviewViewHomes) {
+			if (this.extWebviewViewTabs.has(viewId)) keptPanes.set(viewId, home.pane);
+			home.dispose?.();
+		}
+		this.extWebviewViewHomes.clear();
+		this.extWebviewViewTabButtons.clear();
+		// A tab whose page the host dropped shows a dead page: its extension deactivated (the
+		// pass removes every view of the old activation — an upgrade re-homes the view, back
+		// in its side bar section), or the manifests no longer declare the view (an uninstall,
+		// a `when` that turned). The tab closes; the rebuilt section takes the page back.
+		const declaredViews = new Set(extensionViewContributions().flatMap((contribution) => contribution.views.filter((view) => evaluateWhen(contribution.extId, view.when)).map((view) => view.viewId)));
+		for (const [viewId, tabId] of [...this.extWebviewViewTabs]) {
+			if (declaredViews.has(viewId) && this.extensionHost.webviewViews.has(viewId)) continue;
+			this.editors.closeById(tabId);
+		}
 
 		// One sidebar section per declared view: a tree view renders through the generic
 		// tree host (its provider feeds it); a `type: "webview"` view mounts the extension
@@ -315,16 +347,30 @@ export const layoutMethods: ThisType<Workbench> = {
 				// extension id here); every other extension's slot stays empty.
 				const chipSlot = el('span', 'provider-chip-slot');
 				const titleActions = el('span', 'ext-tree-title-actions');
-				const entries = resolvedMenuEntries('view/title', { view: viewId });
-				for (const entry of entries.filter((candidate) => candidate.group === 'navigation')) {
-					const button = el('button', 'action-btn', commandIconContent(entry, entry.label, extFileDataUrl));
-					button.title = entry.label;
-					button.setAttribute('aria-label', entry.label);
-					button.addEventListener('click', (event) => {
-						event.stopPropagation();
-						runMenuEntry(entry, []);
+				const context = { view: viewId };
+				const entries = resolvedMenuEntries('view/title', context);
+				// The `navigation` group as icon buttons: a command's, and a placed submenu's
+				// ("More Actions...") — which opens its items, resolved afresh at each click so
+				// their `when` clauses read the context as it stands then.
+				for (const entry of entries) {
+					if (entry.group !== 'navigation') continue;
+					const button = titleActionButton(entry, undefined, context);
+					if (button) titleActions.appendChild(button);
+				}
+				// "Open in New Tab" — the host's own action on every webview view whose page
+				// this frontend hosts (a remote copy has no page of its own to move), beside
+				// the view's own title actions; an extension contributing its own tab opener
+				// keeps that button alone.
+				const ownTabButton = !this.extensionHost.sharesWebviews(extId) && !entries.some(isTabOpener);
+				if (ownTabButton) {
+					titleActions.appendChild(this.webviewViewTabButton(viewId));
+					commands.register({
+						id: `${viewId}.openInNewTab`,
+						title: tf('workbench.openViewInTab', name),
+						category: 'View',
+						enabled: () => this.extWebviewViewHomes.has(viewId) && !this.extWebviewViewTabs.has(viewId),
+						run: () => this.openWebviewViewInTab(viewId)
 					});
-					titleActions.appendChild(button);
 				}
 				const rest = entries.filter((candidate) => candidate.group !== 'navigation');
 				if (rest.length > 0) {
@@ -332,14 +378,22 @@ export const layoutMethods: ThisType<Workbench> = {
 					more.title = '…';
 					more.addEventListener('click', (event) => {
 						event.stopPropagation();
-						showMenuBelow(more, rest.map((entry) => ({ label: entry.label, run: () => runMenuEntry(entry, []) })));
+						showMenuBelow(more, menuEntriesFor(rest, undefined, context));
 					});
 					titleActions.appendChild(more);
 				}
 				section.appendChild(el('div', 'sidebar-title', [el('span', 'label', [name]), chipSlot, titleActions]));
-				const pane = el('div', 'view-pane ext-webview-view-pane');
-				section.appendChild(pane);
-				this.extWebviewViewDisposers.push(this.extensionHost.mountWebviewView(viewId, extId, pane));
+				// The pane is the page's home — and the home of whatever the host builds around
+				// the page (the provider bridge's gate below): it sits in the section, or in the
+				// editor tab hosting the page. A view an editor tab hosts keeps the pane it had
+				// across this rebuild, the one sitting in that tab.
+				const pane = keptPanes.get(viewId) ?? el('div', 'view-pane ext-webview-view-pane');
+				keptPanes.delete(viewId);
+				const tabbed = this.extWebviewViewTabs.has(viewId);
+				if (!tabbed) section.appendChild(pane);
+				this.extWebviewViewHomes.set(viewId, { section, extId, name, pane, dispose: null, moved: null });
+				if (tabbed) this.showWebviewViewMoved(viewId);
+				else this.mountWebviewViewSection(viewId);
 				this.extWebviewViewDisposers.push(mountProviderSwitcher(extId, chipSlot));
 				// The AI provider bridge's pane gate: the set-key page over a keyless
 				// third-party provider's chat, the usage strip above a keyed one —
@@ -450,5 +504,140 @@ export const layoutMethods: ThisType<Workbench> = {
 			// re-apply the visibility the old one had.
 			this.showView(this.activeView);
 		}
+	},
+
+	/* ---------- A webview view in an editor tab ("Open in New Tab") ---------- */
+
+	/** Which extension views are on screen, and the notes their change sends the host — VS
+	 *  Code's `view.visible`: the views of the side bar view that shows (`sideBarExtViews`,
+	 *  minus the ones an editor tab hosts), plus a webview view whose tab is the one its
+	 *  group shows. A view whose showing state changed is noted; the editor area's own tab
+	 *  changes reach here through `onActiveChange` / `onTabsChange` (boot.ts). `again` names
+	 *  views whose notes go out although nothing changed — a rebuilt or re-homed view is a
+	 *  new mount, and the visible note is what resolves its provider afresh. */
+	syncExtViewVisibility(again?: ReadonlySet<string>): void {
+		// Nothing tabbed and nothing to re-send: only `showView` can have changed the set.
+		if (again === undefined && this.extWebviewViewTabs.size === 0) return;
+		const shown = new Set<string>();
+		for (const viewId of this.sideBarExtViews) if (!this.extWebviewViewTabs.has(viewId)) shown.add(viewId);
+		for (const [viewId, tabId] of this.extWebviewViewTabs) if (this.editors.isTabShowing(tabId)) shown.add(viewId);
+		for (const viewId of this.lastVisibleExtViews) if (!shown.has(viewId) || again?.has(viewId)) this.extensionHost.noteViewVisible(viewId, false);
+		for (const viewId of shown) if (again?.has(viewId) || !this.lastVisibleExtViews.includes(viewId)) this.extensionHost.noteViewVisible(viewId, true);
+		this.lastVisibleExtViews = [...shown];
+	},
+
+	/** The title-bar button moving a webview view between its side bar section and an editor
+	 *  tab — "Open in New Tab" while the section hosts the page, "Move to Side Bar" while the
+	 *  tab does. */
+	webviewViewTabButton(viewId: string): HTMLButtonElement {
+		const button = el('button', 'action-btn ext-view-tab-button');
+		button.addEventListener('click', (event) => {
+			event.stopPropagation();
+			// In its tab: the button is the way back — the tab closes and the page returns.
+			const tabId = this.extWebviewViewTabs.get(viewId);
+			if (tabId !== undefined) this.editors.closeById(tabId);
+			else this.openWebviewViewInTab(viewId);
+		});
+		this.extWebviewViewTabButtons.set(viewId, button);
+		return this.setWebviewViewTabButton(viewId)!;
+	},
+
+	/** The button's face follows the view's home: the tab it opens, or the section it moves the page back to. */
+	setWebviewViewTabButton(viewId: string): HTMLButtonElement | null {
+		const button = this.extWebviewViewTabButtons.get(viewId);
+		if (!button) return null;
+		const inTab = this.extWebviewViewTabs.has(viewId);
+		const label = t(inTab ? 'extensions.view.moveToSideBar' : 'extensions.view.openInTab');
+		button.replaceChildren(icon(inTab ? 'layout-sidebar-left' : 'link-external'));
+		button.title = label;
+		button.setAttribute('aria-label', label);
+		button.setAttribute('aria-pressed', String(inTab));
+		return button;
+	},
+
+	/** Mount a webview view's page into its side bar section — on the section's build, and
+	 *  when the tab that hosted it closed (the pane is still in the dead tab's host then: it
+	 *  returns to the section first). */
+	mountWebviewViewSection(viewId: string): void {
+		const home = this.extWebviewViewHomes.get(viewId);
+		// No home, a tab hosting the page, or a mount already live: nothing to mount.
+		if (!home || home.dispose !== null || this.extWebviewViewTabs.has(viewId)) return;
+		home.moved?.remove();
+		home.moved = null;
+		if (home.pane.parentElement !== home.section) home.section.appendChild(home.pane);
+		home.dispose = this.extensionHost.mountWebviewView(viewId, home.extId, home.pane);
+		this.setWebviewViewTabButton(viewId);
+	},
+
+	/** A webview view's section while an editor tab hosts its page: the section carries the
+	 *  note saying so — its pane is in the tab — under a header whose own actions keep
+	 *  running the extension's commands. */
+	showWebviewViewMoved(viewId: string): void {
+		const home = this.extWebviewViewHomes.get(viewId);
+		if (!home) return;
+		if (home.moved === null) {
+			home.moved = el('p', 'ext-webview-view-moved', [tf('extensions.view.openInTabMoved', home.name)]);
+			home.section.appendChild(home.moved);
+		}
+		this.setWebviewViewTabButton(viewId);
+	},
+
+	/** "Open in New Tab": the view's page moves from its side bar section into an editor tab —
+	 *  VS Code's view moved to the editor area. The view keeps its ONE page: the tab hosts it,
+	 *  the section says where it went, and closing the tab moves it back
+	 *  (`webviewViewTabClosed`). */
+	openWebviewViewInTab(viewId: string): void {
+		const home = this.extWebviewViewHomes.get(viewId);
+		if (!home) return;
+		const tabId = this.extensionHost.webviewViewTabId(home.extId, viewId);
+		// The tab already hosting the page is revealed: one view, one tab.
+		if (this.editors.revealById(tabId)) return;
+		// The page leaves its section first. A mount is never re-parented — a moved iframe
+		// reloads its document — so the section's mount is released (the record keeps its
+		// html) and the tab's own mount below paints a fresh frame from it.
+		const release = home.dispose;
+		home.dispose = null;
+		release?.();
+		this.extWebviewViewTabs.set(viewId, tabId);
+		this.showWebviewViewMoved(viewId);
+		this.editors.openExtPage(
+			{ kind: 'extpage', id: tabId, title: this.extensionHost.webviewViewTitle(viewId) ?? home.name, extId: home.extId, pageId: EXT_PAGE_WEBVIEW_VIEW },
+			(host) => {
+				// The view's PANE moves into the tab with the page — empty at this moment, so
+				// nothing in it reloads — and with it whatever the host built around the page:
+				// the provider bridge's usage strip and set-key gate stay with the chat they
+				// belong to, in the tab as in the section.
+				host.appendChild(home.pane);
+				home.pane.classList.add('ext-webview-view-pane-in-tab');
+				const unmount = this.extensionHost.mountWebviewView(viewId, home.extId, home.pane);
+				return () => {
+					unmount();
+					this.webviewViewTabClosed(viewId, tabId);
+					home.pane.classList.remove('ext-webview-view-pane-in-tab');
+				};
+			}
+		);
+		const iconPath = this.extensionHost.packageIcon(home.extId);
+		if (iconPath) {
+			void extFileDataUrl(home.extId, iconPath)
+				.catch(() => null)
+				.then((iconSrc) => {
+					if (iconSrc) this.editors.setIconSrc(tabId, iconSrc);
+				});
+		}
+		// The page was re-made and the section's release un-resolved the view: the visible
+		// note sent again resolves the provider afresh, as a rebuilt section's does.
+		this.syncExtViewVisibility(new Set([viewId]));
+	},
+
+	/** The tab hosting a webview view closed: the page returns to its side bar section (the
+	 *  section is gone with its extension, or the sections are mid-rebuild, when there is
+	 *  nothing to return to). */
+	webviewViewTabClosed(viewId: string, tabId: string): void {
+		// Another tab already took the view over: this is a stale tab's disposer.
+		if (this.extWebviewViewTabs.get(viewId) !== tabId) return;
+		this.extWebviewViewTabs.delete(viewId);
+		this.mountWebviewViewSection(viewId);
+		this.syncExtViewVisibility(new Set([viewId]));
 	},
 };

@@ -13,9 +13,10 @@ import { createNodeRequire } from '../src/hosts/extModuleLoader';
 import { createVscodeApi, Uri } from '../src/hosts/vscodeApi';
 import * as state from '../src/platform/state';
 import { hook, provideHook } from '../src/platform/hooks';
+import { closeContextMenu } from '../src/platform/ui/index';
 import { FS_CHANGED_EVENT, OPEN_PATHS_EVENT, Workbench } from '../src/workbench';
 import { backend, windowApi } from './tauriMock';
-import { click, DefaultingHandlers, flush, key, notificationButton, texts, until, workbenchShell } from './helpers';
+import { click, DefaultingHandlers, flush, key, menuLabels, menuItem, notificationButton, texts, until, workbenchShell } from './helpers';
 
 const REPO_A = 'C:\\repo-a';
 const REPO_B = 'C:\\repo-b';
@@ -1145,5 +1146,239 @@ describe('extension view containers follow setContext', () => {
 		} finally {
 			provideHook('assetUrl', prev);
 		}
+	});
+});
+
+describe('a webview view: its title submenu, and "Open in New Tab"', () => {
+	const EXT = 'acme.agent';
+	const VIEW = 'acme.panel';
+	const TAB = `webview-view:${EXT}:${VIEW}`;
+	const HTML = '<html><body>agent</body></html>';
+	const ran: string[] = [];
+	/** Everything the host sent the extension's frame: calls by method and args, events by name. */
+	const sent: { method?: string; args?: unknown[]; event?: string }[] = [];
+	let handleFrame: HTMLIFrameElement | null = null;
+
+	/** Google Antigravity 1.13.0's own shape under a neutral id: a New Conversation button,
+	 *  and a declared "More Actions..." submenu placed beside it in the title's navigation
+	 *  group, its items in groups. */
+	const manifest = () => ({
+		commands: [
+			{ command: 'acme.startNewConversation', title: 'New Conversation', icon: '$(add)' },
+			{ command: 'acme.openSettings', title: 'Open Settings' },
+			{ command: 'acme.signOut', title: 'Sign Out' }
+		],
+		submenus: [{ id: 'acme.panelMoreSubmenu', label: 'More Actions...', icon: '$(ellipsis)' }],
+		viewsContainers: { activitybar: [{ id: 'acme-sidebar', title: 'Agent' }] },
+		views: { 'acme-sidebar': [{ id: VIEW, name: 'Agent', type: 'webview' }] },
+		menus: {
+			'view/title': [
+				{ command: 'acme.startNewConversation', group: 'navigation@1', when: `view == ${VIEW}` },
+				{ submenu: 'acme.panelMoreSubmenu', group: 'navigation@9', when: `view == ${VIEW}` }
+			],
+			'acme.panelMoreSubmenu': [
+				{ command: 'acme.openSettings', group: '1_settings@1' },
+				{ command: 'acme.signOut', group: '3_account@1' }
+			]
+		}
+	});
+
+	/** The extension's frame handle: every call is answered at once, and every message the
+	 *  host sends it is recorded — the view's resolves and visibility notes are read off it. */
+	const installFrame = (extId: string): void => {
+		const frame = document.body.appendChild(document.createElement('iframe'));
+		handleFrame = frame;
+		workbench.extensionHost['frames'].set(extId, {
+			frame,
+			commandIds: new Set<string>(),
+			pendingCalls: new Set(),
+			send: (message: unknown) => {
+				const data = message as { type?: string; id?: number; method?: string; args?: unknown[]; event?: string; viewId?: string; visible?: boolean };
+				if (data.type === '__studioExtCall') {
+					sent.push({ method: data.method, args: data.args });
+					window.dispatchEvent(new MessageEvent('message', { data: { type: '__studioExtCallResult', id: data.id, ok: true, result: true } }));
+				} else if (data.type === '__studioExtEvent') sent.push({ event: data.event, args: [data.viewId, data.visible] });
+			}
+		} as never);
+	};
+
+	const header = (): HTMLElement => document.querySelector('#sidebar .ext-webview-view-section .sidebar-title')!;
+	const buttons = (): HTMLButtonElement[] => Array.from(header().querySelectorAll<HTMLButtonElement>('.ext-tree-title-actions button'));
+	const glyphs = (): (string | undefined)[] => buttons().map((button) => /codicon-(\S+)/.exec(button.querySelector('.codicon')?.className ?? '')?.[1]);
+	const labels = (): (string | null)[] => buttons().map((button) => button.getAttribute('aria-label'));
+	const calls = (method: string): unknown[][] => sent.filter((message) => message.method === method).map((message) => message.args);
+	const resolves = (): number => calls('webviewView.resolve').length;
+	const tabOpen = (id: string): boolean => workbench.editors.groups().some((group) => group.hasEditor(id));
+
+	beforeEach(async () => {
+		ran.length = 0;
+		sent.length = 0;
+		applyContributions(EXT, manifest(), {}, (command) => { ran.push(command); }, () => true);
+		installFrame(EXT);
+		workbench.extensionHost.onViewsChanged!();
+		await flush(6);
+		// The user opens the extension's side bar view.
+		await commands.execute(`${VIEW}.focus`);
+		await until(() => resolves() === 1);
+	});
+
+	afterEach(async () => {
+		closeContextMenu();
+		removeContributions(EXT);
+		removeContributions('moonshot-ai.kimi-code');
+		workbench.extensionHost.onViewsChanged!();
+		await flush(4);
+		workbench.extensionHost['frames'].delete(EXT);
+		workbench.extensionHost['frames'].delete('moonshot-ai.kimi-code');
+		handleFrame?.remove();
+		handleFrame = null;
+	});
+
+	it('mounts a view/title submenu as its own button — the "More Actions..." beside New Conversation — and adds Open in New Tab', () => {
+		expect(header().querySelector('.label')!.textContent).toBe('Agent');
+		// The `{ submenu }` placement used to name no command and was skipped as undeclared:
+		// the "…" button was missing beside the two the commands made.
+		expect(glyphs()).toEqual(['add', 'ellipsis', 'link-external']);
+		expect(labels()).toEqual(['New Conversation', 'More Actions...', 'Open in New Tab']);
+		// The host's button is a command too — the palette's way in.
+		expect(commands.get(`${VIEW}.openInNewTab`)!.title).toBe('Open Agent in New Tab');
+		expect(commands.isEnabled(`${VIEW}.openInNewTab`)).toBe(true);
+
+		click(buttons()[1]!);
+		expect(menuLabels()).toEqual(['Open Settings', 'Sign Out']);
+		// Its groups are separated, as VS Code separates them.
+		expect(document.querySelectorAll('.context-menu .separator')).toHaveLength(1);
+		click(menuItem('Open Settings'));
+		expect(ran).toEqual(['acme.openSettings']);
+		expect(document.querySelector('.context-menu')).toBeNull();
+	});
+
+	it('Open in New Tab moves the view\'s page into an editor tab — one page, never a second — and closing the tab moves it back', async () => {
+		const home = workbench.extWebviewViewHomes.get(VIEW)!;
+		const sectionFrame = home.pane.querySelector('iframe');
+		expect(sectionFrame).not.toBeNull();
+		// What the host built around the page rides the pane — the provider bridge's usage
+		// strip is one such element — and must stay with the page wherever it goes.
+		const strip = document.createElement('div');
+		strip.className = 'provider-usage-strip';
+		home.pane.prepend(strip);
+		// Shown in its section: resolved once, and told it is visible.
+		expect(calls('webviewView.setVisible')).toEqual([[VIEW, true]]);
+
+		click(buttons()[2]!);
+		await until(() => resolves() === 2);
+		// The tab hosts the page: the extension's pushes land on ITS frame now.
+		expect(workbench.extWebviewViewTabs.get(VIEW)).toBe(TAB);
+		expect(workbench.editors.activeGroup.activeEditor?.id).toBe(TAB);
+		expect(workbench.editors.activeGroup.activeEditor?.label).toBe('Agent');
+		const record = workbench.extensionHost.webviewViews.get(VIEW)!;
+		expect(record.frame).not.toBe(sectionFrame);
+		expect(record.frame!.closest('.ext-overlay-host')).not.toBeNull();
+		// The view's PANE moved with the page, empty at the moment of the move (the old frame
+		// was released first), and with it everything the host built around the page.
+		expect(home.pane.contains(record.frame!)).toBe(true);
+		expect(home.pane.contains(sectionFrame!)).toBe(false);
+		expect(home.pane.closest('.ext-overlay-host')).not.toBeNull();
+		expect(home.section.contains(home.pane)).toBe(false);
+		expect(home.pane.classList.contains('ext-webview-view-pane-in-tab')).toBe(true);
+		expect(home.pane.firstElementChild).toBe(strip);
+		expect(workbench.editors.openExtPageIds()).toEqual([]);
+		// The section says where the page went, and its button is the way back.
+		expect(home.section.querySelector('.ext-webview-view-moved')!.textContent).toBe('Agent is open in an editor tab.');
+		expect(labels()[2]).toBe('Move to Side Bar');
+		expect(buttons()[2]!.getAttribute('aria-pressed')).toBe('true');
+		expect(glyphs()[2]).toBe('layout-sidebar-left');
+		expect(commands.isEnabled(`${VIEW}.openInNewTab`)).toBe(false);
+		// The page was re-made for the tab: the view is visible again, its provider resolved afresh.
+		expect(calls('webviewView.setVisible')).toEqual([[VIEW, true], [VIEW, false], [VIEW, true]]);
+
+		// What the extension sets now reaches the tab: its html, and a runtime title the tab label wears.
+		await workbench.extensionHost['serve']('webviewView.setHtml', [VIEW, HTML], EXT, {} as never);
+		await workbench.extensionHost['serve']('webviewView.setTitle', [VIEW, 'Agent · Reviewing'], EXT, {} as never);
+		expect(workbench.editors.activeGroup.activeEditor?.label).toBe('Agent · Reviewing');
+		await until(() => workbench.extensionHost.webviewViews.get(VIEW)!.painted === HTML);
+
+		// Another tab in front: the view is no longer showing and the extension is told so; back in front: visible again.
+		await workbench.editors.openFile('C:\\repo-a\\a.txt');
+		await flush(4);
+		expect(workbench.editors.isTabShowing(TAB)).toBe(false);
+		expect(calls('webviewView.setVisible').at(-1)).toEqual([VIEW, false]);
+		workbench.editors.revealById(TAB);
+		await flush(4);
+		expect(calls('webviewView.setVisible').at(-1)).toEqual([VIEW, true]);
+
+		// The way back: the button closes the tab, and the page returns to its section.
+		const tabFrame = record.frame;
+		click(buttons()[2]!);
+		await until(() => resolves() === 3);
+		expect(tabOpen(TAB)).toBe(false);
+		expect(workbench.extWebviewViewTabs.has(VIEW)).toBe(false);
+		expect(home.section.querySelector('.ext-webview-view-moved')).toBeNull();
+		const returned = workbench.extensionHost.webviewViews.get(VIEW)!.frame!;
+		// The pane came home with its page — the same pane, back in its section, chrome and all.
+		expect(home.section.contains(home.pane)).toBe(true);
+		expect(home.pane.classList.contains('ext-webview-view-pane-in-tab')).toBe(false);
+		expect(home.pane.firstElementChild).toBe(strip);
+		expect(home.pane.contains(returned)).toBe(true);
+		expect(returned).not.toBe(tabFrame);
+		expect(sectionFrame!.isConnected).toBe(false);
+		expect(tabFrame!.isConnected).toBe(false);
+		expect(labels()[2]).toBe('Open in New Tab');
+		expect(buttons()[2]!.getAttribute('aria-pressed')).toBe('false');
+		expect(commands.isEnabled(`${VIEW}.openInNewTab`)).toBe(true);
+		// The html the view had in its tab is the page that came home.
+		expect(workbench.extensionHost.webviewViews.get(VIEW)!.painted).toBe(HTML);
+		expect(header().querySelector('.label')!.textContent).toBe('Agent · Reviewing');
+		// A tab closed from its own × returns the page the same way.
+		workbench.openWebviewViewInTab(VIEW);
+		expect(workbench.extWebviewViewTabs.get(VIEW)).toBe(TAB);
+		workbench.editors.closeById(TAB);
+		expect(workbench.extWebviewViewTabs.has(VIEW)).toBe(false);
+		expect(home.pane.querySelector('iframe')).not.toBeNull();
+	});
+
+	it('keeps the tab — and the pane in it — across a section rebuild, closes the tab when the view leaves the manifests, and leaves an extension\'s own tab opener alone', async () => {
+		workbench.openWebviewViewInTab(VIEW);
+		await flush(6);
+		const pane = workbench.extWebviewViewHomes.get(VIEW)!.pane;
+		// A rebuild (any extension installed or uninstalled) moves nothing: the tab stays, the
+		// rebuilt section takes the same pane back as its own, and says the page is in the tab.
+		workbench.extensionHost.onViewsChanged!();
+		await flush(6);
+		expect(tabOpen(TAB)).toBe(true);
+		expect(workbench.extWebviewViewTabs.get(VIEW)).toBe(TAB);
+		expect(workbench.extWebviewViewHomes.get(VIEW)!.pane).toBe(pane);
+		expect(workbench.extWebviewViewHomes.get(VIEW)!.section.contains(pane)).toBe(false);
+		expect(pane.closest('.ext-overlay-host')).not.toBeNull();
+		expect(document.querySelector('#sidebar .ext-webview-view-section .ext-webview-view-moved')).not.toBeNull();
+		expect(document.querySelector('#sidebar .ext-webview-view-section .ext-webview-view-pane')).toBeNull();
+		expect(labels()[2]).toBe('Move to Side Bar');
+		// The way back still works after the rebuild: the tab closes into the rebuilt section.
+		workbench.editors.closeById(TAB);
+		expect(workbench.extWebviewViewHomes.get(VIEW)!.section.contains(pane)).toBe(true);
+		expect(pane.querySelector('iframe')).not.toBeNull();
+
+		// The view is gone from the manifests: its tab goes with it, and the view is nobody's.
+		workbench.openWebviewViewInTab(VIEW);
+		expect(tabOpen(TAB)).toBe(true);
+		removeContributions(EXT);
+		workbench.extensionHost.onViewsChanged!();
+		await flush(6);
+		expect(tabOpen(TAB)).toBe(false);
+		expect(workbench.extWebviewViewTabs.size).toBe(0);
+		expect(document.querySelector('.ext-webview-view-section')).toBeNull();
+
+		// Kimi Code contributes its own tab opener to the title: the host adds no second button.
+		applyContributions('moonshot-ai.kimi-code', {
+			commands: [{ command: 'kimi.openInTab', title: 'Kimi Code: Open in New Tab', icon: '$(link-external)' }],
+			viewsContainers: { activitybar: [{ id: 'kimi-sidebar', title: 'Kimi Code' }] },
+			views: { 'kimi-sidebar': [{ id: 'kimi.webview', name: 'Kimi Code', type: 'webview' }] },
+			menus: { 'view/title': [{ command: 'kimi.openInTab', group: 'navigation', when: 'view == kimi.webview' }] }
+		}, {}, () => undefined, () => true);
+		workbench.extensionHost.onViewsChanged!();
+		await flush(6);
+		expect(header().querySelectorAll('.codicon-link-external')).toHaveLength(1);
+		expect(labels()).toEqual(['Kimi Code: Open in New Tab']);
+		expect(commands.get('kimi.webview.openInNewTab')).toBeUndefined();
 	});
 });

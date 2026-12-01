@@ -27,6 +27,9 @@ pub(crate) struct FunctionCompiler {
     name_scope: Option<Scope>,
     spanned_source_text: SpannedSourceText,
     source_path: SourcePath,
+    /// GGS-patch (the scope-index check): the enclosing compiler's numbering position at
+    /// this function's definition site.
+    scope_site: Option<u32>,
 }
 
 impl FunctionCompiler {
@@ -44,7 +47,15 @@ impl FunctionCompiler {
             name_scope: None,
             spanned_source_text,
             source_path: SourcePath::None,
+            scope_site: None,
         }
+    }
+
+    /// GGS-patch (the scope-index check): the enclosing compiler's numbering position at
+    /// this function's definition site.
+    pub(crate) const fn scope_site(mut self, scope_site: Option<u32>) -> Self {
+        self.scope_site = scope_site;
+        self
     }
 
     /// Set the name of the function.
@@ -140,6 +151,7 @@ impl FunctionCompiler {
             self.spanned_source_text,
             self.source_path,
         );
+        compiler.scope_site(self.scope_site);
 
         compiler.length = length;
         compiler.code_block_flags.set(
