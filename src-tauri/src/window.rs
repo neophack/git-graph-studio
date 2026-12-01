@@ -1283,3 +1283,55 @@ mod boot_splash_tests {
         }
     }
 }
+
+/// The vendored wry's `window.ipc` patch must survive a vendor refresh: wry injects
+/// the property into EVERY frame as frozen and non-configurable, and any extension
+/// page whose bundle declares a top-level `var ipc` under strict mode then dies whole
+/// (Antigravity's main.js — "Cannot assign to read only property 'ipc'", the panel
+/// showing "Couldn't load this view"). Each per-backend injection carries the
+/// `writable: true, configurable: true` pair; this drift test fails the build when a
+/// refresh of `vendor/wry` loses one.
+#[cfg(test)]
+mod wry_ipc_patch_drift_tests {
+    fn injection(rel: &str) -> String {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("vendor/wry/src")
+            .join(rel);
+        std::fs::read_to_string(&path)
+            .unwrap_or_else(|error| panic!("read {}: {error}", path.display()))
+    }
+
+    #[test]
+    fn window_ipc_stays_writable_and_configurable_on_every_backend() {
+        let backends = [
+            ("webview2/mod.rs", "window.chrome.webview.postMessage"),
+            ("webkitgtk/mod.rs", "webkit.messageHandlers['ipc'].postMessage"),
+            ("wkwebview/mod.rs", "webkit.messageHandlers.ipc.postMessage"),
+        ];
+        for (rel, post_message) in backends {
+            let source = injection(rel);
+            let defined: Vec<&str> = source
+                .lines()
+                .filter(|line| line.contains("defineProperty(window, 'ipc'"))
+                .collect();
+            assert_eq!(
+                defined.len(),
+                1,
+                "{rel}: expected exactly one window.ipc injection"
+            );
+            assert!(
+                defined[0].contains(post_message),
+                "{rel}: the injection lost its postMessage bridge"
+            );
+            assert!(
+                defined[0].contains("writable: true"),
+                "{rel}: the injected window.ipc is read-only again — a page declaring a \
+                 top-level `var ipc` under strict mode crashes (the Antigravity panel)"
+            );
+            assert!(
+                defined[0].contains("configurable: true"),
+                "{rel}: the injected window.ipc cannot be redefined again"
+            );
+        }
+    }
+}

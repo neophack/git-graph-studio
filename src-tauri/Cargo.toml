@@ -162,6 +162,16 @@ ggs-testkit = { path = "crates/ggs-testkit" }
 # The diff against the crates.io 0.21.1 source is one match arm in
 # `src/parser/expression/primary/class_expression/mod.rs`, marked with a GGS patch
 # comment; retire the vendored copy when upstream carries the fix.
+#
+# The webview layer, carrying one upstream fix: wry 0.57 defines `window.ipc` in every
+# frame as frozen and non-configurable, so any extension page whose bundle declares a
+# top-level `var ipc` under strict mode dies whole (Antigravity's main.js —
+# "Cannot assign to read only property 'ipc'", the panel showing "Couldn't load this
+# view"). The diff against the crates.io 0.57.0 source is the `writable`/`configurable`
+# pair added to the three per-backend `Object.defineProperty(window, 'ipc', …)`
+# injections (webview2 / webkitgtk / wkwebview), each marked with a GGS-patch comment;
+# `src/window.rs`'s drift test fails the build if a vendor refresh loses them. Retire
+# the vendored copy when upstream wry carries the fix.
 [patch.crates-io]
 # Features live in [dependencies] — a [patch] entry's "features" field is ignored
 # (cargo warns about it), and the boa_engine dependency above already asks for "trace".
@@ -170,6 +180,7 @@ boa_ast = { path = "vendor/boa-ast" }
 boa_engine = { path = "vendor/boa-engine" }
 boa_gc = { path = "vendor/boa-gc" }
 boa_string = { path = "vendor/boa-string" }
+wry = { path = "vendor/wry" }
 
 [lib]
 name = "git_graph_studio_lib"

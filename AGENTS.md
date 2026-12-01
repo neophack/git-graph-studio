@@ -1524,7 +1524,15 @@ page shows the integration's state (`claude_mcp_status`).
   gigabyte before a collection ran; `examples/boa_bench.rs` the
   scratch parse/compile benchmark — `boa_bench <bundle.js> [parse|compile|lexer|read]`),
   `src-tauri/vendor/` (the patched Boa 0.21.1 crates the sidecar's parser and
-  compiler run through, wired by `[patch.crates-io]` in `src-tauri/Cargo.toml`; the
+  compiler run through, plus the patched wry 0.57 — its per-backend
+  `Object.defineProperty(window, 'ipc', …)` injections gained `writable: true,
+  configurable: true` (2026-12-01: the script runs in EVERY frame and a frozen,
+  non-configurable `window.ipc` crashed any extension page whose bundle declares a
+  top-level `var ipc` under strict mode — Antigravity's main.js died whole on
+  "Cannot assign to read only property 'ipc'" and the panel showed "Couldn't load
+  this view"; `src-tauri/src/window.rs`'s `wry_ipc_patch_drift_tests` fails the build if a
+  vendor refresh loses the flags; retire the fork when upstream wry carries the fix) —
+  wired by `[patch.crates-io]` in `src-tauri/Cargo.toml`; the
   semantic diffs against crates.io are one match arm each, marked with GGS-patch
   comments: `boa-parser` lets a contextual keyword name a class expression —
   `var e = class of extends Error {}` ships inside real bundles and the stock parser
