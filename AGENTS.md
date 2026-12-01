@@ -1178,7 +1178,7 @@ third-party profile adds `ANTHROPIC_BASE_URL` / `ANTHROPIC_AUTH_TOKEN` /
 `ANTHROPIC_API_KEY` / `ANTHROPIC_MODEL` / `ANTHROPIC_SMALL_FAST_MODEL` plus the tier-alias
 remap `ANTHROPIC_DEFAULT_{OPUS,FABLE,SONNET,HAIKU}_MODEL` (the flagship tiers — opus and
 fable — take the profile's
-main model, the everyday tiers its small one — GLM: opus and fable → glm-5.3, sonnet and
+main model, the everyday tiers its small one — GLM: opus and fable → glm-5.4, sonnet and
 haiku → glm-5.3-flash — so a tier pick in Claude's `/model` never sends or shows a
 `claude-*` id a
 provider does not serve) and `CLAUDE_CODE_ATTRIBUTION_HEADER=0` (2026-09-30, the owner's

@@ -236,12 +236,10 @@ pub fn presets() -> Vec<ProviderPreset> {
             label: "DeepSeek".to_owned(),
             official: false,
             base_url: Some("https://api.deepseek.com/anthropic"),
-            // 2026-09-30 (against api-docs.deepseek.com): the lineup is V4 —
-            // deepseek-v4-pro (the heavyweight, no vision) and deepseek-flash
-            // (V4.1, the default, vision, 1M context). deepseek-flash /
-            // deepseek-reasoner left the lineup with V4; the legacy names still
-            // accepted are deepseek-v4-flash / deepseek-v4-flash-vision-exp,
-            // both routing to flash at flash pricing.
+            // 2026-12-01: the lineup is still deepseek-v4-pro (DeepSeek-V4-Pro-0813,
+            // 1M context, no vision) and deepseek-flash (DeepSeek-V4.1-Flash-1017,
+            // 1M context, vision). Legacy names deepseek-v4-flash /
+            // deepseek-v4-flash-vision-exp remain accepted aliases routing to flash.
             models: vec!["deepseek-v4-pro", "deepseek-flash"],
             requires_key: true,
             fold_system: false,
@@ -251,12 +249,12 @@ pub fn presets() -> Vec<ProviderPreset> {
             label: "Zhipu GLM".to_owned(),
             official: false,
             base_url: Some("https://open.bigmodel.cn/api/anthropic"),
-            // 2026-09-30 (against docs.bigmodel.cn): GLM-5.3 is the flagship (1M
-            // context), GLM-5.3-Flash the everyday tier and GLM-5.3-FlashX the
-            // faster flash variant (~200 tokens/s); glm-4.x left the suggestions
-            // two generations back — glm-5.2/-5.1 still resolve on the open API,
-            // so configs saved on them keep working.
-            models: vec!["glm-5.3", "glm-5.3-flash", "glm-5.3-flashx"],
+            // 2026-12-01 (against docs.bigmodel.cn): GLM-5.4 is the flagship
+            // (Loop Transformer, vision, 1M context), paired with GLM-5.3-Flash
+            // for the everyday/fast tier (no GLM-5.4-Flash exists yet) and
+            // GLM-5.3-FlashX for faster flash; glm-5.3 stays in the list as the
+            // previous flagship still supported across all plans.
+            models: vec!["glm-5.4", "glm-5.3-flash", "glm-5.3-flashx", "glm-5.3"],
             requires_key: true,
             fold_system: false,
         },
@@ -265,16 +263,20 @@ pub fn presets() -> Vec<ProviderPreset> {
             label: "Moonshot Kimi".to_owned(),
             official: false,
             base_url: Some("https://api.kimi.com/coding"),
-            // 2026-09-30 (against platform.kimi.com/.ai): kimi-k3 is the flagship
-            // (1M context as `kimi-k3[1m]`), kimi-k2.7-code the coding tier Kimi's
-            // own Claude Code guide puts in the HAIKU slot, kimi-k2.7-code-highspeed
-            // its 2x-price speed variant, kimi-k2.6 the latency tier; kimi-k2 left
-            // the lineup (kimi-k2.5 and every moonshot-v1 variant went 2026-08-31).
-            // 2026-10-13 (the owner's direction): the default endpoint is Kimi's own
-            // coding entry, api.kimi.com/coding — the Anthropic-compatible path the
-            // coding tier serves; api.moonshot.cn/anthropic and its international
-            // .ai twin remain valid manual entries.
-            models: vec!["kimi-k3", "kimi-for-coding", "kimi-for-coding-highspeed"],
+            // 2026-12-01 (Kimi Code model lineup): k3.1-pro is the 3T-class
+            // flagship (1M context, thinking mode only), k3.1-pro-highspeed its
+            // 2-3x speed variant, k3 / k3-256k the previous flagship,
+            // kimi-for-coding (K2.8 Preview) the everyday coding tier (placed
+            // second so seeded_store maps everyday tiers to it), and
+            // kimi-for-coding-highspeed (K2.7 Code Highspeed).
+            models: vec![
+                "k3.1-pro",
+                "kimi-for-coding",
+                "k3.1-pro-highspeed",
+                "k3",
+                "k3-256k",
+                "kimi-for-coding-highspeed",
+            ],
             requires_key: true,
             fold_system: false,
         },
@@ -948,7 +950,7 @@ pub fn provider_env_vars(active: &ProviderProfile, home: &Path) -> Vec<(String, 
         // pick in /model sends a `claude-*` id to the provider's endpoint and the
         // model display names Claude models the provider does not serve. The flagship
         // tiers (opus, fable) take the profile's main model, the everyday tiers its
-        // small model (GLM: opus and fable → glm-5.3, sonnet and haiku →
+        // small model (GLM: opus and fable → glm-5.4, sonnet and haiku →
         // glm-5.3-flash) — falling back to the main model when the profile configures
         // no small one.
         let everyday = active
@@ -1659,7 +1661,7 @@ pub const PROVIDER_ENV_KEYS: &[&str] = &[
 /// - the top-level `model` pin this bridge rewrote onto the active provider's model —
 ///   the pin Claude Code's `/model` picker persists there outranks the environment,
 ///   and earlier versions rewrote it on every switch. A pin naming an id the official
-///   service cannot serve (`glm-5.3`, `deepseek-flash`, …) is ours or ours-shaped and
+///   service cannot serve (`glm-5.4`, `deepseek-flash`, …) is ours or ours-shaped and
 ///   goes; a `claude-*` id or a bare tier alias (`sonnet[1m]`, …) is the user's own
 ///   and survives verbatim;
 /// - the top-level `attribution` pin (`{"commit": "", "pr": ""}` — the empty hide
@@ -3369,7 +3371,7 @@ mod tests {
     /// tier pick sends a `claude-*` id to the provider's endpoint — the display then
     /// names Claude models the provider does not serve. The flagship tiers (opus,
     /// fable) take the main model, the everyday tiers the small one (GLM: opus and
-    /// fable → glm-5.3, sonnet and haiku → glm-5.3-flash); a profile with no small
+    /// fable → glm-5.4, sonnet and haiku → glm-5.3-flash); a profile with no small
     /// model falls the everyday tiers back to the main one.
     #[test]
     fn the_tier_aliases_remap_to_the_providers_own_models() {
@@ -3384,8 +3386,8 @@ mod tests {
             .clone();
         let glm_env = provider_env_vars(&glm, &home);
         let map = env_map(&glm_env);
-        assert_eq!(map["ANTHROPIC_DEFAULT_OPUS_MODEL"], "glm-5.3");
-        assert_eq!(map["ANTHROPIC_DEFAULT_FABLE_MODEL"], "glm-5.3");
+        assert_eq!(map["ANTHROPIC_DEFAULT_OPUS_MODEL"], "glm-5.4");
+        assert_eq!(map["ANTHROPIC_DEFAULT_FABLE_MODEL"], "glm-5.4");
         assert_eq!(map["ANTHROPIC_DEFAULT_SONNET_MODEL"], "glm-5.3-flash");
         assert_eq!(map["ANTHROPIC_DEFAULT_HAIKU_MODEL"], "glm-5.3-flash");
         assert!(
@@ -3398,9 +3400,9 @@ mod tests {
         no_small.small_model = None;
         let no_small_env = provider_env_vars(&no_small, &home);
         let map = env_map(&no_small_env);
-        assert_eq!(map["ANTHROPIC_DEFAULT_FABLE_MODEL"], "glm-5.3");
-        assert_eq!(map["ANTHROPIC_DEFAULT_SONNET_MODEL"], "glm-5.3");
-        assert_eq!(map["ANTHROPIC_DEFAULT_HAIKU_MODEL"], "glm-5.3");
+        assert_eq!(map["ANTHROPIC_DEFAULT_FABLE_MODEL"], "glm-5.4");
+        assert_eq!(map["ANTHROPIC_DEFAULT_SONNET_MODEL"], "glm-5.4");
+        assert_eq!(map["ANTHROPIC_DEFAULT_HAIKU_MODEL"], "glm-5.4");
 
         // No model configured at all: nothing to remap to, so no tier keys.
         let mut bare = glm.clone();
@@ -4314,10 +4316,10 @@ mod tests {
             .iter()
             .find(|p| p.id == "glm")
             .expect("the glm profile is seeded");
-        assert_eq!(glm.model.as_deref(), Some("glm-5.3"));
+        assert_eq!(glm.model.as_deref(), Some("glm-5.4"));
         assert_eq!(glm.small_model.as_deref(), Some("glm-5.3-flash"));
         // The other seeded third-party profiles ride their preset's current head too
-        // (the 2026-09 lineups) — the tier remap then points every provider's flagship
+        // (the 2026-12 lineups) — the tier remap then points every provider's flagship
         // tier at its flagship model and the everyday tiers at its fast one.
         let deepseek = store
             .profiles
@@ -4331,7 +4333,7 @@ mod tests {
             .iter()
             .find(|p| p.id == "kimi")
             .expect("the kimi profile is seeded");
-        assert_eq!(kimi.model.as_deref(), Some("kimi-k3"));
+        assert_eq!(kimi.model.as_deref(), Some("k3.1-pro"));
         assert_eq!(kimi.small_model.as_deref(), Some("kimi-for-coding"));
         // The seeded endpoint rides the preset's coding entry (2026-10-13) — a
         // fresh install points at api.kimi.com/coding, not the moonshot origin.

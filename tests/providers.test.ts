@@ -43,7 +43,7 @@ function providerListAnswer(): Record<string, unknown> {
 		presets: [
 			{ id: 'official', label: 'Official Claude', official: true, baseUrl: null, models: [], requiresKey: false },
 			{ id: 'deepseek', label: 'DeepSeek', official: false, baseUrl: 'https://api.deepseek.com/anthropic', models: ['deepseek-v4-pro', 'deepseek-flash'], requiresKey: true },
-			{ id: 'glm', label: 'Zhipu GLM', official: false, baseUrl: 'https://open.bigmodel.cn/api/anthropic', models: ['glm-5.3', 'glm-5.3-flash', 'glm-5.3-flashx'], requiresKey: true },
+			{ id: 'glm', label: 'Zhipu GLM', official: false, baseUrl: 'https://open.bigmodel.cn/api/anthropic', models: ['glm-5.4', 'glm-5.3-flash', 'glm-5.3-flashx', 'glm-5.3'], requiresKey: true },
 			{ id: 'newapi', label: 'NewAPI Gateway', official: false, baseUrl: null, models: [], requiresKey: false, foldSystem: true },
 			{ id: 'custom', label: 'Custom (Anthropic-compatible)', official: false, baseUrl: null, models: [], requiresKey: false }
 		],
@@ -626,7 +626,7 @@ describe('the chat pane gate (the login page it replaces)', () => {
 			...keylessListAnswer(),
 			profiles: [
 				...(keylessListAnswer().profiles as Record<string, unknown>[]).slice(0, 1),
-				{ id: 'gateway', preset: 'custom', label: 'Local proxy', baseUrl: 'http://127.0.0.1:8080', model: 'glm-5.3', smallModel: null, hasKey: false, keyHint: null }
+				{ id: 'gateway', preset: 'custom', label: 'Local proxy', baseUrl: 'http://127.0.0.1:8080', model: 'glm-5.4', smallModel: null, hasKey: false, keyHint: null }
 			],
 			activeId: 'gateway'
 		}));
@@ -834,34 +834,34 @@ describe('the gateway tools and the cc-switch import', () => {
 		// The draft took the preset's head: the current flagship main, its Flash variant
 		// as the background model — no manual typing anywhere.
 		const [, , model, smallModel] = formInputs();
-		expect(model.value).toBe('glm-5.3');
+		expect(model.value).toBe('glm-5.4');
 		expect(smallModel.value).toBe('glm-5.3-flash');
 		// The dropdown carries the preset's whole list.
 		click(document.querySelectorAll('.providers-combo .action-btn')[0]!);
 		await flush();
 		let quickRows = [...document.querySelectorAll('.quick-input .row')];
 		expect(quickRows.map((row) => row.querySelector('.label')!.textContent)).toEqual(
-			['glm-5.3', 'glm-5.3-flash', 'glm-5.3-flashx']);
+			['glm-5.4', 'glm-5.3-flash', 'glm-5.3-flashx', 'glm-5.3']);
 		click(quickRows[2]!);
 		await flush();
 		expect(formInputs()[2]!.value).toBe('glm-5.3-flashx');
 
 		// A fetch merges the endpoint's live catalogue ahead of the preset list — the
 		// re-render the fetch triggers rebuilds the boxes over the merged candidates.
-		backend.on('provider_fetch_models', () => ['glm-5.4', 'glm-5.3']);
+		backend.on('provider_fetch_models', () => ['glm-5.5', 'glm-5.4']);
 		click(actionByTitle('Fetch Models'));
 		await flush();
 		const fetchRows = [...document.querySelectorAll('.quick-input .row')];
 		expect(fetchRows.map((row) => row.querySelector('.label')!.textContent)).toEqual(
-			['glm-5.4', 'glm-5.3']);
+			['glm-5.5', 'glm-5.4']);
 		click(fetchRows[0]!);
 		await flush();
-		expect(formInputs()[2]!.value).toBe('glm-5.4');
+		expect(formInputs()[2]!.value).toBe('glm-5.5');
 		click(document.querySelectorAll('.providers-combo .action-btn')[1]!);
 		await flush();
 		const merged = [...document.querySelectorAll('.quick-input .row')];
 		expect(merged.map((row) => row.querySelector('.label')!.textContent)).toEqual(
-			['glm-5.4', 'glm-5.3', 'glm-5.3-flash', 'glm-5.3-flashx']);
+			['glm-5.5', 'glm-5.4', 'glm-5.3-flash', 'glm-5.3-flashx', 'glm-5.3']);
 	});
 
 	it('shows no dropdown when nothing is known yet — the custom preset before any fetch', async () => {
