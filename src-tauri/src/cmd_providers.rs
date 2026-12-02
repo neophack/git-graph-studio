@@ -67,8 +67,23 @@ pub fn backend_env(ext_id: &str) -> Vec<(String, String)> {
     env
 }
 
+fn ensure_local_provider_caller(
+    webview: &tauri::Webview,
+    request: &tauri::ipc::Request<'_>,
+) -> Result<(), String> {
+    if crate::cmd_sandbox::is_remote_caller(webview, request) {
+        return Err("PROVIDER_REMOTE_FORBIDDEN: 远程会话不允许修改或探测本机 AI Provider 配置".to_owned());
+    }
+    Ok(())
+}
+
 #[tauri::command]
-pub fn providers_shell_refresh(app: tauri::AppHandle) -> Result<(), String> {
+pub fn providers_shell_refresh(
+    app: tauri::AppHandle,
+    webview: tauri::Webview,
+    request: tauri::ipc::Request<'_>,
+) -> Result<(), String> {
+    ensure_local_provider_caller(&webview, &request)?;
     withdraw_claude_provider_env();
     apply_claude_tweaks();
     restart_bridged_backends(&app);
@@ -107,7 +122,7 @@ fn bridged_running(status: &[ggs_ext::process::ProcessInfo]) -> Vec<String> {
 /// too: the old process is dead either way, and the re-resolve the event triggers
 /// lazy-starts the fresh one (the frontend's only recovery from a dead backend whose
 /// views are still marked resolved).
-fn restart_bridged_backends(app: &tauri::AppHandle) {
+pub(crate) fn restart_bridged_backends(app: &tauri::AppHandle) {
     let host = crate::ext_process::host();
     crate::ext_process::attach_app(app);
     for ext_id in bridged_running(&host.status()) {
@@ -173,8 +188,11 @@ pub fn provider_list() -> Result<ProviderList, String> {
 #[tauri::command]
 pub fn provider_save(
     app: tauri::AppHandle,
+    webview: tauri::Webview,
+    request: tauri::ipc::Request<'_>,
     profile: ProviderInput,
 ) -> Result<ProviderList, String> {
+    ensure_local_provider_caller(&webview, &request)?;
     let _guard = STORE_LOCK.lock().unwrap();
     let home = ggs_home()?;
     let mut store = read_store(&home)?;
@@ -205,7 +223,13 @@ pub fn provider_save(
 
 /// Remove one profile. Removing the active one falls back to the official service.
 #[tauri::command]
-pub fn provider_delete(app: tauri::AppHandle, id: String) -> Result<ProviderList, String> {
+pub fn provider_delete(
+    app: tauri::AppHandle,
+    webview: tauri::Webview,
+    request: tauri::ipc::Request<'_>,
+    id: String,
+) -> Result<ProviderList, String> {
+    ensure_local_provider_caller(&webview, &request)?;
     let _guard = STORE_LOCK.lock().unwrap();
     let home = ggs_home()?;
     let mut store = read_store(&home)?;
@@ -247,7 +271,13 @@ pub fn provider_delete(app: tauri::AppHandle, id: String) -> Result<ProviderList
 /// click. Other windows are never touched: their backends are not this process's to
 /// restart, and their own choices stand.
 #[tauri::command]
-pub fn provider_activate(app: tauri::AppHandle, id: String) -> Result<ProviderList, String> {
+pub fn provider_activate(
+    app: tauri::AppHandle,
+    webview: tauri::Webview,
+    request: tauri::ipc::Request<'_>,
+    id: String,
+) -> Result<ProviderList, String> {
+    ensure_local_provider_caller(&webview, &request)?;
     let _guard = STORE_LOCK.lock().unwrap();
     let home = ggs_home()?;
     let mut store = read_store(&home)?;
@@ -275,10 +305,13 @@ pub fn provider_activate(app: tauri::AppHandle, id: String) -> Result<ProviderLi
 /// stored key.
 #[tauri::command]
 pub fn provider_fetch_models(
+    webview: tauri::Webview,
+    request: tauri::ipc::Request<'_>,
     base_url: String,
     api_key: String,
     profile_id: Option<String>,
 ) -> Result<Vec<String>, String> {
+    ensure_local_provider_caller(&webview, &request)?;
     let home = ggs_home()?;
     let store = read_store(&home)?;
     let key = probe_key(&home, &store, &api_key, profile_id.as_deref());
@@ -289,11 +322,14 @@ pub fn provider_fetch_models(
 /// `apiKey` falls back to the named profile's stored key.
 #[tauri::command]
 pub fn provider_test_connection(
+    webview: tauri::Webview,
+    request: tauri::ipc::Request<'_>,
     base_url: String,
     api_key: String,
     model: String,
     profile_id: Option<String>,
 ) -> Result<ConnectionReport, String> {
+    ensure_local_provider_caller(&webview, &request)?;
     let home = ggs_home()?;
     let store = read_store(&home)?;
     let key = probe_key(&home, &store, &api_key, profile_id.as_deref());
@@ -316,8 +352,11 @@ pub fn provider_ccswitch_scan() -> Result<Vec<CcSwitchCandidate>, String> {
 #[tauri::command]
 pub fn provider_import_ccswitch(
     app: tauri::AppHandle,
+    webview: tauri::Webview,
+    request: tauri::ipc::Request<'_>,
     names: Vec<String>,
 ) -> Result<ProviderList, String> {
+    ensure_local_provider_caller(&webview, &request)?;
     let _guard = STORE_LOCK.lock().unwrap();
     let home = ggs_home()?;
     let mut store = read_store(&home)?;
@@ -372,8 +411,11 @@ pub fn provider_usage() -> Result<Vec<ProviderUsageHour>, String> {
 #[tauri::command]
 pub fn provider_set_tweaks(
     app: tauri::AppHandle,
+    webview: tauri::Webview,
+    request: tauri::ipc::Request<'_>,
     tweaks: Vec<String>,
 ) -> Result<ProviderList, String> {
+    ensure_local_provider_caller(&webview, &request)?;
     let normalized = ggs_providers::normalize_tweaks(&tweaks)?;
     let _guard = STORE_LOCK.lock().unwrap();
     let home = ggs_home()?;
@@ -432,6 +474,8 @@ mod tests {
             protocol_version: "ggs-ext/1".to_owned(),
             start_count: 1,
             last_error: None,
+            sandboxed: false,
+            program: String::new(),
         };
         assert_eq!(
             bridged_running(&[info(CLAUDE_CODE_EXT_ID, 42)]),

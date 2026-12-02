@@ -1,0 +1,29 @@
+[package]
+name = "ggs-sandbox"
+version = "0.1.0"
+description = "GPL-3.0 cross-platform OS sandbox helper for Git Graph Studio extensions (powered by hanafubuki-agent-sandbox)"
+edition = "2021"
+license = "GPL-3.0-only"
+publish = false
+
+# Standalone workspace: never part of the MIT-licensed main GGS workspace.
+[workspace]
+
+[[bin]]
+name = "ggs-sandbox"
+path = "src/main.rs"
+
+[dependencies]
+hanafubuki-agent-sandbox = "=0.9.2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+[profile.dev.package."*"]
+debug = false
+
+[profile.release]
+opt-level = "s"
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+strip = true

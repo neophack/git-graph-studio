@@ -7,6 +7,7 @@ import '@vscode/codicons/dist/codicon.css';
 import './workbench/shell.css';
 import { bootReady, bootStage, webviewBeat } from './platform/ipc/app';
 import { installGlobalContextMenu } from './platform/ui/globalContextMenu';
+import { installVSCodeSelectDropdown } from './platform/ui/selectDropdown';
 import { initSettings, loadSettingsFile } from './platform/settings';
 import { installDesktopRemoteHooks } from './remote/desktopHooks';
 import { installDeviceShell, primeDeviceShell } from './remote/deviceShell';
@@ -20,6 +21,9 @@ import { tauriBridgePresent } from './remote/assetUrl';
 // field, Select All — so selectable text is copyable on every page, popups included.
 // Devtools stay reachable from the Help menu.
 installGlobalContextMenu(document);
+// Replace native OS <select> popups (macOS Cocoa vibrancy menus) with VS Code's flat
+// SelectBox dropdown list across every workbench view and dialog.
+installVSCodeSelectDropdown(document);
 
 // The backend's liveness probe hook (window.rs's sweep): the Rust side evals a probe here
 // every ~20 s and the page answers through `webview_beat` — two consecutive silent probes

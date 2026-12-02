@@ -28,10 +28,18 @@ pub struct OpenedFolder {
 /// without git, and the git-backed views offer to initialise a repository instead.
 #[tauri::command]
 pub async fn open_folder(app: tauri::AppHandle, path: String) -> Result<OpenedFolder, String> {
-    open_folder_impl(&FolderSwitch::from_app(&app), &path).await
+    let (opened, added) = open_folder_impl(&FolderSwitch::from_app(&app), &path).await?;
+    if added {
+        crate::cmd_sandbox::restart_sandboxed_backends(&app);
+    }
+    crate::cmd_sandbox::emit_sandbox_status(&app);
+    Ok(opened)
 }
 
-async fn open_folder_impl(folders: &FolderSwitch<'_>, path: &str) -> Result<OpenedFolder, String> {
+async fn open_folder_impl(
+    folders: &FolderSwitch<'_>,
+    path: &str,
+) -> Result<(OpenedFolder, bool), String> {
     if !std::path::Path::new(path).is_dir() {
         return Err(format!("{path} is not a folder"));
     }
@@ -51,6 +59,13 @@ async fn open_folder_impl(folders: &FolderSwitch<'_>, path: &str) -> Result<Open
     folders.reset();
     folders.roots.set(vec![root.clone()]);
     folders.roots.set_workspace(None);
+    #[cfg(not(test))]
+    let sandbox_added = {
+        crate::cmd_sandbox::set_current_single_file(None);
+        crate::cmd_sandbox::set_current_workspace_roots(std::slice::from_ref(&root))
+    };
+    #[cfg(test)]
+    let sandbox_added = false;
     if !already_open {
         crate::ext_process::host().notify_workspace(std::slice::from_ref(&root));
         crate::cmd_providers::apply_claude_integration(std::slice::from_ref(&root));
@@ -71,7 +86,7 @@ async fn open_folder_impl(folders: &FolderSwitch<'_>, path: &str) -> Result<Open
     // share the CPU with that frame and the graph view's boot. The symbol and analysis
     // indexes are not opened at all - they load on the first query that needs them.
     folders.deferred.record(vec![root.clone()]);
-    Ok(opened)
+    Ok((opened, sandbox_added))
 }
 
 /// The event the frontend listens to for external file changes; its payload is a `FsChange`.
@@ -293,7 +308,7 @@ mod open_folder_impl_tests {
         let sub = git.repo.join("src");
         std::fs::create_dir_all(&sub).unwrap();
         let state = StateSet::default();
-        let opened = tauri::async_runtime::block_on(open_folder_impl(
+        let (opened, _) = tauri::async_runtime::block_on(open_folder_impl(
             &state.switch(),
             &sub.display().to_string(),
         ))
@@ -315,7 +330,7 @@ mod open_folder_impl_tests {
         let plain = scratch.path("plain");
         std::fs::create_dir_all(&plain).unwrap();
         let state = StateSet::default();
-        let opened = tauri::async_runtime::block_on(open_folder_impl(
+        let (opened, _) = tauri::async_runtime::block_on(open_folder_impl(
             &state.switch(),
             &plain.display().to_string(),
         ))
@@ -500,6 +515,9 @@ pub async fn open_workspace(
     app: tauri::AppHandle,
     path: String,
 ) -> Result<OpenedWorkspace, String> {
+    if !std::path::Path::new(&path).is_file() {
+        return Err(format!("{path} is not a file"));
+    }
     let folders = FolderSwitch::from_app(&app);
     let text = std::fs::read_to_string(&path).map_err(|e| format!("read {path}: {e}"))?;
     let parsed: WorkspaceFile = serde_json::from_str(&ggs_base::jsonc::strip(&text))
@@ -535,13 +553,21 @@ pub async fn open_workspace(
         return Err(format!("{path} names no folder that exists"));
     }
 
-    folders.reset();
     let root_paths: Vec<String> = roots.iter().map(|root| root.root.clone()).collect();
+    folders.reset();
     folders.roots.set(root_paths.clone());
     folders.roots.set_workspace(Some(path.clone()));
+    #[cfg(not(test))]
+    {
+        crate::cmd_sandbox::set_current_single_file(None);
+        if crate::cmd_sandbox::set_current_workspace_roots(&root_paths) {
+            crate::cmd_sandbox::restart_sandboxed_backends(&app);
+        }
+    }
     crate::ext_process::host().notify_workspace(&[]);
     crate::cmd_providers::apply_claude_integration(&[]);
     crate::remote_host::notify_folders(&root_paths);
+    crate::cmd_sandbox::emit_sandbox_status(&app);
 
     // The Quick Open prefetch stays on the open path (cheap, and the first Ctrl+P can come
     // at any moment); the watchers wait for the first painted frame,
@@ -695,12 +721,16 @@ pub async fn boot_context(app: tauri::AppHandle) -> Result<BootContext, String> 
     let (opened, opened_for) =
         if !reloaded && file.is_none() && actions.is_empty() && workspace.is_none() {
             match repo.clone() {
-                Some(folder) => (
-                    open_folder_impl(&FolderSwitch::from_app(&app), &folder)
+                Some(folder) => {
+                    let res = open_folder_impl(&FolderSwitch::from_app(&app), &folder)
                         .await
-                        .ok(),
-                    Some(folder),
-                ),
+                        .ok()
+                        .map(|(opened, _)| opened);
+                    if res.is_some() {
+                        crate::cmd_sandbox::emit_sandbox_status(&app);
+                    }
+                    (res, Some(folder))
+                }
                 None => (None, None),
             }
         } else {
@@ -731,10 +761,22 @@ pub fn open_single_file(app: tauri::AppHandle, path: String) -> Result<(), Strin
     let folders = FolderSwitch::from_app(&app);
     folders.reset();
     folders.roots.clear();
+    #[cfg(not(test))]
+    let ws_changed = {
+        crate::cmd_sandbox::set_current_single_file(Some(&path));
+        crate::cmd_sandbox::set_current_workspace_roots(&[])
+    };
     app.state::<LaunchState>().set_single_file(Some(path));
     crate::ext_process::host().notify_workspace(&[]);
     crate::cmd_providers::apply_claude_integration(&[]);
     crate::remote_host::notify_folders(&[]);
+    #[cfg(not(test))]
+    {
+        if ws_changed {
+            crate::cmd_sandbox::restart_sandboxed_backends(&app);
+        }
+        crate::cmd_sandbox::emit_sandbox_status(&app);
+    }
     Ok(())
 }
 
@@ -746,7 +788,12 @@ pub fn close_folder(app: tauri::AppHandle) {
     app.state::<LaunchState>().set_single_file(None);
     folders.reset();
     folders.roots.clear();
+    crate::cmd_sandbox::set_current_single_file(None);
+    if crate::cmd_sandbox::set_current_workspace_roots(&[]) {
+        crate::cmd_sandbox::restart_sandboxed_backends(&app);
+    }
     crate::ext_process::host().notify_workspace(&[]);
     crate::cmd_providers::apply_claude_integration(&[]);
     crate::remote_host::notify_folders(&[]);
+    crate::cmd_sandbox::emit_sandbox_status(&app);
 }

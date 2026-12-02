@@ -153,6 +153,7 @@ ggs-analysis = { path = "crates/ggs-analysis" }
 ggs-mcp = { path = "crates/ggs-mcp" }
 ggs-ext = { path = "crates/ggs-ext" }
 ggs-providers = { path = "crates/ggs-providers" }
+ggs-sandbox = { path = "crates/ggs-sandbox" }
 ggs-testkit = { path = "crates/ggs-testkit" }
 
 # The pretend Node runtime's parser, carrying one upstream gap fix: Boa's class-expression
@@ -275,6 +276,8 @@ ggs-mcp = { workspace = true }
 ggs-ext = { workspace = true }
 # The AI provider bridge's engine (module 12's provider half).
 ggs-providers = { workspace = true }
+# OS Sandbox configuration, command/PATH allowlists & Global Sandbox (module 24).
+ggs-sandbox = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 portable-pty = { workspace = true }

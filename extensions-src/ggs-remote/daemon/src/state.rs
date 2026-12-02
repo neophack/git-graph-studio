@@ -35,11 +35,12 @@ pub enum TrayState {
     Error(String),
 }
 
-/// Short-lived one-time secrets: pair-page tickets, unlock tokens, download tickets.
+/// Short-lived one-time secrets: pair-page tickets, unlock tokens, 2FA sandbox-unlock tokens, download tickets.
 #[derive(Default)]
 pub struct Tickets {
     pair: HashMap<String, Instant>,
     unlock: HashMap<String, Instant>,
+    sandbox_unlock: HashMap<String, (Instant, String)>,
     download: HashMap<String, (Instant, DownloadTicket)>,
 }
 
@@ -86,6 +87,25 @@ impl Tickets {
         self.unlock.contains_key(t)
     }
 
+    /// Short-lived token bound to a remote session after passing 2FA (password + TOTP) to
+    /// access or modify sandbox settings remotely.
+    pub fn issue_sandbox_unlock(&mut self, session_token_hash: &str) -> String {
+        let t = token(24);
+        self.sandbox_unlock.insert(
+            t.clone(),
+            (Instant::now() + UNLOCK_TTL, session_token_hash.to_owned()),
+        );
+        t
+    }
+
+    pub fn check_sandbox_unlock(&mut self, t: &str, session_token_hash: &str) -> bool {
+        let now = Instant::now();
+        self.sandbox_unlock.retain(|_, (until, _)| *until > now);
+        self.sandbox_unlock
+            .get(t)
+            .is_some_and(|(_, owner)| owner == session_token_hash)
+    }
+
     pub fn issue_download(&mut self, ticket: DownloadTicket) -> String {
         let t = token(24);
         self.download
@@ -102,6 +122,12 @@ impl Tickets {
 
     pub fn clear_unlocks(&mut self) {
         self.unlock.clear();
+        self.sandbox_unlock.clear();
+    }
+
+    pub fn revoke_sandbox_unlocks_for(&mut self, session_token_hash: &str) {
+        self.sandbox_unlock
+            .retain(|_, (_, owner)| owner != session_token_hash);
     }
 }
 
@@ -272,6 +298,10 @@ impl Daemon {
     /// Sign one device out.
     pub fn revoke(&self, token_hash: &str) {
         self.sessions.lock().unwrap().remove_by_hash(token_hash);
+        self.tickets
+            .lock()
+            .unwrap()
+            .revoke_sandbox_unlocks_for(token_hash);
         self.resource_tokens
             .lock()
             .unwrap()

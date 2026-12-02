@@ -331,9 +331,40 @@ fn tls_for(current: &serde_json::Value, scheme: &str) -> serde_json::Value {
     tls
 }
 
+/// A `--global-sandbox` answer — `on`/`true`/`yes` or `off`/`false`/`no`; empty keeps current.
+fn parse_global_sandbox(text: &str) -> Result<Option<bool>, String> {
+    match text.trim().to_ascii_lowercase().as_str() {
+        "" => Ok(None),
+        "on" | "true" | "yes" | "1" | "y" => Ok(Some(true)),
+        "off" | "false" | "no" | "0" | "n" => Ok(Some(false)),
+        other => Err(format!(
+            "global-sandbox must be on or off, not `{other}`"
+        )),
+    }
+}
+
+/// A `--remote-paths` answer — `sandbox` (`sandbox-only`) or `all`; empty keeps current.
+fn parse_remote_paths(text: &str) -> Result<Option<&'static str>, String> {
+    match text.trim().to_ascii_lowercase().as_str() {
+        "" => Ok(None),
+        "sandbox" | "sandbox-only" => Ok(Some("sandbox-only")),
+        "all" => Ok(Some("all")),
+        other => Err(format!(
+            "remote-paths must be sandbox or all, not `{other}`"
+        )),
+    }
+}
+
 fn daemon_status(daemon: &Path) -> Result<serde_json::Value, String> {
     let body = daemon_cli(daemon, &["admin", "GET", "/admin/status"], None)?;
     serde_json::from_str(&body).map_err(|e| format!("daemon status: {e}"))
+}
+
+fn daemon_sandbox(daemon: &Path) -> serde_json::Value {
+    daemon_cli(daemon, &["admin", "GET", "/admin/sandbox"], None)
+        .ok()
+        .and_then(|body| serde_json::from_str(&body).ok())
+        .unwrap_or_else(|| serde_json::json!({}))
 }
 
 /// The whole configuration pass. Exits the process itself (the caller is a one-shot CLI
@@ -374,18 +405,79 @@ fn configure(args: &[String]) -> Result<(), String> {
     println!("  service: {outcome}");
 
     // 2. The access password — through the loopback admin API, the value on a stdin pipe
-    //    (never an argv). An empty answer keeps whatever password is already set.
+    //    (never an argv). Setting or resetting the password ALSO resets the Google
+    //    Authenticator TOTP 2FA secret and displays its QR code directly in the terminal.
     let password = flag(args, "--password")
         .unwrap_or_else(|| prompt_password("Access password (empty keeps the current one): "));
     if !password.is_empty() {
-        daemon_cli(
+        let resp_raw = daemon_cli(
             &daemon,
             &["admin", "POST", "/admin/password", "-"],
             Some(&serde_json::json!({ "password": password }).to_string()),
         )?;
         println!("  password: set (every signed-in device signs in again)");
+        if let Ok(resp) = serde_json::from_str::<serde_json::Value>(&resp_raw) {
+            if let Some(qr) = resp["totpQr"].as_str().filter(|s| !s.is_empty()) {
+                println!();
+                println!("  Google Authenticator (2FA for remote sandbox settings) — scan with your phone:");
+                println!("{qr}");
+            }
+            if let Some(secret) = resp["totpSecret"].as_str().filter(|s| !s.is_empty()) {
+                println!("  2FA secret key: {secret}");
+            }
+            if let Some(uri) = resp["totpUri"].as_str().filter(|s| !s.is_empty()) {
+                println!("  2FA otpauth URI: {uri}");
+            }
+        }
     } else {
         println!("  password: unchanged");
+    }
+
+    // 2b. Sandbox mode (Global Sandbox on/off) & Remote Path Scope (sandbox-only / all).
+    let sandbox_cur = daemon_sandbox(&daemon);
+    let cur_global = sandbox_cur["globalSandbox"].as_bool().unwrap_or(false);
+    let cur_scope = sandbox_cur["remotePathScope"]
+        .as_str()
+        .unwrap_or("sandbox-only");
+    let global_sandbox = match flag_present(args, "--global-sandbox") {
+        Some(given) => parse_global_sandbox(&given)?,
+        None => parse_global_sandbox(&prompt(&format!(
+            "Global sandbox mode, on or off (empty keeps {}): ",
+            if cur_global { "on" } else { "off" }
+        )))?,
+    };
+    let remote_paths = match flag_present(args, "--remote-paths") {
+        Some(given) => parse_remote_paths(&given)?,
+        None => parse_remote_paths(&prompt(&format!(
+            "Remote path visibility, sandbox or all (empty keeps {cur_scope}): "
+        )))?,
+    };
+    let mut sb_patch = serde_json::Map::new();
+    if let Some(gs) = global_sandbox.filter(|&v| v != cur_global) {
+        sb_patch.insert("globalSandbox".into(), gs.into());
+    }
+    if let Some(rp) = remote_paths.filter(|&v| v != cur_scope) {
+        sb_patch.insert("remotePathScope".into(), rp.into());
+    }
+    if sb_patch.is_empty() {
+        println!(
+            "  sandbox: unchanged (globalSandbox={}, remotePathScope={})",
+            if cur_global { "on" } else { "off" },
+            cur_scope
+        );
+    } else {
+        daemon_cli(
+            &daemon,
+            &["admin", "PUT", "/admin/sandbox", "-"],
+            Some(&serde_json::Value::Object(sb_patch).to_string()),
+        )?;
+        let next_global = global_sandbox.unwrap_or(cur_global);
+        let next_scope = remote_paths.unwrap_or(cur_scope);
+        println!(
+            "  sandbox: globalSandbox={}, remotePathScope={}",
+            if next_global { "on" } else { "off" },
+            next_scope
+        );
     }
 
     // 3. The LAN listener: its port, protocol and bind address (empty answers keep the

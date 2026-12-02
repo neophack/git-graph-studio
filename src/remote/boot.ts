@@ -15,6 +15,7 @@ import { installRemoteShell } from './shell';
 import { installRemoteSessionHooks } from './desktopHooks';
 import { noteExternalPresence } from './presence';
 import { requestedMode } from './mirror/uiMode';
+import { installVSCodeSelectDropdown } from '../platform/ui/selectDropdown';
 import './remote.css';
 
 function status(text: string): void {
@@ -80,6 +81,7 @@ async function boot(): Promise<void> {
 		if (info) noteExternalPresence('main', info.visible && !info.minimized);
 	});
 	status('Loading Git Graph Studio…');
+	installVSCodeSelectDropdown(document);
 	await import('./app/main');
 	installRemoteShell();
 }

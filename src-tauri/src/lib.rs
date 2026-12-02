@@ -39,6 +39,7 @@ pub mod cmd_fs;
 pub mod cmd_fuzzy;
 pub mod cmd_media;
 pub mod cmd_providers;
+pub mod cmd_sandbox;
 pub mod cmd_scm;
 pub mod cmd_search;
 pub mod cmd_symbols;
@@ -82,7 +83,8 @@ mod desktop {
     use crate::window::{apply_webkit_compat, boot_started, revalidate_assets, stamp};
     use crate::{
         app_update, can_commands, cmd_analysis, cmd_app, cmd_assoc, cmd_dbc, cmd_dts, cmd_elf,
-        cmd_ext, cmd_fs, cmd_fuzzy, cmd_media, cmd_providers, cmd_scm, cmd_search, cmd_symbols,
+        cmd_ext, cmd_fs, cmd_fuzzy, cmd_media, cmd_providers, cmd_sandbox, cmd_scm, cmd_search,
+        cmd_symbols,
         csv_commands, dump_commands, ext_child, ext_gallery, ext_process, mcp, measure, pty,
         remote_debug, remote_host, viewer_commands,
     };
@@ -113,13 +115,27 @@ mod desktop {
     }
 
     #[tauri::command]
-    fn keybindings_write(contents: String) -> Result<(), String> {
+    fn keybindings_write(
+        webview: tauri::Webview,
+        request: tauri::ipc::Request<'_>,
+        contents: String,
+    ) -> Result<(), String> {
+        if cmd_sandbox::is_remote_caller(&webview, &request) {
+            return Err("KEYBINDINGS_REMOTE_FORBIDDEN: 远程会话不允许修改本机快捷键配置".to_owned());
+        }
         // Atomic: a second running instance may be reading or writing the same file.
         ggs_base::fsx::atomic_write(&keybindings_file()?, contents.as_bytes())
     }
 
     #[tauri::command]
-    fn settings_write(contents: String) -> Result<(), String> {
+    fn settings_write(
+        webview: tauri::Webview,
+        request: tauri::ipc::Request<'_>,
+        contents: String,
+    ) -> Result<(), String> {
+        if cmd_sandbox::is_remote_caller(&webview, &request) {
+            return Err("SETTINGS_REMOTE_FORBIDDEN: 远程会话不允许修改本机设置".to_owned());
+        }
         // Atomic: a second running instance may be reading or writing the same file.
         ggs_base::fsx::atomic_write(&settings_file()?, contents.as_bytes())
     }
@@ -184,6 +200,8 @@ mod desktop {
         // PATH, so an extension's own git discovery finds the same install the app
         // runs — git.rs owns the answer, ext_process stays git-agnostic.
         ggs_ext::process::add_spawn_env_source(ggs_git::runner::backend_env);
+        // OS Sandbox process wrapping for non-exempt extension backends.
+        ggs_ext::process::set_spawn_wrapper(cmd_sandbox::wrap_ext_backend);
         // The app's own executable, for whatever an extension starts on the app's behalf
         // (the Remote Access daemon launches new windows with it). Set before any thread
         // exists; every backend and every frame's `process.env` inherits it.
@@ -861,7 +879,10 @@ mod desktop {
                 remote_debug::remote_debug_snapshot,
                 remote_host::remote_host_hide_main,
                 remote_host::remote_mirror_fit,
-                remote_host::remote_mirror_focus
+                remote_host::remote_mirror_focus,
+                cmd_sandbox::sandbox_status,
+                cmd_sandbox::sandbox_update_config,
+                cmd_sandbox::sandbox_kill_process
             ])
             .build(tauri::generate_context!())
             .expect("error while building Git Graph Studio")

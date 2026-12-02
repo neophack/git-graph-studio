@@ -18,7 +18,7 @@
 			{ "command": "ggsRemote.showPage", "title": "Open", "category": "Remote Access" },
 			{ "command": "ggsRemote.copyLink", "title": "Copy Link", "category": "Remote Access" },
 			{ "command": "ggsRemote.pair", "title": "Show Pairing QR Code in the Browser", "category": "Remote Access" },
-			{ "command": "ggsRemote.changePassword", "title": "Set or Change Password", "category": "Remote Access" },
+			{ "command": "ggsRemote.changePassword", "title": "Settings", "category": "Remote Access" },
 			{ "command": "ggsRemote.signOutAll", "title": "Sign Out All Devices", "category": "Remote Access" },
 			{ "command": "ggsRemote.toggle", "title": "Pause / Resume", "category": "Remote Access" },
 			{ "command": "ggsRemote.restartService", "title": "Restart Background Service", "category": "Remote Access" },

@@ -255,6 +255,7 @@ export const bootMethods: ThisType<Workbench> = {
 		register({ id: 'workbench.showExtensions', title: 'Extensions', category: 'View', keybinding: 'Ctrl+Shift+X', run: () => this.showView('extensions') });
 		register({ id: 'workbench.showAnalysis', title: 'Analysis', category: 'View', keybinding: 'Ctrl+Shift+A', run: () => this.showView('analysis') });
 		register({ id: 'workbench.showSymbolWindow', title: 'Symbol Window', category: 'View', keybinding: 'Alt+L', run: () => this.showView('symbolWindow') });
+		register({ id: 'workbench.showSandbox', title: 'Sandbox', category: 'View', keybinding: 'Alt+B', run: () => this.showView('sandbox') });
 		// The Symbol Window's and its relation graph's own commands: the relation
 		// window's three-view cycle, the outline tree's expand set and the sort cycle.
 		register({ id: 'relations.nextView', title: 'Next Relation Window View', category: 'View', run: () => this.symbolWindow.cycleRelationView() });
@@ -268,6 +269,8 @@ export const bootMethods: ThisType<Workbench> = {
 		registerZhCnText({
 			'Symbol Window': '符号窗口',
 			'Symbols (Alt+L)': '符号 (Alt+L)',
+			'Sandbox': '沙盒',
+			'Sandbox (Alt+B)': '沙盒 (Alt+B)',
 			'Next Relation Window View': '下一个关系窗口视图',
 			'Open Relation Graph in Editor Tab': '在编辑器标签页中打开关系图',
 			'Expand All': '全部展开',
@@ -963,6 +966,9 @@ export const bootMethods: ThisType<Workbench> = {
 		// External `ggs://` URI callbacks (OAuth sign-in for Kimi Code, Antigravity, etc.).
 		void listen<{ uris?: string[] }>('studio://open-uri', (event) => {
 			for (const uri of event.payload?.uris ?? []) void this.extensionHost.handleUri(uri);
+		}).then((unlisten) => this.trackUnlisten(unlisten)).catch(() => undefined);
+		void listen('studio://sandbox-status', () => {
+			void this.sandbox.refresh();
 		}).then((unlisten) => this.trackUnlisten(unlisten)).catch(() => undefined);
 		// Remote Access (module 19): what this window shows, for the window picker's cards.
 		const stopSummary = hook('summaryReporter')({ tabs: () => this.editors.contentSummary(), scmChanges: () => this.scmChangeCount });

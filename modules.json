@@ -411,6 +411,20 @@
       "tests": [
         "tests/devTree.test.ts"
       ]
+    },
+    {
+      "id": 24,
+      "name": "Sandbox",
+      "mission": "OS sandbox isolation, granular network access policies (all/external/internal/none), Sandbox sidebar, and Global Sandbox directory confinement (local-only settings)",
+      "ts": [
+        "src/features/sandbox/",
+        "src/platform/ipc/sandbox.ts"
+      ],
+      "rust": [
+        "src-tauri/crates/ggs-sandbox/",
+        "src-tauri/src/cmd_sandbox.rs"
+      ],
+      "tests": []
     }
   ]
 }

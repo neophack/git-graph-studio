@@ -131,9 +131,14 @@ fn bundled_packages(app: &tauri::AppHandle) -> Vec<ggs_ext::BundledPackage> {
 #[tauri::command]
 pub fn ext_install_from_vsix(
     app: tauri::AppHandle,
+    webview: tauri::Webview,
+    request: tauri::ipc::Request<'_>,
     state: tauri::State<'_, ggs_ext::process::ExtHost>,
     path: String,
 ) -> Result<ExtInfo, String> {
+    if crate::cmd_sandbox::is_remote_caller(&webview, &request) {
+        return Err("EXT_INSTALL_REMOTE_FORBIDDEN: 远程会话不允许安装新插件".to_owned());
+    }
     let dir = extensions_dir(&app)?;
     // The old install's backend cannot outlive the directory its exe lives in.
     let manifest = read_vsix_manifest(Path::new(&path))?;
@@ -149,9 +154,14 @@ pub fn ext_install_from_vsix(
 #[tauri::command]
 pub fn ext_install_bundled(
     app: tauri::AppHandle,
+    webview: tauri::Webview,
+    request: tauri::ipc::Request<'_>,
     state: tauri::State<'_, ggs_ext::process::ExtHost>,
     ext_id: String,
 ) -> Result<ExtInfo, String> {
+    if crate::cmd_sandbox::is_remote_caller(&webview, &request) {
+        return Err("EXT_INSTALL_REMOTE_FORBIDDEN: 远程会话不允许安装新插件".to_owned());
+    }
     let dir = extensions_dir(&app)?;
     let package = bundled_packages(&app)
         .into_iter()
@@ -255,9 +265,14 @@ pub fn uninstall_stopping(
 #[tauri::command]
 pub fn ext_uninstall(
     app: tauri::AppHandle,
+    webview: tauri::Webview,
+    request: tauri::ipc::Request<'_>,
     state: tauri::State<'_, ggs_ext::process::ExtHost>,
     ext_id: String,
 ) -> Result<(), String> {
+    if crate::cmd_sandbox::is_remote_caller(&webview, &request) {
+        return Err("EXT_UNINSTALL_REMOTE_FORBIDDEN: 远程会话不允许卸载插件".to_owned());
+    }
     let dir = extensions_dir(&app)?;
     uninstall_stopping(&dir, &ext_id, &state)?;
     // A deliberate uninstall of a bundled package is remembered: the boot pass

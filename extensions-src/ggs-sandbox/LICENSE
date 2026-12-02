@@ -1,0 +1,6 @@
+GNU GENERAL PUBLIC LICENSE
+Version 3, 29 June 2007
+
+This extension (`ggs.sandbox`) and its `sandbox-bin` Rust helper are licensed under
+GPL-3.0-only, matching `hanafubuki-agent-sandbox`.
+See https://www.gnu.org/licenses/gpl-3.0.txt for the full license text.

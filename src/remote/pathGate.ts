@@ -110,8 +110,10 @@ export const PATH_GATED: Record<
 	read_file_raw: { args: ['path'] },
 	read_file_base64: { args: ['path'] },
 	read_file_chunk: { args: ['path'] },
+	read_file_chunk_raw: { args: ['path'] },
 	read_file_bytes_raw: { args: ['path'] },
 	hex_search: { args: ['path'] },
+	hex_compare_scan: { args: ['leftPath', 'rightPath'] },
 	file_probe: { args: ['path'] },
 	file_fingerprint: { args: ['path'] },
 	patch_file: { args: ['path'] },
@@ -143,6 +145,7 @@ export const PATH_GATED: Record<
 	search_replace_one: REPO_AND_PATH,
 	// Search, symbols, analysis — everything that walks a tree.
 	search_workspace: { args: ['repo'] },
+	search_workspace_advanced: { args: ['repo'] },
 	list_files: REPO_ANCHORED,
 	compare_dirs: { args: ['left', 'right'] },
 	hex_diff: { args: ['pathA', 'pathB'] },
@@ -162,6 +165,7 @@ export const PATH_GATED: Record<
 	symbol_tree: REPO_ANCHORED,
 	symbol_file_outline: REPO_AND_PATH,
 	symbol_relation_children: REPO_AND_PATH,
+	symbol_relation_graph: REPO_AND_PATH,
 	symbol_ref_stats: REPO_ANCHORED,
 	symbol_rename_preview: REPO_ANCHORED,
 	symbol_rename_apply: REPO_ANCHORED,
@@ -171,6 +175,7 @@ export const PATH_GATED: Record<
 	analysis_rebuild: REPO_ANCHORED,
 	analysis_clear_cache: REPO_ANCHORED,
 	analysis_metrics: REPO_ANCHORED,
+	analysis_metrics_filtered: REPO_ANCHORED,
 	analysis_dead_code: REPO_ANCHORED,
 	analysis_security: REPO_ANCHORED,
 	analysis_import_graph: REPO_ANCHORED,
@@ -233,6 +238,7 @@ export const PATH_GATED: Record<
 	scm_revert_commit: REPO_ANCHORED,
 	scm_stashes: REPO_ANCHORED,
 	scm_status: REPO_ANCHORED,
+	scm_diff: REPO_ANCHORED,
 	scm_open_diff: REPO_ANCHORED,
 	scm_sync: REPO_ANCHORED,
 	scm_tags: REPO_ANCHORED,
@@ -265,7 +271,8 @@ export const PATH_GATED: Record<
 	ext_fs: { args: ['path', 'to'], extensionRoots: true },
 	ext_page_file_chunk: { args: ['path', 'repo'], relativeAllowed: true },
 	ext_page_revision_bytes: { args: ['path', 'repo'], relativeAllowed: true },
-	ext_install_from_vsix: { args: ['path'], sameRootOnly: true },
+	// Integrated terminal working directory must stay inside the open roots.
+	pty_create: { args: ['cwd'] },
 	// The boundary's own gates: opening anything NEW is not a remote session's to do. The
 	// idempotent reopen of a workspace or single file already inside the open roots stays
 	// allowed (`sameRootOnly`); a plain folder's reopen rides `boot_context`'s roots answer
@@ -285,12 +292,11 @@ export const PATH_GATED: Record<
  *     `app_new_instance` would spawn a sibling process the session then cannot name. Opening
  *     NEW windows is what the picker's SPAWN is for.
  *  2. The PC's machine-level integrations, which a browser session must never reach: the
- *     settings file (`settings_write` — a session's settings are its device's own), the OS
- *     "open with" registrations (`assoc_apply`, `context_menu_apply`), the taskbar
- *     jump list (`jump_list_apply` — the PC's recents are the PC's shell) and the bridged
- *     claude-code shell refresh (`providers_shell_refresh`, which rewrites the spawn
- *     environment from the settings). (`user_path_apply` is no command at all — it runs at
- *     boot inside the backend — so it needs no gate entry.)
+ *     settings file (`settings_write`, `keybindings_write` — a session's settings are its
+ *     device's own), the OS "open with" registrations (`assoc_apply`, `context_menu_apply`),
+ *     the taskbar jump list (`jump_list_apply` — the PC's recents are the PC's shell),
+ *     installer/extension mutations (`app_update_install`, `ext_install_*`, `ext_uninstall`),
+ *     and AI provider credential/config mutations (`provider_*`).
  *  A remote session's transfers ride the confined wire commands — the chunked
  *  `fs_write_chunk` uploads (root-canonicalized server-side) and the daemon's
  *  `download_allowed` ticket downloads. (The desktop's `fs_import` / `fs_export` pair was
@@ -299,10 +305,26 @@ export const REFUSED_COMMANDS = new Set<string>([
 	'open_folder',
 	'app_new_instance',
 	'settings_write',
+	'keybindings_write',
 	'assoc_apply',
 	'context_menu_apply',
 	'jump_list_apply',
-	'providers_shell_refresh'
+	'providers_shell_refresh',
+	'provider_save',
+	'provider_delete',
+	'provider_activate',
+	'provider_import_ccswitch',
+	'provider_set_tweaks',
+	'provider_fetch_models',
+	'provider_test_connection',
+	'sandbox_status',
+	'sandbox_update_config',
+	'sandbox_kill_process',
+	'ext_install_from_vsix',
+	'ext_install_bundled',
+	'ext_gallery_install',
+	'ext_uninstall',
+	'app_update_install'
 ]);
 
 /** Whether the command needs the roots fetched at all — the cheap pre-check that keeps

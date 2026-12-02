@@ -118,6 +118,18 @@ pub fn status_json(daemon: &Daemon, open: bool) -> serde_json::Value {
         let all = qr_links(hub_base.as_deref(), &links);
         status["links"] = serde_json::json!(all);
         status["link"] = hub_base.or_else(|| links.first().cloned()).into();
+        let totp_secret = daemon.auth.totp_secret();
+        let totp_uri = daemon.auth.totp_uri();
+        status["totpEnabled"] = serde_json::json!(totp_secret.is_some());
+        status["totpSecret"] = serde_json::json!(totp_secret);
+        status["totpUri"] = serde_json::json!(totp_uri);
+        status["sandbox"] =
+            serde_json::to_value(crate::sandbox::SandboxConfig::load(&daemon.paths))
+                .unwrap_or(serde_json::Value::Null);
+    } else if !daemon.auth.is_set() {
+        status["sandbox"] =
+            serde_json::to_value(crate::sandbox::SandboxConfig::load(&daemon.paths))
+                .unwrap_or(serde_json::Value::Null);
     }
     status
 }
@@ -162,6 +174,32 @@ pub async fn password(
 ) -> Response {
     admin_only!(daemon, headers);
     super::api::set_password(&daemon, &body.password).await
+}
+
+pub async fn sandbox_get(State(daemon): State<Arc<Daemon>>, headers: HeaderMap) -> Response {
+    admin_only!(daemon, headers);
+    let cfg = crate::sandbox::SandboxConfig::load(&daemon.paths);
+    json_response(StatusCode::OK, serde_json::to_value(cfg).unwrap_or_default())
+}
+
+pub async fn sandbox_put(
+    State(daemon): State<Arc<Daemon>>,
+    headers: HeaderMap,
+    Json(patch): Json<serde_json::Value>,
+) -> Response {
+    admin_only!(daemon, headers);
+    let mut cfg = crate::sandbox::SandboxConfig::load(&daemon.paths);
+    if let Err(e) = cfg.apply_patch(&patch) {
+        return error(StatusCode::BAD_REQUEST, &e);
+    }
+    if let Err(e) = cfg.save(&daemon.paths) {
+        return error(StatusCode::INTERNAL_SERVER_ERROR, &e);
+    }
+    daemon.registry.changed();
+    json_response(
+        StatusCode::OK,
+        serde_json::json!({ "ok": true, "sandbox": cfg }),
+    )
 }
 
 pub async fn pause(State(daemon): State<Arc<Daemon>>, headers: HeaderMap) -> Response {

@@ -27,6 +27,7 @@ import { ExtensionsPanel } from '../features/extensions';
 import { clearBookmarks, listBookmarks, toggleBookmark } from '../features/editor';
 import { loadUserKeybindings, renderKeybindingsEditor, userKeybindingFor } from '../platform/keybindings';
 import { Panel } from './panel';
+import { SandboxView } from '../features/sandbox';
 import { SearchView, SymbolWindowView } from '../features/search';
 import { SourceControlView } from '../features/scm';
 import { t } from '../platform/i18n';
@@ -44,7 +45,7 @@ import { isCanLog, isDumpFile, isElfImage } from '../platform/fileIcons';
 
 import type { MenuDefinition } from './titlebar';
 
-export type ViewId = 'explorer' | 'search' | 'scm' | 'extensions' | 'analysis' | 'symbolWindow';
+export type ViewId = 'explorer' | 'search' | 'scm' | 'extensions' | 'analysis' | 'symbolWindow' | 'sandbox';
 
 /** One debounced burst of external file changes, as the backend watcher reports it. */
 export interface FsChange {
@@ -173,7 +174,7 @@ export class Workbench {
 
 	readonly panelSash: HTMLElement;
 
-	readonly views: Record<ViewId, HTMLElement> = { explorer: el('div', 'view'), search: el('div', 'view'), scm: el('div', 'view'), extensions: el('div', 'view'), analysis: el('div', 'view'), symbolWindow: el('div', 'view') };
+	readonly views: Record<ViewId, HTMLElement> = { explorer: el('div', 'view'), search: el('div', 'view'), scm: el('div', 'view'), extensions: el('div', 'view'), analysis: el('div', 'view'), symbolWindow: el('div', 'view'), sandbox: el('div', 'view') };
 
 	readonly activityItems: Record<string, HTMLElement> = {};
 
@@ -216,6 +217,8 @@ export class Workbench {
 	readonly analysis: AnalysisView;
 
 	readonly symbolWindow: SymbolWindowView;
+
+	readonly sandbox: SandboxView;
 
 	readonly extensionHost: ExtensionHost;
 
@@ -273,6 +276,10 @@ export class Workbench {
 		this.scm = new SourceControlView(this.views.scm, commands);
 		this.analysis = new AnalysisView(this.views.analysis);
 		this.symbolWindow = new SymbolWindowView(this.views.symbolWindow);
+		this.sandbox = new SandboxView(this.views.sandbox, {
+			onOpenFolder: (dir) => void this.openFolder(dir),
+			onOpenExtensions: () => this.showView('extensions')
+		});
 		this.extensionHost = new ExtensionHost();
 		// The SCM view's contributed entries (the graph button and the Gerrit actions) run
 		// through the host like the palette's — with their menu arguments (the repository a

@@ -274,6 +274,75 @@ document.getElementById('password-form').addEventListener('submit', async (event
 		response.data?.error === 'weak-password' ? t('weak') : response.status === 401 ? t('wrongPassword') : String(response.data?.error ?? response.status);
 });
 
+let sandboxToken = '';
+
+document.getElementById('sandbox-unlock-form').addEventListener('submit', async (event) => {
+	event.preventDefault();
+	const error = document.getElementById('sb-unlock-error');
+	error.textContent = '';
+	const response = await postJson('api/sandbox/unlock', {
+		totpCode: document.getElementById('sb-unlock-totp').value.trim()
+	});
+	if (response.ok && response.data?.sandboxToken) {
+		sandboxToken = response.data.sandboxToken;
+		document.getElementById('sb-unlock-totp').value = '';
+		const cfgRes = await fetch('api/sandbox/config', {
+			credentials: 'same-origin',
+			headers: { 'x-ggs-sandbox-token': sandboxToken }
+		});
+		if (cfgRes.ok) {
+			const sb = await cfgRes.json();
+			document.getElementById('rsb-enabled').checked = sb.enabled !== false;
+			document.getElementById('rsb-global').checked = Boolean(sb.globalSandbox);
+			document.getElementById('rsb-net').value = sb.networkMode || (sb.networkAccess === false ? 'none' : 'all');
+			document.getElementById('rsb-mode').value = sb.localMode || 'plugin';
+			document.getElementById('rsb-scope').value = sb.remotePathScope || 'sandbox-only';
+			document.getElementById('sandbox-unlock-form').hidden = true;
+			document.getElementById('remote-sandbox-form').hidden = false;
+		}
+		return;
+	}
+	const code = response.data?.error;
+	error.textContent =
+		code === 'wrong-totp' || response.status === 401
+			? t('totpWrong')
+			: code === 'totp-not-configured'
+				? t('totpNotConfigured')
+				: response.status === 429
+					? t('locked', { n: response.data?.retryAfter ?? 60 })
+					: String(code ?? response.status);
+});
+
+document.getElementById('remote-sandbox-form').addEventListener('submit', async (event) => {
+	event.preventDefault();
+	const error = document.getElementById('rsb-error');
+	const response = await fetch('api/sandbox/config', {
+		method: 'PUT',
+		credentials: 'same-origin',
+		headers: {
+			'content-type': 'application/json',
+			'x-ggs-sandbox-token': sandboxToken
+		},
+		body: JSON.stringify({
+			enabled: document.getElementById('rsb-enabled').checked,
+			globalSandbox: document.getElementById('rsb-global').checked,
+			networkMode: document.getElementById('rsb-net').value,
+			localMode: document.getElementById('rsb-mode').value,
+			remotePathScope: document.getElementById('rsb-scope').value
+		})
+	});
+	if (response.ok) {
+		error.textContent = t('saved');
+	} else if (response.status === 403) {
+		sandboxToken = '';
+		document.getElementById('remote-sandbox-form').hidden = true;
+		document.getElementById('sandbox-unlock-form').hidden = false;
+		error.textContent = '';
+	} else {
+		error.textContent = String(response.status);
+	}
+});
+
 document.getElementById('sign-out').addEventListener('click', async () => {
 	await postJson('api/logout', {});
 	toLogin();

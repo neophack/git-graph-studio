@@ -43,6 +43,42 @@
 				</div>
 				<p class="error" id="password-error"></p>
 			</form>
+			<h2 data-i18n="sandbox2faTitle"></h2>
+			<form id="sandbox-unlock-form">
+				<p class="muted" data-i18n="sandbox2faLocked"></p>
+				<div class="pw-row">
+					<input type="text" id="sb-unlock-totp" inputmode="numeric" pattern="[0-9 ]{6,8}" autocomplete="one-time-code" required data-i18n-placeholder="totpCode" data-i18n-aria="totpCode">
+					<button class="primary" data-i18n="sandbox2faUnlock"></button>
+				</div>
+				<p class="error" id="sb-unlock-error"></p>
+			</form>
+			<form id="remote-sandbox-form" hidden>
+				<label class="check"><input type="checkbox" id="rsb-enabled"> <span data-i18n="sandboxEnabled"></span></label>
+				<label class="check"><input type="checkbox" id="rsb-global"> <span data-i18n="sandboxGlobal"></span></label>
+				<label for="rsb-net" data-i18n="sandboxNetworkMode"></label>
+				<select id="rsb-net">
+					<option value="all" data-i18n="sandboxNetAll"></option>
+					<option value="external" data-i18n="sandboxNetExternal"></option>
+					<option value="internal" data-i18n="sandboxNetInternal"></option>
+					<option value="none" data-i18n="sandboxNetNone"></option>
+				</select>
+				<label for="rsb-mode" data-i18n="sandboxLocalMode"></label>
+				<select id="rsb-mode">
+					<option value="plugin">plugin</option>
+					<option value="workspace-write">workspace-write</option>
+					<option value="read-only">read-only</option>
+					<option value="off">off</option>
+				</select>
+				<label for="rsb-scope" data-i18n="remotePathScope"></label>
+				<select id="rsb-scope">
+					<option value="sandbox-only" data-i18n="remotePathSandboxOnly"></option>
+					<option value="all" data-i18n="remotePathAll"></option>
+				</select>
+				<div class="row" style="margin-top:10px">
+					<button class="primary" data-i18n="save"></button>
+				</div>
+				<p class="error" id="rsb-error"></p>
+			</form>
 			<h2 data-i18n="devices"></h2>
 			<ul class="devices" id="devices"></ul>
 		</details>

@@ -57,6 +57,11 @@ pub fn public_router(daemon: Arc<Daemon>) -> Router {
         .route("/api/devices", get(api::devices))
         .route("/api/devices/{id}", delete(api::remove_device))
         .route("/api/download-ticket", post(api::download_ticket))
+        .route("/api/sandbox/unlock", post(api::sandbox_unlock))
+        .route(
+            "/api/sandbox/config",
+            get(api::sandbox_get).put(api::sandbox_put),
+        )
         .route("/w/{inst}/v/{ver}/{*path}", get(assets::app_asset))
         .route("/w/{inst}/ggs/{tok}/{*path}", get(assets::ext_asset))
         .route("/w/{inst}/download", get(assets::download))
@@ -67,7 +72,7 @@ pub fn public_router(daemon: Arc<Daemon>) -> Router {
         .with_state(daemon)
 }
 
-/// The loopback router: the Relay link, the pair page and the admin API.
+/// The loopback router: the Relay link, the settings/pair page and the admin API.
 pub fn loopback_router(daemon: Arc<Daemon>) -> Router {
     Router::new()
         .route("/relay", get(crate::relay_link::relay_handler))
@@ -75,6 +80,11 @@ pub fn loopback_router(daemon: Arc<Daemon>) -> Router {
         .route("/pair/unlock", post(api::pair_unlock))
         .route("/pair/state", get(api::pair_state))
         .route("/pair/password", post(api::pair_password))
+        .route("/pair/totp/reset", post(api::pair_totp_reset))
+        .route(
+            "/pair/sandbox",
+            get(api::pair_sandbox_get).put(api::pair_sandbox_put),
+        )
         .route("/pair/hub/connect", post(api::pair_hub_connect))
         .route("/pair/hub/disconnect", post(api::pair_hub_disconnect))
         .route("/pair/listener", post(api::pair_listener))
@@ -83,6 +93,10 @@ pub fn loopback_router(daemon: Arc<Daemon>) -> Router {
         .route("/static/{file}", get(pages::static_file))
         .route("/admin/status", get(admin::status))
         .route("/admin/password", post(admin::password))
+        .route(
+            "/admin/sandbox",
+            get(admin::sandbox_get).put(admin::sandbox_put),
+        )
         .route("/admin/pause", post(admin::pause))
         .route("/admin/resume", post(admin::resume))
         .route("/admin/devices", get(admin::devices))

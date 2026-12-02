@@ -137,11 +137,16 @@ pub async fn app_update_check(app: tauri::AppHandle) -> Result<Option<AppUpdate>
 #[tauri::command]
 pub async fn app_update_install(
     app: tauri::AppHandle,
+    webview: tauri::Webview,
+    request: tauri::ipc::Request<'_>,
     state: tauri::State<'_, AppUpdateState>,
     download_url: String,
     mirror: Option<String>,
     on_progress: Channel<GalleryProgress>,
 ) -> Result<UpdateInstallOutcome, String> {
+    if crate::cmd_sandbox::is_remote_caller(&webview, &request) {
+        return Err("APP_UPDATE_REMOTE_FORBIDDEN: 远程会话不允许执行应用更新安装".to_owned());
+    }
     let mirror = github_mirror(mirror)?;
     state.cancelled.store(false, Ordering::Relaxed);
     let cancelled = Arc::clone(&state.cancelled);

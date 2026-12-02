@@ -1,7 +1,6 @@
-// The loopback pair page (docs/ggs-remote-plan.md §7.6, §7.9, R19): opened from the tray or
-// the Remote Access page with a one-time ticket; nothing — no address, no QR code — shows
-// until the access password unlocks it, and it locks again after five minutes. The first
-// visit on a fresh install sets the password instead.
+// The loopback Settings page (docs/ggs-remote-plan.md §7.6, §7.9, R19): unified entry
+// for access password, Google Authenticator 2FA QR code, Sandbox & Remote Path Scope
+// settings, pairing links, Relay server, LAN listener, and CA certificate.
 import { t, translate, el, postJson } from './i18n.js';
 
 translate();
@@ -12,6 +11,22 @@ let relockTimer;
 const show = (id, visible) => {
 	document.getElementById(id).hidden = !visible;
 };
+
+async function putJson(url, body) {
+	const response = await fetch(url, {
+		method: 'PUT',
+		headers: { 'content-type': 'application/json' },
+		credentials: 'same-origin',
+		body: JSON.stringify(body ?? {})
+	});
+	let data = null;
+	try {
+		data = await response.json();
+	} catch {
+		data = null;
+	}
+	return { ok: response.ok, status: response.status, data };
+}
 
 async function state() {
 	const response = await fetch(`pair/state?t=${encodeURIComponent(ticket)}&u=${encodeURIComponent(unlock)}`);
@@ -30,6 +45,35 @@ function relativeTime(secs) {
 	return `${Math.round(ago / 3600)} h`;
 }
 
+function renderTotp(status) {
+	const visible = Boolean(status.unlocked && status.totpUri && status.totpSecret);
+	show('totp-card', visible);
+	if (!visible) return;
+	const qr = document.getElementById('totp-qr');
+	qr.replaceChildren(
+		el(
+			'div',
+			{ class: 'link' },
+			el('img', {
+				alt: 'Google Authenticator 2FA QR',
+				src: `pair/qr?t=${encodeURIComponent(ticket)}&u=${encodeURIComponent(unlock)}&text=${encodeURIComponent(status.totpUri)}`
+			})
+		)
+	);
+	document.getElementById('totp-secret').textContent = status.totpSecret;
+}
+
+function renderSandbox(status, visible) {
+	show('sandbox-card', visible);
+	if (!visible || !status.sandbox) return;
+	const sb = status.sandbox;
+	document.getElementById('sb-enabled').checked = sb.enabled !== false;
+	document.getElementById('sb-global').checked = Boolean(sb.globalSandbox);
+	document.getElementById('sb-net').value = sb.networkMode || (sb.networkAccess === false ? 'none' : 'all');
+	document.getElementById('sb-mode').value = sb.localMode || 'plugin';
+	document.getElementById('sb-remote-scope').value = sb.remotePathScope || 'sandbox-only';
+}
+
 async function render() {
 	const status = await state();
 	if (!status) return;
@@ -38,17 +82,11 @@ async function render() {
 	show('unlocked', status.unlocked);
 	show('change', status.unlocked);
 	show('ca', status.unlocked && status.tls?.mode === 'self-signed');
-	// The server card rides the set-password screen while no password exists (a server
-	// saved ahead is held and connects the moment one lands); once one does it shows only
-	// after the unlock, like the LAN card — the relay carries this PC's link, and moving
-	// it is a password-guarded change (2026-11-14).
+	renderTotp(status);
+	renderSandbox(status, !status.passwordSet || status.unlocked);
 	renderRelay(status, !status.passwordSet || status.unlocked);
-	// The LAN card moves the address every signed-in device is on: before a password it
-	// rides the ticket (like the first password), after one the unlock.
 	renderLan(status, !status.passwordSet || status.unlocked);
 	if (!status.unlocked) return;
-	// While the relay is online its link is the one QR shown (the LAN codes hide,
-	// 2026-10-12) — the intro says so; otherwise the LAN scan line stands.
 	document.getElementById('links-intro').textContent =
 		status.hub?.state === 'online' ? t('linksRelay') : t('links');
 	const links = document.getElementById('links');
@@ -68,8 +106,6 @@ async function render() {
 	const foreign = document.getElementById('foreign');
 	foreign.textContent = status.lastForeignAccess ? t('lastForeign', { t: relativeTime(status.lastForeignAccess) }) : t('firewall');
 	document.getElementById('fingerprint').textContent = status.tls?.caFingerprint ?? '';
-	// The CA anchors on a LAN link: the certificate belongs to the daemon's own listener,
-	// not the relay that (when online) leads `links`.
 	const first = status.lanLinks?.[0] ?? status.links?.[0];
 	if (first) {
 		document.getElementById('ca-ios').href = new URL('ca.mobileconfig', first).href;
@@ -82,6 +118,42 @@ async function render() {
 		document.getElementById('unlock-error').textContent = t('relocked');
 	}, 5 * 60 * 1000);
 }
+
+document.getElementById('sandbox-form').addEventListener('submit', async (event) => {
+	event.preventDefault();
+	const error = document.getElementById('sb-error');
+	const response = await putJson('pair/sandbox', {
+		ticket,
+		unlock,
+		patch: {
+			enabled: document.getElementById('sb-enabled').checked,
+			globalSandbox: document.getElementById('sb-global').checked,
+			networkMode: document.getElementById('sb-net').value,
+			localMode: document.getElementById('sb-mode').value,
+			remotePathScope: document.getElementById('sb-remote-scope').value
+		}
+	});
+	if (response.ok) {
+		error.textContent = t('saved');
+		render();
+	} else {
+		const message = String(response.data?.error ?? response.status);
+		alert(message);
+		error.textContent = message;
+	}
+});
+
+document.getElementById('totp-reset').addEventListener('click', async () => {
+	const error = document.getElementById('totp-error');
+	const response = await postJson('pair/totp/reset', { ticket, unlock });
+	if (response.ok) {
+		if (response.data?.unlock) unlock = response.data.unlock;
+		error.textContent = t('saved');
+		render();
+	} else {
+		error.textContent = String(response.data?.error ?? response.status);
+	}
+});
 
 function renderLan(status, visible) {
 	show('lan', visible);
@@ -118,7 +190,6 @@ document.getElementById('lan-form').addEventListener('submit', async (event) => 
 	if (response.ok) {
 		error.textContent = t('saved');
 		render();
-		// The listener rebinds asynchronously; look again once it has.
 		if (response.data?.rebind) setTimeout(render, 2500);
 	} else {
 		const message = String(response.data?.error ?? response.status);
@@ -203,7 +274,10 @@ async function setPassword(input, errorId) {
 	if (response.ok) {
 		unlock = response.data.unlock;
 		error.textContent = t('saved');
-		render();
+		await render();
+		// Scroll directly to the newly generated Google Authenticator QR code so the user
+		// adds it to their phone right away.
+		document.getElementById('totp-card')?.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
 	} else {
 		const message = response.data?.error === 'weak-password' ? t('weak') : String(response.data?.error ?? response.status);
 		alert(message);

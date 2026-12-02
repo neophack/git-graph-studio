@@ -300,6 +300,18 @@ if (bundleRemote === '1') {
 	console.log('ggs-remote: not packed (GGS_BUNDLE_GGS_REMOTE=1 packs it into a dev run)');
 }
 
+/* Sandbox (GPL-3.0-only, hanafubuki-agent-sandbox): packed as an independent VSIX
+ * (`sandbox.vsix`) so it appears in the Extensions list and can be installed/uninstalled
+ * cleanly without infecting the MIT-licensed GGS core. */
+const bundleSandbox = process.env.GGS_BUNDLE_SANDBOX ?? (buildPass ? '1' : '0');
+if (bundleSandbox === '1') {
+	const packer = join(appDir, 'extensions-src', 'ggs-sandbox', 'build.mjs');
+	const packed = spawnSync(process.execPath, [packer, '--out', join(bundledDir, 'sandbox.vsix')], { stdio: 'inherit' });
+	if (packed.status !== 0) throw new Error('packing Sandbox extension failed');
+} else {
+	console.log('sandbox: not packed (GGS_BUNDLE_SANDBOX=1 packs it into a dev run)');
+}
+
 /* The remote workbench build (vite.remote.config.ts → dist/remote/) is what an instance
  * serves to the GGS Remote daemon. A build pass makes it after the main build
  * (`npm run build:vite`); a dev start makes it once when it is missing, since the debug

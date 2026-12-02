@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <base href="/">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>GGS Remote</title>
+<title>GGS Remote Settings</title>
 <link rel="stylesheet" href="static/style.css">
 <link rel="icon" href="static/icon.svg">
 <script src="lang.js"></script>
@@ -33,6 +33,47 @@
 			<div class="links" id="links"></div>
 			<p class="muted" id="foreign"></p>
 		</div>
+	</section>
+	<section class="card" id="totp-card" hidden>
+		<h2 data-i18n="totpTitle"></h2>
+		<p class="muted" data-i18n="totpHint"></p>
+		<div class="links" id="totp-qr"></div>
+		<p><span data-i18n="totpSecret"></span>: <code id="totp-secret"></code></p>
+		<div class="row">
+			<button id="totp-reset" data-i18n="totpReset"></button>
+		</div>
+		<p class="error" id="totp-error"></p>
+	</section>
+	<section class="card" id="sandbox-card" hidden>
+		<h2 data-i18n="sandboxTitle"></h2>
+		<p class="muted" data-i18n="sandboxHint"></p>
+		<form id="sandbox-form">
+			<label class="check"><input type="checkbox" id="sb-enabled"> <span data-i18n="sandboxEnabled"></span></label>
+			<label class="check"><input type="checkbox" id="sb-global"> <span data-i18n="sandboxGlobal"></span></label>
+			<label for="sb-net" data-i18n="sandboxNetworkMode"></label>
+			<select id="sb-net">
+				<option value="all" data-i18n="sandboxNetAll"></option>
+				<option value="external" data-i18n="sandboxNetExternal"></option>
+				<option value="internal" data-i18n="sandboxNetInternal"></option>
+				<option value="none" data-i18n="sandboxNetNone"></option>
+			</select>
+			<label for="sb-mode" data-i18n="sandboxLocalMode"></label>
+			<select id="sb-mode">
+				<option value="plugin">plugin</option>
+				<option value="workspace-write">workspace-write</option>
+				<option value="read-only">read-only</option>
+				<option value="off">off</option>
+			</select>
+			<label for="sb-remote-scope" data-i18n="remotePathScope"></label>
+			<select id="sb-remote-scope">
+				<option value="sandbox-only" data-i18n="remotePathSandboxOnly"></option>
+				<option value="all" data-i18n="remotePathAll"></option>
+			</select>
+			<div class="row" style="margin-top:10px">
+				<button class="primary" data-i18n="save"></button>
+			</div>
+			<p class="error" id="sb-error"></p>
+		</form>
 	</section>
 	<section class="card" id="relay" hidden>
 		<h2 data-i18n="relayTitle"></h2>

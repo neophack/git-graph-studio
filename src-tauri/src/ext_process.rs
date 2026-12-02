@@ -72,7 +72,11 @@ pub fn attach_app(app: &tauri::AppHandle) {
     host().attach_hooks(HostHooks {
         emit: Box::new(move |event, payload| {
             use tauri::Emitter;
-            emitter.emit(event, payload).is_ok()
+            let ok = emitter.emit(event, payload).is_ok();
+            if event == ggs_ext::process::BACKEND_STATE_EVENT {
+                crate::cmd_sandbox::emit_sandbox_status(&emitter);
+            }
+            ok
         }),
         node_host_resources,
         frontend_of: Some(Box::new(frontend_of)),
@@ -120,10 +124,10 @@ pub async fn ext_process_run(
     command: String,
     args: Option<Value>,
 ) -> Result<Value, String> {
+    let args = args.unwrap_or_else(|| json!([]));
     attach_app(&app);
     let dir = cmd_ext::extensions_dir(&app)?;
     let state = state.inner().clone();
-    let args = args.unwrap_or_else(|| json!([]));
     // The caller claims the requests its command makes (a quick pick it opens opens in it).
     let frontend = caller(&webview, &request);
     tauri::async_runtime::spawn_blocking(move || {
@@ -160,10 +164,10 @@ pub async fn ext_process_invoke(
     method: String,
     args: Option<Value>,
 ) -> Result<Value, String> {
+    let args = args.unwrap_or_else(|| json!([]));
     attach_app(&app);
     let dir = cmd_ext::extensions_dir(&app)?;
     let state = state.inner().clone();
-    let args = args.unwrap_or_else(|| json!([]));
     // The caller claims the requests the call makes (webviews excepted: see routing).
     let frontend = caller(&webview, &request);
     tauri::async_runtime::spawn_blocking(move || {
@@ -301,8 +305,14 @@ pub fn ext_node_runtime() -> Result<Option<String>, String> {
 }
 
 #[tauri::command]
-pub fn ext_process_stop(state: tauri::State<'_, ExtHost>, ext_id: String) -> Result<(), String> {
-    state.stop(&ext_id)
+pub fn ext_process_stop(
+    app: tauri::AppHandle,
+    state: tauri::State<'_, ExtHost>,
+    ext_id: String,
+) -> Result<(), String> {
+    let res = state.stop(&ext_id);
+    crate::cmd_sandbox::emit_sandbox_status(&app);
+    res
 }
 
 #[tauri::command]

@@ -164,6 +164,13 @@ type SpawnEnvSource = fn(&str) -> Vec<(String, String)>;
 
 static SPAWN_ENV_SOURCES: Mutex<Vec<SpawnEnvSource>> = Mutex::new(Vec::new());
 
+/// Optional process wrapper registered by the composition root (`lib.rs`) to run
+/// extension backends inside the OS sandbox. Receives `(ext_id, program, args)` and
+/// returns `Some((wrapped_program, wrapped_args))` when the process should be sandboxed.
+pub type SpawnWrapper = fn(&str, &Path, &[String]) -> Option<(PathBuf, Vec<String>)>;
+
+static SPAWN_WRAPPER: Mutex<Option<SpawnWrapper>> = Mutex::new(None);
+
 /// Register a spawn-time environment source. Called at the head of the app's `run`,
 /// before any backend can start; sources answer in registration order.
 pub fn add_spawn_env_source(source: SpawnEnvSource) {
@@ -171,6 +178,20 @@ pub fn add_spawn_env_source(source: SpawnEnvSource) {
         .lock()
         .unwrap_or_else(|p| p.into_inner())
         .push(source);
+}
+
+/// Register a spawn-time process wrapper (e.g. OS sandbox confinement).
+pub fn set_spawn_wrapper(wrapper: SpawnWrapper) {
+    *SPAWN_WRAPPER.lock().unwrap_or_else(|p| p.into_inner()) = Some(wrapper);
+}
+
+fn wrap_spawn_command(
+    ext_id: &str,
+    program: &Path,
+    args: &[String],
+) -> Option<(PathBuf, Vec<String>)> {
+    let wrapper = *SPAWN_WRAPPER.lock().unwrap_or_else(|p| p.into_inner());
+    wrapper.and_then(|f| f(ext_id, program, args))
 }
 
 /// The extra environment every registered source asks for `ext_id`.
@@ -374,6 +395,10 @@ struct ProcHandle {
     /// The commands the backend declared in its `initialize` handshake.
     commands: Vec<String>,
     log: Arc<Mutex<Vec<String>>>,
+    /// Whether this backend process was launched inside the OS sandbox.
+    sandboxed: bool,
+    /// Human-readable program path for the Sandbox process list.
+    program: String,
 }
 
 /// A backend's remembered state between runs (see `ProcessHostState::history`).
@@ -396,6 +421,12 @@ pub struct ProcessInfo {
     pub start_count: u32,
     /// Why the backend is not running, when it last failed or died; `None` while it runs.
     pub last_error: Option<String>,
+    /// Whether this backend process is running inside the OS sandbox.
+    #[serde(default)]
+    pub sandboxed: bool,
+    /// Program path used to launch this backend.
+    #[serde(default)]
+    pub program: String,
 }
 
 /// The id every backend this app instance spawns is given as `GGS_INSTANCE_ID`. Two
@@ -415,6 +446,8 @@ impl ProcHandle {
             protocol_version: proto::PROTOCOL_VERSION.to_owned(),
             start_count: history.map_or(0, |h| h.start_count),
             last_error: None,
+            sandboxed: self.sandboxed,
+            program: self.program.clone(),
         }
     }
 }
@@ -507,22 +540,63 @@ impl ExtHost {
         }
         let hooks_snapshot = self.hooks.lock().unwrap_or_else(|p| p.into_inner()).clone();
         let extra_env = spawn_env(ext_id);
+        // Pre-warmed standby/preloaded processes were spawned without sandbox wrapping or
+        // dynamic SSH env; bypass them whenever the registered sandbox wrapper wants to
+        // confine this extension so the process launches inside the sandbox with fresh env.
+        let needs_sandbox_wrap = wrap_spawn_command(ext_id, Path::new("ggs-node"), &[]).is_some();
         let mut standby_entry: Option<PathBuf> = None;
-        let (child, stdin, stdout, stderr) = if backend.kind == "node" && crate::prefer_real_node() {
+        let (child, stdin, stdout, stderr, sandboxed, program_label) = if backend.kind == "node" && crate::prefer_real_node() {
             let entry =
                 resolve_command(&ext_dir, backend.command_for(&crate::store::host_platform_key()))?;
-            if let Some(warm) = self.take_preloaded(ext_id) {
-                (warm.child, warm.stdin, warm.stdout, warm.stderr)
-            } else if let Some(warm) = self.take_standby() {
-                standby_entry = Some(entry);
-                (warm.child, warm.stdin, warm.stdout, warm.stderr)
+            if !needs_sandbox_wrap {
+                if let Some(warm) = self.take_preloaded(ext_id) {
+                    (warm.child, warm.stdin, warm.stdout, warm.stderr, false, "node".to_owned())
+                } else if let Some(warm) = self.take_standby() {
+                    standby_entry = Some(entry);
+                    (warm.child, warm.stdin, warm.stdout, warm.stderr, false, "node".to_owned())
+                } else {
+                    match (
+                        find_node_runtime(),
+                        find_node_host_script_with(hooks_snapshot.as_deref()),
+                    ) {
+                        (Some(node), Some(script)) => {
+                            let (c, i, o, e, sb) = spawn_direct_child(
+                                &node,
+                                &ext_dir,
+                                ext_id,
+                                &extra_env,
+                                true,
+                                false,
+                                hooks_snapshot.as_deref(),
+                                &[],
+                                &[PathBuf::from("--v8-pool-size=2"), script, ext_dir.clone(), entry],
+                            )?;
+                            (c, i, o, e, sb, node.to_string_lossy().into_owned())
+                        }
+                        (_, _) => {
+                            let sidecar = ggs_base::sidecar::resolve_host("ggs-node")?;
+                            let (c, i, o, e, sb) = spawn_direct_child(
+                                &sidecar,
+                                &ext_dir,
+                                ext_id,
+                                &extra_env,
+                                true,
+                                true,
+                                hooks_snapshot.as_deref(),
+                                &backend.args,
+                                &[entry],
+                            )?;
+                            (c, i, o, e, sb, sidecar.to_string_lossy().into_owned())
+                        }
+                    }
+                }
             } else {
                 match (
                     find_node_runtime(),
                     find_node_host_script_with(hooks_snapshot.as_deref()),
                 ) {
                     (Some(node), Some(script)) => {
-                        spawn_direct_child(
+                        let (c, i, o, e, sb) = spawn_direct_child(
                             &node,
                             &ext_dir,
                             ext_id,
@@ -532,11 +606,12 @@ impl ExtHost {
                             hooks_snapshot.as_deref(),
                             &[],
                             &[PathBuf::from("--v8-pool-size=2"), script, ext_dir.clone(), entry],
-                        )?
+                        )?;
+                        (c, i, o, e, sb, node.to_string_lossy().into_owned())
                     }
                     (_, _) => {
                         let sidecar = ggs_base::sidecar::resolve_host("ggs-node")?;
-                        spawn_direct_child(
+                        let (c, i, o, e, sb) = spawn_direct_child(
                             &sidecar,
                             &ext_dir,
                             ext_id,
@@ -546,22 +621,39 @@ impl ExtHost {
                             hooks_snapshot.as_deref(),
                             &backend.args,
                             &[entry],
-                        )?
+                        )?;
+                        (c, i, o, e, sb, sidecar.to_string_lossy().into_owned())
                     }
                 }
             }
         } else if backend.kind == "node" {
             let entry =
                 resolve_command(&ext_dir, backend.command_for(&crate::store::host_platform_key()))?;
-            if let Some(warm) = self.take_preloaded(ext_id) {
-                (warm.child, warm.stdin, warm.stdout, warm.stderr)
-            } else if let Some(warm) = self.take_standby() {
-                standby_entry = Some(entry);
-                self.prewarm_standby(2);
-                (warm.child, warm.stdin, warm.stdout, warm.stderr)
+            if !needs_sandbox_wrap {
+                if let Some(warm) = self.take_preloaded(ext_id) {
+                    (warm.child, warm.stdin, warm.stdout, warm.stderr, false, "ggs-node".to_owned())
+                } else if let Some(warm) = self.take_standby() {
+                    standby_entry = Some(entry);
+                    self.prewarm_standby(2);
+                    (warm.child, warm.stdin, warm.stdout, warm.stderr, false, "ggs-node".to_owned())
+                } else {
+                    let sidecar = ggs_base::sidecar::resolve_host("ggs-node")?;
+                    let (c, i, o, e, sb) = spawn_direct_child(
+                        &sidecar,
+                        &ext_dir,
+                        ext_id,
+                        &extra_env,
+                        true,
+                        true,
+                        hooks_snapshot.as_deref(),
+                        &backend.args,
+                        &[entry],
+                    )?;
+                    (c, i, o, e, sb, sidecar.to_string_lossy().into_owned())
+                }
             } else {
                 let sidecar = ggs_base::sidecar::resolve_host("ggs-node")?;
-                spawn_direct_child(
+                let (c, i, o, e, sb) = spawn_direct_child(
                     &sidecar,
                     &ext_dir,
                     ext_id,
@@ -571,12 +663,13 @@ impl ExtHost {
                     hooks_snapshot.as_deref(),
                     &backend.args,
                     &[entry],
-                )?
+                )?;
+                (c, i, o, e, sb, sidecar.to_string_lossy().into_owned())
             }
         } else {
             let program =
                 resolve_command(&ext_dir, backend.command_for(&crate::store::host_platform_key()))?;
-            spawn_direct_child(
+            let (c, i, o, e, sb) = spawn_direct_child(
                 &program,
                 &ext_dir,
                 ext_id,
@@ -586,7 +679,8 @@ impl ExtHost {
                 hooks_snapshot.as_deref(),
                 &[],
                 &[],
-            )?
+            )?;
+            (c, i, o, e, sb, program.to_string_lossy().into_owned())
         };
 
         let pending: PendingMap = Arc::new(Mutex::new(HashMap::new()));
@@ -607,14 +701,15 @@ impl ExtHost {
             return Ok(existing.info(ext_id, self.history.lock().unwrap().get(ext_id)));
         }
 
+        let spawned_pid = child.id();
         let reader = ReaderState {
             pending: Arc::clone(&pending),
             log: Arc::clone(&log),
             procs: Arc::clone(&self.procs),
             history: Arc::clone(&self.history),
             ext_id: ext_id.to_owned(),
-            pid: child.id(),
-            hooks: self.hooks.lock().unwrap().clone(),
+            pid: spawned_pid,
+            hooks: self.hooks.lock().unwrap_or_else(|p| p.into_inner()).clone(),
         };
         std::thread::spawn(move || reader.serve(BufReader::with_capacity(64 * 1024, stdout)));
         let stderr_log = Arc::clone(&log);
@@ -631,6 +726,8 @@ impl ExtHost {
             next_id: AtomicU64::new(HANDSHAKE_REQUEST_ID + 1),
             commands: Vec::new(),
             log: Arc::clone(&log),
+            sandboxed,
+            program: program_label,
         };
         procs.insert(ext_id.to_owned(), handle);
         ext_routing::reset(ext_id);
@@ -671,13 +768,25 @@ impl ExtHost {
         let handshake_result = match rx.recv_timeout(handshake_timeout) {
             Ok(Ok(value)) => value,
             Ok(Err(message)) => {
-                let _ = drop_handle(&mut self.procs.lock().unwrap(), ext_id);
+                let mut procs = self.procs.lock().unwrap_or_else(|p| p.into_inner());
+                if procs
+                    .get(ext_id)
+                    .is_some_and(|h| h.child.id() == spawned_pid)
+                {
+                    let _ = drop_handle(&mut procs, ext_id);
+                }
                 return Err(format!(
                     "{ext_id} failed its initialize handshake: {message}"
                 ));
             }
             Err(_) => {
-                let _ = drop_handle(&mut self.procs.lock().unwrap(), ext_id);
+                let mut procs = self.procs.lock().unwrap_or_else(|p| p.into_inner());
+                if procs
+                    .get(ext_id)
+                    .is_some_and(|h| h.child.id() == spawned_pid)
+                {
+                    let _ = drop_handle(&mut procs, ext_id);
+                }
                 return Err(format!(
                     "{ext_id} did not answer initialize within {} s",
                     handshake_timeout.as_secs()
@@ -696,15 +805,24 @@ impl ExtHost {
             })
             .unwrap_or_default();
         let info = {
-            // Re-lock after the wait: a concurrent start took the lock for its own
-            // idempotency check during the gap and saw this handle already inserted.
-            let mut procs = self.procs.lock().unwrap();
-            let handle = procs
-                .get_mut(ext_id)
-                .expect("inserted above and only the reader removes, after draining pending");
+            // Re-lock after the wait: a concurrent `stop()` / restart (e.g. rapid
+            // sandbox config edits) may have removed or replaced this handle during the
+            // handshake window — return an error rather than panicking and poisoning
+            // `self.procs`.
+            let mut procs = self.procs.lock().unwrap_or_else(|p| p.into_inner());
+            let Some(handle) = procs.get_mut(ext_id) else {
+                return Err(format!(
+                    "{ext_id} backend was stopped during its initialize handshake"
+                ));
+            };
+            if handle.child.id() != spawned_pid {
+                return Err(format!(
+                    "{ext_id} backend was replaced during its initialize handshake"
+                ));
+            }
             handle.commands = commands.clone();
             // The backend is up: this start succeeded, and no error stands.
-            let mut history = self.history.lock().unwrap();
+            let mut history = self.history.lock().unwrap_or_else(|p| p.into_inner());
             let entry = history.entry(ext_id.to_owned()).or_default();
             entry.start_count += 1;
             entry.last_error = None;
@@ -866,6 +984,8 @@ impl ExtHost {
                     protocol_version: proto::PROTOCOL_VERSION.to_owned(),
                     start_count: h.start_count,
                     last_error: h.last_error.clone(),
+                    sandboxed: false,
+                    program: String::new(),
                 }),
         );
         out
@@ -1414,8 +1534,20 @@ fn spawn_direct_child(
     hooks: Option<&HostHooks>,
     backend_args: &[String],
     extra_args: &[PathBuf],
-) -> Result<(Child, ChildStdin, ChildStdout, ChildStderr), String> {
-    let mut command = Command::new(program);
+) -> Result<(Child, ChildStdin, ChildStdout, ChildStderr, bool), String> {
+    let mut full_args: Vec<String> = Vec::new();
+    if pretend_entry {
+        full_args.extend(backend_args.iter().cloned());
+    }
+    for argument in extra_args {
+        full_args.push(argument.to_string_lossy().into_owned());
+    }
+    let (effective_program, effective_args, sandboxed) =
+        match wrap_spawn_command(ext_id, program, &full_args) {
+            Some((wrapped_prog, wrapped_args)) => (wrapped_prog, wrapped_args, true),
+            None => (program.to_path_buf(), full_args, false),
+        };
+    let mut command = Command::new(&effective_program);
     command
         .current_dir(ext_dir)
         .env("GGS_INSTANCE_ID", instance_id())
@@ -1442,12 +1574,7 @@ fn spawn_direct_child(
             }
         }
     }
-    if pretend_entry {
-        command.args(backend_args);
-    }
-    for argument in extra_args {
-        command.arg(argument);
-    }
+    command.args(&effective_args);
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
@@ -1456,14 +1583,14 @@ fn spawn_direct_child(
     }
     let mut child = command
         .spawn()
-        .map_err(|e| format!("spawn {} for {ext_id}: {e}", program.display()))?;
+        .map_err(|e| format!("spawn {} for {ext_id}: {e}", effective_program.display()))?;
     let stdin = child
         .stdin
         .take()
         .ok_or_else(|| "the backend closed its stdin at spawn".to_string())?;
     let stdout = child.stdout.take().expect("stdout is piped above");
     let stderr = child.stderr.take().expect("stderr is piped above");
-    Ok((child, stdin, stdout, stderr))
+    Ok((child, stdin, stdout, stderr, sandboxed))
 }
 
 /// Directory for Node 22+'s persistent V8 bytecode compile cache (`~/.ggs/cache/v8-compile-cache`).
@@ -1832,6 +1959,8 @@ mod tests {
             next_id: AtomicU64::new(HANDSHAKE_REQUEST_ID + 1),
             commands: Vec::new(),
             log: Arc::new(Mutex::new(Vec::new())),
+            sandboxed: false,
+            program: String::new(),
         };
 
         // The concurrent call allocates while the handshake is still outstanding —
@@ -1891,6 +2020,8 @@ mod tests {
                 next_id: AtomicU64::new(1),
                 commands: Vec::new(),
                 log: Arc::new(Mutex::new(Vec::new())),
+                sandboxed: false,
+                program: String::new(),
             },
         );
 

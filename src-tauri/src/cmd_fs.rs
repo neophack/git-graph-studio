@@ -19,13 +19,19 @@ use tauri::State;
 
 /// One directory level of the Explorer tree, folders first, then files, both alphabetically
 /// (case-insensitive, matching how the VS Code explorer orders entries).
+fn guard_global_sandbox(path: &str, write: bool) -> Result<(), String> {
+    ggs_sandbox::check_global_sandbox_path(&ggs_base::paths::ggs_home(), Path::new(path), write)
+}
+
 #[tauri::command]
 pub async fn list_dir(path: String) -> Result<Vec<DirEntryInfo>, String> {
+    guard_global_sandbox(&path, false)?;
     read_dir_sorted(&path)
 }
 
 #[tauri::command]
 pub async fn list_dir_page(path: String, offset: u32, limit: u32) -> Result<DirPage, String> {
+    guard_global_sandbox(&path, false)?;
     let all = read_dir_sorted(&path)?;
     let total = all.len() as u32;
     let window = all
@@ -45,6 +51,7 @@ pub async fn list_dir_page(path: String, offset: u32, limit: u32) -> Result<DirP
 /// asked to reopen it with a specific one.
 #[tauri::command]
 pub async fn read_file(path: String, encoding: Option<String>) -> Result<FileContents, String> {
+    guard_global_sandbox(&path, false)?;
     let bytes = fs::read(&path).map_err(|e| format!("{path}: {e}"))?;
     Ok(decode(bytes, encoding.as_deref()))
 }
@@ -58,6 +65,7 @@ pub async fn read_file_raw(
     path: String,
     encoding: Option<String>,
 ) -> Result<tauri::ipc::Response, String> {
+    guard_global_sandbox(&path, false)?;
     let bytes = fs::read(&path).map_err(|e| format!("{path}: {e}"))?;
     Ok(tauri::ipc::Response::new(raw_payload(
         &bytes,
@@ -67,6 +75,7 @@ pub async fn read_file_raw(
 
 #[tauri::command]
 pub async fn file_probe(path: String) -> Result<ggs_text::probe::FileProbe, String> {
+    guard_global_sandbox(&path, false)?;
     ggs_text::probe::probe(&path)
 }
 
@@ -74,6 +83,7 @@ pub async fn file_probe(path: String) -> Result<ggs_text::probe::FileProbe, Stri
 /// a data URL of tens of megabytes would stall the webview.
 #[tauri::command]
 pub async fn read_file_base64(path: String) -> Result<String, String> {
+    guard_global_sandbox(&path, false)?;
     const MAX: u64 = 32 * 1024 * 1024;
     let size = fs::metadata(&path)
         .map_err(|e| format!("{path}: {e}"))?
@@ -93,6 +103,7 @@ pub async fn read_file_base64(path: String) -> Result<String, String> {
 /// Read `len` bytes of a file starting at `offset` (clamped to the file's end).
 #[tauri::command]
 pub async fn read_file_chunk(path: String, offset: u64, len: u32) -> Result<FileChunk, String> {
+    guard_global_sandbox(&path, false)?;
     read_chunk(&path, offset, len)
 }
 
@@ -105,6 +116,7 @@ pub async fn read_file_chunk_raw(
     offset: u64,
     len: u32,
 ) -> Result<tauri::ipc::Response, String> {
+    guard_global_sandbox(&path, false)?;
     tauri::async_runtime::spawn_blocking(move || {
         read_chunk_raw(&path, offset, len).map(tauri::ipc::Response::new)
     })
@@ -124,6 +136,7 @@ pub async fn read_file_bytes_raw(
     offset: Option<u64>,
     len: Option<u32>,
 ) -> Result<tauri::ipc::Response, String> {
+    guard_global_sandbox(&path, false)?;
     /// The whole-file read's cap — the image viewer's old base64 contract. An explicit
     /// `len` serves its caller's own policy (the hex slabs, the media fallback's cap).
     const MAX_WHOLE: u64 = 32 * 1024 * 1024;
@@ -147,6 +160,7 @@ pub async fn hex_search(
     needle: Vec<u8>,
     on_event: tauri::ipc::Channel<ggs_fs::search::ByteSearchEvent>,
 ) -> Result<(), String> {
+    guard_global_sandbox(&path, false)?;
     let generation = state.next();
     let state = std::sync::Arc::clone(state.inner());
     tauri::async_runtime::spawn_blocking(move || {
@@ -179,6 +193,8 @@ pub async fn hex_compare_scan(
     coalesce: Option<u64>,
     on_event: tauri::ipc::Channel<ggs_fs::compare::HexCompareEvent>,
 ) -> Result<(), String> {
+    guard_global_sandbox(&left_path, false)?;
+    guard_global_sandbox(&right_path, false)?;
     let generation = state.next();
     let state = std::sync::Arc::clone(state.inner());
     let coalesce = coalesce.unwrap_or(16);
@@ -206,6 +222,7 @@ pub fn hex_compare_cancel(state: State<'_, std::sync::Arc<ggs_fs::compare::HexCo
 /// file is left untouched on disk, exactly as it was read.
 #[tauri::command]
 pub fn patch_file(path: String, edits: Vec<BytePatch>) -> Result<(), String> {
+    guard_global_sandbox(&path, true)?;
     patch_bytes(&path, &edits)
 }
 
@@ -246,6 +263,7 @@ pub async fn write_file(
     eol: Option<String>,
 ) -> Result<(), String> {
     cache.invalidate();
+    guard_global_sandbox(&path, true)?;
     let target = Path::new(&path);
     // Saving a file whose parent vanished (an external delete) would create a stray file.
     if let Some(parent) = target.parent() {
@@ -399,20 +417,85 @@ pub fn fs_write_chunk(
     write_upload_chunk(Path::new(&path), offset, total, bytes)
 }
 
+fn all_filesystem_roots() -> Vec<String> {
+    #[cfg(windows)]
+    {
+        (b'A'..=b'Z')
+            .map(|d| format!("{}:\\", d as char))
+            .filter(|root| Path::new(root).exists())
+            .collect()
+    }
+    #[cfg(not(windows))]
+    {
+        vec!["/".to_owned()]
+    }
+}
+
+/// Pure policy resolution for `remote_paths_policy`, extracted for unit testing.
+fn resolve_remote_paths_policy(
+    cfg: &ggs_sandbox::SandboxPluginConfig,
+    mut open: Vec<String>,
+    single_file: Option<String>,
+) -> Vec<String> {
+    if cfg.remote_path_scope == ggs_sandbox::RemotePathScope::All {
+        return all_filesystem_roots();
+    }
+    if let Some(file) = single_file {
+        if !open.contains(&file) {
+            open.push(file);
+        }
+    }
+    let sandbox_paths = cfg.all_sandbox_paths();
+    if cfg.global_sandbox {
+        // Under Global Sandbox, every currently open workspace folder and standalone file is
+        // automatically sandboxed (kept separate from user-added `allowed_paths`), so keep
+        // `open` intact and union any extra sandbox paths.
+        for dir in sandbox_paths {
+            if !open.contains(&dir) {
+                open.push(dir);
+            }
+        }
+        return open;
+    }
+    if !sandbox_paths.is_empty() {
+        open.retain(|p| {
+            let candidate = Path::new(p);
+            let candidate_canon = std::fs::canonicalize(candidate).ok();
+            sandbox_paths.iter().any(|dir| {
+                let root = Path::new(dir);
+                if candidate == root || candidate.starts_with(root) {
+                    return true;
+                }
+                if let (Some(c), Ok(r)) = (candidate_canon.as_ref(), std::fs::canonicalize(root)) {
+                    c == &r || c.starts_with(&r)
+                } else {
+                    false
+                }
+            })
+        });
+        for dir in sandbox_paths {
+            if !open.contains(&dir) {
+                open.push(dir);
+            }
+        }
+    }
+    open
+}
+
 /// The roots a remote session's path-carrying invokes are confined to (§23.4, the
-/// 2026-10-13 audit's F1): the open folders plus a single-file launch. The Relay asks for
-/// these locally (no session header) and enforces the boundary before forwarding an
-/// invoke — the app's own commands stay unconfined for the desktop window that runs them.
+/// 2026-10-13 audit's F1): honors `remote_path_scope` in `~/.ggs/sandbox/config.json`:
+/// - `all`: allows viewing all paths on this machine (filesystem roots).
+/// - `sandbox-only`: restricts remote sessions to sandbox-allowed paths (including currently
+///   open workspace roots when `global_sandbox` is on, or when no explicit sandbox path list
+///   has been configured yet).
 #[tauri::command]
 pub fn remote_paths_policy(
     roots: State<'_, WorkspaceRoots>,
     launch: State<'_, crate::state::LaunchState>,
 ) -> Vec<String> {
-    let mut open: Vec<String> = roots.inner().list();
-    if let Some(file) = launch.inner().single_file() {
-        open.push(file);
-    }
-    open
+    let ggs_home = ggs_base::paths::ggs_home();
+    let cfg = ggs_sandbox::read_sandbox_plugin_config(&ggs_home);
+    resolve_remote_paths_policy(&cfg, roots.inner().list(), launch.inner().single_file())
 }
 
 /// One open root's file-watcher state, the status bar's dot: green while the watch
@@ -560,7 +643,20 @@ pub async fn remote_canonical_paths(
     launch: State<'_, crate::state::LaunchState>,
     paths: Vec<String>,
 ) -> Result<Vec<Option<String>>, String> {
-    let mut confined: Vec<PathBuf> = roots.inner().list().iter().map(PathBuf::from).collect();
+    let ggs_home = ggs_base::paths::ggs_home();
+    let cfg = ggs_sandbox::read_sandbox_plugin_config(&ggs_home);
+    let mut confined: Vec<PathBuf> = if cfg.remote_path_scope == ggs_sandbox::RemotePathScope::All {
+        all_filesystem_roots().into_iter().map(PathBuf::from).collect()
+    } else {
+        let mut list: Vec<PathBuf> = roots.inner().list().iter().map(PathBuf::from).collect();
+        for dir in cfg.all_sandbox_paths() {
+            let p = PathBuf::from(dir);
+            if !list.contains(&p) {
+                list.push(p);
+            }
+        }
+        list
+    };
     if let Some(file) = launch.inner().single_file() {
         confined.push(PathBuf::from(file));
     }
@@ -879,6 +975,7 @@ pub fn create_file(
     cache: State<'_, std::sync::Arc<ggs_fs::FileListCache>>,
     path: String,
 ) -> Result<(), String> {
+    guard_global_sandbox(&path, true)?;
     cache.invalidate();
     let target = checked(&path)?;
     if target.exists() {
@@ -895,6 +992,7 @@ pub fn create_folder(
     cache: State<'_, std::sync::Arc<ggs_fs::FileListCache>>,
     path: String,
 ) -> Result<(), String> {
+    guard_global_sandbox(&path, true)?;
     cache.invalidate();
     let target = checked(&path)?;
     if target.exists() {
@@ -909,6 +1007,8 @@ pub fn rename_path(
     from: String,
     to: String,
 ) -> Result<(), String> {
+    guard_global_sandbox(&from, true)?;
+    guard_global_sandbox(&to, true)?;
     cache.invalidate();
     rename(&from, &to)
 }
@@ -922,6 +1022,7 @@ pub fn delete_path(
     path: String,
     permanent: Option<bool>,
 ) -> Result<(), String> {
+    guard_global_sandbox(&path, true)?;
     cache.invalidate();
     let target = checked(&path)?;
     let meta = fs::symlink_metadata(&target).map_err(|e| format!("{path}: {e}"))?;
@@ -949,6 +1050,7 @@ pub fn copy_into(
     sources: Vec<String>,
     dest_dir: String,
 ) -> Result<Vec<String>, String> {
+    guard_global_sandbox(&dest_dir, true)?;
     cache.invalidate();
     copy_into_paths(&sources, &dest_dir)
 }
@@ -1167,6 +1269,47 @@ mod head_info_tests {
 #[cfg(test)]
 mod remote_gate_tests {
     use super::*;
+
+    /// Under Global Sandbox, currently open workspace folders are automatically sandboxed
+    /// even when `allowed_paths` / `readable_paths` / `sandboxed_folders` are empty, so
+    /// `resolve_remote_paths_policy` must keep them (otherwise remote Explorer fails with
+    /// `list_dir_page: ... is outside the folders this window has open`).
+    #[test]
+    fn remote_paths_policy_keeps_open_workspace_under_global_sandbox() {
+        let dir = tempfile::tempdir().unwrap();
+        let workspace = dir.path().join("workspace").display().to_string();
+        let extra = dir.path().join("extra").display().to_string();
+        let single = dir.path().join("single.rs").display().to_string();
+
+        let mut cfg = ggs_sandbox::SandboxPluginConfig::default();
+        cfg.global_sandbox = true;
+        cfg.remote_path_scope = ggs_sandbox::RemotePathScope::SandboxOnly;
+        assert_eq!(
+            resolve_remote_paths_policy(&cfg, vec![workspace.clone()], None),
+            vec![workspace.clone()],
+            "global sandbox with empty extra paths must retain the open workspace"
+        );
+
+        cfg.allowed_paths = vec![extra.clone()];
+        let unioned =
+            resolve_remote_paths_policy(&cfg, vec![workspace.clone()], Some(single.clone()));
+        assert!(unioned.contains(&workspace));
+        assert!(unioned.contains(&extra));
+        assert!(unioned.contains(&single));
+
+        // Non-global sandbox with explicit allowed_paths keeps only matching open roots + sandbox paths.
+        cfg.global_sandbox = false;
+        cfg.allowed_paths = vec![extra.clone()];
+        let scoped = resolve_remote_paths_policy(&cfg, vec![workspace.clone()], None);
+        assert_eq!(scoped, vec![extra.clone()]);
+
+        // `all` scope returns filesystem roots.
+        cfg.remote_path_scope = ggs_sandbox::RemotePathScope::All;
+        assert_eq!(
+            resolve_remote_paths_policy(&cfg, vec![workspace], None),
+            all_filesystem_roots()
+        );
+    }
 
     /// `remote_ext_roots` names exactly the extension platform's own areas under the one
     /// home — the packages' files, their storage and their logs. Nothing else under `~/.ggs`

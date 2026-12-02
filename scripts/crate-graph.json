@@ -24,7 +24,8 @@
   "git-graph-studio": 3,
   "ggs-dmp": 1,
   "ggs-elf": 1,
-  "ggs-dts": 1
+  "ggs-dts": 1,
+  "ggs-sandbox": 1
  },
  "allowed": {
   "ggs-base": [],
@@ -127,7 +128,11 @@
    "ggs-dmp",
    "ggs-dbc",
    "ggs-elf",
-   "ggs-dts"
+   "ggs-dts",
+   "ggs-sandbox"
+  ],
+  "ggs-sandbox": [
+   "ggs-base"
   ],
   "ggs-dmp": [
    "ggs-base"

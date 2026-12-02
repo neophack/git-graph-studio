@@ -25,7 +25,8 @@ export const BUILTIN_VIEWS: Record<string, { icon: string; command: string; labe
 	search: { icon: 'search', command: 'workbench.showSearch', label: () => t('remote.tabs.search') },
 	scm: { icon: 'source-control', command: 'workbench.showScm', label: () => t('remote.tabs.scm') },
 	analysis: { icon: 'graph', command: 'workbench.showAnalysis', label: () => t('remote.page.analysis') },
-	extensions: { icon: 'extensions', command: 'workbench.showExtensions', label: () => t('remote.page.extensions') }
+	extensions: { icon: 'extensions', command: 'workbench.showExtensions', label: () => t('remote.page.extensions') },
+	sandbox: { icon: 'shield', command: 'workbench.showSandbox', label: () => t('sandbox.title') }
 };
 
 export interface ExtensionContainer {

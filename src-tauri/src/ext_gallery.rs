@@ -82,12 +82,17 @@ pub async fn ext_gallery_asset(gallery: Option<String>, url: String) -> Result<S
 #[tauri::command]
 pub async fn ext_gallery_install(
     app: tauri::AppHandle,
+    webview: tauri::Webview,
+    request: tauri::ipc::Request<'_>,
     state: tauri::State<'_, ggs_ext::process::ExtHost>,
     cancel: tauri::State<'_, GalleryInstallState>,
     gallery: Option<String>,
     download_url: String,
     on_progress: Channel<GalleryProgress>,
 ) -> Result<ExtInfo, String> {
+    if crate::cmd_sandbox::is_remote_caller(&webview, &request) {
+        return Err("EXT_INSTALL_REMOTE_FORBIDDEN: 远程会话不允许安装新插件".to_owned());
+    }
     let base = gallery_url(gallery)?;
     // A fresh install clears a stale cancel — a Cancel pressed on a finished download
     // must not kill the next one — then the flag rides into the blocking task.

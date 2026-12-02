@@ -160,7 +160,7 @@ export const lifecycleMethods: ThisType<Workbench> = {
 		this.sidebar.hidden = true;
 		this.sidebarSash.hidden = true;
 		if (this.panel.isVisible()) this.panel.toggle();
-		for (const id of ['explorer', 'search', 'scm', 'analysis', 'extensions', 'symbolWindow']) this.activityItems[id]?.classList.remove('active');
+		for (const id of ['explorer', 'search', 'scm', 'analysis', 'extensions', 'symbolWindow', 'sandbox']) this.activityItems[id]?.classList.remove('active');
 		state.saveLayout();
 		document.title = `${basename(path)} - Git Graph Studio`;
 		this.titleBar.setFolderName(basename(path));

@@ -143,6 +143,41 @@ fn build_shell_command(
     Ok((command, name))
 }
 
+/// Wrap `command` inside GGS Sandbox (filesystem + network mode) when sandboxing is
+/// active for this workspace, preserving `TERM` and injecting configured sandbox `PATH`
+/// directories so allowed commands resolve inside the sandboxed shell.
+fn maybe_wrap_terminal_command(command: CommandBuilder, cwd: &str) -> CommandBuilder {
+    let argv = command.get_argv();
+    let Some(prog_os) = argv.first() else {
+        return command;
+    };
+    let prog = prog_os.to_string_lossy().into_owned();
+    let args: Vec<String> = argv[1..]
+        .iter()
+        .map(|a| a.to_string_lossy().into_owned())
+        .collect();
+    let Some((wrapped_prog, wrapped_args)) =
+        crate::cmd_sandbox::wrap_terminal_command(&prog, &args, cwd)
+    else {
+        return command;
+    };
+    let mut wrapped = CommandBuilder::new(&wrapped_prog);
+    for arg in &wrapped_args {
+        wrapped.arg(arg);
+    }
+    if let Some(term) = command.get_env("TERM") {
+        wrapped.env("TERM", term);
+    }
+    let inherited_path = command
+        .get_env("PATH")
+        .map(|p| p.to_os_string())
+        .or_else(|| std::env::var_os("PATH"));
+    if let Some(merged_path) = crate::cmd_sandbox::sandbox_merged_path(inherited_path.as_deref()) {
+        wrapped.env("PATH", merged_path);
+    }
+    wrapped
+}
+
 /// The payload of `studio://pty-resized-{id}`: the session's new size, so every frontend
 /// showing the terminal deforms with it (a shared terminal, one geometry).
 #[derive(Clone, serde::Serialize)]
@@ -242,6 +277,8 @@ fn refuse_live_replacement(existing: Option<&mut PtySession>, id: u32) -> Result
 #[allow(clippy::too_many_arguments)]
 pub fn pty_create(
     app: TauriAppHandle,
+    webview: tauri::Webview,
+    request: tauri::ipc::Request<'_>,
     id: u32,
     cols: u16,
     rows: u16,
@@ -251,6 +288,12 @@ pub fn pty_create(
     shell_path: Option<String>,
     shell_args: Option<Vec<String>>,
 ) -> Result<String, String> {
+    if crate::cmd_sandbox::is_remote_caller(&webview, &request) && shell_path.is_some() {
+        return Err(
+            "PTY_REMOTE_CUSTOM_SHELL_FORBIDDEN: 远程会话不允许自定义终端可执行文件路径"
+                .to_owned(),
+        );
+    }
     let workspace = app
         .state::<ggs_base::workspace::WorkspaceRoots>()
         .first()
@@ -261,6 +304,12 @@ pub fn pty_create(
         })
         .unwrap_or_else(|| ".".to_string());
     let cwd = resolve_cwd(cwd.as_deref(), &workspace);
+    // When Global Sandbox is enabled, block launching a terminal outside allowed dirs.
+    ggs_sandbox::check_global_sandbox_path(
+        &ggs_base::paths::ggs_home(),
+        std::path::Path::new(&cwd),
+        false,
+    )?;
 
     let state = app.state::<Mutex<PtyState>>();
     // The gate, before anything is spawned: a refused create must not leak a pty or a
@@ -284,9 +333,15 @@ pub fn pty_create(
 
     let (mut command, shell_name) =
         build_shell_command(shell.as_deref(), shell_path.as_deref(), shell_args.as_deref())?;
+    command = maybe_wrap_terminal_command(command, &cwd);
     command.cwd(&cwd);
     if let Some(mutators) = env.as_deref() {
-        let (set, removed) = resolve_env_mutators(mutators, |name| std::env::var(name).ok());
+        let (set, removed) = resolve_env_mutators(mutators, |name| {
+            command
+                .get_env(name)
+                .map(|v| v.to_string_lossy().into_owned())
+                .or_else(|| std::env::var(name).ok())
+        });
         for (k, v) in set {
             command.env(k, v);
         }

@@ -221,7 +221,7 @@ pub fn model(daemon: &Daemon) -> (Vec<Entry>, String, IconKind) {
                 Action::Pair,
             ),
             Entry::Item(
-                l.pick("Change password…", "修改密码…").into(),
+                l.pick("Settings…", "设置页面…").into(),
                 Action::ChangePassword,
             ),
             Entry::Sub(devices_label, device_items),

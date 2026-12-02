@@ -1320,7 +1320,7 @@ version = "0.5.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ab8ecd87370524b461f8557c119c405552c396ed91fc0a8eec68679eab26f94a"
 dependencies = [
- "libloading 0.7.4",
+ "libloading 0.8.9",
 ]
 
 [[package]]
@@ -2308,6 +2308,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "ggs-sandbox"
+version = "0.1.0"
+dependencies = [
+ "ggs-base",
+ "serde",
+ "serde_json",
+ "tempfile",
+]
+
+[[package]]
 name = "ggs-shellenv"
 version = "0.0.0"
 dependencies = [
@@ -2404,6 +2414,7 @@ dependencies = [
  "ggs-proto",
  "ggs-providers",
  "ggs-remote-proto",
+ "ggs-sandbox",
  "ggs-shellenv",
  "ggs-testkit",
  "ggs-text",
@@ -5175,7 +5186,7 @@ dependencies = [
  "errno",
  "libc",
  "linux-raw-sys 0.4.15",
- "windows-sys 0.52.0",
+ "windows-sys 0.59.0",
 ]
 
 [[package]]

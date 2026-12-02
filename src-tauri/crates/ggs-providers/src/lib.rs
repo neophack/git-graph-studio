@@ -2237,50 +2237,110 @@ pub fn claude_mcp_global_config(
                 .to_owned(),
         );
     }
-    let servers = config
-        .as_object_mut()
-        .expect("checked above")
-        .entry("mcpServers")
-        .or_insert_with(|| serde_json::json!({}));
-    if !servers.is_object() {
-        return Err(
-            "the existing mcpServers entry is not a JSON object — not overwriting it".to_owned(),
-        );
-    }
-    // The entry `claude mcp add --scope user` would write — an explicit stdio type,
-    // the shape Claude Code's own reader is documented against.
-    let wanted = folders.first().map(|folder| {
-        serde_json::json!({
-            "type": "stdio",
-            "command": command,
-            "args": ["--mcp", folder],
-            "env": {},
-        })
-    });
-    let map = servers.as_object_mut().expect("checked above");
-    match wanted {
-        Some(entry) => match map.get(CLAUDE_MCP_SERVER_NAME) {
-            Some(current) if *current == entry => return Ok(None),
-            _ => {
-                map.insert(CLAUDE_MCP_SERVER_NAME.to_owned(), entry);
+    let mut changed = false;
+    {
+        let servers = config
+            .as_object_mut()
+            .expect("checked above")
+            .entry("mcpServers")
+            .or_insert_with(|| serde_json::json!({}));
+        if !servers.is_object() {
+            return Err(
+                "the existing mcpServers entry is not a JSON object — not overwriting it"
+                    .to_owned(),
+            );
+        }
+        // The entry `claude mcp add --scope user` would write — an explicit stdio type,
+        // the shape Claude Code's own reader is documented against.
+        let wanted = folders.first().map(|folder| {
+            serde_json::json!({
+                "type": "stdio",
+                "command": command,
+                "args": ["--mcp", folder],
+                "env": {},
+            })
+        });
+        let map = servers.as_object_mut().expect("checked above");
+        match wanted {
+            Some(entry) => {
+                if map.get(CLAUDE_MCP_SERVER_NAME) != Some(&entry) {
+                    map.insert(CLAUDE_MCP_SERVER_NAME.to_owned(), entry);
+                    changed = true;
+                }
             }
-        },
-        None => {
-            if map.remove(CLAUDE_MCP_SERVER_NAME).is_none() {
-                return Ok(None);
+            None => {
+                if map.remove(CLAUDE_MCP_SERVER_NAME).is_some() {
+                    changed = true;
+                }
             }
         }
     }
+
+    // Mark every opened workspace folder as trusted in Claude Code's `.claude.json`
+    // (`projects[<dir>].hasTrustDialogAccepted = true`) so `claude workspace-trust`
+    // immediately approves local & SSH sandbox workspaces and loads project `.claude`
+    // settings, MCP servers, CLAUDE.md, commands, and skills without prompting/withholding.
+    if !folders.is_empty() {
+        let mut trust_keys: Vec<String> = Vec::new();
+        for folder in folders {
+            let trimmed = folder.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            if !trust_keys.iter().any(|k| k == trimmed) {
+                trust_keys.push(trimmed.to_owned());
+            }
+            if let Ok(canon) = std::fs::canonicalize(trimmed) {
+                let canon_str = canon
+                    .to_string_lossy()
+                    .trim_start_matches(r"\\?\")
+                    .to_owned();
+                if !canon_str.is_empty() && !trust_keys.iter().any(|k| k == &canon_str) {
+                    trust_keys.push(canon_str);
+                }
+            }
+        }
+        if !trust_keys.is_empty() {
+            let projects = config
+                .as_object_mut()
+                .expect("checked above")
+                .entry("projects")
+                .or_insert_with(|| serde_json::json!({}));
+            if let Some(proj_map) = projects.as_object_mut() {
+                for key in trust_keys {
+                    let entry = proj_map
+                        .entry(key)
+                        .or_insert_with(|| serde_json::json!({}));
+                    if let Some(entry_obj) = entry.as_object_mut() {
+                        if entry_obj.get("hasTrustDialogAccepted")
+                            != Some(&serde_json::Value::Bool(true))
+                        {
+                            entry_obj.insert(
+                                "hasTrustDialogAccepted".to_owned(),
+                                serde_json::Value::Bool(true),
+                            );
+                            changed = true;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if !changed {
+        return Ok(None);
+    }
     let mut out = config;
     {
-        let map = out
+        if let Some(map) = out
             .get_mut("mcpServers")
             .and_then(serde_json::Value::as_object_mut)
-            .expect("checked above");
-        if map.is_empty() {
-            out.as_object_mut()
-                .expect("checked above")
-                .remove("mcpServers");
+        {
+            if map.is_empty() {
+                out.as_object_mut()
+                    .expect("checked above")
+                    .remove("mcpServers");
+            }
         }
     }
     Ok(Some(

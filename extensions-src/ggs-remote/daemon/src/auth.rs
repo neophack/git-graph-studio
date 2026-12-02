@@ -15,6 +15,9 @@ pub struct AuthFile {
     pub hash: String,
     pub epoch: u64,
     pub updated_at: u64,
+    /// RFC 6238 Base32 TOTP secret (Google Authenticator) used as 2FA for remote sandbox settings.
+    #[serde(default)]
+    pub totp_secret: String,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -41,6 +44,8 @@ impl std::fmt::Display for AuthError {
 pub struct Auth {
     file: Mutex<AuthFile>,
     path: std::path::PathBuf,
+    /// Last accepted TOTP time step (prevents replaying the same 6-digit code within its window).
+    last_totp_step: Mutex<Option<u64>>,
 }
 
 /// OWASP's Argon2id baseline: 19 MiB, two passes, one lane (§4.1).
@@ -200,6 +205,7 @@ impl Auth {
         Auth {
             file: Mutex::new(file),
             path: paths.auth(),
+            last_totp_step: Mutex::new(None),
         }
     }
 
@@ -231,15 +237,68 @@ impl Auth {
             .unwrap_or(false)
     }
 
-    /// Set or change the password: strength check, new hash, epoch + 1, atomic write. The
-    /// caller (the daemon state) then clears the sessions and kicks every connection.
+    /// Set or change the password: strength check, new hash, fresh Google Authenticator
+    /// TOTP secret, epoch + 1, atomic write. The caller (the daemon state) then clears the
+    /// sessions and kicks every connection.
     pub async fn set_password(&self, password: &str) -> Result<u64, AuthError> {
         check_strength(password)?;
         let owned = password.to_owned();
         let hash = tokio::task::spawn_blocking(move || hash_password(&owned))
             .await
             .map_err(|e| AuthError::Io(e.to_string()))?;
-        self.store(|file| file.hash = hash)
+        let secret = crate::totp::generate_secret();
+        self.store(|file| {
+            file.hash = hash;
+            file.totp_secret = secret;
+        })
+    }
+
+    /// Current Base32 TOTP secret (empty when not yet generated).
+    pub fn totp_secret(&self) -> Option<String> {
+        let s = self.file.lock().unwrap().totp_secret.clone();
+        if s.is_empty() {
+            None
+        } else {
+            Some(s)
+        }
+    }
+
+    /// Standard `otpauth://` URI for Google Authenticator.
+    pub fn totp_uri(&self) -> Option<String> {
+        let secret = self.totp_secret()?;
+        let host = std::env::var("HOSTNAME")
+            .or_else(|_| std::env::var("COMPUTERNAME"))
+            .unwrap_or_else(|_| "GGS".to_owned());
+        Some(crate::totp::otpauth_uri(&secret, &host))
+    }
+
+    /// Verify a 6-digit Google Authenticator TOTP code with replay protection (rejects
+    /// reusing the same or an older time step once accepted).
+    pub fn verify_totp(&self, code: &str) -> bool {
+        let Some(secret) = self.totp_secret() else {
+            return false;
+        };
+        let Some(step) = crate::totp::verify_code_step(&secret, code, crate::util::now_secs())
+        else {
+            return false;
+        };
+        let mut last = self.last_totp_step.lock().unwrap();
+        if last.is_some_and(|prev| step <= prev) {
+            return false;
+        }
+        *last = Some(step);
+        true
+    }
+
+    /// Rotate the TOTP secret without changing the access password.
+    pub fn reset_totp(&self) -> Result<String, AuthError> {
+        let secret = crate::totp::generate_secret();
+        let out = secret.clone();
+        self.store(|file| {
+            file.totp_secret = secret;
+        })?;
+        *self.last_totp_step.lock().unwrap() = None;
+        Ok(out)
     }
 
     /// Bump the epoch alone ("sign out all devices", §7.6).

@@ -324,7 +324,7 @@
 					L('Links and QR codes', '链接与二维码'),
 					links,
 					el('p', { class: 'muted' }, status.lastForeignAccess ? `${L('Last remote access', '最近外来访问')}: ${ago(status.lastForeignAccess)}` : L('No other device has reached this PC yet. If a phone cannot connect, allow “ggs-remote” through the firewall for private networks.', '还没有其他设备访问过此 PC。若手机连不上，请在防火墙中允许 “ggs-remote” 访问专用网络。')),
-					el('div', { class: 'row' }, el('button', { onclick: () => request('pair') }, L('Open the pairing page in the browser', '在浏览器中打开配对页')), el('button', { onclick: () => request('lock').then(render) }, L('Lock', '锁定')))
+					el('div', { class: 'row' }, el('button', { onclick: () => request('pair') }, L('Open the settings page in the browser', '在浏览器中打开设置页面')), el('button', { onclick: () => request('lock').then(render) }, L('Lock', '锁定')))
 				)
 			);
 			if (status.tls && status.tls.mode === 'self-signed') {

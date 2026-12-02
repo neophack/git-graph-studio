@@ -75,7 +75,15 @@ fn diff_side_text(side: &DiffSideSpec, repo_path: &str) -> Result<(String, bool)
         return Ok((text.clone(), false));
     }
     let bytes = if side.revision == "*" {
-        match std::fs::read(Path::new(repo_path).join(&side.path)) {
+        let rel = Path::new(&side.path);
+        if rel.is_absolute()
+            || rel
+                .components()
+                .any(|c| matches!(c, std::path::Component::ParentDir))
+        {
+            return Err(format!("{}: invalid repository-relative path", side.path));
+        }
+        match std::fs::read(Path::new(repo_path).join(rel)) {
             Ok(bytes) => bytes,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => Vec::new(),
             Err(error) => return Err(format!("{}: {error}", side.path)),

@@ -14,7 +14,7 @@
 //! error to the caller — the frame turns that into the Node-shaped `'error'` event.
 
 use base64::Engine as _;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::io::Read;
@@ -25,7 +25,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 /// as many events, never one giant allocation.
 const CHUNK: usize = 64 * 1024;
 
-#[derive(Deserialize, Debug)]
+#[derive(Clone, Deserialize, Debug)]
 pub struct ChildSpawnSpec {
     pub file: String,
     #[serde(default)]
@@ -43,10 +43,28 @@ pub struct ChildSpawnSpec {
 /// The running children, process-global: `handle → (child, stdin, owner)`. The `Arc<Mutex>`
 /// on the child lets a `kill` from another IPC call reach the same process the watcher
 /// thread is `wait`ing on.
+/// Metadata for a running extension child process (displayed in the Sandbox sidebar).
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ChildProcessInfo {
+    pub handle: u64,
+    pub pid: u32,
+    pub ext_id: String,
+    pub program: String,
+    pub cwd: Option<String>,
+    pub sandboxed: bool,
+    pub started_at: u64,
+}
+
 struct ChildEntry {
     child: Arc<Mutex<Child>>,
     stdin: Mutex<Option<ChildStdin>>,
     ext_id: String,
+    pid: u32,
+    program: String,
+    cwd: Option<String>,
+    sandboxed: bool,
+    started_at: u64,
 }
 
 fn registry() -> &'static Mutex<HashMap<u64, ChildEntry>> {
@@ -128,14 +146,70 @@ fn pump_stream<S: Read + Send + 'static>(
 /// Spawn one child and start its event streams. Answers `{ handle, pid }`; the streams
 /// and the exit arrive on the sink.
 pub fn spawn_child(spec: &ChildSpawnSpec, ext_id: &str, on_event: ChildEventSink) -> Result<Value, String> {
-    let mut child = build_command(spec)
+    spawn_child_with_hooks(spec, ext_id, on_event, None, None)
+}
+
+/// Optional OS-level sandbox hooks invoked around child process creation (`pre_exec` on
+/// Unix for Landlock LSM, `post_spawn` on Windows for Job Object assignment).
+pub type PreExecHook = Box<dyn Fn() -> std::io::Result<()> + Send + Sync>;
+pub type PostSpawnHook = Box<dyn Fn(u32) + Send + Sync>;
+
+/// Spawn one child with optional pre-exec / post-spawn OS sandbox hooks.
+pub fn spawn_child_with_hooks(
+    spec: &ChildSpawnSpec,
+    ext_id: &str,
+    on_event: ChildEventSink,
+    pre_exec_hook: Option<PreExecHook>,
+    post_spawn_hook: Option<PostSpawnHook>,
+) -> Result<Value, String> {
+    spawn_child_tracked(
+        spec,
+        ext_id,
+        &spec.file,
+        false,
+        on_event,
+        pre_exec_hook,
+        post_spawn_hook,
+    )
+}
+
+/// Spawn one child with optional OS sandbox hooks and explicit metadata for process listing.
+pub fn spawn_child_tracked(
+    spec: &ChildSpawnSpec,
+    ext_id: &str,
+    display_program: &str,
+    sandboxed: bool,
+    on_event: ChildEventSink,
+    pre_exec_hook: Option<PreExecHook>,
+    post_spawn_hook: Option<PostSpawnHook>,
+) -> Result<Value, String> {
+    let mut cmd = build_command(spec);
+    #[cfg(unix)]
+    if let Some(hook) = pre_exec_hook {
+        use std::os::unix::process::CommandExt;
+        let hook = Arc::new(hook);
+        unsafe {
+            cmd.pre_exec(move || hook());
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = pre_exec_hook;
+
+    let mut child = cmd
         .spawn()
         .map_err(|e| format!("spawn {}: {e}", spec.file))?;
     let pid = child.id();
+    if let Some(hook) = post_spawn_hook {
+        hook(pid);
+    }
     let stdout = child.stdout.take();
     let stderr = child.stderr.take();
     let stdin = child.stdin.take();
     let handle = next_handle();
+    let started_at = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
     let child = Arc::new(Mutex::new(child));
     registry().lock().unwrap().insert(
         handle,
@@ -143,6 +217,11 @@ pub fn spawn_child(spec: &ChildSpawnSpec, ext_id: &str, on_event: ChildEventSink
             child: Arc::clone(&child),
             stdin: Mutex::new(stdin),
             ext_id: ext_id.to_owned(),
+            pid,
+            program: display_program.to_owned(),
+            cwd: spec.cwd.clone(),
+            sandboxed,
+            started_at,
         },
     );
     let on_event = Arc::new(on_event);
@@ -237,6 +316,25 @@ pub fn stop_for(ext_id: &str) -> Result<(), String> {
         }
     }
     Ok(())
+}
+
+/// Snapshot all currently running child processes (for the Sandbox sidebar process list).
+pub fn list_children() -> Vec<ChildProcessInfo> {
+    let guard = registry().lock().unwrap();
+    let mut out: Vec<ChildProcessInfo> = guard
+        .iter()
+        .map(|(&handle, entry)| ChildProcessInfo {
+            handle,
+            pid: entry.pid,
+            ext_id: entry.ext_id.clone(),
+            program: entry.program.clone(),
+            cwd: entry.cwd.clone(),
+            sandboxed: entry.sandboxed,
+            started_at: entry.started_at,
+        })
+        .collect();
+    out.sort_by_key(|p| p.handle);
+    out
 }
 
 /// Kill every child this app instance spawned — what app exit calls.

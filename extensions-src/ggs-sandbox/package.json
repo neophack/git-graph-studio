@@ -1,0 +1,73 @@
+{
+	"name": "sandbox",
+	"displayName": "GGS Sandbox",
+	"publisher": "ggs",
+	"version": "0.1.0",
+	"description": "GPL-3.0 cross-platform OS sandbox for Git Graph Studio extensions and Global Sandbox confinement, powered by hanafubuki-agent-sandbox.",
+	"license": "GPL-3.0-only",
+	"categories": ["Other"],
+	"icon": "media/icon.png",
+	"main": "./extension.js",
+	"engines": {
+		"vscode": "^1.80.0"
+	},
+	"extensionKind": ["workspace"],
+	"activationEvents": ["onStartupFinished"],
+	"contributes": {
+		"commands": [
+			{ "command": "ggsSandbox.configure", "title": "Configure Sandbox Allowed Paths", "category": "Sandbox" },
+			{ "command": "ggsSandbox.status", "title": "Show Sandbox Status", "category": "Sandbox" }
+		],
+		"configuration": {
+			"title": "Sandbox",
+			"properties": {
+				"ggsSandbox.enabled": {
+					"type": "boolean",
+					"default": true,
+					"description": "Enable OS-level sandboxing for extension processes."
+				},
+				"ggsSandbox.globalSandbox": {
+					"type": "boolean",
+					"default": false,
+					"description": "Enable Global Sandbox mode: restrict Git Graph Studio itself to only access configured allowed directories."
+				},
+				"ggsSandbox.localMode": {
+					"type": "string",
+					"enum": ["plugin", "workspace-write", "read-only", "off"],
+					"default": "plugin",
+					"description": "Sandbox filesystem policy: plugin (strict read+write allowlist), workspace-write, read-only, or off."
+				},
+				"ggsSandbox.networkMode": {
+					"type": "string",
+					"enum": ["all", "external", "internal", "none"],
+					"default": "all",
+					"description": "Network access policy inside the sandbox: all (internet + LAN), external (internet only), internal (LAN/localhost only), or none (no network)."
+				},
+				"ggsSandbox.allowedPaths": {
+					"type": "array",
+					"items": { "type": "string" },
+					"default": [],
+					"description": "Local directories that sandboxed extensions (and GGS in Global Sandbox mode) are allowed to read and write."
+				},
+				"ggsSandbox.readablePaths": {
+					"type": "array",
+					"items": { "type": "string" },
+					"default": [],
+					"description": "Additional local directories that sandboxed extensions (and GGS in Global Sandbox mode) are allowed to read (read-only)."
+				},
+				"ggsSandbox.allowedCommands": {
+					"type": "array",
+					"items": { "type": "string" },
+					"default": [],
+					"description": "System command names (e.g. git, python3, cargo) or executable paths allowed to run inside the sandbox."
+				},
+				"ggsSandbox.pathDirs": {
+					"type": "array",
+					"items": { "type": "string" },
+					"default": [],
+					"description": "Directories from system PATH allowed read-only inside the sandbox."
+				}
+			}
+		}
+	}
+}

@@ -250,7 +250,18 @@ pub async fn set_password(daemon: &Arc<Daemon>, password: &str) -> Response {
             // A Hub configured while no password existed sits in NoPassword, parked on the
             // restart notify — the password landing is what lets it connect (§20.4).
             daemon.hub.restart.notify_one();
-            json_response(StatusCode::OK, serde_json::json!({ "ok": true }))
+            let totp_secret = daemon.auth.totp_secret().unwrap_or_default();
+            let totp_uri = daemon.auth.totp_uri().unwrap_or_default();
+            let totp_qr = crate::totp::render_qr_terminal(&totp_uri).unwrap_or_default();
+            json_response(
+                StatusCode::OK,
+                serde_json::json!({
+                    "ok": true,
+                    "totpSecret": totp_secret,
+                    "totpUri": totp_uri,
+                    "totpQr": totp_qr,
+                }),
+            )
         }
         Err(e @ (crate::auth::AuthError::TooShort | crate::auth::AuthError::TooCommon)) => {
             json_response(
@@ -441,12 +452,253 @@ pub async fn pair_password(
     if response.status() == StatusCode::OK {
         // Setting the password counts as unlocking (§7.6).
         let unlock = daemon.tickets.lock().unwrap().issue_unlock();
+        let totp_secret = daemon.auth.totp_secret().unwrap_or_default();
+        let totp_uri = daemon.auth.totp_uri().unwrap_or_default();
         return json_response(
             StatusCode::OK,
-            serde_json::json!({ "ok": true, "unlock": unlock }),
+            serde_json::json!({
+                "ok": true,
+                "unlock": unlock,
+                "totpSecret": totp_secret,
+                "totpUri": totp_uri,
+            }),
         );
     }
     response
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default)]
+pub struct PairTokenBody {
+    ticket: String,
+    unlock: String,
+}
+
+/// Rotate the Google Authenticator TOTP secret from the local Settings page.
+pub async fn pair_totp_reset(
+    State(daemon): State<Arc<Daemon>>,
+    headers: HeaderMap,
+    body: Option<Json<PairTokenBody>>,
+) -> Response {
+    let Some(Json(body)) = body else {
+        return error(StatusCode::BAD_REQUEST, "bad-request");
+    };
+    if !json_request_ok(&headers) || !ticket_ok(&daemon, &body.ticket) {
+        return error(StatusCode::FORBIDDEN, "ticket");
+    }
+    if !unlocked(&daemon, Some(&body.unlock)) {
+        return error(StatusCode::FORBIDDEN, "locked");
+    }
+    match daemon.auth.reset_totp() {
+        Ok(secret) => {
+            daemon.tickets.lock().unwrap().clear_unlocks();
+            let unlock = daemon.tickets.lock().unwrap().issue_unlock();
+            let uri = daemon.auth.totp_uri().unwrap_or_default();
+            json_response(
+                StatusCode::OK,
+                serde_json::json!({
+                    "ok": true,
+                    "unlock": unlock,
+                    "totpSecret": secret,
+                    "totpUri": uri,
+                }),
+            )
+        }
+        Err(e) => error(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()),
+    }
+}
+
+/// Read sandbox & remote path scope settings on the local Settings page.
+pub async fn pair_sandbox_get(
+    State(daemon): State<Arc<Daemon>>,
+    Query(query): Query<HashMap<String, String>>,
+) -> Response {
+    let Some(ticket) = query.get("t") else {
+        return error(StatusCode::FORBIDDEN, "ticket");
+    };
+    if !ticket_ok(&daemon, ticket) {
+        return error(StatusCode::FORBIDDEN, "ticket");
+    }
+    if daemon.auth.is_set() && !unlocked(&daemon, query.get("u")) {
+        return error(StatusCode::FORBIDDEN, "locked");
+    }
+    let cfg = crate::sandbox::SandboxConfig::load(&daemon.paths);
+    json_response(StatusCode::OK, serde_json::to_value(cfg).unwrap_or_default())
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default)]
+pub struct PairSandboxPut {
+    ticket: String,
+    unlock: String,
+    patch: serde_json::Value,
+}
+
+/// Update sandbox & remote path scope settings from the local Settings page.
+pub async fn pair_sandbox_put(
+    State(daemon): State<Arc<Daemon>>,
+    headers: HeaderMap,
+    body: Option<Json<PairSandboxPut>>,
+) -> Response {
+    let Some(Json(body)) = body else {
+        return error(StatusCode::BAD_REQUEST, "bad-request");
+    };
+    if !json_request_ok(&headers) || !ticket_ok(&daemon, &body.ticket) {
+        return error(StatusCode::FORBIDDEN, "ticket");
+    }
+    if daemon.auth.is_set() && !unlocked(&daemon, Some(&body.unlock)) {
+        return error(StatusCode::FORBIDDEN, "locked");
+    }
+    let mut cfg = crate::sandbox::SandboxConfig::load(&daemon.paths);
+    if let Err(e) = cfg.apply_patch(&body.patch) {
+        return error(StatusCode::BAD_REQUEST, &e);
+    }
+    if let Err(e) = cfg.save(&daemon.paths) {
+        return error(StatusCode::INTERNAL_SERVER_ERROR, &e);
+    }
+    daemon.registry.changed();
+    json_response(
+        StatusCode::OK,
+        serde_json::json!({ "ok": true, "sandbox": cfg }),
+    )
+}
+
+// ---- Remote 2FA-gated Sandbox Settings (Google Authenticator TOTP only) ----
+
+#[derive(Deserialize, Default)]
+#[serde(default, rename_all = "camelCase")]
+pub struct SandboxUnlockBody {
+    totp_code: String,
+}
+
+/// Remote 2FA unlock for Sandbox Settings: requires only a valid 6-digit Google
+/// Authenticator TOTP code (protected by the shared rate limiter).
+pub async fn sandbox_unlock(
+    State(daemon): State<Arc<Daemon>>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    origin: Option<Extension<crate::http::OriginIp>>,
+    headers: HeaderMap,
+    body: Option<Json<SandboxUnlockBody>>,
+) -> Response {
+    if !json_request_ok(&headers) {
+        return error(StatusCode::UNSUPPORTED_MEDIA_TYPE, "json-required");
+    }
+    let Some(session) = session_of(&daemon, &headers) else {
+        return error(StatusCode::UNAUTHORIZED, "no-session");
+    };
+    let Some(Json(body)) = body else {
+        return error(StatusCode::BAD_REQUEST, "bad-request");
+    };
+    let ip = client_ip(&daemon, peer, &headers);
+    let origin = origin.map(|Extension(crate::http::OriginIp(ip))| ip);
+    let verdict = daemon.limiter.lock().unwrap().check(ip, Instant::now());
+    match verdict {
+        Verdict::Locked(wait) => {
+            return json_response(
+                StatusCode::TOO_MANY_REQUESTS,
+                serde_json::json!({ "error": "locked", "retryAfter": wait.as_secs().max(1) }),
+            );
+        }
+        Verdict::Delay(delay) => tokio::time::sleep(delay).await,
+        Verdict::Allow => {}
+    }
+    if daemon.auth.totp_secret().is_none() {
+        return error(StatusCode::CONFLICT, "totp-not-configured");
+    }
+    if !daemon.auth.verify_totp(&body.totp_code) {
+        let lock = daemon.limiter.lock().unwrap().failure(ip, Instant::now());
+        crate::warn!(
+            "sandbox 2FA TOTP check failed from {}",
+            origin.unwrap_or(ip)
+        );
+        return match lock {
+            Some(wait) => json_response(
+                StatusCode::TOO_MANY_REQUESTS,
+                serde_json::json!({ "error": "locked", "retryAfter": wait.as_secs() }),
+            ),
+            None => error(StatusCode::UNAUTHORIZED, "wrong-totp"),
+        };
+    }
+    daemon.limiter.lock().unwrap().success(ip);
+    let sandbox_token = daemon
+        .tickets
+        .lock()
+        .unwrap()
+        .issue_sandbox_unlock(&session.token_hash);
+    json_response(
+        StatusCode::OK,
+        serde_json::json!({ "ok": true, "sandboxToken": sandbox_token }),
+    )
+}
+
+fn sandbox_token_from(headers: &HeaderMap) -> Option<String> {
+    headers
+        .get("x-ggs-sandbox-token")
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+}
+
+pub async fn sandbox_get(
+    State(daemon): State<Arc<Daemon>>,
+    headers: HeaderMap,
+) -> Response {
+    let Some(session) = session_of(&daemon, &headers) else {
+        return error(StatusCode::UNAUTHORIZED, "no-session");
+    };
+    let Some(st) = sandbox_token_from(&headers) else {
+        return error(StatusCode::FORBIDDEN, "sandbox-2fa-required");
+    };
+    if !daemon
+        .tickets
+        .lock()
+        .unwrap()
+        .check_sandbox_unlock(&st, &session.token_hash)
+    {
+        return error(StatusCode::FORBIDDEN, "sandbox-2fa-required");
+    }
+    let cfg = crate::sandbox::SandboxConfig::load(&daemon.paths);
+    json_response(StatusCode::OK, serde_json::to_value(cfg).unwrap_or_default())
+}
+
+pub async fn sandbox_put(
+    State(daemon): State<Arc<Daemon>>,
+    headers: HeaderMap,
+    body: Option<Json<serde_json::Value>>,
+) -> Response {
+    if !json_request_ok(&headers) {
+        return error(StatusCode::UNSUPPORTED_MEDIA_TYPE, "json-required");
+    }
+    let Some(session) = session_of(&daemon, &headers) else {
+        return error(StatusCode::UNAUTHORIZED, "no-session");
+    };
+    let Some(st) = sandbox_token_from(&headers) else {
+        return error(StatusCode::FORBIDDEN, "sandbox-2fa-required");
+    };
+    if !daemon
+        .tickets
+        .lock()
+        .unwrap()
+        .check_sandbox_unlock(&st, &session.token_hash)
+    {
+        return error(StatusCode::FORBIDDEN, "sandbox-2fa-required");
+    }
+    let Some(Json(patch)) = body else {
+        return error(StatusCode::BAD_REQUEST, "bad-request");
+    };
+    let mut cfg = crate::sandbox::SandboxConfig::load(&daemon.paths);
+    if let Err(e) = cfg.apply_patch(&patch) {
+        return error(StatusCode::BAD_REQUEST, &e);
+    }
+    if let Err(e) = cfg.save(&daemon.paths) {
+        return error(StatusCode::INTERNAL_SERVER_ERROR, &e);
+    }
+    daemon.registry.changed();
+    json_response(
+        StatusCode::OK,
+        serde_json::json!({ "ok": true, "sandbox": cfg }),
+    )
 }
 
 #[derive(Deserialize, Default)]

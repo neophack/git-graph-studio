@@ -36,6 +36,10 @@ import { actionButton, confirmDialog, el, formatBytes, icon, liveSidebarTitle, n
 /** One featured id's marketplace half: in flight, its entry, or why there is none. */
 type MarketState = { status: 'loading' } | { status: 'ok'; entry: GalleryEntry } | { status: 'error'; error: string };
 
+function isRemoteSession(): boolean {
+	return Boolean((globalThis as { __GGS_REMOTE__?: unknown }).__GGS_REMOTE__);
+}
+
 export class ExtensionsPanel {
 	private readonly body: HTMLElement;
 	private readonly list: HTMLElement;
@@ -67,7 +71,9 @@ export class ExtensionsPanel {
 		const header = el('div', 'pane-header');
 		header.appendChild(el('span', 'label', [t('extensions.featured')]));
 		header.appendChild(actionButton('refresh', t('extensions.checkForUpdates'), () => void this.checkForUpdates()));
-		header.appendChild(actionButton('package', t('extensions.installFromVsix'), () => void this.pickVsix()));
+		if (!isRemoteSession()) {
+			header.appendChild(actionButton('package', t('extensions.installFromVsix'), () => void this.pickVsix()));
+		}
 		this.body = el('div', 'pane-body list');
 		this.body.tabIndex = 0;
 		this.list = el('div', 'ext-list');
@@ -216,7 +222,7 @@ export class ExtensionsPanel {
 				this.processLine(ext, isProcessPackage, processInfo)
 			]),
 			// The marketplace is ahead of the install: the Update offer (or its busy state).
-			entry && compareVersions(ext.version, entry.version) < 0 ? this.galleryAction(entry, true) : null,
+			!isRemoteSession() && entry && compareVersions(ext.version, entry.version) < 0 ? this.galleryAction(entry, true) : null,
 			// Installed extensions that declare settings expose a direct Settings shortcut
 			// filtered to `@ext:<id>`, matching VS Code's Extensions view gear button.
 			ext.format !== 'bundled' && this.hasSettings(ext.id)
@@ -227,8 +233,8 @@ export class ExtensionsPanel {
 			// package's backend dies with it — the Rust side stops it before removing the
 			// directory).
 			ext.format === 'bundled'
-				? actionButton('package', t(ext.builtin ? 'extensions.installBundled' : 'extensions.installSample'), () => void this.installBundled(ext))
-				: ext.builtin ? null : actionButton('trash', tf('extensions.uninstall', ext.id), () => void this.uninstall(ext)),
+				? (isRemoteSession() ? null : actionButton('package', t(ext.builtin ? 'extensions.installBundled' : 'extensions.installSample'), () => void this.installBundled(ext)))
+				: ext.builtin || isRemoteSession() ? null : actionButton('trash', tf('extensions.uninstall', ext.id), () => void this.uninstall(ext)),
 			isProcessPackage ? actionButton('refresh', this.restartLabel(ext), () => void this.restart(ext)) : null
 		]);
 		row.title = ext.builtin
@@ -264,7 +270,7 @@ export class ExtensionsPanel {
 				entry.description ? el('div', 'ext-description', [entry.description]) : null,
 				el('div', 'ext-gallery-stats', [tf('extensions.downloads', entry.downloadCount.toLocaleString())])
 			]),
-			this.galleryAction(entry, false)
+			isRemoteSession() ? null : this.galleryAction(entry, false)
 		]);
 		row.title = `${entry.id} v${entry.version}`;
 		return row;
@@ -302,6 +308,10 @@ export class ExtensionsPanel {
 	 *  refreshed either way (a finished install changes the row's action). A second click
 	 *  while one is in flight is a no-op. */
 	private async installGallery(entry: GalleryEntry): Promise<void> {
+		if (isRemoteSession()) {
+			notify('error', t('extensions.remoteInstallForbidden'));
+			return;
+		}
 		const id = entry.id.toLowerCase();
 		if (this.installing.has(id)) return;
 		this.installing.add(id);
@@ -422,7 +432,7 @@ export class ExtensionsPanel {
 			]),
 			el('div', 'ext-detail-actions', [
 				ext.format !== 'bundled' && this.hasSettings(ext.id) ? settingsButton : null,
-				ext.format === 'bundled' ? install : ext.builtin ? null : uninstall,
+				ext.format === 'bundled' ? (isRemoteSession() ? null : install) : ext.builtin || isRemoteSession() ? null : uninstall,
 				backend ? restart : null
 			])
 		]);
@@ -471,10 +481,18 @@ export class ExtensionsPanel {
 	/** The command palette entry point (Extensions: Install Extension from VSIX...) — the
 	 *  VS Code compatibility path. */
 	async installFromVsixCommand(): Promise<void> {
+		if (isRemoteSession()) {
+			notify('error', t('extensions.remoteInstallForbidden'));
+			return;
+		}
 		await this.pickVsix();
 	}
 
 	private async pickVsix(): Promise<void> {
+		if (isRemoteSession()) {
+			notify('error', t('extensions.remoteInstallForbidden'));
+			return;
+		}
 		await this.pickPackage(t('extensions.installPickTitleVsix'), [{ name: 'VS Code extension', extensions: ['vsix'] }], async (path) => {
 			const info = await this.host.installFromVsix(path);
 			await this.host.installDependencies(info);
@@ -506,6 +524,10 @@ export class ExtensionsPanel {
 	 *  bundled package — shipped by the installer, not installed until the
 	 *  user asks here). */
 	private async installBundled(ext: ExtInfo): Promise<void> {
+		if (isRemoteSession()) {
+			notify('error', t('extensions.remoteInstallForbidden'));
+			return;
+		}
 		try {
 			const info = await this.host.installBundled(ext.id);
 			notify('info', tf('extensions.installedOk', info.id, info.version));
@@ -526,6 +548,10 @@ export class ExtensionsPanel {
 	}
 
 	private async uninstall(ext: ExtInfo): Promise<void> {
+		if (isRemoteSession()) {
+			notify('error', t('extensions.remoteUninstallForbidden'));
+			return;
+		}
 		if (!(await confirmDialog(tf('extensions.uninstallConfirm', ext.id, ext.version), t('extensions.uninstallAction')))) return;
 		try {
 			await this.host.uninstall(ext.id);

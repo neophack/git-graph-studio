@@ -259,11 +259,21 @@ fn hello_ack(conn: &Conn, resumed: bool) -> Vec<u8> {
 }
 
 pub fn windows_frame(daemon: &Daemon) -> Frame {
+    let sb = crate::sandbox::SandboxConfig::load(&daemon.paths);
+    let raw_recent = daemon.recent.lock().unwrap().list().to_vec();
+    let has_explicit_sandbox_paths = !sb.allowed_paths.is_empty()
+        || !sb.readable_paths.is_empty()
+        || !sb.sandboxed_folders.is_empty();
+    let recent_folders = if sb.remote_path_scope == "all" || !has_explicit_sandbox_paths {
+        raw_recent
+    } else {
+        sb.filter_remote_folders(&raw_recent)
+    };
     Frame::msgpack(
         ty::WINDOWS,
         &Windows {
             instances: daemon.registry.snapshot(),
-            recent_folders: daemon.recent.lock().unwrap().list().to_vec(),
+            recent_folders,
         },
     )
 }
@@ -338,6 +348,46 @@ pub fn handle(daemon: &Arc<Daemon>, conn: &Arc<Conn>, mut frame: Frame) {
             let spawn = frame.decode_msgpack::<Spawn>().unwrap_or_default();
             let (daemon, conn) = (daemon.clone(), conn.clone());
             tokio::spawn(async move {
+                // Enforce `folder_input: false` server-side as well: when arbitrary folder
+                // entry is disabled, only paths already in the recent list may be spawned.
+                if !daemon.config().folder_input {
+                    let allowed_recent = spawn
+                        .folder
+                        .as_deref()
+                        .is_some_and(|f| daemon.recent.lock().unwrap().list().iter().any(|r| r == f));
+                    if !allowed_recent {
+                        notice(
+                            &conn,
+                            Notice {
+                                message: Some("已禁止远程输入任意路径打开文件夹".into()),
+                                ..Notice::kind("spawn-failed")
+                            },
+                        );
+                        return;
+                    }
+                }
+                let sb = crate::sandbox::SandboxConfig::load(&daemon.paths);
+                let restrict_to_sandbox = sb.remote_path_scope == "sandbox-only"
+                    && (!sb.allowed_paths.is_empty()
+                        || !sb.readable_paths.is_empty()
+                        || !sb.sandboxed_folders.is_empty());
+                if restrict_to_sandbox {
+                    if let Some(folder) = spawn.folder.as_deref() {
+                        if !sb.remote_path_allowed(folder) {
+                            notice(
+                                &conn,
+                                Notice {
+                                    message: Some(
+                                        "该路径不在沙盒允许范围内（当前远程路径策略：仅允许查看沙盒路径）"
+                                            .into(),
+                                    ),
+                                    ..Notice::kind("spawn-failed")
+                                },
+                            );
+                            return;
+                        }
+                    }
+                }
                 let visible = if spawn.visible { Some(true) } else { None };
                 match crate::lifecycle::spawn(&daemon, spawn.folder, visible).await {
                     Ok(instance) => conn.push(Frame::msgpack(ty::SPAWNED, &Spawned { instance })),
