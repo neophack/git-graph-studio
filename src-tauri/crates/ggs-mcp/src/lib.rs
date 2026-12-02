@@ -36,6 +36,7 @@
 #![recursion_limit = "256"]
 
 mod binary;
+mod compact;
 mod p0;
 pub mod protocol;
 
@@ -78,18 +79,21 @@ const LIST_LIMIT_MAX: u64 = 100;
 /// Rows a list tool shows when the caller passes no `limit` (some tools override with
 /// a default of their own where rows are heavy).
 const LIST_LIMIT_DEFAULT: usize = 50;
-/// `symbol_references`' default page: hit positions are cheap, but a common name has
-/// thousands — the header still states the exact total.
-const REFERENCES_LIMIT_DEFAULT: usize = 100;
+/// `symbol_references`' default page: grouped by file for 3x–5x token economy.
+const REFERENCES_LIMIT_DEFAULT: usize = 60;
+/// `search_text`'s default page and per-line char cap (prevents minified-file floods).
+const SEARCH_TEXT_LIMIT_DEFAULT: usize = 30;
+const SEARCH_TEXT_LINE_MAX_CHARS: usize = 160;
+/// `analysis_call_graph`'s default node/edge cap.
+const CALL_GRAPH_LIMIT_DEFAULT: usize = 30;
 /// `analysis_module_graph`'s default page: each edge also prints its top file pairs,
 /// so an edge row costs several lines.
 const MODULE_EDGES_LIMIT_DEFAULT: usize = 25;
 /// Lines one `read_file` answer may carry, and the default window when the caller
-/// gives no range — a first look's worth, not the whole file (token economy: the answer
-/// says how to continue, and an explicit `startLine`/`endLine` window serves up to the
-/// budget).
+/// gives no range — 150 lines keeps blind reads small and nudges toward `file_skeleton`
+/// or `read_symbols` for 10x token savings.
 const READ_LINE_BUDGET: usize = 4000;
-const READ_DEFAULT_LINES: usize = 400;
+const READ_DEFAULT_LINES: usize = 150;
 /// The largest file `read_file` serves whole — bigger ones belong to the app's viewers.
 const MAX_READ_BYTES: usize = 2_000_000;
 /// `project_overview`'s Top-N caps: the answer stays bounded by these on any workspace
@@ -166,14 +170,19 @@ impl McpServer {
         }
     }
 
-    /// One JSON line into the call log: the tool, the outcome, the duration, a brief of
-    /// the arguments. Best-effort — a bridge whose log cannot be written still serves.
-    fn log_call(&self, tool: &str, args: &Value, ok: bool, elapsed: std::time::Duration) {
+    /// One JSON line into the call log: the tool, the outcome, the duration, estimated
+    /// output tokens, and a brief of the arguments. Best-effort — never fails a call.
+    fn log_call(
+        &self,
+        tool: &str,
+        args: &Value,
+        ok: bool,
+        elapsed: std::time::Duration,
+        est_tokens: usize,
+    ) {
         let mut brief = args.to_string();
         if brief.len() > 120 {
-            // A byte cut can land inside a multi-byte character (a CJK path, an emoji in
-            // any argument) — `truncate` panics on a non-boundary and the panic unwinds
-            // out of `run`, killing the whole MCP server mid-session. Cut on a boundary.
+            // Cut on a UTF-8 char boundary so CJK/emoji arguments never panic.
             let mut cut = 120.min(brief.len());
             while !brief.is_char_boundary(cut) {
                 cut -= 1;
@@ -189,6 +198,7 @@ impl McpServer {
                 "ok": ok,
                 "ms": elapsed.as_millis() as u64,
                 "args": brief,
+                "estTokens": est_tokens,
             })
             .to_string(),
         );
@@ -303,6 +313,9 @@ impl McpServer {
         let outcome = match name {
             "project_overview" => self.tool_overview(),
             "directory_tree" => self.tool_directory_tree(&args),
+            "file_skeleton" => self.tool_file_skeleton(&args),
+            "code_slice" => self.tool_code_slice(&args),
+            "read_symbols" => self.tool_read_symbols(&args),
             "file_outline" => self.tool_file_outline(&args),
             "symbol_lookup" => self.tool_lookup(&args),
             "symbol_references" => self.tool_references(&args),
@@ -343,7 +356,11 @@ impl McpServer {
             "ui_open_diff" => self.tool_ui_open_diff(&args),
             other => Err((-32602, format!("unknown tool: {other}"))),
         };
-        self.log_call(name, &args, outcome.is_ok(), started.elapsed());
+        let est_tokens = outcome
+            .as_ref()
+            .map(|t| compact::estimate_tokens(t))
+            .unwrap_or(0);
+        self.log_call(name, &args, outcome.is_ok(), started.elapsed(), est_tokens);
         // Tool failures are in-band (isError), protocol errors above are not — the MCP
         // convention a model can read and recover from.
         let text = outcome?;
@@ -443,23 +460,26 @@ impl McpServer {
         let mut out = format!("{total} occurrence(s) of '{name}'{scope}:");
         let mut shown = 0usize;
         let mut skipped = 0usize;
+        // Group hits by file (`path: line:col, line:col`) to avoid repeating long file
+        // paths on every single line (3x-5x fewer tokens).
         'hits: for file in &files {
+            let mut coords: Vec<String> = Vec::new();
             for hit in &file.matches {
                 if skipped < offset {
                     skipped += 1;
                     continue;
                 }
-                out.push_str(&format!(
-                    "{n}{path}:{line}:{column}",
-                    n = '\n',
-                    path = file.path,
-                    line = hit.line,
-                    column = hit.column
-                ));
+                coords.push(format!("{}:{}", hit.line, hit.column));
                 shown += 1;
                 if shown >= limit {
-                    break 'hits;
+                    break;
                 }
+            }
+            if !coords.is_empty() {
+                out.push_str(&format!("\n{}: {}", file.path, coords.join(", ")));
+            }
+            if shown >= limit {
+                break 'hits;
             }
         }
         if offset + shown < total {
@@ -667,6 +687,10 @@ impl McpServer {
     /// always carried but the flat listings never showed. Bounded by its own page.
     fn tool_file_outline(&self, args: &Value) -> Result<String, (i64, String)> {
         let path = Self::arg_str(args, "path")?.replace('\\', "/");
+        let include_sigs = args
+            .get("signatures")
+            .and_then(Value::as_bool)
+            .unwrap_or(true);
         let (limit, offset) = Self::page_args(args, OUTLINE_LIMIT_DEFAULT);
         let Some(rows) = self.index.file_symbols(&self.root, &path) else {
             return Ok(format!(
@@ -676,6 +700,15 @@ impl McpServer {
         if rows.is_empty() {
             return Ok(format!("{path} declares no symbols the parsers recognize."));
         }
+        let source_text = if include_sigs {
+            std::fs::read_to_string(std::path::Path::new(&self.root).join(&path)).ok()
+        } else {
+            None
+        };
+        let source_lines: Vec<&str> = source_text
+            .as_deref()
+            .map(|t| t.lines().collect())
+            .unwrap_or_default();
         let mut out = format!("{path} — {} symbol(s):", rows.len());
         let mut shown = 0usize;
         for row in rows.iter().skip(offset) {
@@ -685,15 +718,32 @@ impl McpServer {
             let container = row
                 .container
                 .as_deref()
-                .map(|c| format!("  in {c}"))
+                .map(|c| format!("{c}::"))
                 .unwrap_or_default();
+            let span = if row.end_line > row.line {
+                format!("L{}-{}", row.line + 1, row.end_line + 1)
+            } else {
+                format!("L{}", row.line + 1)
+            };
+            let refs = if row.refs > 0 {
+                format!(" ({}r)", row.refs)
+            } else {
+                String::new()
+            };
+            let sig = if include_sigs && !source_lines.is_empty() {
+                let s = compact::extract_signature(&source_lines, row.line, row.end_line, 110);
+                if s.is_empty() {
+                    String::new()
+                } else {
+                    format!("  | {s}")
+                }
+            } else {
+                String::new()
+            };
             out.push_str(&format!(
-                "{n}  {kind} {name}  line {line}{container}  refs {refs}",
-                n = '\n',
-                kind = row.kind,
-                name = row.name,
-                line = row.line + 1,
-                refs = row.refs
+                "\n  {kind} {container}{name} {span}{refs}{sig}",
+                kind = compact::short_kind(row.kind),
+                name = row.name
             ));
             shown += 1;
         }
@@ -810,6 +860,10 @@ impl McpServer {
         // file — the default window is the first look's worth, and the answer says how
         // to continue. An explicit startLine (open-ended) or window still serves up to
         // READ_LINE_BUDGET.
+        let strip_comments = args
+            .get("stripComments")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
         let no_range = end.is_none() && args.get("startLine").is_none();
         let window_cap = if no_range {
             READ_DEFAULT_LINES
@@ -833,17 +887,14 @@ impl McpServer {
         };
         if bytes.len() > MAX_READ_BYTES {
             return Ok(format!(
-                "{path} is {} bytes; read_file serves files up to {MAX_READ_BYTES} — use search_text to locate passages, or the app's viewers",
+                "{path} is {} bytes; read_file serves files up to {MAX_READ_BYTES} — use file_skeleton or search_text",
                 bytes.len()
             ));
         }
-        // A binary blob is not a text read: git's own heuristic (a NUL within the leading
-        // window) decides. Lossy-decoding it would feed the model megabytes of U+FFFD —
-        // a structured refusal instead.
         let window = &bytes[..bytes.len().min(8000)];
         if window.contains(&0) {
             return Ok(format!(
-                "{path} is a binary file ({n} bytes); read_file serves text only — use search_text to locate passages, or the app's hex viewer",
+                "{path} is a binary file ({n} bytes); read_file serves text only — use search_text or binary tools",
                 n = bytes.len()
             ));
         }
@@ -855,24 +906,35 @@ impl McpServer {
         let total = lines.len();
         let begin = start.clamp(1, total);
         let stop = end.unwrap_or(total).clamp(begin, total);
-        let window: Vec<&str> = lines[begin - 1..stop]
-            .iter()
-            .copied()
-            .take(window_cap)
-            .collect();
-        let last = begin + window.len() - 1;
-        let mut out = format!("{path} — lines {begin}–{last} of {total}:");
-        for line in &window {
-            out.push('\n');
-            out.push_str(line.trim_end_matches('\r'));
+        let mut out;
+        let last;
+        if strip_comments {
+            let (body, shown) = compact::format_code_window(
+                &lines,
+                begin - 1,
+                stop - 1,
+                window_cap,
+                true,
+            );
+            last = (begin + shown.saturating_sub(1)).min(stop);
+            out = format!("{path} — lines {begin}–{last} of {total} (comments stripped):{body}");
+        } else {
+            let slice: Vec<&str> = lines[begin - 1..stop]
+                .iter()
+                .copied()
+                .take(window_cap)
+                .collect();
+            last = begin + slice.len() - 1;
+            out = format!("{path} — lines {begin}–{last} of {total}:");
+            for line in &slice {
+                out.push('\n');
+                out.push_str(line.trim_end_matches('\r'));
+            }
         }
-        // The window was cut short by the cap (not by the caller's own endLine): say
-        // so, and where to continue.
         if last < stop {
             out.push_str(&format!(
-                "{n}… truncated — {last} of {total} lines shown; continue with startLine = {}",
-                last + 1,
-                n = '\n'
+                "\n… truncated — {last} of {total} lines shown; continue with startLine = {} (or use file_skeleton/read_symbols for ~10x fewer tokens)",
+                last + 1
             ));
         }
         Ok(out)
@@ -915,7 +977,7 @@ impl McpServer {
             .and_then(Value::as_u64)
             .unwrap_or(0)
             .min(5) as usize;
-        let (limit, offset) = Self::page_args(args, LIST_LIMIT_DEFAULT);
+        let (limit, offset) = Self::page_args(args, SEARCH_TEXT_LIMIT_DEFAULT);
         let files: Vec<String> = walk_files(&self.root)
             .into_iter()
             .filter(|file| prefix.is_empty() || file.starts_with(&prefix))
@@ -963,14 +1025,16 @@ impl McpServer {
             ));
         }
         let mut out = format!("{total} occurrence(s) of '{query}' in {scanned} scanned file(s):");
+        // Group hits by file and cap each line at SEARCH_TEXT_LINE_MAX_CHARS so
+        // minified files or repeated paths never blow up token budgets.
+        let mut cur_path: Option<&str> = None;
         for (path, line, text) in &window {
-            out.push_str(&format!(
-                "{n}{path}:{line}: {text}",
-                n = '\n',
-                path = path,
-                line = line,
-                text = text.trim_end_matches('\r')
-            ));
+            if cur_path != Some(path.as_str()) {
+                out.push_str(&format!("\n{path}:"));
+                cur_path = Some(path.as_str());
+            }
+            let clipped = compact::truncate_line(text.trim(), SEARCH_TEXT_LINE_MAX_CHARS);
+            out.push_str(&format!("\n  L{line}: {clipped}"));
         }
         if offset + window.len() < total {
             out.push_str(&Self::more_trailer(total, offset, window.len()));
@@ -1363,19 +1427,18 @@ impl McpServer {
         let limit = args
             .get("limit")
             .and_then(Value::as_u64)
-            .unwrap_or(LIST_LIMIT_MAX)
+            .unwrap_or(CALL_GRAPH_LIMIT_DEFAULT as u64)
             .clamp(1, LIST_LIMIT_MAX) as usize;
         let cut_note = |out: &mut String, what: &str, total: usize, shown: usize| {
             if shown < total {
                 out.push_str(&format!(
-                        "{n}… +{more} more {what} — narrow with maxDepth, or raise limit (cap {LIST_LIMIT_MAX})",
-                        n = '\n',
-                        more = total - shown
-                    ));
+                    "\n… +{more} more {what} (narrow maxDepth or raise limit ≤ {LIST_LIMIT_MAX})",
+                    more = total - shown
+                ));
             }
         };
         let mut out = format!(
-            "{n} node(s) around '{name}' ({direction}, depth ≤ {depth}), {edges} edge(s):",
+            "{n} node(s) around '{name}' ({direction}, d≤{depth}), {edges} edge(s):",
             n = graph.nodes.len(),
             direction = match direction {
                 Direction::Callers => "callers",
@@ -1392,10 +1455,9 @@ impl McpServer {
                 .map(|c| format!("{c}."))
                 .unwrap_or_default();
             out.push_str(&format!(
-                "{n}depth {depth}  {kind} {container}{name} — {path}:{line}  (complexity {complexity})",
-                n = '\n',
+                "\nd{depth} {kind} {container}{name} @{path}:{line} (c={complexity})",
                 depth = node.depth,
-                kind = node.kind,
+                kind = compact::short_kind(&node.kind),
                 name = node.name,
                 path = node.path,
                 line = node.line + 1,
@@ -1407,8 +1469,7 @@ impl McpServer {
         let mut shown = 0usize;
         for edge in graph.edges.iter().take(limit) {
             out.push_str(&format!(
-                "{n}{from_name} → {to_name}  at {path}:{line}",
-                n = '\n',
+                "\n{from_name} → {to_name} @{path}:{line}",
                 from_name = edge.from.name,
                 to_name = edge.to.name,
                 path = edge.call_path,
@@ -1804,12 +1865,9 @@ impl McpServer {
         let body_lines: usize = args
             .get("bodyLines")
             .and_then(Value::as_u64)
-            .unwrap_or(30)
+            .unwrap_or(40)
             .clamp(0, 200) as usize;
         self.with_store(|store| {
-            // The subject: every declaration of the name, narrowed by the asked path,
-            // the first one the subject when the caller gave no path (the answer names
-            // the rest — the caller re-asks with `path` for another).
             let mut defs = store.lookup(&name);
             if let Some(wanted) = &asked_path {
                 defs.retain(|def| def.path == *wanted);
@@ -1828,27 +1886,20 @@ impl McpServer {
                 end = subject.end_line + 1
             );
             if let Some(container) = &subject.container {
-                out.push_str(&format!("{n}container: {container}", n = '\n'));
+                out.push_str(&format!("\ncontainer: {container}"));
             }
             if !defs.is_empty() {
+                let others: Vec<String> = defs
+                    .iter()
+                    .take(5)
+                    .map(|d| format!("{}:{}", d.path, d.line + 1))
+                    .collect();
                 out.push_str(&format!(
-                    "{n}also declared in {count} other file(s):{rest}",
-                    n = '\n',
-                    count = defs.len(),
-                    rest = defs
-                        .iter()
-                        .take(5)
-                        .map(|def| format!(
-                            "{n}  {p}:{l}",
-                            n = '\n',
-                            p = def.path,
-                            l = def.line + 1
-                        ))
-                        .collect::<String>()
+                    "\nalso in {} other(s): {}",
+                    defs.len(),
+                    others.join(", ")
                 ));
             }
-            // The relations, each its own ring over the store's engine, capped and
-            // honest about truncation.
             let ring = |kind: RelationKind| -> (Vec<RelationNode>, bool) {
                 match relation_children(&self.root, store, &name, &subject.path, subject.line, kind)
                 {
@@ -1862,38 +1913,11 @@ impl McpServer {
                         return;
                     }
                     out.push_str(&format!(
-                        "{n}{title} ({count}{more}):",
-                        n = '\n',
-                        title = title,
+                        "\n{title} ({count}{more}):{grouped}",
                         count = nodes.len(),
-                        more = if cut { "+ more" } else { "" }
+                        more = if cut { "+" } else { "" },
+                        grouped = compact::format_relations_grouped(nodes, CONTEXT_RING)
                     ));
-                    for node in nodes.iter().take(CONTEXT_RING) {
-                        let site = if node.edge_path == node.path {
-                            format!("line {}", node.edge_line + 1)
-                        } else {
-                            format!("{p}:{l}", p = node.edge_path, l = node.edge_line + 1)
-                        };
-                        out.push_str(&format!(
-                            "{n}  {kind} {container}{name} — {path}:{line}  (from {site}{count})",
-                            n = '\n',
-                            kind = node.kind,
-                            container = node
-                                .container
-                                .as_deref()
-                                .map(|c| format!("{c}."))
-                                .unwrap_or_default(),
-                            name = node.name,
-                            path = node.path,
-                            line = node.line + 1,
-                            site = site,
-                            count = if node.edge_count > 1 {
-                                format!(", {} site(s)", node.edge_count)
-                            } else {
-                                String::new()
-                            }
-                        ));
-                    }
                 };
             let (callers, callers_cut) = ring(RelationKind::Callers);
             print_ring(&mut out, "callers", &callers, callers_cut);
@@ -2164,6 +2188,9 @@ pub struct McpLogEntry {
     pub ms: u64,
     /// A brief of the arguments (capped), for the row's tooltip.
     pub args: String,
+    /// Estimated output tokens (~bytes/4) for token-economy monitoring.
+    #[serde(default)]
+    pub est_tokens: usize,
 }
 
 /// One tool of the catalogue, for the page's setup section.
@@ -2255,368 +2282,415 @@ fn tool_catalogue() -> Value {
     json!([
         {
             "name": "project_overview",
-            "description": "The whole project in one bounded answer: totals, the language and kind mixes, the top directories with file/symbol counts, the hub files and hub names, the heaviest module edges and the dead-code count. START HERE — whatever the repository's size, this answer stays small, and every line names the tool that drills in.",
+            "description": "Bounded repo map: counts, languages, top dirs, hub files/names, module edges, dead code. Start here.",
             "inputSchema": { "type": "object", "properties": {} }
         },
         {
             "name": "directory_tree",
-            "description": "The folder hierarchy with per-directory file and symbol counts: subdirectories ranked by the symbols in their subtree, files by their declarations, each level capped at `top` rows with the remainder named. The drill-down from project_overview.",
+            "description": "Ranked folder tree with file/symbol counts, capped per level.",
             "inputSchema": { "type": "object", "properties": {
-                "path": { "type": "string", "description": "Directory to walk (repo-relative; default the root)" },
-                "depth": { "type": "number", "description": "Directory levels below path (1-4, default 1)" },
-                "top": { "type": "number", "description": "Rows per level (1-50, default 15)" }
+                "path": { "type": "string", "description": "Repo-relative dir (default root)" },
+                "depth": { "type": "number", "description": "Levels (1-4, default 1)" },
+                "top": { "type": "number", "description": "Rows/level (1-50, default 15)" }
             } }
         },
         {
-            "name": "file_outline",
-            "description": "One file's declarations: kind, name, 1-based line, how many files reference the name, and the enclosing type (a method's class) when the index carries one.",
+            "name": "file_skeleton",
+            "description": "Semantic file skeleton (~10x fewer tokens than read_file): imports, types, 1-line signatures, L-ranges & ref counts for 1-10 files in 1 call.",
             "inputSchema": { "type": "object", "properties": {
-                "path": { "type": "string", "description": "Repo-relative file path" },
-                "limit": { "type": "number", "description": "Rows per page (1-400, default 200)" },
-                "offset": { "type": "number", "description": "Skip this many rows (paging)" }
+                "path": { "type": "string", "description": "Single repo-relative file path" },
+                "paths": { "type": "array", "items": { "type": "string" }, "description": "Batch of up to 10 file paths" },
+                "includeImports": { "type": "boolean", "description": "Include imports (default true)" },
+                "includeDocs": { "type": "boolean", "description": "Include 1-line doc summaries (default false)" },
+                "maxTokens": { "type": "number", "description": "Token cap (150-8000, default 1500)" }
+            } }
+        },
+        {
+            "name": "code_slice",
+            "description": "One-shot token-budgeted context pack: target symbol body + 1-hop callee/type signatures + grouped callers in 1 call.",
+            "inputSchema": { "type": "object", "properties": {
+                "query": { "type": "string", "description": "Exact or fragment symbol query" },
+                "symbols": { "type": "array", "items": { "type": "string" }, "description": "Explicit target symbol names" },
+                "path": { "type": "string", "description": "Optional path prefix filter" },
+                "tokenBudget": { "type": "number", "description": "Total token budget (250-8000, default 1500)" },
+                "stripComments": { "type": "boolean", "description": "Strip non-doc comments/blanks (default true)" },
+                "includeDeps": { "type": "boolean", "description": "Include 1-hop callee/type sigs (default true)" },
+                "includeCallers": { "type": "boolean", "description": "Include grouped callers (default true)" }
+            } }
+        },
+        {
+            "name": "read_symbols",
+            "description": "Batch-read exact declaration-to-end bodies (or signatures only) of up to 25 symbols in 1 call within maxTokens.",
+            "inputSchema": { "type": "object", "properties": {
+                "symbols": { "type": "array", "items": { "type": "string" }, "description": "Symbol names (or {name, path} objects)" },
+                "path": { "type": "string", "description": "Optional path filter" },
+                "signaturesOnly": { "type": "boolean", "description": "Signatures only (default false)" },
+                "stripComments": { "type": "boolean", "description": "Strip comments/blanks (default false)" },
+                "maxTokens": { "type": "number", "description": "Token cap (200-8000, default 2000)" }
+            }, "required": ["symbols"] }
+        },
+        {
+            "name": "file_outline",
+            "description": "One file's symbols with L-ranges, ref counts, container, and 1-line signatures.",
+            "inputSchema": { "type": "object", "properties": {
+                "path": { "type": "string" },
+                "signatures": { "type": "boolean", "description": "Include 1-line signatures (default true)" },
+                "limit": { "type": "number", "description": "Page size (1-100, default 100)" },
+                "offset": { "type": "number" }
             }, "required": ["path"] }
         },
         {
             "name": "symbol_lookup",
-            "description": "Every declaration of exactly this symbol name in the repository: kind, container, file and 1-based line. Start here to find where something is defined.",
-            "inputSchema": { "type": "object", "properties": { "name": { "type": "string", "description": "The exact symbol name" } }, "required": ["name"] }
+            "description": "Exact declarations of a symbol name: kind, container, file:line.",
+            "inputSchema": { "type": "object", "properties": { "name": { "type": "string" } }, "required": ["name"] }
         },
         {
             "name": "symbol_references",
-            "description": "Every whole-word occurrence of this symbol name across the repository's code files, as file:line:column — the Find References of the app. The header states the exact total; `limit`/`offset` page through it, `pathPrefix` narrows it.",
+            "description": "Whole-word occurrences grouped by file (`path: line:col, ...`). Paged; exact total in header.",
             "inputSchema": { "type": "object", "properties": {
-                "name": { "type": "string", "description": "The exact symbol name" },
-                "pathPrefix": { "type": "string", "description": "Repo-relative path prefix to narrow to, e.g. \"src/\"" },
-                "limit": { "type": "number", "description": "Hits per page (1-400, default 100)" },
-                "offset": { "type": "number", "description": "Skip this many hits (paging)" }
+                "name": { "type": "string" },
+                "pathPrefix": { "type": "string" },
+                "limit": { "type": "number", "description": "Hits/page (1-100, default 60)" },
+                "offset": { "type": "number" }
             }, "required": ["name"] }
         },
         {
             "name": "search_symbols",
-            "description": "Symbol names matching the query (case-insensitive substring or camelCase/snake_case/abbreviation fragment matching), with kind, file and line; optional `kind` filters (function, method, class, struct, interface, enum, module, type, macro). The header states the total; `limit`/`offset` page.",
+            "description": "Search symbols by substring or camelCase/snake_case/abbrev fragments; optional `kind` filter.",
             "inputSchema": { "type": "object", "properties": {
                 "query": { "type": "string" },
-                "kind": { "type": "string", "description": "Only this symbol kind" },
-                "limit": { "type": "number", "description": "Hits per page (1-100, default 50)" },
-                "offset": { "type": "number", "description": "Skip this many hits (paging)" }
+                "kind": { "type": "string" },
+                "limit": { "type": "number", "description": "1-100, default 50" },
+                "offset": { "type": "number" }
             }, "required": ["query"] }
         },
         {
             "name": "read_file",
-            "description": "One repository file's text (UTF-8, up to 2 MB). Without a line range the first 400 lines answer (enough for a first look); pass startLine/endLine (1-based, inclusive) for more — windows cap at 4000 lines.",
-            "inputSchema": { "type": "object", "properties": { "path": { "type": "string", "description": "Repo-relative file path" }, "startLine": { "type": "number", "description": "First line to show (1-based)" }, "endLine": { "type": "number", "description": "Last line to show (inclusive)" } }, "required": ["path"] }
+            "description": "Read text file lines (1-based inclusive; default 150 lines without range, cap 4000). Prefer file_skeleton/read_symbols first.",
+            "inputSchema": { "type": "object", "properties": {
+                "path": { "type": "string" },
+                "startLine": { "type": "number" },
+                "endLine": { "type": "number" },
+                "stripComments": { "type": "boolean", "description": "Strip comments/blanks (default false)" }
+            }, "required": ["path"] }
         },
         {
             "name": "search_text",
-            "description": "Text or PCRE regex search across the repository's files — every hit as path:line: text. Supports case/word matching, comment/string filtering (`skipComments`/`onlyComments`), `onePerLine`, `invertMatch`, and `contextLines`. The header states the exact total; `limit`/`offset` page, `path` narrows the scan.",
+            "description": "Literal or PCRE regex search grouped by file (lines capped at 160 chars). Supports word/case/comment filters & context.",
             "inputSchema": { "type": "object", "properties": {
                 "query": { "type": "string" },
-                "path": { "type": "string", "description": "Repo-relative path prefix to narrow to" },
-                "isRegex": { "type": "boolean", "description": "Interpret query as a PCRE regular expression (default false)" },
-                "caseSensitive": { "type": "boolean", "description": "Match case (default false)" },
-                "wordOnly": { "type": "boolean", "description": "Match whole words only (default false)" },
-                "skipComments": { "type": "boolean", "description": "Skip matches inside comments and string literals (default false)" },
-                "onlyComments": { "type": "boolean", "description": "Keep only matches inside comments and string literals (default false)" },
-                "onePerLine": { "type": "boolean", "description": "Return at most one hit per line (default false)" },
-                "invertMatch": { "type": "boolean", "description": "Return non-matching lines (default false)" },
-                "contextLines": { "type": "number", "description": "Surrounding context lines per hit (0-5, default 0)" },
-                "limit": { "type": "number", "description": "Hits per page (1-100, default 50)" },
-                "offset": { "type": "number", "description": "Skip this many hits (paging)" }
+                "path": { "type": "string" },
+                "isRegex": { "type": "boolean" },
+                "caseSensitive": { "type": "boolean" },
+                "wordOnly": { "type": "boolean" },
+                "skipComments": { "type": "boolean" },
+                "onlyComments": { "type": "boolean" },
+                "onePerLine": { "type": "boolean" },
+                "invertMatch": { "type": "boolean" },
+                "contextLines": { "type": "number", "description": "0-5" },
+                "limit": { "type": "number", "description": "1-100, default 30" },
+                "offset": { "type": "number" }
             }, "required": ["query"] }
         },
         {
             "name": "index_status",
-            "description": "Which repository is indexed, its state, and the file / symbol counts.",
+            "description": "Indexed repo root, state, and file/symbol counts.",
             "inputSchema": { "type": "object", "properties": {} }
         },
         {
             "name": "analysis_call_graph",
-            "description": "The call graph around every declaration of a name: callers or callees up to maxDepth (default 2), with each edge's call site. Resolution is name-based with receiver hints — same-named declarations fan out. `limit` caps the node and edge lists.",
-            "inputSchema": { "type": "object", "properties": { "name": { "type": "string" }, "direction": { "type": "string", "enum": ["callers", "callees"], "description": "Which way to walk (default callees)" }, "maxDepth": { "type": "number", "description": "Levels to walk (1-6, default 2)" }, "limit": { "type": "number", "description": "Node and edge cap (1-400, default 400)" } }, "required": ["name"] }
+            "description": "Callers or callees call graph up to maxDepth (default 2) with call sites.",
+            "inputSchema": { "type": "object", "properties": {
+                "name": { "type": "string" },
+                "direction": { "type": "string", "enum": ["callers", "callees"] },
+                "maxDepth": { "type": "number", "description": "1-6, default 2" },
+                "limit": { "type": "number", "description": "1-100, default 30" }
+            }, "required": ["name"] }
         },
         {
             "name": "analysis_call_path",
-            "description": "A shortest chain of calls between two declarations, by name: how control reaches `to` from `from`, as function — file:line steps.",
-            "inputSchema": { "type": "object", "properties": { "from": { "type": "string", "description": "The starting function's name" }, "to": { "type": "string", "description": "The target function's name" } }, "required": ["from", "to"] }
+            "description": "Shortest call chain from `from` to `to`.",
+            "inputSchema": { "type": "object", "properties": {
+                "from": { "type": "string" },
+                "to": { "type": "string" }
+            }, "required": ["from", "to"] }
         },
         {
             "name": "analysis_module_graph",
-            "description": "The workspace's cross-file dependencies as a layered module graph (ranked by weight with cycle detection). Supports `scope` drill-down, `depth` (0=auto, 1-3), `module` filter, and `edgeTypes` ({calls, typeRefs, baseRefs, imports}; defaults to calls only).",
+            "description": "Layered module dependency graph with weights & cycle detection.",
             "inputSchema": { "type": "object", "properties": {
-                "module": { "type": "string", "description": "A module (directory) name to narrow to, e.g. \"src\"; the workspace root is \"\"" },
-                "scope": { "type": "string", "description": "Repo-relative directory prefix to drill into" },
-                "depth": { "type": "number", "description": "Directory grouping depth (0 = auto, 1-3)" },
-                "edgeTypes": { "type": "object", "description": "Edge categories to include: { calls, typeRefs, baseRefs, imports }", "properties": {
+                "module": { "type": "string" },
+                "scope": { "type": "string" },
+                "depth": { "type": "number", "description": "0=auto, 1-3" },
+                "edgeTypes": { "type": "object", "properties": {
                     "calls": { "type": "boolean" },
                     "typeRefs": { "type": "boolean" },
                     "baseRefs": { "type": "boolean" },
                     "imports": { "type": "boolean" }
                 } },
-                "limit": { "type": "number", "description": "Edges per page (1-100, default 25)" },
-                "offset": { "type": "number", "description": "Skip this many edges (paging)" }
+                "limit": { "type": "number", "description": "1-100, default 25" },
+                "offset": { "type": "number" }
             } }
         },
         {
             "name": "analysis_module_edge_detail",
-            "description": "Exact file-level imports and call sites behind a single module dependency edge `from → to`, backed by the nine-volume symbol index.",
+            "description": "Exact file imports and call sites behind module edge `from → to`.",
             "inputSchema": { "type": "object", "properties": {
-                "from": { "type": "string", "description": "Source module or file id" },
-                "to": { "type": "string", "description": "Target module or file id" },
-                "scope": { "type": "string", "description": "Active drill-down scope (optional)" },
-                "depth": { "type": "number", "description": "Grouping depth (0 = auto, 1-3)" }
+                "from": { "type": "string" },
+                "to": { "type": "string" },
+                "scope": { "type": "string" },
+                "depth": { "type": "number" }
             }, "required": ["from", "to"] }
         },
         {
             "name": "analysis_metrics",
-            "description": "Functions ranked by hotspot (cyclomatic complexity × references): complexity, cognitive complexity, maintainability index, lines, parameters and nesting per function. Supports path scoping and threshold filters (`minComplexity`, `maxComplexity`, `minCognitive`, `minNesting`, `minLines`, `minParams`, `minRefs`, `minMi`, `maxMi`, `kind`).",
+            "description": "Hotspot functions (complexity × refs) with cognitive, MI, lines, params, nesting & threshold filters.",
             "inputSchema": { "type": "object", "properties": {
-                "limit": { "type": "number", "description": "How many top functions to list (1-100, default 20)" },
-                "path": { "type": "string", "description": "Repo-relative path prefix to scope to" },
-                "minComplexity": { "type": "number", "description": "Minimum cyclomatic complexity" },
-                "maxComplexity": { "type": "number", "description": "Maximum cyclomatic complexity" },
-                "minCognitive": { "type": "number", "description": "Minimum cognitive complexity" },
-                "maxCognitive": { "type": "number", "description": "Maximum cognitive complexity" },
-                "minNesting": { "type": "number", "description": "Minimum nesting depth" },
-                "minLines": { "type": "number", "description": "Minimum function line count" },
-                "minParams": { "type": "number", "description": "Minimum parameter count" },
-                "minRefs": { "type": "number", "description": "Minimum referencing files" },
-                "minMi": { "type": "number", "description": "Minimum maintainability index" },
-                "maxMi": { "type": "number", "description": "Maximum maintainability index" },
-                "kind": { "type": "string", "description": "Filter by symbol kind (e.g. function, method)" }
+                "limit": { "type": "number", "description": "1-100, default 20" },
+                "path": { "type": "string" },
+                "minComplexity": { "type": "number" },
+                "maxComplexity": { "type": "number" },
+                "minCognitive": { "type": "number" },
+                "maxCognitive": { "type": "number" },
+                "minNesting": { "type": "number" },
+                "minLines": { "type": "number" },
+                "minParams": { "type": "number" },
+                "minRefs": { "type": "number" },
+                "minMi": { "type": "number" },
+                "maxMi": { "type": "number" },
+                "kind": { "type": "string" }
             } }
         },
         {
             "name": "analysis_dead_code",
-            "description": "Functions and methods no call site in the repository spells — conservative candidates, not verdicts; exported declarations are excluded unless includeExported is true. Optional `path` scopes; `limit`/`offset` page.",
+            "description": "Uncalled function/method candidates (excludes exported unless includeExported=true).",
             "inputSchema": { "type": "object", "properties": {
-                "includeExported": { "type": "boolean", "description": "Also list exported declarations (default false)" },
-                "path": { "type": "string", "description": "Repo-relative path prefix to scope to" },
-                "limit": { "type": "number", "description": "Rows per page (1-100, default 50)" },
-                "offset": { "type": "number", "description": "Skip this many rows (paging)" }
+                "includeExported": { "type": "boolean" },
+                "path": { "type": "string" },
+                "limit": { "type": "number" },
+                "offset": { "type": "number" }
             } }
         },
         {
             "name": "analysis_security",
-            "description": "The rule-based security scan: hardcoded secrets, dangerous and weak-crypto APIs, each finding with severity and CWE — errors first. Optional `severity` filters (error, warning, info); `limit`/`offset` page.",
+            "description": "Rule-based security scan (secrets, dangerous/weak-crypto APIs) with severity & CWE.",
             "inputSchema": { "type": "object", "properties": {
-                "severity": { "type": "string", "enum": ["error", "warning", "info"], "description": "Only this severity" },
-                "limit": { "type": "number", "description": "Rows per page (1-100, default 50)" },
-                "offset": { "type": "number", "description": "Skip this many rows (paging)" }
+                "severity": { "type": "string", "enum": ["error", "warning", "info"] },
+                "limit": { "type": "number" },
+                "offset": { "type": "number" }
             } }
         },
         {
             "name": "analysis_import_graph",
-            "description": "The full file dependency graph — every import resolved to a workspace file, as from → to edges (import statements, not calls; analysis_module_graph maps the calls). Optional `path` prefix narrows; `limit`/`offset` page.",
+            "description": "Resolved workspace file import edges (`from → to`).",
             "inputSchema": { "type": "object", "properties": {
-                "path": { "type": "string", "description": "Repo-relative path prefix to narrow to" },
-                "limit": { "type": "number", "description": "Edges per page (1-100, default 50)" },
-                "offset": { "type": "number", "description": "Skip this many edges (paging)" }
+                "path": { "type": "string" },
+                "limit": { "type": "number" },
+                "offset": { "type": "number" }
             } }
         },
         {
             "name": "analysis_import_cycles",
-            "description": "The file dependency graph's strongly-connected components — every import cycle, as chains of file names. `limit`/`offset` page.",
+            "description": "Import cycle SCC chains.",
             "inputSchema": { "type": "object", "properties": {
-                "limit": { "type": "number", "description": "Cycles per page (1-100, default 25)" },
-                "offset": { "type": "number", "description": "Skip this many cycles (paging)" }
+                "limit": { "type": "number" },
+                "offset": { "type": "number" }
             } }
         },
         {
             "name": "symbol_context",
-            "description": "One symbol, understood in one call: the declaration's location and spelling, its container, its callers and callees (the relation engine's own rings), and — for class-like kinds — bases, derived classes and members, plus the body's first lines. The one tool to run before reading a symbol's file.",
+            "description": "Single symbol overview: decl, container, grouped callers/callees, bases/derived/members, and body.",
             "inputSchema": { "type": "object", "properties": {
-                "name": { "type": "string", "description": "The exact symbol name" },
-                "path": { "type": "string", "description": "Repo-relative file path, when several declarations share the name" },
-                "bodyLines": { "type": "number", "description": "Body lines to show (0-200, default 30)" }
+                "name": { "type": "string" },
+                "path": { "type": "string" },
+                "bodyLines": { "type": "number", "description": "0-200, default 40" }
             }, "required": ["name"] }
         },
         {
             "name": "symbol_relations",
-            "description": "Query any of the 13 Relation Graph directions for a symbol over the nine-volume store: calls, callers, callsAndCallers, referencedByFunctions, referencedByFiles, referencedByModules, contains, container, baseClasses, derivedClasses, memberTypes, memberClasses, typesUsed. Supports multi-level BFS expansion (`maxDepth` 1-4) with cycle detection and symbol/macro/path exclusion filters.",
+            "description": "Query 13 Relation Graph directions (calls, callers, callsAndCallers, referencedByFunctions/Files/Modules, contains, container, baseClasses, derivedClasses, memberTypes/Classes, typesUsed) with BFS maxDepth 1-4 & exclusions.",
             "inputSchema": { "type": "object", "properties": {
-                "name": { "type": "string", "description": "The exact symbol name" },
-                "direction": { "type": "string", "description": "Relation direction (default callers)" },
-                "path": { "type": "string", "description": "Repo-relative file path to disambiguate same-named symbols" },
-                "line": { "type": "number", "description": "1-based line number of the symbol declaration" },
-                "maxDepth": { "type": "number", "description": "Multi-level BFS expansion depth (1-4, default 1)" },
-                "excludeMacros": { "type": "boolean", "description": "Exclude macro nodes from multi-level expansion" },
-                "excludeSymbols": { "type": "array", "items": { "type": "string" }, "description": "Symbol names to exclude from expansion" },
-                "excludePaths": { "type": "array", "items": { "type": "string" }, "description": "Repo-relative path prefixes to exclude from expansion" },
-                "limit": { "type": "number", "description": "Rows per page (1-100, default 50)" },
-                "offset": { "type": "number", "description": "Skip this many rows (paging)" }
+                "name": { "type": "string" },
+                "direction": { "type": "string" },
+                "path": { "type": "string" },
+                "line": { "type": "number" },
+                "maxDepth": { "type": "number", "description": "1-4, default 1" },
+                "excludeMacros": { "type": "boolean" },
+                "excludeSymbols": { "type": "array", "items": { "type": "string" } },
+                "excludePaths": { "type": "array", "items": { "type": "string" } },
+                "limit": { "type": "number" },
+                "offset": { "type": "number" }
             }, "required": ["name"] }
         },
         {
             "name": "file_dependencies",
-            "description": "One file's import edges, resolved to the workspace files they name — what this file depends on, with the unresolved (package) imports counted beside. The narrow read before analysis_import_graph's whole graph.",
-            "inputSchema": { "type": "object", "properties": {
-                "path": { "type": "string", "description": "Repo-relative file path" }
-            }, "required": ["path"] }
+            "description": "One file's resolved workspace imports and external package count.",
+            "inputSchema": { "type": "object", "properties": { "path": { "type": "string" } }, "required": ["path"] }
         },
         {
             "name": "git_status",
-            "description": "Concise read-only git branch and working-tree status (`git status --short -b`, bounded to 200 paths).",
+            "description": "Concise `git status --short -b` (cap 200 paths).",
             "inputSchema": { "type": "object", "properties": {} }
         },
         {
             "name": "git_log",
-            "description": "Recent git commits in this repository (read-only, bounded), optionally filtered to a repo-relative file or directory path.",
+            "description": "Recent git commits (1-50, default 15), optional path filter.",
             "inputSchema": { "type": "object", "properties": {
-                "path": { "type": "string", "description": "Optional repo-relative file or directory path" },
-                "limit": { "type": "number", "description": "Max commits to return (1-50, default 15)" }
+                "path": { "type": "string" },
+                "limit": { "type": "number" }
             } }
         },
         {
             "name": "index_refresh",
-            "description": "Synchronously refresh the persistent symbol index and analysis engine after file edits so subsequent queries see fresh symbols immediately. Pass `paths` for targeted refresh, or omit to scan dirty/drifted files.",
+            "description": "Sync-refresh symbol index & analysis after edits (pass `paths` or omit to scan dirty files).",
             "inputSchema": { "type": "object", "properties": {
-                "paths": { "type": "array", "items": { "type": "string" }, "description": "Optional list of repo-relative modified file paths" }
+                "paths": { "type": "array", "items": { "type": "string" } }
             } }
         },
         {
             "name": "symbol_rename",
-            "description": "Conflict-checked, encoding/BOM/line-ending preserving workspace symbol rename. Defaults to `dryRun: true` (preview); set `dryRun: false` to apply atomically and refresh the index.",
+            "description": "Conflict-checked workspace symbol rename (dryRun=true default; dryRun=false applies & refreshes index).",
             "inputSchema": { "type": "object", "properties": {
-                "oldName": { "type": "string", "description": "Current symbol name" },
-                "newName": { "type": "string", "description": "New symbol name" },
-                "dryRun": { "type": "boolean", "description": "Preview only when true (default true)" },
-                "limit": { "type": "number", "description": "Max preview sites to display (1-200, default 80)" }
+                "oldName": { "type": "string" },
+                "newName": { "type": "string" },
+                "dryRun": { "type": "boolean" },
+                "limit": { "type": "number" }
             }, "required": ["oldName", "newName"] }
         },
         {
             "name": "compile_context",
-            "description": "Inspect active C/C++ preprocessor macros (`.ggs/conditions.json` + `compile_commands.json`), evaluate inactive `#ifdef`/`#if` line ranges in a file, and/or expand a `#define` macro at a call site.",
+            "description": "C/C++ active macros, inactive `#ifdef` ranges, and `#define` macro expansion.",
             "inputSchema": { "type": "object", "properties": {
-                "path": { "type": "string", "description": "Optional repo-relative C/C++ file path" },
-                "macroName": { "type": "string", "description": "Optional `#define` macro name to expand" },
-                "callLine": { "type": "string", "description": "Optional invocation line for function-like macro argument substitution" }
+                "path": { "type": "string" },
+                "macroName": { "type": "string" },
+                "callLine": { "type": "string" }
             } }
         },
         {
             "name": "git_diff_impact",
-            "description": "Semantic blast-radius analysis of a git diff: maps changed hunks to touched symbols, upstream callers (call graph), and security findings on changed files.",
+            "description": "Semantic blast radius of git diff: touched symbols, upstream callers, security findings.",
             "inputSchema": { "type": "object", "properties": {
-                "target": { "type": "string", "description": "'working' (default), 'staged', a commit rev, or a rev range like 'main..HEAD'" },
-                "maxDepth": { "type": "number", "description": "Caller blast-radius depth (1-4, default 2)" }
+                "target": { "type": "string", "description": "'working' (default), 'staged', rev, or range" },
+                "maxDepth": { "type": "number", "description": "1-4, default 2" }
             } }
         },
         {
             "name": "git_blame_symbol",
-            "description": "Summarize git authorship and recent commits over a symbol's exact declaration-to-end line span.",
+            "description": "Git authorship & commits over a symbol's exact line span.",
             "inputSchema": { "type": "object", "properties": {
-                "name": { "type": "string", "description": "Exact symbol name" },
-                "path": { "type": "string", "description": "Optional repo-relative file path to disambiguate" }
+                "name": { "type": "string" },
+                "path": { "type": "string" }
             }, "required": ["name"] }
         },
         {
             "name": "git_commit_detail",
-            "description": "Bounded git commit metadata, file stats, and optional unified diff patch.",
+            "description": "Bounded commit metadata, stats, and optional diff patch.",
             "inputSchema": { "type": "object", "properties": {
-                "rev": { "type": "string", "description": "Commit hash, tag, or ref (default HEAD)" },
-                "includePatch": { "type": "boolean", "description": "Include unified diff patch (default false)" },
-                "maxLines": { "type": "number", "description": "Max output lines (20-400, default 120)" }
+                "rev": { "type": "string" },
+                "includePatch": { "type": "boolean" },
+                "maxLines": { "type": "number", "description": "20-400, default 120" }
             } }
         },
         {
             "name": "can_log_summary",
-            "description": "Summarize a `.blf` or `.asc` CAN/CAN-FD trace: duration, total/error frames, per-channel bus load estimate, busiest IDs, and highest-jitter periodic IDs.",
+            "description": "Summarize `.blf`/`.asc` CAN trace: duration, bus load, errors, busiest/jittery IDs.",
             "inputSchema": { "type": "object", "properties": {
-                "path": { "type": "string", "description": "Repo-relative path to .blf or .asc log" },
-                "arbBitrate": { "type": "number", "description": "Arbitration bitrate in bps (default 500000)" },
-                "dataBitrate": { "type": "number", "description": "CAN FD data bitrate in bps (default 2000000)" },
-                "sortBy": { "type": "string", "enum": ["count", "jitter", "maxCycle"], "description": "Ranking metric (default count)" },
-                "limit": { "type": "number", "description": "Top IDs to show (1-100, default 20)" }
+                "path": { "type": "string" },
+                "arbBitrate": { "type": "number" },
+                "dataBitrate": { "type": "number" },
+                "sortBy": { "type": "string", "enum": ["count", "jitter", "maxCycle"] },
+                "limit": { "type": "number" }
             }, "required": ["path"] }
         },
         {
             "name": "can_signal_query",
-            "description": "Decode CAN/CAN-FD frames from a `.blf`/`.asc` trace using a `.dbc` database for a target CAN ID or signal name, returning physical min/max/avg statistics and value transitions.",
+            "description": "Decode CAN `.blf`/`.asc` frames via `.dbc` for an ID or signal: min/max/avg & transitions.",
             "inputSchema": { "type": "object", "properties": {
-                "logPath": { "type": "string", "description": "Repo-relative path to .blf or .asc trace" },
-                "dbcPath": { "type": "string", "description": "Repo-relative path to .dbc database" },
-                "id": { "type": "string", "description": "Target CAN ID (hex like '0x123' or decimal)" },
-                "signal": { "type": "string", "description": "Optional signal name substring filter (also resolves ID if `id` is omitted)" },
-                "maxFrames": { "type": "number", "description": "Max frames to decode (10-50000, default 5000)" },
-                "samples": { "type": "number", "description": "Max transitions per signal (1-50, default 15)" }
+                "logPath": { "type": "string" },
+                "dbcPath": { "type": "string" },
+                "id": { "type": "string" },
+                "signal": { "type": "string" },
+                "maxFrames": { "type": "number" },
+                "samples": { "type": "number" }
             }, "required": ["logPath", "dbcPath"] }
         },
         {
             "name": "dbc_lookup",
-            "description": "Inspect a `.dbc` CAN database: list nodes and messages, or query by hex/decimal ID, message name, or signal name for bit layout, scale/offset/unit, and VAL_ enum tables.",
+            "description": "Inspect `.dbc` nodes/messages or query ID/message/signal bit layout & VAL_ enums.",
             "inputSchema": { "type": "object", "properties": {
-                "path": { "type": "string", "description": "Repo-relative path to .dbc file" },
-                "query": { "type": "string", "description": "Optional CAN ID, message name, or signal name" },
-                "limit": { "type": "number", "description": "Max messages to list (1-100, default 25)" }
+                "path": { "type": "string" },
+                "query": { "type": "string" },
+                "limit": { "type": "number" }
             }, "required": ["path"] }
         },
         {
             "name": "elf_inspect",
-            "description": "Inspect an ELF firmware/object binary: architecture, ROM/RAM footprint, largest sections, needed libraries, and largest symbols (with optional name filter).",
+            "description": "Inspect ELF binary: arch, ROM/RAM footprint, largest sections/symbols, needed libs.",
             "inputSchema": { "type": "object", "properties": {
-                "path": { "type": "string", "description": "Repo-relative path to ELF binary" },
-                "filter": { "type": "string", "description": "Optional symbol name substring filter" },
-                "limit": { "type": "number", "description": "Top symbols to list (1-100, default 25)" }
+                "path": { "type": "string" },
+                "filter": { "type": "string" },
+                "limit": { "type": "number" }
             }, "required": ["path"] }
         },
         {
             "name": "elf_diff",
-            "description": "Compare two ELF binaries to pinpoint ROM/RAM size regressions, section deltas, and top growing/shrinking/new/deleted symbols.",
+            "description": "Compare two ELF binaries for ROM/RAM regressions, section & symbol size deltas.",
             "inputSchema": { "type": "object", "properties": {
-                "beforePath": { "type": "string", "description": "Repo-relative path to baseline ELF binary" },
-                "afterPath": { "type": "string", "description": "Repo-relative path to new ELF binary" },
-                "limit": { "type": "number", "description": "Top symbol deltas to list (1-100, default 20)" }
+                "beforePath": { "type": "string" },
+                "afterPath": { "type": "string" },
+                "limit": { "type": "number" }
             }, "required": ["beforePath", "afterPath"] }
         },
         {
             "name": "dts_inspect",
-            "description": "Parse a Device Tree (`.dts`/`.dtsi`/`.dtb`) and list nodes or search by node name, label, `compatible` string, or property.",
+            "description": "Parse Device Tree (`.dts`/`.dtsi`/`.dtb`) and list/search nodes, labels, compatible & props.",
             "inputSchema": { "type": "object", "properties": {
-                "path": { "type": "string", "description": "Repo-relative path to .dts, .dtsi, or .dtb file" },
-                "query": { "type": "string", "description": "Optional filter matching node path, label, property name, or value (e.g. compatible string)" },
-                "limit": { "type": "number", "description": "Max nodes to show (1-100, default 25)" }
+                "path": { "type": "string" },
+                "query": { "type": "string" },
+                "limit": { "type": "number" }
             }, "required": ["path"] }
         },
         {
             "name": "dmp_summary",
-            "description": "Inspect a Windows minidump (`.dmp`/`.mdmp`): OS/arch/PID/threads/exception flag, memory regions, loaded modules, and optional virtual-address-to-module resolution.",
+            "description": "Inspect Windows minidump (`.dmp`/`.mdmp`): OS/PID/threads, modules & VA resolution.",
             "inputSchema": { "type": "object", "properties": {
-                "path": { "type": "string", "description": "Repo-relative path to .dmp or .mdmp file" },
-                "address": { "type": "string", "description": "Optional hex virtual address (e.g. '0x7ff612345678') to resolve to a loaded module + offset" },
-                "moduleFilter": { "type": "string", "description": "Optional module filename substring filter" },
-                "limit": { "type": "number", "description": "Max modules to list (1-100, default 30)" }
+                "path": { "type": "string" },
+                "address": { "type": "string" },
+                "moduleFilter": { "type": "string" },
+                "limit": { "type": "number" }
             }, "required": ["path"] }
         },
         {
             "name": "csv_profile",
-            "description": "Profile a large CSV/TSV telemetry or data file: delimiter, header, row/column counts, numeric column min/max/avg stats, and bounded sample rows.",
+            "description": "Profile CSV/TSV file: delimiter, schema, row/col counts, numeric min/max/avg & samples.",
             "inputSchema": { "type": "object", "properties": {
-                "path": { "type": "string", "description": "Repo-relative path to CSV/TSV file" },
-                "sampleRows": { "type": "number", "description": "Sample rows to show (0-30, default 5)" }
+                "path": { "type": "string" },
+                "sampleRows": { "type": "number" }
             }, "required": ["path"] }
         },
         {
             "name": "ui_open_location",
-            "description": "Ask the running Git Graph Studio desktop app to open a file at a specific 1-based line and column for human visual inspection.",
+            "description": "Open file:line:col in Git Graph Studio desktop app.",
             "inputSchema": { "type": "object", "properties": {
-                "path": { "type": "string", "description": "Repo-relative file path" },
-                "line": { "type": "number", "description": "1-based line number (default 1)" },
-                "column": { "type": "number", "description": "1-based column number (default 1)" }
+                "path": { "type": "string" },
+                "line": { "type": "number" },
+                "column": { "type": "number" }
             }, "required": ["path"] }
         },
         {
             "name": "ui_show_relation_graph",
-            "description": "Ask the running Git Graph Studio desktop app to visualize a symbol in its interactive Relation Graph canvas.",
+            "description": "Visualize a symbol in Git Graph Studio's Relation Graph canvas.",
             "inputSchema": { "type": "object", "properties": {
-                "symbol": { "type": "string", "description": "Symbol name to root the Relation Graph on" },
-                "direction": { "type": "string", "description": "Relation direction (default callsAndCallers)" }
+                "symbol": { "type": "string" },
+                "direction": { "type": "string" }
             }, "required": ["symbol"] }
         },
         {
             "name": "ui_open_diff",
-            "description": "Ask the running Git Graph Studio desktop app to open a git diff or side-by-side comparison view.",
+            "description": "Open git diff or two-file compare in Git Graph Studio.",
             "inputSchema": { "type": "object", "properties": {
-                "leftPath": { "type": "string", "description": "Repo-relative file path (or left file in a two-file compare)" },
-                "rightPath": { "type": "string", "description": "Optional right file path for side-by-side comparison" }
+                "leftPath": { "type": "string" },
+                "rightPath": { "type": "string" }
             }, "required": ["leftPath"] }
         }
     ])
@@ -2700,26 +2774,21 @@ impl TopRows {
 /// turns the tool catalogue from available to actually used well — written for token
 /// economy: start small, drill down, page deliberately, never ask for a flood.
 const MCP_INSTRUCTIONS: &str = "\
-Git Graph Studio's semantic code index, analysis engine, and binary engineering parsers \
-over this repository. The index is persistent and warm — prefer these tools over \
-reading files blind or grepping.\n\n\
-HOW TO SEE THE PROJECT (cheapest first): `project_overview` draws the whole picture in \
-one small answer. Drill down via `directory_tree` → `file_outline` → `symbol_context` \
-→ `read_file` (line window). Never page a whole workspace when a bounded level answers.\n\n\
-Suggested workflow:\n\
-- BEFORE editing: `symbol_context` / `symbol_references` / `analysis_call_graph` for \
-blast radius; `compile_context` on C/C++ files to check active `#ifdef` branches and \
-macro expansions; `git_blame_symbol` for historical intent.\n\
-- REFACTORING: use `symbol_rename(dryRun=true)` to preview conflicts and sites, then \
-`symbol_rename(dryRun=false)` for atomic, encoding-preserving renames.\n\
-- AFTER editing: call `index_refresh` on modified paths, then `git_diff_impact`, \
-`analysis_dead_code`, and `analysis_security` to self-check regressions.\n\
-- BINARY & SYSTEMS FILES: use `can_log_summary` / `dbc_lookup` / `can_signal_query` for \
-CAN traces (`.blf`/`.asc`/`.dbc`), `elf_inspect` / `elf_diff` for firmware size, \
-`dts_inspect` for Device Trees, `dmp_summary` for Windows minidumps, and `csv_profile` \
-for large CSV/TSV logs.\n\
-- DESKTOP HANDOFF: call `ui_open_location`, `ui_show_relation_graph`, or `ui_open_diff` \
-to open findings directly in Git Graph Studio for fast human visual review.";
+Git Graph Studio semantic index, analysis engine & binary parsers. Index is warm — \
+NEVER read whole files blindly; use this 10x token-saving ladder:\n\
+1. MAP: `project_overview` (1 call) → `directory_tree` for layout.\n\
+2. STRUCTURE (~10x fewer tokens than read_file): `file_skeleton(path/paths)` for \
+imports, types, signatures & L-ranges across 1-10 files in 1 call.\n\
+3. UNDERSTAND IN 1 CALL: `code_slice(query/symbols, tokenBudget)` packs target \
+code + 1-hop callee/type signatures + callers within budget.\n\
+4. BATCH BODIES: `read_symbols(symbols)` reads exact symbol spans in 1 call; use \
+`read_file` ONLY with tight `startLine`/`endLine` windows.\n\
+- BEFORE editing: `code_slice` / `symbol_references` / `analysis_call_graph` for blast \
+radius; `compile_context` for C/C++ `#ifdef`/macros; `git_blame_symbol` for history.\n\
+- REFACTOR: `symbol_rename(dryRun=true)` → `dryRun=false`.\n\
+- AFTER editing: `index_refresh` → `git_diff_impact`, `analysis_dead_code`, `analysis_security`.\n\
+- BINARY: `can_log_summary`/`dbc_lookup`/`can_signal_query`, `elf_inspect`/`elf_diff`, \
+`dts_inspect`, `dmp_summary`, `csv_profile`. UI: `ui_open_location`/`ui_show_relation_graph`/`ui_open_diff`.";
 
 /// The `--mcp` entry: read lines from stdin, answer on stdout, log to stderr. Returns the
 /// process exit code (0 once stdin ends).
@@ -2736,6 +2805,7 @@ pub fn run(folder: &str) -> Result<i32, String> {
         &json!({ "root": server.root, "version": env!("CARGO_PKG_VERSION") }),
         true,
         std::time::Duration::ZERO,
+        0,
     );
     let stdin = std::io::stdin();
     let mut stdout = std::io::stdout();
@@ -2930,6 +3000,9 @@ mod tests {
             [
                 "project_overview",
                 "directory_tree",
+                "file_skeleton",
+                "code_slice",
+                "read_symbols",
                 "file_outline",
                 "symbol_lookup",
                 "symbol_references",
@@ -3077,21 +3150,21 @@ mod tests {
         assert!(lookup.contains("function beta — src/lib.rs:2"), "{lookup}");
 
         let references = call(&server, "symbol_references", json!({ "name": "alpha" }));
-        assert!(references.contains("src/lib.rs:1:8"), "{references}");
+        assert!(references.contains("src/lib.rs: 1:8"), "{references}");
         assert!(
-            references.contains("other.rs:1:4") && references.contains("other.rs:1:14"),
+            references.contains("other.rs: 1:4, 1:14"),
             "{references}"
         );
 
-        // file_outline: one file's declarations, containers and ref counts included.
+        // file_outline: compact declarations with L-spans, ref counts, and signatures.
         let outline = call(&server, "file_outline", json!({ "path": "src/lib.rs" }));
         assert!(outline.contains("src/lib.rs — 3 symbol(s):"), "{outline}");
         assert!(
-            outline.contains("function alpha  line 1  refs 2"),
+            outline.contains("fn alpha L1 (2r)") && outline.contains("pub fn alpha()"),
             "{outline}"
         );
         assert!(
-            outline.contains("function beta  line 2  refs 2"),
+            outline.contains("fn beta L2 (2r)"),
             "{outline}"
         );
         let missing = call(&server, "file_outline", json!({ "path": "missing.rs" }));
@@ -3275,14 +3348,14 @@ mod tests {
         );
 
         let search = call(&server, "search_text", json!({ "query": "ALPHA" }));
-        assert!(search.contains("src/lib.rs:1"), "{search}");
-        assert!(search.contains("other.rs:1"), "{search}");
+        assert!(search.contains("src/lib.rs:") && search.contains("L1:"), "{search}");
+        assert!(search.contains("other.rs:"), "{search}");
         let narrowed = call(
             &server,
             "search_text",
             json!({ "query": "alpha", "path": "other.rs" }),
         );
-        assert!(narrowed.contains("other.rs:1"), "{narrowed}");
+        assert!(narrowed.contains("other.rs:") && narrowed.contains("L1:"), "{narrowed}");
         assert!(!narrowed.contains("src/lib.rs"), "{narrowed}");
         assert!(
             call(&server, "search_text", json!({ "query": "zzz-nothing" }))
@@ -3353,7 +3426,7 @@ mod tests {
     fn the_analysis_tools_answer_over_the_engine() {
         let (_dir, server) = scratch_server();
         let graph = call(&server, "analysis_call_graph", json!({ "name": "alpha" }));
-        assert!(graph.contains("function alpha — src/lib.rs:1"), "{graph}");
+        assert!(graph.contains("fn alpha @src/lib.rs:1"), "{graph}");
         assert!(graph.contains("alpha → beta"), "{graph}");
 
         let modules = call(&server, "analysis_module_graph", json!({}));
@@ -3439,13 +3512,12 @@ mod tests {
         );
         assert!(context.contains("fn worker() -> u32 {"), "{context}");
         assert!(context.contains("helper(1)"), "{context}");
-        // The relation rings over the store's engine: worker calls helper, and helper's
-        // callers name worker back; the absent ring prints nothing.
+        // The relation rings over the store's engine: grouped compactly by file.
         assert!(context.contains("callees (1):"), "{context}");
-        assert!(context.contains("function helper — src/lib.rs:5"), "{context}");
+        assert!(context.contains("src/lib.rs: helper:L5"), "{context}");
         let helper = call(&server, "symbol_context", json!({ "name": "helper" }));
         assert!(helper.contains("callers (1):"), "{helper}");
-        assert!(helper.contains("function worker — src/lib.rs:1"), "{helper}");
+        assert!(helper.contains("src/lib.rs: worker:L1"), "{helper}");
         assert!(!helper.contains("callees ("), "{helper}");
     }
 
@@ -3502,19 +3574,19 @@ mod tests {
         let server = McpServer::with_parts(&root, index, analysis, log.path().join("mcp.log"));
 
         let look = call(&server, "read_file", json!({ "path": "big.rs" }));
-        assert!(look.contains("lines 1–400 of 1000"), "{}", &look[..200]);
-        assert!(look.contains("continue with startLine = 401"), "{look}");
+        assert!(look.contains("lines 1–150 of 1000"), "{}", &look[..200]);
+        assert!(look.contains("continue with startLine = 151"), "{look}");
         assert!(
-            !look.contains("line 401\n"),
-            "the default window stops at 400"
+            !look.contains("line 151\n"),
+            "the default window stops at 150"
         );
 
         let rest = call(
             &server,
             "read_file",
-            json!({ "path": "big.rs", "startLine": 401 }),
+            json!({ "path": "big.rs", "startLine": 151 }),
         );
-        assert!(rest.contains("lines 401–1000 of 1000"), "{rest}");
+        assert!(rest.contains("lines 151–1000 of 1000"), "{rest}");
         assert!(rest.contains("line 1000"), "{rest}");
     }
 
@@ -3540,8 +3612,8 @@ mod tests {
         let log = tempfile::tempdir().unwrap();
         let server = McpServer::with_parts(&root, index, analysis, log.path().join("mcp.log"));
 
-        // Files arrive path-sorted (quiet.rs before src/hot.rs), hits in line order —
-        // the default page is quiet.rs's one hit plus hot.rs lines 1..99.
+        // Files arrive path-sorted (quiet.rs before src/hot.rs), grouped by file —
+        // default page is 60 hits (quiet.rs:1 + hot.rs:1..59).
         let flooded = call(&server, "symbol_references", json!({ "name": "alpha" }));
         assert!(
             flooded.starts_with("421 occurrence(s)"),
@@ -3549,18 +3621,18 @@ mod tests {
             &flooded[..120]
         );
         assert!(
-            flooded.contains("+321 more — repeat with offset = 100"),
+            flooded.contains("+361 more — repeat with offset = 60"),
             "{flooded}"
         );
 
-        // The named offset continues exactly: hot.rs:100 on, hot.rs:99 and quiet.rs off.
+        // The named offset continues exactly: hot.rs 100: on, 99: and quiet.rs off.
         let next = call(
             &server,
             "symbol_references",
             json!({ "name": "alpha", "offset": 100, "limit": 50 }),
         );
-        assert!(next.contains("src/hot.rs:100:"), "{next}");
-        assert!(!next.contains("src/hot.rs:99:"), "{next}");
+        assert!(next.contains("src/hot.rs: 100:"), "{next}");
+        assert!(!next.contains(" 99:"), "{next}");
         assert!(!next.contains("quiet.rs"), "{next}");
         assert!(
             next.contains("+271 more — repeat with offset = 150"),
@@ -3577,7 +3649,7 @@ mod tests {
             "{}",
             &narrowed[..120]
         );
-        assert!(narrowed.contains("src/hot.rs:"), "{narrowed}");
+        assert!(narrowed.contains("src/hot.rs: "), "{narrowed}");
         assert!(!narrowed.contains("quiet.rs"), "{narrowed}");
 
         // The top-100 window contract for search_symbols: the store fetches at most
@@ -3665,7 +3737,7 @@ int top_step(int x)
             json!({ "query": "target_word(?=\\s*=)", "isRegex": true, "skipComments": true }),
         );
         assert!(code_only.contains("1 occurrence(s)"), "{code_only}");
-        assert!(code_only.contains("src/motor.c:4:"), "{code_only}");
+        assert!(code_only.contains("src/motor.c:") && code_only.contains("L4:"), "{code_only}");
 
         // 3. Multi-depth symbol_relations with excludePaths
         let rel = call(
@@ -3686,5 +3758,110 @@ int top_step(int x)
         let high = call(&server, "analysis_metrics", json!({ "minComplexity": 3 }));
         assert!(high.contains("CalculateMotorSpeed"), "{high}");
         assert!(!high.contains("mid_step"), "{high}");
+    }
+
+    /// End-to-end 10x token efficiency & code-comprehension benchmark for
+    /// `file_skeleton`, `code_slice`, `read_symbols`, and compressed `tools/list`.
+    #[test]
+    fn ten_x_token_efficiency_skeleton_slice_and_batch_read() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("src")).unwrap();
+
+        // Build a realistic 3-file Rust module (~450 lines) with rich comments,
+        // structs, helper functions, and cross-file callers.
+        let mut types_rs = String::from("// Core domain types\n");
+        types_rs.push_str("pub struct MotorConfig {\n    pub max_rpm: u32,\n    pub kp: f32,\n}\n\n");
+        for i in 0..12 {
+            types_rs.push_str(&format!(
+                "/// Helper validation step {i}\npub fn validate_band_{i}(rpm: u32, cfg: &MotorConfig) -> bool {{\n"));
+            for j in 0..18 {
+                types_rs.push_str(&format!("    // detailed calibration comment line {j}\n"));
+                types_rs.push_str(&format!("    let _check_{j} = rpm.saturating_add({j});\n"));
+            }
+            types_rs.push_str("    rpm <= cfg.max_rpm\n}\n\n");
+        }
+        std::fs::write(dir.path().join("src/types.rs"), &types_rs).unwrap();
+
+        let mut ctrl_rs = String::from("use crate::types::{MotorConfig, validate_band_0};\n\n");
+        ctrl_rs.push_str("/// Compute torque command from rpm and config\n");
+        ctrl_rs.push_str("pub fn compute_torque(rpm: u32, cfg: &MotorConfig) -> f32 {\n");
+        ctrl_rs.push_str("    // clamp check\n");
+        ctrl_rs.push_str("    if !validate_band_0(rpm, cfg) {\n        return 0.0;\n    }\n");
+        ctrl_rs.push_str("    (rpm as f32) * cfg.kp\n}\n\n");
+        for i in 0..10 {
+            ctrl_rs.push_str(&format!(
+                "fn aux_diag_{i}(x: u32) -> u32 {{\n    let mut acc = x;\n"));
+            for j in 0..15 {
+                ctrl_rs.push_str(&format!("    acc = acc.wrapping_add({j} * 3);\n"));
+            }
+            ctrl_rs.push_str("    acc\n}\n\n");
+        }
+        std::fs::write(dir.path().join("src/ctrl.rs"), &ctrl_rs).unwrap();
+
+        let app_rs = "use crate::ctrl::compute_torque;\nuse crate::types::MotorConfig;\n\n\
+            pub fn run_loop(cfg: &MotorConfig) -> f32 {\n    compute_torque(1200, cfg)\n}\n";
+        std::fs::write(dir.path().join("src/app.rs"), app_rs).unwrap();
+
+        let home = tempfile::tempdir().unwrap();
+        let index = Arc::new(SymbolIndex::with_home(home.path().to_owned()));
+        let root = dir.path().display().to_string();
+        index.build_blocking(None, &root, None).unwrap();
+        let analysis = Arc::new(AnalysisIndex::new());
+        analysis.build_blocking(None, &root, None).unwrap();
+        let log = tempfile::tempdir().unwrap();
+        let server = McpServer::with_parts(&root, index, analysis, log.path().join("mcp.log"));
+
+        // 1. Compressed tool schema stays compact (< 15 KB even with 43 tools, down from ~24 KB).
+        let tools_json = tool_catalogue().to_string();
+        assert!(
+            tools_json.len() < 15_000,
+            "schema too large: {} bytes",
+            tools_json.len()
+        );
+
+        // 2. file_skeleton compresses multi-file corpus by >= 8x vs raw source.
+        let raw_total_bytes = types_rs.len() + ctrl_rs.len() + app_rs.len();
+        let skel = call(
+            &server,
+            "file_skeleton",
+            json!({ "paths": ["src/types.rs", "src/ctrl.rs", "src/app.rs"] }),
+        );
+        assert!(skel.contains("pub struct MotorConfig"), "{skel}");
+        assert!(skel.contains("pub fn compute_torque(rpm: u32, cfg: &MotorConfig) -> f32"), "{skel}");
+        assert!(skel.contains("pub fn run_loop(cfg: &MotorConfig) -> f32"), "{skel}");
+        assert!(
+            skel.len() * 8 <= raw_total_bytes,
+            "expected >=8x compression: skeleton={}B vs raw={}B",
+            skel.len(),
+            raw_total_bytes
+        );
+
+        // 3. code_slice packs target body + 1-hop callee signature + callers in 1 call!
+        let slice = call(
+            &server,
+            "code_slice",
+            json!({ "query": "compute_torque", "tokenBudget": 600 }),
+        );
+        assert!(slice.contains("=== fn compute_torque @src/ctrl.rs:"), "{slice}");
+        assert!(slice.contains("(rpm as f32) * cfg.kp"), "{slice}");
+        assert!(slice.contains("validate_band_0"), "{slice}");
+        assert!(slice.contains("run_loop"), "{slice}");
+        assert!(
+            slice.len() * 10 <= raw_total_bytes,
+            "expected >=10x token reduction for code_slice: slice={}B vs raw={}B",
+            slice.len(),
+            raw_total_bytes
+        );
+
+        // 4. read_symbols batch-reads exact spans in 1 call.
+        let batch = call(
+            &server,
+            "read_symbols",
+            json!({ "symbols": ["MotorConfig", "compute_torque", "run_loop"], "stripComments": true }),
+        );
+        assert!(batch.contains("=== struct MotorConfig"), "{batch}");
+        assert!(batch.contains("=== fn compute_torque"), "{batch}");
+        assert!(batch.contains("=== fn run_loop"), "{batch}");
+        assert!(!batch.contains("clamp check"), "stripComments should remove non-doc comments: {batch}");
     }
 }

@@ -378,34 +378,65 @@ impl SymbolIndex {
 
     /// Code-only candidate files for `name`, using the on-disk `.ggs_xc` Bloom signature
     /// volume (comment/string/conditional stripped) to prune prose-only files before disk
-    /// reads. Intersects with the store's trusted occurrence list when both exist.
+    /// reads. Intersects with the store's trusted occurrence list in O(|trusted|) without
+    /// cloning the workspace's full file list.
     pub fn files_containing_code(&self, root: &str, name: &str) -> Option<Vec<String>> {
         let store = self.store(root)?;
-        let (trusted, all_files, dirty) = {
+        let (trusted_pairs, all_files_opt, file_count, dirty) = {
             let guard = store.read().unwrap();
-            (
-                guard.files_containing(name),
-                guard
-                    .files_with_counts()
-                    .into_iter()
-                    .map(|(p, _)| p)
-                    .collect::<Vec<_>>(),
-                guard.has_dirty(),
-            )
+            let dirty = guard.has_dirty();
+            let file_count = guard.file_count();
+            if let Some(fids) = guard.file_ids_containing(name) {
+                let pairs: Vec<(u32, String)> = fids
+                    .iter()
+                    .filter_map(|&fid| {
+                        guard
+                            .file_path(fid as usize)
+                            .map(|p| (fid, p.to_owned()))
+                    })
+                    .collect();
+                (Some(pairs), None, file_count, dirty)
+            } else {
+                let all = if dirty {
+                    None
+                } else {
+                    Some(
+                        guard
+                            .files_with_counts()
+                            .into_iter()
+                            .map(|(p, _)| p)
+                            .collect::<Vec<_>>(),
+                    )
+                };
+                (None, all, file_count, dirty)
+            }
         };
         if dirty || self.has_pending_save(root) {
-            return trusted;
+            return trusted_pairs.map(|pairs| pairs.into_iter().map(|(_, p)| p).collect());
         }
         let dir = SymbolStore::index_dir(root, &self.home);
-        let xc = VolumeSigReader::new(dir).filter_files_xc(name, &all_files);
-        match (trusted, xc) {
-            (Some(t), Some(x)) => {
-                let set: std::collections::HashSet<&str> = x.iter().map(String::as_str).collect();
-                Some(t.into_iter().filter(|p| set.contains(p.as_str())).collect())
+        let reader = VolumeSigReader::new(dir);
+        match trusted_pairs {
+            Some(pairs) => {
+                let fids: Vec<u32> = pairs.iter().map(|&(fid, _)| fid).collect();
+                let path_map: HashMap<u32, &str> =
+                    pairs.iter().map(|(fid, p)| (*fid, p.as_str())).collect();
+                match reader.filter_candidate_fids_xc(name, file_count, &fids, |fid| {
+                    path_map.get(&(fid as u32)).copied()
+                }) {
+                    Some(kept_fids) => Some(
+                        kept_fids
+                            .into_iter()
+                            .filter_map(|fid| path_map.get(&fid).map(|&p| p.to_owned()))
+                            .collect(),
+                    ),
+                    None => Some(pairs.into_iter().map(|(_, p)| p).collect()),
+                }
             }
-            (Some(t), None) => Some(t),
-            (None, Some(x)) => Some(x),
-            (None, None) => None,
+            None => {
+                let all_files = all_files_opt?;
+                reader.filter_files_xc(name, &all_files)
+            }
         }
     }
 

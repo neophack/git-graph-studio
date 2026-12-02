@@ -64,8 +64,9 @@ pub fn dead_catalogue(store: &SymbolStore) -> DeadCatalogue {
 }
 
 /// Volume-accelerated dead-code catalogue: when the 9-volume directory is fresh, loads
-/// `.ggs_xc` (code-only Bloom signature) once and intersects each candidate's occurrence
-/// list so comment/string-only mentions in other files do not falsely shield dead code.
+/// `.ggs_xc` (code-only Bloom signature) once and filters each candidate's trusted
+/// occurrence `file_id`s in O(|refs|) (never scanning unrelated files or cloning the
+/// workspace's full file list) so comment/string-only mentions do not shield dead code.
 pub fn dead_catalogue_with_vols(
     store: &SymbolStore,
     vol_dir: Option<&std::path::Path>,
@@ -77,31 +78,26 @@ pub fn dead_catalogue_with_vols(
             candidate_names.insert(symbol.name.clone());
         }
     }
-    let all_files: Vec<String> = if vol_dir.is_some() {
-        store
-            .files_with_counts()
-            .into_iter()
-            .map(|(p, _)| p)
-            .collect()
-    } else {
-        Vec::new()
-    };
-    let xc = vol_dir.and_then(|dir| XcBloomCache::load(dir, all_files.len()));
-    let mut refs = HashMap::new();
+    let xc = vol_dir.and_then(|dir| XcBloomCache::load(dir, store.file_count()));
+    let mut refs = HashMap::with_capacity(candidate_names.len());
     for name in candidate_names {
-        if let Some(containing) = store.files_containing(&name) {
-            let narrowed = if let Some(ref bloom) = xc {
-                if let Some(code_files) = bloom.filter_files(&name, &all_files) {
-                    let set: HashSet<&str> = code_files.iter().map(String::as_str).collect();
-                    containing
+        if let Some(fids) = store.file_ids_containing(&name) {
+            let narrowed: Vec<String> = if let Some(ref bloom) = xc {
+                if let Some(kept_fids) = bloom.filter_fids(&name, fids, |fid| store.file_path(fid))
+                {
+                    kept_fids
                         .into_iter()
-                        .filter(|p| set.contains(p.as_str()))
+                        .filter_map(|fid| store.file_path(fid as usize).map(str::to_owned))
                         .collect()
                 } else {
-                    containing
+                    fids.iter()
+                        .filter_map(|&fid| store.file_path(fid as usize).map(str::to_owned))
+                        .collect()
                 }
             } else {
-                containing
+                fids.iter()
+                    .filter_map(|&fid| store.file_path(fid as usize).map(str::to_owned))
+                    .collect()
             };
             refs.insert(name, narrowed);
         }
@@ -131,6 +127,8 @@ pub fn dead_rows_streaming(
     is_current: &dyn Fn() -> bool,
     mut emit: impl FnMut(DeadRow),
 ) -> usize {
+    use rayon::prelude::*;
+
     /* Pass 1 — the catalogue: every function/method declaration, every interface name,
      * and which files declare each name (any kind — a prototype's file declares it
      * too). */
@@ -185,12 +183,8 @@ pub fn dead_rows_streaming(
     });
 
     /* Pass 3 — the masked call confirmation over the candidates' declaring files.
-     * One read per file; a `name(` that is not one of that name's own declaration
-     * spellings marks the name called. The exclusion is the declaration's own
-     * (line, column) — the exact spelling the store recorded — so a one-line
-     * `fn alpha() { alpha(); }`'s recursion counts (the tree-sitter call bitset's
-     * verdict, kept) while the declaration itself never does. The exported flag
-     * reads off the same lines. */
+     * One read per file, executed in parallel chunks so cancellation stays responsive
+     * while multi-core throughput cuts large-repo scan time. */
     let mut by_file: HashMap<&str, Vec<&Candidate>> = HashMap::new();
     let mut decl_spells: HashMap<(&str, &str), Vec<(usize, usize)>> = HashMap::new();
     for candidate in &candidates {
@@ -205,50 +199,63 @@ pub fn dead_rows_streaming(
     }
     let mut called: HashSet<String> = HashSet::new();
     let mut exported: HashMap<(&str, &str), bool> = HashMap::new();
-    let cc_db = ggs_index::symbols::preprocessor::load_compile_commands_db(root);
+    let cc_db = ggs_index::symbols::preprocessor::load_compile_commands_db_cached(root);
     let mut paths: Vec<&str> = by_file.keys().copied().collect();
     paths.sort_unstable();
-    for path in paths {
+    for chunk in paths.chunks(64) {
         if !is_current() {
             break;
         }
-        let Ok(bytes) = std::fs::read(std::path::Path::new(root).join(path)) else {
-            continue;
-        };
-        let text = String::from_utf8_lossy(&bytes);
-        let ext = path.rsplit_once('.').map(|(_, e)| e).unwrap_or("");
-        let active_text = if sites::lang_family(ext) == "c_cpp" {
-            ggs_index::symbols::preprocessor::strip_inactive_lines_in_project(
-                root, path, &text, &cc_db,
-            )
-        } else {
-            None
-        };
-        let scan_src = active_text.as_deref().unwrap_or(&text);
-        let wanted: HashSet<&str> = by_file[path]
-            .iter()
-            .map(|candidate| candidate.name.as_str())
+        let chunk_results: Vec<(Vec<String>, Vec<((&str, &str), bool)>)> = chunk
+            .par_iter()
+            .map(|&path| {
+                let Ok(bytes) = std::fs::read(std::path::Path::new(root).join(path)) else {
+                    return (Vec::new(), Vec::new());
+                };
+                let text = String::from_utf8_lossy(&bytes);
+                let ext = path.rsplit_once('.').map(|(_, e)| e).unwrap_or("");
+                let active_text = if sites::lang_family(ext) == "c_cpp" {
+                    ggs_index::symbols::preprocessor::strip_inactive_lines_in_project(
+                        root, path, &text, &cc_db,
+                    )
+                } else {
+                    None
+                };
+                let scan_src = active_text.as_deref().unwrap_or(&text);
+                let file_cands = &by_file[path];
+                let wanted: HashSet<&str> = file_cands
+                    .iter()
+                    .map(|candidate| candidate.name.as_str())
+                    .collect();
+                let mut local_called = Vec::new();
+                for site in sites::call_sites(ext, scan_src, &|name| wanted.contains(name)) {
+                    let own = decl_spells
+                        .get(&(path, site.name.as_str()))
+                        .is_some_and(|spells| spells.contains(&(site.line, site.column)));
+                    if !own {
+                        local_called.push(site.name);
+                    }
+                }
+                let lines: Vec<&str> = text.lines().collect();
+                let mut local_exported = Vec::with_capacity(file_cands.len());
+                for candidate in file_cands {
+                    let key = (path, candidate.name.as_str());
+                    let decl = lines.get(candidate.line).copied().unwrap_or_default();
+                    let prev = candidate
+                        .line
+                        .checked_sub(1)
+                        .and_then(|at| lines.get(at))
+                        .copied()
+                        .unwrap_or_default();
+                    local_exported
+                        .push((key, sites::exported_of_line(ext, prev, decl, &candidate.name)));
+                }
+                (local_called, local_exported)
+            })
             .collect();
-        for site in sites::call_sites(ext, scan_src, &|name| wanted.contains(name)) {
-            let own = decl_spells
-                .get(&(path, site.name.as_str()))
-                .is_some_and(|spells| spells.contains(&(site.line, site.column)));
-            if !own {
-                called.insert(site.name);
-            }
-        }
-        // The candidates' visibility lines, read off the same text.
-        let lines: Vec<&str> = text.lines().collect();
-        for candidate in &by_file[path] {
-            let key = (path, candidate.name.as_str());
-            let decl = lines.get(candidate.line).copied().unwrap_or_default();
-            let prev = candidate
-                .line
-                .checked_sub(1)
-                .and_then(|at| lines.get(at))
-                .copied()
-                .unwrap_or_default();
-            exported.insert(key, sites::exported_of_line(ext, prev, decl, &candidate.name));
+        for (local_called, local_exported) in chunk_results {
+            called.extend(local_called);
+            exported.extend(local_exported);
         }
     }
 

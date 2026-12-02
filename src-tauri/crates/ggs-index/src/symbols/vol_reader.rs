@@ -92,28 +92,86 @@ fn sig_matches_pair(rec: &[u8], pair: u32) -> bool {
     bit_a && bit_b
 }
 
-/// Parse an x-volume (`project.ggs_xc` / `.ggs_xr` / `.ggs_xf`) into `(file_id, record_bytes)`
-/// slices without copying the 2004-byte bitfields.
-fn xvol_records(bytes: &[u8]) -> Option<Vec<(u32, &[u8])>> {
-    let header = VolumeHeader::parse_block(bytes.get(..HEADER_BLOCK_SIZE)?)?;
-    if header.magic != MAGIC_XVOL || header.rec_size as usize != XVOL_REC_SIZE {
-        return None;
-    }
-    let count = header.count as usize;
-    let body = bytes.get(HEADER_BLOCK_SIZE..)?;
-    if body.len() < count.checked_mul(XVOL_REC_SIZE)? {
-        return None;
-    }
-    let mut out = Vec::with_capacity(count);
-    for i in 0..count {
-        let rec = &body[i * XVOL_REC_SIZE..(i + 1) * XVOL_REC_SIZE];
-        if !projvol::slot_is_live(rec) {
-            continue;
+/// Pre-indexed x-volume (`project.ggs_xc` / `.ggs_xr` / `.ggs_xf`) held in memory:
+/// maps `file_id -> byte offset` in O(1) so candidate-fid filtering avoids scanning
+/// the entire volume or allocating intermediate record vectors.
+struct IndexedXvol {
+    bytes: Vec<u8>,
+    record_count: usize,
+    live_count: usize,
+    fid_to_offset: Vec<u32>,
+}
+
+impl IndexedXvol {
+    fn parse(bytes: Vec<u8>) -> Option<Self> {
+        let header = VolumeHeader::parse_block(bytes.get(..HEADER_BLOCK_SIZE)?)?;
+        if header.magic != MAGIC_XVOL || header.rec_size as usize != XVOL_REC_SIZE {
+            return None;
         }
-        let fid = u32::from_le_bytes(rec[8..12].try_into().ok()?);
-        out.push((fid, rec));
+        let record_count = header.count as usize;
+        let body = bytes.get(HEADER_BLOCK_SIZE..)?;
+        if body.len() < record_count.checked_mul(XVOL_REC_SIZE)? {
+            return None;
+        }
+        let mut live_count = 0usize;
+        let mut max_fid = 0usize;
+        for i in 0..record_count {
+            let rec = &body[i * XVOL_REC_SIZE..(i + 1) * XVOL_REC_SIZE];
+            if !projvol::slot_is_live(rec) {
+                continue;
+            }
+            let fid = u32::from_le_bytes(rec[8..12].try_into().ok()?) as usize;
+            live_count += 1;
+            if fid > max_fid {
+                max_fid = fid;
+            }
+        }
+        let mut fid_to_offset = if live_count > 0 {
+            vec![u32::MAX; max_fid.saturating_add(1)]
+        } else {
+            Vec::new()
+        };
+        for i in 0..record_count {
+            let off = HEADER_BLOCK_SIZE + i * XVOL_REC_SIZE;
+            let rec = &bytes[off..off + XVOL_REC_SIZE];
+            if !projvol::slot_is_live(rec) {
+                continue;
+            }
+            let fid = u32::from_le_bytes(rec[8..12].try_into().ok()?) as usize;
+            if let Some(slot) = fid_to_offset.get_mut(fid) {
+                *slot = off as u32;
+            }
+        }
+        Some(Self {
+            bytes,
+            record_count,
+            live_count,
+            fid_to_offset,
+        })
     }
-    Some(out)
+
+    #[inline]
+    fn record_for_fid(&self, fid: u32) -> Option<&[u8]> {
+        let off = *self.fid_to_offset.get(fid as usize)?;
+        if off == u32::MAX {
+            return None;
+        }
+        let start = off as usize;
+        self.bytes.get(start..start + XVOL_REC_SIZE)
+    }
+
+    #[inline]
+    fn for_each_live(&self, mut f: impl FnMut(u32, &[u8])) {
+        let body = &self.bytes[HEADER_BLOCK_SIZE..];
+        for i in 0..self.record_count {
+            let rec = &body[i * XVOL_REC_SIZE..(i + 1) * XVOL_REC_SIZE];
+            if !projvol::slot_is_live(rec) {
+                continue;
+            }
+            let fid = u32::from_le_bytes([rec[8], rec[9], rec[10], rec[11]]);
+            f(fid, rec);
+        }
+    }
 }
 
 /// On-demand Bloom signature prefilter backed by `.ggs_xc` (code-only), `.ggs_xr` (full
@@ -126,12 +184,12 @@ type FileStamp = (u64, u128);
 
 struct CachedXvol {
     stamp: FileStamp,
-    bytes: Arc<Vec<u8>>,
+    vol: Arc<IndexedXvol>,
 }
 
 const XVOL_CACHE_MAX_ENTRIES: usize = 16;
 
-fn xvol_stamp(path: &Path) -> Option<FileStamp> {
+fn file_stamp(path: &Path) -> Option<FileStamp> {
     let meta = fs::metadata(path).ok()?;
     let modified = meta
         .modified()
@@ -142,18 +200,19 @@ fn xvol_stamp(path: &Path) -> Option<FileStamp> {
     Some((meta.len(), modified))
 }
 
-fn read_xvol_bytes_cached(path: &Path) -> Option<Arc<Vec<u8>>> {
+fn read_xvol_indexed_cached(path: &Path) -> Option<Arc<IndexedXvol>> {
     static CACHE: OnceLock<Mutex<HashMap<PathBuf, CachedXvol>>> = OnceLock::new();
-    let stamp = xvol_stamp(path)?;
+    let stamp = file_stamp(path)?;
     let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
     if let Ok(guard) = cache.lock() {
         if let Some(entry) = guard.get(path) {
             if entry.stamp == stamp {
-                return Some(Arc::clone(&entry.bytes));
+                return Some(Arc::clone(&entry.vol));
             }
         }
     }
-    let bytes = Arc::new(fs::read(path).ok()?);
+    let bytes = fs::read(path).ok()?;
+    let vol = Arc::new(IndexedXvol::parse(bytes)?);
     if let Ok(mut guard) = cache.lock() {
         if guard.len() >= XVOL_CACHE_MAX_ENTRIES && !guard.contains_key(path) {
             guard.clear();
@@ -162,11 +221,11 @@ fn read_xvol_bytes_cached(path: &Path) -> Option<Arc<Vec<u8>>> {
             path.to_path_buf(),
             CachedXvol {
                 stamp,
-                bytes: Arc::clone(&bytes),
+                vol: Arc::clone(&vol),
             },
         );
     }
-    Some(bytes)
+    Some(vol)
 }
 
 impl VolumeSigReader {
@@ -180,6 +239,39 @@ impl VolumeSigReader {
     /// callers to fall back to the unfiltered list.
     pub fn filter_files_xc(&self, word: &str, files: &[String]) -> Option<Vec<String>> {
         self.filter_volume(XC_VOL_FILE, word, files)
+    }
+
+    /// Filter a known list of candidate `file_id`s against `.ggs_xc` in O(|candidate_fids|)
+    /// without cloning the workspace's full file list or scanning unrelated records.
+    pub fn filter_candidate_fids_xc<'a>(
+        &self,
+        word: &str,
+        expected_files: usize,
+        candidate_fids: &[u32],
+        path_of: impl Fn(usize) -> Option<&'a str>,
+    ) -> Option<Vec<u32>> {
+        let pair = sig_pair(word.as_bytes())?;
+        let vol = read_xvol_indexed_cached(&self.dir.join(XC_VOL_FILE))?;
+        if vol.live_count != expected_files {
+            return None;
+        }
+        let tables = super::projvol_sig::builtin_tables();
+        let token_bytes = word.as_bytes();
+        let mut hits = Vec::with_capacity(candidate_fids.len());
+        for &fid in candidate_fids {
+            let Some(path) = path_of(fid as usize) else {
+                continue;
+            };
+            let excluded = tables.xc_for_path(path.as_bytes()).contains(token_bytes);
+            if excluded
+                || vol
+                    .record_for_fid(fid)
+                    .is_some_and(|rec| sig_matches_pair(rec, pair))
+            {
+                hits.push(fid);
+            }
+        }
+        Some(hits)
     }
 
     /// Return the subset of `files` whose `.ggs_xr` full-text Bloom signature matches `word`.
@@ -198,58 +290,104 @@ impl VolumeSigReader {
 
     fn filter_volume(&self, filename: &str, token: &str, files: &[String]) -> Option<Vec<String>> {
         let pair = sig_pair(token.as_bytes())?;
-        let bytes = read_xvol_bytes_cached(&self.dir.join(filename))?;
-        let records = xvol_records(&bytes)?;
+        let vol = read_xvol_indexed_cached(&self.dir.join(filename))?;
         // Reject stale signature volumes whose file count no longer matches the live store.
-        if records.len() != files.len() {
+        if vol.live_count != files.len() {
             return None;
         }
         let tables = super::projvol_sig::builtin_tables();
         let is_xc = filename == XC_VOL_FILE;
         let token_bytes = token.as_bytes();
         let mut hits = Vec::new();
-        for (fid, rec) in records {
+        vol.for_each_live(|fid, rec| {
             if let Some(path) = files.get(fid as usize) {
                 // Stop-words omitted by `build_xc_record` / `build_xr_record` never set
                 // bits in this file's bloom signature; conservatively keep the file so
                 // Find References never drops valid hits for identifiers like `print`/`get`.
-                let ext = super::projvol_sig::ext_key(path.as_bytes());
                 let excluded = if is_xc {
-                    tables.xc(&ext).contains(token_bytes)
+                    tables.xc_for_path(path.as_bytes()).contains(token_bytes)
                 } else {
-                    tables.xr_xf(&ext).contains(token_bytes)
+                    tables.xr_xf_for_path(path.as_bytes()).contains(token_bytes)
                 };
                 if excluded || sig_matches_pair(rec, pair) {
                     hits.push(path.clone());
                 }
             }
-        }
+        });
         hits.sort();
         hits.dedup();
         Some(hits)
     }
 }
 
-/// Reusable in-memory `.ggs_xc` Bloom signature cache for a single multi-peek relation
-/// query: reads `project.ggs_xc` from disk once so `refs_to`, `refs_by_files`, and all
-/// `has_refs_to_children` peeks share the loaded bitfield without repeated disk reads.
+/// Reusable in-memory `.ggs_xc` Bloom signature cache for multi-symbol queries: loads
+/// `project.ggs_xc` once (sharing the process-wide `IndexedXvol` cache) and supports both
+/// O(1)-per-`file_id` membership tests and full-volume filtering.
 pub struct XcBloomCache {
-    bytes: Arc<Vec<u8>>,
+    vol: Arc<IndexedXvol>,
     file_count: usize,
 }
 
 impl XcBloomCache {
     /// Load `project.ggs_xc` if present, valid, and matching `expected_files`.
     pub fn load(dir: &Path, expected_files: usize) -> Option<Self> {
-        let bytes = read_xvol_bytes_cached(&dir.join(XC_VOL_FILE))?;
-        let records = xvol_records(&bytes)?;
-        if records.len() != expected_files {
+        let vol = read_xvol_indexed_cached(&dir.join(XC_VOL_FILE))?;
+        if vol.live_count != expected_files {
             return None;
         }
         Some(Self {
-            bytes,
+            vol,
             file_count: expected_files,
         })
+    }
+
+    /// O(1) Bloom test for a single `(fid, path)` using a precomputed `sig_pair` hash.
+    /// Conservatively returns `true` when `token_bytes` is a stop-word for `path`'s
+    /// extension.
+    #[inline]
+    pub fn matches_fid_prehashed(
+        &self,
+        fid: u32,
+        pair: u32,
+        token_bytes: &[u8],
+        path: &str,
+    ) -> bool {
+        let tables = super::projvol_sig::builtin_tables();
+        if tables.xc_for_path(path.as_bytes()).contains(token_bytes) {
+            return true;
+        }
+        self.vol
+            .record_for_fid(fid)
+            .is_some_and(|rec| sig_matches_pair(rec, pair))
+    }
+
+    /// O(1) Bloom test for a single `(fid, path)` against `word`. Returns `None` when
+    /// `word` cannot be hashed by `sig_pair`.
+    #[inline]
+    pub fn matches_fid(&self, fid: u32, word: &str, path: &str) -> Option<bool> {
+        let pair = sig_pair(word.as_bytes())?;
+        Some(self.matches_fid_prehashed(fid, pair, word.as_bytes(), path))
+    }
+
+    /// Filter a known slice of candidate `file_id`s in O(|candidate_fids|) without
+    /// scanning the rest of the volume. Returns `None` if `word` cannot be hashed.
+    pub fn filter_fids<'a>(
+        &self,
+        word: &str,
+        candidate_fids: &[u32],
+        path_of: impl Fn(usize) -> Option<&'a str>,
+    ) -> Option<Vec<u32>> {
+        let pair = sig_pair(word.as_bytes())?;
+        let token_bytes = word.as_bytes();
+        let mut hits = Vec::with_capacity(candidate_fids.len());
+        for &fid in candidate_fids {
+            if let Some(path) = path_of(fid as usize) {
+                if self.matches_fid_prehashed(fid, pair, token_bytes, path) {
+                    hits.push(fid);
+                }
+            }
+        }
+        Some(hits)
     }
 
     /// Filter `files` (indexed by `file_id`) to those whose `.ggs_xc` code-only Bloom
@@ -260,44 +398,158 @@ impl XcBloomCache {
             return None;
         }
         let pair = sig_pair(word.as_bytes())?;
-        let records = xvol_records(&self.bytes)?;
         let tables = super::projvol_sig::builtin_tables();
         let token_bytes = word.as_bytes();
         let mut hits = Vec::new();
-        for (fid, rec) in records {
+        self.vol.for_each_live(|fid, rec| {
             if let Some(path) = files.get(fid as usize) {
-                let ext = super::projvol_sig::ext_key(path.as_bytes());
-                let excluded = tables.xc(&ext).contains(token_bytes);
+                let excluded = tables.xc_for_path(path.as_bytes()).contains(token_bytes);
                 if excluded || sig_matches_pair(rec, pair) {
                     hits.push(path.clone());
                 }
             }
-        }
+        });
         hits.sort();
         hits.dedup();
         Some(hits)
     }
 }
 
-/// Read ONLY the live `0..header.count` symbol records of `project.ggs_sym` (skipping the
-/// entire spare/trailer region, which is often >50% of the file).
-fn read_sym_live_bytes(dir: &Path) -> Option<(usize, Vec<u8>)> {
-    let mut file = File::open(dir.join(SYM_VOL_FILE)).ok()?;
-    let file_len = file.metadata().ok()?.len() as usize;
-    let mut hdr = [0u8; HEADER_BLOCK_SIZE];
-    file.read_exact(&mut hdr).ok()?;
-    let header = VolumeHeader::parse_block(&hdr)?;
-    if header.magic != MAGIC_SYM || header.rec_size as usize != SYM_REC_SIZE {
-        return None;
+/// Cached live prefix of `project.ggs_sym` (slots `0..header.count`, skipping trailer)
+/// with a compact CSR index `file_id -> &[live_slot_index]` for O(slots_in_file) lookups.
+struct SymLiveCache {
+    count: usize,
+    body: Vec<u8>,
+    file_offsets: Vec<u32>,
+    slot_indices: Vec<u32>,
+}
+
+impl SymLiveCache {
+    fn load(path: &Path) -> Option<Self> {
+        let mut file = File::open(path).ok()?;
+        let file_len = file.metadata().ok()?.len() as usize;
+        let mut hdr = [0u8; HEADER_BLOCK_SIZE];
+        file.read_exact(&mut hdr).ok()?;
+        let header = VolumeHeader::parse_block(&hdr)?;
+        if header.magic != MAGIC_SYM || header.rec_size as usize != SYM_REC_SIZE {
+            return None;
+        }
+        let count = header.count as usize;
+        let live_bytes = count.checked_mul(SYM_REC_SIZE)?;
+        if file_len < HEADER_BLOCK_SIZE.checked_add(live_bytes)? {
+            return None;
+        }
+        let mut body = vec![0u8; live_bytes];
+        file.read_exact(&mut body).ok()?;
+
+        // Pass 1: count live slots per file_id and find max file_id.
+        let mut max_fid = 0usize;
+        let mut live_total = 0usize;
+        for i in 0..count {
+            let slot = &body[i * SYM_REC_SIZE..(i + 1) * SYM_REC_SIZE];
+            if !projvol::slot_is_live(slot) {
+                continue;
+            }
+            let fid = slot_u32(slot, 132) as usize;
+            if fid > max_fid {
+                max_fid = fid;
+            }
+            live_total += 1;
+        }
+        if live_total == 0 {
+            return Some(Self {
+                count,
+                body,
+                file_offsets: Vec::new(),
+                slot_indices: Vec::new(),
+            });
+        }
+        let num_files = max_fid.saturating_add(1);
+        let mut counts = vec![0u32; num_files];
+        for i in 0..count {
+            let slot = &body[i * SYM_REC_SIZE..(i + 1) * SYM_REC_SIZE];
+            if !projvol::slot_is_live(slot) {
+                continue;
+            }
+            counts[slot_u32(slot, 132) as usize] += 1;
+        }
+        let mut file_offsets = Vec::with_capacity(num_files + 1);
+        let mut acc = 0u32;
+        for &c in &counts {
+            file_offsets.push(acc);
+            acc = acc.saturating_add(c);
+        }
+        file_offsets.push(acc);
+        let mut cursors = file_offsets[..num_files].to_vec();
+        let mut slot_indices = vec![0u32; acc as usize];
+        for i in 0..count {
+            let slot = &body[i * SYM_REC_SIZE..(i + 1) * SYM_REC_SIZE];
+            if !projvol::slot_is_live(slot) {
+                continue;
+            }
+            let fid = slot_u32(slot, 132) as usize;
+            let pos = cursors[fid] as usize;
+            slot_indices[pos] = i as u32;
+            cursors[fid] += 1;
+        }
+        Some(Self {
+            count,
+            body,
+            file_offsets,
+            slot_indices,
+        })
     }
-    let count = header.count as usize;
-    let live_bytes = count.checked_mul(SYM_REC_SIZE)?;
-    if file_len < HEADER_BLOCK_SIZE.checked_add(live_bytes)? {
-        return None;
+
+    #[inline]
+    fn slots_for_file(&self, file_id: u32) -> &[u32] {
+        let fid = file_id as usize;
+        if fid + 1 >= self.file_offsets.len() {
+            return &[];
+        }
+        let start = self.file_offsets[fid] as usize;
+        let end = self.file_offsets[fid + 1] as usize;
+        &self.slot_indices[start..end]
     }
-    let mut body = vec![0u8; live_bytes];
-    file.read_exact(&mut body).ok()?;
-    Some((count, body))
+
+    #[inline]
+    fn slot_bytes(&self, slot_idx: usize) -> &[u8] {
+        &self.body[slot_idx * SYM_REC_SIZE..(slot_idx + 1) * SYM_REC_SIZE]
+    }
+}
+
+struct CachedSymLive {
+    stamp: FileStamp,
+    sym: Arc<SymLiveCache>,
+}
+
+const SYM_CACHE_MAX_ENTRIES: usize = 4;
+
+fn read_sym_live_cached(dir: &Path) -> Option<Arc<SymLiveCache>> {
+    static CACHE: OnceLock<Mutex<HashMap<PathBuf, CachedSymLive>>> = OnceLock::new();
+    let path = dir.join(SYM_VOL_FILE);
+    let stamp = file_stamp(&path)?;
+    let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Ok(guard) = cache.lock() {
+        if let Some(entry) = guard.get(&path) {
+            if entry.stamp == stamp {
+                return Some(Arc::clone(&entry.sym));
+            }
+        }
+    }
+    let sym = Arc::new(SymLiveCache::load(&path)?);
+    if let Ok(mut guard) = cache.lock() {
+        if guard.len() >= SYM_CACHE_MAX_ENTRIES && !guard.contains_key(&path) {
+            guard.clear();
+        }
+        guard.insert(
+            path,
+            CachedSymLive {
+                stamp,
+                sym: Arc::clone(&sym),
+            },
+        );
+    }
+    Some(sym)
 }
 
 /// Zero-allocation raw-offset readers for the 180-byte `SymSlot` binary layout:
@@ -328,22 +580,19 @@ fn metrics_from_raw(raw108: u32, name_tag: u32) -> SymSlotMetrics {
     }
 }
 
-/// Look up a single symbol's native `SymSlotMetrics` directly from `project.ggs_sym`
-/// without allocating a map or decoding any symbol name into a heap `Vec`.
+/// Look up a single symbol's native `SymSlotMetrics` directly from the cached
+/// `project.ggs_sym` CSR index in O(slots_in_file) without allocating a map.
 pub fn read_single_sym_slot_metrics(
     dir: &Path,
     file_id: u32,
     line0: u32,
     name: &str,
 ) -> Option<SymSlotMetrics> {
-    let (count, body) = read_sym_live_bytes(dir)?;
+    let sym = read_sym_live_cached(dir)?;
     let name_bytes = name.as_bytes();
     let mut fallback: Option<SymSlotMetrics> = None;
-    for i in 0..count {
-        let slot = &body[i * SYM_REC_SIZE..(i + 1) * SYM_REC_SIZE];
-        if !projvol::slot_is_live(slot) || slot_u32(slot, 132) != file_id {
-            continue;
-        }
+    for &idx in sym.slots_for_file(file_id) {
+        let slot = sym.slot_bytes(idx as usize);
         let Some(sname) = slot_name_bytes(slot) else {
             continue;
         };
@@ -379,6 +628,41 @@ fn cmp_key_to_prefix(key: &[u8; 4], prefix_folded: &[u8]) -> std::cmp::Ordering 
     std::cmp::Ordering::Equal
 }
 
+struct CachedXdir {
+    stamp: FileStamp,
+    xdir: Arc<XdirVolume>,
+}
+
+const XDIR_CACHE_MAX_ENTRIES: usize = 16;
+
+fn read_xdir_cached(path: &Path) -> Option<Arc<XdirVolume>> {
+    static CACHE: OnceLock<Mutex<HashMap<PathBuf, CachedXdir>>> = OnceLock::new();
+    let stamp = file_stamp(path)?;
+    let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Ok(guard) = cache.lock() {
+        if let Some(entry) = guard.get(path) {
+            if entry.stamp == stamp {
+                return Some(Arc::clone(&entry.xdir));
+            }
+        }
+    }
+    let dir_bytes = fs::read(path).ok()?;
+    let xdir = Arc::new(XdirVolume::parse(&dir_bytes)?);
+    if let Ok(mut guard) = cache.lock() {
+        if guard.len() >= XDIR_CACHE_MAX_ENTRIES && !guard.contains_key(path) {
+            guard.clear();
+        }
+        guard.insert(
+            path.to_path_buf(),
+            CachedXdir {
+                stamp,
+                xdir: Arc::clone(&xdir),
+            },
+        );
+    }
+    Some(xdir)
+}
+
 /// Paged B-tree reader over `.ggs_xab`/`.ggs_xad` (camel word-part index) and
 /// `.ggs_xsb`/`.ggs_xsd` (symbol-name index). Reads only the 4 KiB leaf pages whose
 /// key range overlaps the requested prefix.
@@ -411,8 +695,7 @@ impl PagedIndexReader {
         if prefix.is_empty() || limit == 0 {
             return Some(Vec::new());
         }
-        let dir_bytes = fs::read(self.dir.join(dir_name)).ok()?;
-        let xdir = XdirVolume::parse(&dir_bytes)?;
+        let xdir = read_xdir_cached(&self.dir.join(dir_name))?;
         if xdir.entries.is_empty() {
             return Some(Vec::new());
         }
@@ -458,10 +741,10 @@ impl PagedIndexReader {
 /// Read the live prefix of `project.ggs_sym` (slots `0..header.count`, stopping before
 /// the trailer area) and build a lookup map `(file_id, line0, name) -> SymSlotMetrics`.
 pub fn read_sym_slot_metrics(dir: &Path) -> Option<HashMap<(u32, u32, String), SymSlotMetrics>> {
-    let (count, body) = read_sym_live_bytes(dir)?;
+    let sym = read_sym_live_cached(dir)?;
     let mut map = HashMap::new();
-    for i in 0..count {
-        let slot = &body[i * SYM_REC_SIZE..(i + 1) * SYM_REC_SIZE];
+    for i in 0..sym.count {
+        let slot = sym.slot_bytes(i);
         if !projvol::slot_is_live(slot) {
             continue;
         }
@@ -482,39 +765,44 @@ pub fn read_sym_slot_metrics(dir: &Path) -> Option<HashMap<(u32, u32, String), S
     Some(map)
 }
 
-/// Decode the metrics of just the slots a relation answer asked for — one linear pass
-/// over `project.ggs_sym` keeping only the (file_id, line0, name) triples in `wanted`,
-/// never a whole-volume symbol map. Exact triples only: a same-name slot at another line
-/// is a different symbol and must not donate its numbers.
+/// Decode the metrics of just the slots a relation answer asked for — scans only the
+/// requested files via the cached `project.ggs_sym` CSR index, never a whole-volume pass.
+/// Exact triples only: a same-name slot at another line is a different symbol and must
+/// not donate its numbers.
 pub fn read_wanted_sym_slot_metrics(
     dir: &Path,
     wanted: &HashMap<(u32, u32), Vec<String>>,
 ) -> Option<HashMap<(u32, u32, String), SymSlotMetrics>> {
-    let (count, body) = read_sym_live_bytes(dir)?;
-    let mut map: HashMap<(u32, u32, String), SymSlotMetrics> = HashMap::new();
-    for i in 0..count {
-        let slot = &body[i * SYM_REC_SIZE..(i + 1) * SYM_REC_SIZE];
-        if !projvol::slot_is_live(slot) {
-            continue;
+    if wanted.is_empty() {
+        return Some(HashMap::new());
+    }
+    let sym = read_sym_live_cached(dir)?;
+    let mut wanted_fids: Vec<u32> = wanted.keys().map(|&(fid, _)| fid).collect();
+    wanted_fids.sort_unstable();
+    wanted_fids.dedup();
+    let mut map: HashMap<(u32, u32, String), SymSlotMetrics> =
+        HashMap::with_capacity(wanted.len());
+    for fid in wanted_fids {
+        for &idx in sym.slots_for_file(fid) {
+            let slot = sym.slot_bytes(idx as usize);
+            let raw108 = slot_u32(slot, 108);
+            let name_tag = slot_u32(slot, 144);
+            if raw108 == 0 && name_tag == 0 {
+                continue;
+            }
+            let line0 = slot_u32(slot, 84);
+            let Some(names) = wanted.get(&(fid, line0)) else {
+                continue;
+            };
+            let Some(sname) = slot_name_bytes(slot) else {
+                continue;
+            };
+            if !names.iter().any(|n| n.as_bytes() == sname) {
+                continue;
+            }
+            let key = (fid, line0, String::from_utf8_lossy(sname).into_owned());
+            map.insert(key, metrics_from_raw(raw108, name_tag));
         }
-        let raw108 = slot_u32(slot, 108);
-        let name_tag = slot_u32(slot, 144);
-        if raw108 == 0 && name_tag == 0 {
-            continue;
-        }
-        let file_id = slot_u32(slot, 132);
-        let line0 = slot_u32(slot, 84);
-        let Some(names) = wanted.get(&(file_id, line0)) else {
-            continue;
-        };
-        let Some(sname) = slot_name_bytes(slot) else {
-            continue;
-        };
-        if !names.iter().any(|n| n.as_bytes() == sname) {
-            continue;
-        }
-        let key = (file_id, line0, String::from_utf8_lossy(sname).into_owned());
-        map.insert(key, metrics_from_raw(raw108, name_tag));
     }
     Some(map)
 }
@@ -534,10 +822,10 @@ pub struct FileVolumeMetrics {
 /// directly from `project.ggs_sym` live slots into a dense `Vec` indexed by `file_id`
 /// (zero heap allocations per slot, skips trailer read).
 pub fn read_file_volume_metrics_vec(dir: &Path, file_count: usize) -> Option<Vec<FileVolumeMetrics>> {
-    let (count, body) = read_sym_live_bytes(dir)?;
+    let sym = read_sym_live_cached(dir)?;
     let mut out = vec![FileVolumeMetrics::default(); file_count];
-    for i in 0..count {
-        let slot = &body[i * SYM_REC_SIZE..(i + 1) * SYM_REC_SIZE];
+    for i in 0..sym.count {
+        let slot = sym.slot_bytes(i);
         if !projvol::slot_is_live(slot) {
             continue;
         }
@@ -559,10 +847,10 @@ pub fn read_file_volume_metrics_vec(dir: &Path, file_count: usize) -> Option<Vec
 /// Aggregate per-file complexity, effective body lines, goto count, and function count
 /// directly from `project.ggs_sym` live slots (zero heap allocations per slot).
 pub fn read_file_volume_metrics(dir: &Path) -> Option<HashMap<u32, FileVolumeMetrics>> {
-    let (count, body) = read_sym_live_bytes(dir)?;
+    let sym = read_sym_live_cached(dir)?;
     let mut map: HashMap<u32, FileVolumeMetrics> = HashMap::new();
-    for i in 0..count {
-        let slot = &body[i * SYM_REC_SIZE..(i + 1) * SYM_REC_SIZE];
+    for i in 0..sym.count {
+        let slot = sym.slot_bytes(i);
         if !projvol::slot_is_live(slot) {
             continue;
         }
@@ -582,27 +870,25 @@ pub fn read_file_volume_metrics(dir: &Path) -> Option<HashMap<u32, FileVolumeMet
 /// Read per-file lexical event counts from `project.ggs_xr` into a dense `Vec<u32>`
 /// indexed by `file_id` (zero hash overhead).
 pub fn read_xr_event_counts_vec(dir: &Path, file_count: usize) -> Option<Vec<u32>> {
-    let bytes = read_xvol_bytes_cached(&dir.join(XR_VOL_FILE))?;
-    let records = xvol_records(&bytes)?;
+    let vol = read_xvol_indexed_cached(&dir.join(XR_VOL_FILE))?;
     let mut out = vec![0u32; file_count];
-    for (fid, rec) in records {
+    vol.for_each_live(|fid, rec| {
         if let Some(slot) = out.get_mut(fid as usize) {
-            *slot = u32::from_le_bytes(rec[4..8].try_into().ok()?);
+            *slot = u32::from_le_bytes([rec[4], rec[5], rec[6], rec[7]]);
         }
-    }
+    });
     Some(out)
 }
 
 /// Read per-file lexical event counts from `project.ggs_xr` (`XVolSlot::event_count`),
 /// capturing full-text token activity density per file without reading source files.
 pub fn read_xr_event_counts(dir: &Path) -> Option<HashMap<u32, u32>> {
-    let bytes = read_xvol_bytes_cached(&dir.join(XR_VOL_FILE))?;
-    let records = xvol_records(&bytes)?;
-    let mut map = HashMap::with_capacity(records.len());
-    for (fid, rec) in records {
-        let ev = u32::from_le_bytes(rec[4..8].try_into().ok()?);
+    let vol = read_xvol_indexed_cached(&dir.join(XR_VOL_FILE))?;
+    let mut map = HashMap::with_capacity(vol.live_count);
+    vol.for_each_live(|fid, rec| {
+        let ev = u32::from_le_bytes([rec[4], rec[5], rec[6], rec[7]]);
         map.insert(fid, ev);
-    }
+    });
     Some(map)
 }
 
@@ -613,8 +899,8 @@ pub fn read_xm_order(dir: &Path) -> Option<Vec<u32>> {
 }
 
 /// Resolve specific `project.ggs_sym` slot indices (returned by `PagedIndexReader` over
-/// `.ggs_xab`/`.ggs_xad` or `.ggs_xsb`/`.ggs_xsd`) directly via targeted seeks without
-/// loading the whole symbol volume into memory.
+/// `.ggs_xab`/`.ggs_xad` or `.ggs_xsb`/`.ggs_xsd`) directly from the cached live prefix
+/// without random disk seeks.
 pub fn read_sym_slots_by_indices(
     dir: &Path,
     slot_ids: &[u16],
@@ -622,29 +908,18 @@ pub fn read_sym_slots_by_indices(
     if slot_ids.is_empty() {
         return Some(Vec::new());
     }
-    let mut file = File::open(dir.join(SYM_VOL_FILE)).ok()?;
-    let mut hdr = [0u8; HEADER_BLOCK_SIZE];
-    file.read_exact(&mut hdr).ok()?;
-    let header = VolumeHeader::parse_block(&hdr)?;
-    if header.magic != MAGIC_SYM || header.rec_size as usize != SYM_REC_SIZE {
-        return None;
-    }
-    let count = header.count as usize;
-    let mut slot_buf = [0u8; SYM_REC_SIZE];
+    let sym = read_sym_live_cached(dir)?;
     let mut out = Vec::with_capacity(slot_ids.len());
     for &slot_id in slot_ids {
         let idx = slot_id as usize;
-        if idx >= count {
+        if idx >= sym.count {
             continue;
         }
-        let offset = HEADER_BLOCK_SIZE as u64 + (idx as u64) * (SYM_REC_SIZE as u64);
-        if file.seek(SeekFrom::Start(offset)).is_err() || file.read_exact(&mut slot_buf).is_err() {
-            continue;
-        }
-        if projvol::slot_is_live(&slot_buf) {
-            if let Some(sname) = slot_name_bytes(&slot_buf) {
+        let slot_buf = sym.slot_bytes(idx);
+        if projvol::slot_is_live(slot_buf) {
+            if let Some(sname) = slot_name_bytes(slot_buf) {
                 let name = String::from_utf8_lossy(sname).into_owned();
-                out.push((slot_u32(&slot_buf, 132), slot_u32(&slot_buf, 84), name));
+                out.push((slot_u32(slot_buf, 132), slot_u32(slot_buf, 84), name));
             }
         }
     }
@@ -777,5 +1052,47 @@ mod tests {
         assert!(stats.present);
         assert_eq!(stats.sig_files, 2);
         assert!(stats.sym_records >= 2);
+
+        // O(1) fid-based Bloom filtering agrees with full-volume filter_files_xc.
+        let all_fids: Vec<u32> = (0..files.len() as u32).collect();
+        let fid_hits = reader
+            .filter_candidate_fids_xc("handleHttpServer", files.len(), &all_fids, |fid| {
+                files.get(fid).map(String::as_str)
+            })
+            .expect("fid xc filter");
+        let fid_paths: Vec<String> = fid_hits
+            .iter()
+            .map(|&fid| files[fid as usize].clone())
+            .collect();
+        assert_eq!(fid_paths, xc_hits);
+
+        let bloom = XcBloomCache::load(&vol_dir, files.len()).expect("xc bloom cache");
+        assert_eq!(
+            bloom
+                .filter_fids("handleHttpServer", &all_fids, |fid| files
+                    .get(fid)
+                    .map(String::as_str))
+                .expect("bloom filter_fids"),
+            fid_hits
+        );
+
+        // Cached SymLiveCache CSR lookup returns the same single & wanted slot metrics
+        // and resolves slot indices without disk seeks.
+        let real_fid = store.file_id_of("src/real.c").expect("real.c fid");
+        let single = read_single_sym_slot_metrics(&vol_dir, real_fid, 0, "handleHttpServer")
+            .expect("single sym slot metrics via CSR");
+        assert!(single.control_flow >= 1);
+        assert_eq!(single.param_count, 1);
+
+        let mut wanted = HashMap::new();
+        wanted.insert((real_fid, 0u32), vec!["handleHttpServer".to_owned()]);
+        let wanted_map = read_wanted_sym_slot_metrics(&vol_dir, &wanted).expect("wanted metrics");
+        assert_eq!(
+            wanted_map.get(&(real_fid, 0u32, "handleHttpServer".to_owned())),
+            Some(&single)
+        );
+
+        let resolved = read_sym_slots_by_indices(&vol_dir, &xsb_hits).expect("resolve slots");
+        assert!(resolved.iter().any(|(_, _, n)| n == "handleHttpServer"));
     }
 }

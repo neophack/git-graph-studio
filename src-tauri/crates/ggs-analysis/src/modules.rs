@@ -1663,14 +1663,7 @@ pub fn prepare_edge_detail_from_store_with_vols(
         }
     });
 
-    let all_file_list: Vec<String> = if vol_dir.is_some() {
-        (0..file_count)
-            .map(|fid| store.file_path(fid).unwrap_or("").to_owned())
-            .collect()
-    } else {
-        Vec::new()
-    };
-    let xc_bloom = vol_dir.and_then(|dir| XcBloomCache::load(dir, all_file_list.len()));
+    let xc_bloom = vol_dir.and_then(|dir| XcBloomCache::load(dir, file_count));
     let from_fid_set: HashSet<u32> = from_fids.iter().copied().collect();
     let mut candidate_from_fids: HashSet<u32> = HashSet::new();
     let mut to_sym_decls: HashMap<String, Vec<String>> = HashMap::new();
@@ -1688,17 +1681,16 @@ pub fn prepare_edge_detail_from_store_with_vols(
         let Some(refs) = store.ref_files_of(name_id as usize) else {
             continue;
         };
-        let xc_code_paths: Option<HashSet<String>> = xc_bloom
+        let pair_opt = xc_bloom
             .as_ref()
-            .and_then(|b| b.filter_files(name, &all_file_list))
-            .map(|v| v.into_iter().collect());
+            .and_then(|_| ggs_index::symbols::projvol_sig::sig_pair(name.as_bytes()));
         let mut matched = false;
         for &rfid in refs {
             if from_fid_set.contains(&rfid) {
-                if let Some(ref code_set) = xc_code_paths {
+                if let (Some(ref bloom), Some(pair)) = (&xc_bloom, pair_opt) {
                     if store
                         .file_path(rfid as usize)
-                        .is_some_and(|p| !code_set.contains(p))
+                        .is_some_and(|p| !bloom.matches_fid_prehashed(rfid, pair, name.as_bytes(), p))
                     {
                         continue;
                     }
@@ -1762,56 +1754,79 @@ pub fn scan_edge_detail(root: &str, plan: &EdgeDetailPlan) -> ModuleEdgeDetail {
     }
 
     let all_paths_ref: HashSet<&str> = plan.all_paths.iter().map(String::as_str).collect();
-    let mut imports: Vec<EdgeImport> = Vec::new();
-    let mut pairs_map: BTreeMap<(String, String), PairEvidence> = BTreeMap::new();
-    let mut scanned_files = 0usize;
+    let root_path = Path::new(root);
+    type FileScanOut = (bool, Vec<EdgeImport>, BTreeMap<(String, String), PairEvidence>);
+    let per_file: Vec<FileScanOut> = plan
+        .scan_files
+        .par_iter()
+        .map(|from_path| {
+            let Ok(bytes) = std::fs::read(root_path.join(from_path)) else {
+                return (false, Vec::new(), BTreeMap::new());
+            };
+            let text = String::from_utf8_lossy(&bytes);
+            let ext = from_path.rsplit_once('.').map(|(_, e)| e).unwrap_or("");
+            let mut local_imports: Vec<EdgeImport> = Vec::new();
+            let mut local_pairs: BTreeMap<(String, String), PairEvidence> = BTreeMap::new();
 
-    for from_path in &plan.scan_files {
-        let Ok(bytes) = std::fs::read(Path::new(root).join(from_path)) else {
-            continue;
-        };
-        scanned_files += 1;
-        let text = String::from_utf8_lossy(&bytes);
-        let ext = from_path.rsplit_once('.').map(|(_, e)| e).unwrap_or("");
-
-        // 1. Exact resolved imports from `from_path` into `to_id`.
-        for spec in sites::import_spellings(ext, &text) {
-            if let Some(target) = resolve_import(from_path, ext, &spec, &all_paths_ref) {
-                if plan.to_paths.contains(&target) && target != *from_path {
-                    imports.push(EdgeImport {
-                        from_file: from_path.clone(),
-                        to_file: target,
-                        specifier: spec,
-                    });
-                }
-            }
-        }
-
-        // 2. Exact call sites in `from_path` targeting symbols declared in `to_id`.
-        if !plan.to_sym_decls.is_empty() {
-            for site in sites::call_sites(ext, &text, &|name: &str| {
-                plan.to_sym_decls.contains_key(name)
-            }) {
-                let Some(targets) = plan.to_sym_decls.get(site.name.as_str()) else {
-                    continue;
-                };
-                for to_path in targets {
-                    if to_path == from_path || !sites::same_lang_family(from_path, to_path) {
-                        continue;
-                    }
-                    let entry = pairs_map
-                        .entry((from_path.clone(), to_path.clone()))
-                        .or_default();
-                    entry.0.insert(site.name.clone(), ());
-                    if entry.1.len() < MAX_SITES_PER_PAIR {
-                        entry.1.push(EdgeCallSite {
-                            symbol: site.name.clone(),
-                            receiver: site.receiver.clone(),
-                            line: site.line,
-                            column: site.column,
+            // 1. Exact resolved imports from `from_path` into `to_id`.
+            for spec in sites::import_spellings(ext, &text) {
+                if let Some(target) = resolve_import(from_path, ext, &spec, &all_paths_ref) {
+                    if plan.to_paths.contains(&target) && target != *from_path {
+                        local_imports.push(EdgeImport {
+                            from_file: from_path.clone(),
+                            to_file: target,
+                            specifier: spec,
                         });
                     }
                 }
+            }
+
+            // 2. Exact call sites in `from_path` targeting symbols declared in `to_id`.
+            if !plan.to_sym_decls.is_empty() {
+                for site in sites::call_sites(ext, &text, &|name: &str| {
+                    plan.to_sym_decls.contains_key(name)
+                }) {
+                    let Some(targets) = plan.to_sym_decls.get(site.name.as_str()) else {
+                        continue;
+                    };
+                    for to_path in targets {
+                        if to_path == from_path || !sites::same_lang_family(from_path, to_path) {
+                            continue;
+                        }
+                        let entry = local_pairs
+                            .entry((from_path.clone(), to_path.clone()))
+                            .or_default();
+                        entry.0.insert(site.name.clone(), ());
+                        if entry.1.len() < MAX_SITES_PER_PAIR {
+                            entry.1.push(EdgeCallSite {
+                                symbol: site.name.clone(),
+                                receiver: site.receiver.clone(),
+                                line: site.line,
+                                column: site.column,
+                            });
+                        }
+                    }
+                }
+            }
+            (true, local_imports, local_pairs)
+        })
+        .collect();
+
+    let mut imports: Vec<EdgeImport> = Vec::new();
+    let mut pairs_map: BTreeMap<(String, String), PairEvidence> = BTreeMap::new();
+    let mut scanned_files = 0usize;
+    for (ok, local_imports, local_pairs) in per_file {
+        if !ok {
+            continue;
+        }
+        scanned_files += 1;
+        imports.extend(local_imports);
+        for (key, (syms, sites)) in local_pairs {
+            let entry = pairs_map.entry(key).or_default();
+            entry.0.extend(syms);
+            let room = MAX_SITES_PER_PAIR.saturating_sub(entry.1.len());
+            if room > 0 {
+                entry.1.extend(sites.into_iter().take(room));
             }
         }
     }

@@ -1764,14 +1764,49 @@ pub struct SigTables {
 }
 
 impl SigTables {
+    #[inline]
+    fn lookup_for_path<'a>(
+        map: &'a HashMap<&'static str, ExclSet>,
+        empty: &'a ExclSet,
+        path: &[u8],
+    ) -> &'a ExclSet {
+        let Some(at) = path.iter().rposition(|&b| b == b'.') else {
+            return map.get("(none)").unwrap_or(empty);
+        };
+        let raw = &path[at + 1..];
+        if raw.is_empty() || raw.len() > 16 {
+            return empty;
+        }
+        let mut buf = [0u8; 16];
+        for (dst, &b) in buf.iter_mut().zip(raw.iter()) {
+            *dst = b.to_ascii_lowercase();
+        }
+        match std::str::from_utf8(&buf[..raw.len()]) {
+            Ok(ext) => map.get(ext).unwrap_or(empty),
+            Err(_) => empty,
+        }
+    }
+
     /// The xr/xf gate's set for `ext` (empty when the extension has no closure).
     pub fn xr_xf(&self, ext: &str) -> &ExclSet {
         self.xr_xf.get(ext).unwrap_or(&self.empty)
     }
 
+    /// Zero-allocation xr/xf exclusion set lookup directly from a file path.
+    #[inline]
+    pub fn xr_xf_for_path(&self, path: &[u8]) -> &ExclSet {
+        Self::lookup_for_path(&self.xr_xf, &self.empty, path)
+    }
+
     /// The xc gate's set for `ext`: the base closure plus the xc-only AND-gate words.
     pub fn xc(&self, ext: &str) -> &ExclSet {
         self.xc.get(ext).unwrap_or(&self.empty)
+    }
+
+    /// Zero-allocation xc exclusion set lookup directly from a file path.
+    #[inline]
+    pub fn xc_for_path(&self, path: &[u8]) -> &ExclSet {
+        Self::lookup_for_path(&self.xc, &self.empty, path)
     }
 }
 

@@ -748,11 +748,22 @@ impl SymbolStore {
         hits
     }
 
+    /// Borrow the trusted occurrence file-id list for `name`, or `None` if absent/untrusted.
+    pub fn file_ids_containing(&self, name: &str) -> Option<&[u32]> {
+        let id = self.names.binary_search_by(|n| n.as_str().cmp(name)).ok()?;
+        self.refs.get(id)?.as_deref()
+    }
+
+    /// Borrow the trusted AST call-site file-id list for `name`, or `None` if absent/untrusted.
+    pub fn file_ids_calling(&self, name: &str) -> Option<&[u32]> {
+        let id = self.names.binary_search_by(|n| n.as_str().cmp(name)).ok()?;
+        self.call_refs.get(id)?.as_deref()
+    }
+
     /// The files whose text contains `name` as a word, or `None` when the occurrence list is
     /// absent or untrusted — the caller then scans everything, exactly like before.
     pub fn files_containing(&self, name: &str) -> Option<Vec<String>> {
-        let id = self.names.binary_search_by(|n| n.as_str().cmp(name)).ok()?; // names stay sorted
-        let files = self.refs.get(id)?.as_ref()?;
+        let files = self.file_ids_containing(name)?;
         Some(
             files
                 .iter()
@@ -764,8 +775,7 @@ impl SymbolStore {
     /// The files containing an actual AST call site `name(...)` (persisted in Format 9
     /// `project.ggs_sym` trailer), or `None` when absent or untrusted.
     pub fn files_calling(&self, name: &str) -> Option<Vec<String>> {
-        let id = self.names.binary_search_by(|n| n.as_str().cmp(name)).ok()?;
-        let files = self.call_refs.get(id)?.as_ref()?;
+        let files = self.file_ids_calling(name)?;
         Some(
             files
                 .iter()
@@ -1098,7 +1108,7 @@ impl SymbolStore {
         // Phase 1: declarations and fingerprints, one rayon task per file, batched so the
         // loop between batches can report and stop. Under `BUILD_TEXT_KEEP_BUDGET`, keep
         // the file's text in RAM so Phase 3 avoids re-reading every file from disk.
-        let cc_db = crate::symbols::preprocessor::load_compile_commands_db(root);
+        let cc_db = crate::symbols::preprocessor::load_compile_commands_db_cached(root);
         let text_budget = AtomicUsize::new(0);
         let mut extracted: Vec<Extraction> = Vec::with_capacity(total);
         for batch in paths.chunks(BUILD_BATCH) {
@@ -1326,7 +1336,7 @@ impl SymbolStore {
                 to_extract.insert(path.to_owned());
             }
         }
-        let cc_db = crate::symbols::preprocessor::load_compile_commands_db(&root);
+        let cc_db = crate::symbols::preprocessor::load_compile_commands_db_cached(&root);
         let mut upserts: Vec<Extraction> = to_extract
             .iter()
             .filter_map(|path| extract_file(&root, path, &cc_db))
@@ -2515,14 +2525,23 @@ fn trailer_file_table(spare: &[u8], root: &str) -> Option<Vec<(String, u64, u64)
 fn load_volume_cache(dir: &Path, snapshot: &SaveSnapshot) -> Option<VolumeCache> {
     let marker = fs::read(dir.join(STATE_VOL_FILE)).ok()?;
     let (symgen, pairs) = parse_state_marker(&marker)?;
+    let vol_names = [SYM_VOL_FILE, XF_VOL_FILE, XR_VOL_FILE, XC_VOL_FILE];
+    let verified: Vec<Option<Vec<u8>>> = save_pool().install(|| {
+        vol_names
+            .par_iter()
+            .zip(pairs.par_iter())
+            .map(|(name, &(len, hash))| {
+                let bytes = fs::read(dir.join(name)).ok()?;
+                if bytes.len() as u64 != len || fnv1a32(&bytes) != hash {
+                    return None;
+                }
+                Some(bytes)
+            })
+            .collect()
+    });
     let mut bytes_of = Vec::with_capacity(4);
-    for name in [SYM_VOL_FILE, XF_VOL_FILE, XR_VOL_FILE, XC_VOL_FILE] {
-        bytes_of.push(fs::read(dir.join(name)).ok()?);
-    }
-    for (bytes, (len, hash)) in bytes_of.iter().zip(pairs.iter()) {
-        if bytes.len() as u64 != *len || fnv1a32(bytes) != *hash {
-            return None;
-        }
+    for item in verified {
+        bytes_of.push(item?);
     }
     let sym_bytes = &bytes_of[0];
     let xf_bytes = &bytes_of[1];
@@ -2666,7 +2685,11 @@ impl SymbolStore {
         // marker's hashes prove the volumes are one write's output, and the per-fid
         // table comparison proves which files' facts still stand. Only the dirty
         // files — and any file the table displaced — re-derive from the tree.
-        let cache = load_volume_cache(&dir, snapshot);
+        let mut cache = if snapshot.full {
+            None
+        } else {
+            load_volume_cache(&dir, snapshot)
+        };
         let dirty: HashSet<u32> = snapshot.dirty_fids.iter().copied().collect();
         let reuse_fid: Vec<bool> = (0..count)
             .map(|fid| {
@@ -2686,18 +2709,32 @@ impl SymbolStore {
             .collect();
         let incremental = !snapshot.full && cache.is_some();
 
-        let mut file_paths_bytes: Vec<Vec<u8>> = Vec::with_capacity(count);
-        let mut xr_slots: Vec<[u8; XVOL_REC_SIZE]> = Vec::with_capacity(count);
-        let mut xf_slots: Vec<[u8; XVOL_REC_SIZE]> = Vec::with_capacity(count);
-        let mut xc_slots: Vec<[u8; XVOL_REC_SIZE]> = Vec::with_capacity(count);
-        let mut xm_ids: Vec<u32> = Vec::with_capacity(count);
+        let prev_symgen = cache.as_ref().map(|c| c.symgen).unwrap_or(false);
+        let (mut xr_slots, mut xf_slots, mut xc_slots, mut sym_slots) = match cache.take() {
+            Some(mut cached) if incremental => {
+                cached.xr.resize(count, [0u8; XVOL_REC_SIZE]);
+                cached.xf.resize(count, [0u8; XVOL_REC_SIZE]);
+                cached.xc.resize(count, [0u8; XVOL_REC_SIZE]);
+                let kept_sym: Vec<SymSlot> = cached
+                    .sym_records
+                    .into_iter()
+                    .filter(|record| {
+                        reuse_fid
+                            .get(record.file_id as usize)
+                            .copied()
+                            .unwrap_or(false)
+                    })
+                    .collect();
+                (cached.xr, cached.xf, cached.xc, kept_sym)
+            }
+            _ => (
+                vec![[0u8; XVOL_REC_SIZE]; count],
+                vec![[0u8; XVOL_REC_SIZE]; count],
+                vec![[0u8; XVOL_REC_SIZE]; count],
+                Vec::new(),
+            ),
+        };
 
-        // Per file, in the store's own order: a cache hit supplies the signature slots
-        // without touching the disk; everything else is ONE read serving the signature
-        // records, the skeleton discovery and — under the rows budget — the sym graph's
-        // split rows both. The raw bytes live only inside the worker, never together.
-        // The rows budget covers the derived files only: a reused file contributes no
-        // discovery, so its rows are never asked for.
         let derive_bytes: u64 = snapshot
             .fingerprints
             .iter()
@@ -2706,79 +2743,52 @@ impl SymbolStore {
             .map(|(_, (_, size))| *size)
             .sum();
         let keep_rows = derive_bytes <= ROWS_KEEP_BUDGET;
-        type PerFileFacts = (
-            String,
+        let derived_fids: Vec<usize> = (0..count).filter(|&fid| !reuse_fid[fid]).collect();
+        type DerivedFacts = (
+            usize,
             [u8; XVOL_REC_SIZE],
             [u8; XVOL_REC_SIZE],
             [u8; XVOL_REC_SIZE],
             Vec<symgen::Rec>,
             Option<Vec<Vec<u8>>>,
         );
-        let per_file: Vec<PerFileFacts> = save_pool().install(|| {
-            snapshot
-                .paths
+        let derived_results: Vec<DerivedFacts> = save_pool().install(|| {
+            derived_fids
                 .par_iter()
-                .enumerate()
-                .map(|(fid, path)| {
+                .map(|&fid| {
+                    let path = &snapshot.paths[fid];
                     let rel_backslash = path.replace('/', "\\");
-                    if reuse_fid[fid] {
-                        let cached = cache.as_ref().unwrap();
-                        return (
-                            rel_backslash,
-                            cached.xr[fid],
-                            cached.xf[fid],
-                            cached.xc[fid],
-                            Vec::new(),
-                            None,
-                        );
-                    }
                     let raw = fs::read(root_path.join(path)).unwrap_or_default();
                     let ext = projvol_sig::ext_key(rel_backslash.as_bytes());
                     let (xr, xf, xc) = projvol_sig::build_file_records(fid as u32, &ext, &raw);
-                    let recs = symgen::discover_file_skeletons(fid as u32, &rel_backslash, &raw, false);
+                    let recs =
+                        symgen::discover_file_skeletons(fid as u32, &rel_backslash, &raw, false);
                     let rows = keep_rows.then(|| symgen::split_source_rows(&raw));
-                    (rel_backslash, xr, xf, xc, recs, rows)
+                    (fid, xr, xf, xc, recs, rows)
                 })
                 .collect()
         });
+
+        let mut file_paths_bytes: Vec<Vec<u8>> = Vec::with_capacity(count);
+        let mut xm_ids: Vec<u32> = Vec::with_capacity(count);
         let mut paths_bs: Vec<String> = Vec::with_capacity(count);
         let mut discovered: Vec<(u32, String, Vec<symgen::Rec>)> = Vec::with_capacity(count);
-        let mut kept_rows: Vec<Option<Vec<Vec<u8>>>> = Vec::with_capacity(count);
-        for (fid, (rel_backslash, xr, xf, xc, recs, rows)) in per_file.into_iter().enumerate() {
+        let mut kept_rows: Vec<Option<Vec<Vec<u8>>>> = vec![None; count];
+        for (fid, path) in snapshot.paths.iter().enumerate() {
             let fid_u32 = fid as u32;
-            xr_slots.push(xr);
-            xf_slots.push(xf);
-            xc_slots.push(xc);
+            let rel_backslash = path.replace('/', "\\");
             xm_ids.push(fid_u32);
             file_paths_bytes.push(rel_backslash.as_bytes().to_vec());
             paths_bs.push(rel_backslash.clone());
-            // Every fid's path rides along — so the record assembly's per-file lookups
-            // are addressed exactly as a fresh write's — but only the derived fids
-            // contribute discovery records; a reused file's slots come from the cache.
-            discovered.push((fid_u32, rel_backslash, recs));
-            kept_rows.push(rows);
+            discovered.push((fid_u32, rel_backslash, Vec::new()));
         }
-
-        // The incremental save starts from the previous write's sym records — the ones
-        // whose file is provably unchanged — and merges the derived files' fresh
-        // records in; the full save starts empty. Either way the list is fid-ascending
-        // and each file's records are what a fresh derivation of that file produces,
-        // so the merged bytes are the full derivation's bytes.
-        let mut sym_slots: Vec<SymSlot> = match cache.as_ref() {
-            Some(cached) if incremental => cached
-                .sym_records
-                .iter()
-                .filter(|record| {
-                    reuse_fid
-                        .get(record.file_id as usize)
-                        .copied()
-                        .unwrap_or(false)
-                })
-                .cloned()
-                .collect(),
-            _ => Vec::new(),
-        };
-        let prev_symgen = cache.as_ref().map(|c| c.symgen).unwrap_or(false);
+        for (fid, xr, xf, xc, recs, rows) in derived_results {
+            xr_slots[fid] = xr;
+            xf_slots[fid] = xf;
+            xc_slots[fid] = xc;
+            discovered[fid].2 = recs;
+            kept_rows[fid] = rows;
+        }
 
         // The field rules' rows: answered from the kept rows when the budget held them
         // (no second read), else fetched per file on demand — one file's rows in memory

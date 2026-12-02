@@ -123,32 +123,38 @@ pub struct RelationAnswer {
     pub root_metrics: Option<SymSlotMetrics>,
 }
 
-/// Optional 9-volume runtime context loaded once per relation query: holds the `.ggs_xc`
-/// code-only Bloom signature cache so `refs_to`, `refs_by_files`, and all `has_children`
-/// peeks prune comment/string-only files in memory without repeated disk reads.
+/// Optional 9-volume runtime context loaded once per relation query (and hoisted across
+/// BFS steps in `relation_graph_bounded`): holds the `.ggs_xc` code-only Bloom signature
+/// cache without eagerly cloning all workspace file paths.
 struct VolContext<'a> {
     vol_dir: &'a Path,
-    all_files: Vec<String>,
     xc: Option<XcBloomCache>,
 }
 
 impl<'a> VolContext<'a> {
     fn load(vol_dir: &'a Path, store: &SymbolStore) -> Self {
-        let all_files: Vec<String> = store
-            .files_with_counts()
-            .into_iter()
-            .map(|(p, _)| p)
-            .collect();
-        let xc = XcBloomCache::load(vol_dir, all_files.len());
-        Self {
-            vol_dir,
-            all_files,
-            xc,
-        }
+        let xc = XcBloomCache::load(vol_dir, store.file_count());
+        Self { vol_dir, xc }
     }
 
-    fn filter_xc(&self, name: &str) -> Option<Vec<String>> {
-        self.xc.as_ref()?.filter_files(name, &self.all_files)
+    fn filter_xc_fids(&self, name: &str, fids: &[u32], store: &SymbolStore) -> Option<Vec<String>> {
+        let kept = self
+            .xc
+            .as_ref()?
+            .filter_fids(name, fids, |fid| store.file_path(fid))?;
+        Some(
+            kept.into_iter()
+                .filter_map(|fid| store.file_path(fid as usize).map(str::to_owned))
+                .collect(),
+        )
+    }
+
+    fn filter_xc_all(&self, name: &str, store: &SymbolStore) -> Option<Vec<String>> {
+        let bloom = self.xc.as_ref()?;
+        let all_files: Vec<String> = (0..store.file_count())
+            .map(|fid| store.file_path(fid).unwrap_or("").to_owned())
+            .collect();
+        bloom.filter_files(name, &all_files)
     }
 }
 
@@ -169,9 +175,9 @@ fn merge_access(existing: &mut Option<String>, incoming: &str) {
 
 /// Narrow candidate files for a reference scan using the 9-volume index:
 /// - File-private symbols scan only `subject_path`.
-/// - Call-only rings (`Callers`) prefer Format 9's AST `call_refs` (`store.files_calling`).
-/// - When `.ggs_xc` is available, intersect with the code-only Bloom signature filter so
-///   files mentioning `name` only in comments/strings are pruned before any disk reads.
+/// - Call-only rings (`Callers`) prefer Format 9's AST `call_refs` (`store.file_ids_calling`).
+/// - When `.ggs_xc` is available, filter candidate `file_id`s in O(|base|) without scanning
+///   unrelated files or cloning the workspace's full file list.
 fn narrow_candidate_files(
     store: &SymbolStore,
     vol: Option<&VolContext<'_>>,
@@ -183,28 +189,26 @@ fn narrow_candidate_files(
     if subject_is_private {
         return Some(vec![subject_path.to_owned()]);
     }
-    let base = if calls_only {
-        // An empty `call_refs` list cannot be told apart from a file set the AST pass
-        // never ran over (a grammar-less language's outline extraction captures no call
-        // sites, yet `rebuild_refs` marks every name trusted) — so an empty list falls
-        // through to the occurrence list. The wider candidate set can only add files the
-        // textual call-site scan then filters, never flip an answer.
+    let base_fids = if calls_only {
         store
-            .files_calling(name)
+            .file_ids_calling(name)
             .filter(|files| !files.is_empty())
-            .or_else(|| store.files_containing(name))
+            .or_else(|| store.file_ids_containing(name))
     } else {
-        store.files_containing(name)
+        store.file_ids_containing(name)
     };
-    let xc = vol.and_then(|v| v.filter_xc(name));
-    match (base, xc) {
-        (Some(b), Some(x)) => {
-            let set: HashSet<&str> = x.iter().map(String::as_str).collect();
-            Some(b.into_iter().filter(|p| set.contains(p.as_str())).collect())
+    match base_fids {
+        Some(fids) => {
+            if let Some(filtered) = vol.and_then(|v| v.filter_xc_fids(name, fids, store)) {
+                return Some(filtered);
+            }
+            Some(
+                fids.iter()
+                    .filter_map(|&fid| store.file_path(fid as usize).map(str::to_owned))
+                    .collect(),
+            )
         }
-        (Some(b), None) => Some(b),
-        (None, Some(x)) => Some(x),
-        (None, None) => None,
+        None => vol.and_then(|v| v.filter_xc_all(name, store)),
     }
 }
 
@@ -429,9 +433,22 @@ pub fn relation_children_budgeted_with_vols(
     kind: RelationKind,
     budget_ms: u64,
 ) -> Result<RelationAnswer, String> {
-    let budget = Budget::after(budget_ms);
     let vol_ctx = vol_dir.map(|dir| VolContext::load(dir, store));
-    let vol = vol_ctx.as_ref();
+    relation_children_with_ctx(root, store, vol_ctx.as_ref(), name, path, line, kind, budget_ms)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn relation_children_with_ctx(
+    root: &str,
+    store: &SymbolStore,
+    vol: Option<&VolContext<'_>>,
+    name: &str,
+    path: &str,
+    line: usize,
+    kind: RelationKind,
+    budget_ms: u64,
+) -> Result<RelationAnswer, String> {
+    let budget = Budget::after(budget_ms);
     let mut answer = match kind {
         RelationKind::RefsTo => refs_to(root, store, vol, name, path, Some(line), RingOpts::new(MAX_NODES, true, EdgeFilter::All), &budget),
         RelationKind::RefsFrom => refs_from(store, name, path, line, RingOpts::new(MAX_NODES, true, EdgeFilter::All), &budget),
@@ -578,15 +595,16 @@ pub fn relation_graph_bounded(
     visited.insert((name.to_owned(), path.to_owned(), line));
     queue.push_back((name.to_owned(), path.to_owned(), line, 0, kind));
 
+    let vol_ctx = vol_dir.map(|dir| VolContext::load(dir, store));
     let max_entries = MAX_NODES.saturating_mul(max_depth.min(8));
     while let Some((cur_name, cur_path, cur_line, depth, step_kind)) = queue.pop_front() {
         if depth >= max_depth {
             continue;
         }
-        let ring = relation_children_budgeted_with_vols(
+        let ring = relation_children_with_ctx(
             root,
             store,
-            vol_dir,
+            vol_ctx.as_ref(),
             &cur_name,
             &cur_path,
             cur_line,
