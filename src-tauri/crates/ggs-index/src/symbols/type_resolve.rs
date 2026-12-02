@@ -520,8 +520,10 @@ fn parse_return_type_from_line(line: &str, name: &str) -> Option<String> {
     // Strip trailing `Class::` qualifier on out-of-line C++ methods.
     let prefix = if let Some(no_qual) = prefix.strip_suffix("::") {
         let q_start = no_qual
-            .rfind(|c: char| !c.is_alphanumeric() && c != '_' && c != ':')
-            .map(|i| i + 1)
+            .char_indices()
+            .rev()
+            .find(|&(_, c)| !c.is_alphanumeric() && c != '_' && c != ':')
+            .map(|(i, c)| i + c.len_utf8())
             .unwrap_or(0);
         no_qual[..q_start].trim()
     } else {
@@ -665,7 +667,10 @@ pub fn member_access_at(line_text: &str, col_0based: usize) -> Option<(Vec<Strin
                     depth -= 1;
                 }
             }
-            if close == ')' && paren_ident.is_none() {
+            if depth > 0 {
+                break;
+            }
+            if close == ')' && paren_ident.is_none() && pos < close_pos {
                 let inside: String = chars[pos + 1..close_pos].iter().collect();
                 let inner = inside.trim().trim_start_matches(['*', '&']).trim();
                 if !inner.is_empty() && inner.chars().all(is_ident_char) {
@@ -794,8 +799,11 @@ fn container_template_params(store: &SymbolStore, container: &str) -> Vec<String
         };
         let text = String::from_utf8_lossy(&bytes);
         let lines: Vec<&str> = text.lines().collect();
-        let from = def.line.saturating_sub(2);
-        let to = def.line.min(lines.len().saturating_sub(1));
+        if lines.is_empty() {
+            continue;
+        }
+        let to = def.line.min(lines.len() - 1);
+        let from = def.line.saturating_sub(2).min(to);
         let snippet = lines[from..=to].join(" ");
         if let Some(tpl_at) = snippet.find("template") {
             let after = &snippet[tpl_at + 8..];
@@ -1192,5 +1200,24 @@ void drive_all(std::vector<Motor> motors) {
         let hits = resolve_member_symbol(&store, cpp, "cpp", 6, 11, "spin");
         assert_eq!(hits.len(), 1, "bindings={bindings:?}");
         assert_eq!(hits[0].container.as_deref(), Some("Motor"));
+    }
+
+    #[test] 
+    fn unmatched_closing_paren_and_utf8_never_panic() {
+        // Regression for SIGABRT in member_access_at when a line begins with `).member`.
+        assert_eq!(member_access_at(").foo()", 2), None);
+        assert_eq!(member_access_at(")->foo()", 3), None);
+        assert_eq!(member_access_at(")::foo()", 3), None);
+        assert_eq!(member_access_at("    ).foo()", 6), None);
+        assert_eq!(member_access_at(").await", 2), None);
+        assert_eq!(member_access_at("]).bar", 3), None);
+        assert_eq!(member_access_at("a(b)).c", 6), None);
+        // Matched parenthesized deref still works.
+        assert_eq!(
+            member_access_at("(*p).rpm", 5),
+            Some((vec!["p".to_owned()], "rpm".to_owned()))
+        );
+        // Non-ASCII character before `Class::method(` must not slice mid-codepoint.
+        let _ = parse_return_type_from_line("/* — */ Motor::run()", "run");
     }
 }
