@@ -941,7 +941,7 @@ impl ExtHost {
     /// workbench listening, and its activation belongs to the workbench's policy (the
     /// eager pass in the frontend starts it the moment the window is up).
     pub fn start_all_installed(&self, exts_dir: &Path) -> Vec<Result<ProcessInfo, String>> {
-        crate::store::list_installed(exts_dir)
+        let to_start: Vec<String> = crate::store::list_installed(exts_dir)
             .unwrap_or_default()
             .into_iter()
             .filter(|ext| {
@@ -957,8 +957,27 @@ impl ExtHost {
                     .and_then(|g| g.backend.as_ref())
                     .is_none_or(|backend| !deferred_to_the_workbench(backend))
             })
-            .map(|ext| self.start(exts_dir, &ext.id))
-            .collect()
+            .map(|ext| ext.id)
+            .collect();
+        if to_start.len() <= 1 {
+            return to_start
+                .into_iter()
+                .map(|id| self.start(exts_dir, &id))
+                .collect();
+        }
+        std::thread::scope(|scope| {
+            let handles: Vec<_> = to_start
+                .iter()
+                .map(|id| scope.spawn(move || self.start(exts_dir, id)))
+                .collect();
+            handles
+                .into_iter()
+                .map(|h| {
+                    h.join()
+                        .unwrap_or_else(|_| Err("backend start thread panicked".to_owned()))
+                })
+                .collect()
+        })
     }
 
     /// The backends this app instance knows: every running one, plus the remembered dead

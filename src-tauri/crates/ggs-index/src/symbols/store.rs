@@ -332,6 +332,11 @@ pub struct SymbolStore {
     files: Vec<FileEntry>,
     /// Sorted, unique declared names.
     names: Vec<String>,
+    /// Precomputed highest-priority semantic kind id per `name_id` (`u8::MAX` when the
+    /// interned name only appears as a container/base and has no direct declaration).
+    /// Keeps editor viewport `semantic_kinds_for` queries O(|wanted| log N) instead of
+    /// scanning every symbol in the workspace on every scroll.
+    name_kind: Vec<u8>,
     /// Per name: the ids of the files containing the word, or `None` when the list is not
     /// trusted to be complete (the name first appeared in an incremental update).
     refs: Vec<Option<Vec<u32>>>,
@@ -415,6 +420,7 @@ impl SymbolStore {
             root: root.to_owned(),
             files: Vec::new(),
             names: Vec::new(),
+            name_kind: Vec::new(),
             refs: Vec::new(),
             call_refs: Vec::new(),
             dirty: HashSet::new(),
@@ -1008,49 +1014,53 @@ impl SymbolStore {
         }
     }
 
-    /// Map a set of requested identifier names (typically the visible viewport's words)
-    /// to their primary semantic kind (`macro`, `class`, `struct`, `enum`, `interface`,
-    /// `type`, `function`, `method`, `field`, `constant`, `variable`, `module`) in one
-    /// zero-disk-I/O pass — powers editor semantic syntax coloring (Area 3).
-    pub fn semantic_kinds_for(&self, wanted: &[String]) -> HashMap<String, &'static str> {
-        let mut wanted_ids: HashMap<u32, &str> = HashMap::new();
-        for name in wanted {
-            if let Ok(id) = self.names.binary_search_by(|n| n.as_str().cmp(name.as_str())) {
-                wanted_ids.insert(id as u32, name.as_str());
-            }
+    #[inline]
+    fn semantic_kind_priority(kind: u8) -> u8 {
+        match kind_name(kind) {
+            "macro" => 6,
+            "class" | "struct" | "interface" | "enum" | "type" | "module" => 5,
+            "constant" => 4,
+            "function" | "method" => 3,
+            "field" => 2,
+            _ => 1,
         }
-        if wanted_ids.is_empty() {
-            return HashMap::new();
-        }
-        let priority = |k: &str| -> u8 {
-            match k {
-                "macro" => 6,
-                "class" | "struct" | "interface" | "enum" | "type" | "module" => 5,
-                "constant" => 4,
-                "function" | "method" => 3,
-                "field" => 2,
-                _ => 1,
-            }
-        };
-        let mut best: HashMap<u32, &'static str> = HashMap::with_capacity(wanted_ids.len());
+    }
+
+    /// Rebuild the per-name highest-priority semantic kind table in one linear pass.
+    fn rebuild_name_kinds(&mut self) {
+        let mut kinds = vec![u8::MAX; self.names.len()];
         for file in &self.files {
             for sym in &file.symbols {
-                if !wanted_ids.contains_key(&sym.name_id) {
-                    continue;
+                let idx = sym.name_id as usize;
+                if let Some(slot) = kinds.get_mut(idx) {
+                    if *slot == u8::MAX
+                        || Self::semantic_kind_priority(sym.kind)
+                            > Self::semantic_kind_priority(*slot)
+                    {
+                        *slot = sym.kind;
+                    }
                 }
-                let kind = kind_name(sym.kind);
-                best.entry(sym.name_id)
-                    .and_modify(|cur| {
-                        if priority(kind) > priority(cur) {
-                            *cur = kind;
-                        }
-                    })
-                    .or_insert(kind);
             }
         }
-        best.into_iter()
-            .map(|(id, kind)| (self.names[id as usize].clone(), kind))
-            .collect()
+        self.name_kind = kinds;
+    }
+
+    /// Map a set of requested identifier names (typically the visible viewport's words)
+    /// to their primary semantic kind (`macro`, `class`, `struct`, `enum`, `interface`,
+    /// `type`, `function`, `method`, `field`, `constant`, `variable`, `module`) in
+    /// O(|wanted| log N) via the precomputed `name_kind` table — powers editor semantic
+    /// syntax coloring (Area 3).
+    pub fn semantic_kinds_for(&self, wanted: &[String]) -> HashMap<String, &'static str> {
+        let mut out = HashMap::with_capacity(wanted.len());
+        for name in wanted {
+            if let Ok(id) = self.names.binary_search_by(|n| n.as_str().cmp(name.as_str())) {
+                let kind = self.name_kind.get(id).copied().unwrap_or(u8::MAX);
+                if kind != u8::MAX {
+                    out.insert(self.names[id].clone(), kind_name(kind));
+                }
+            }
+        }
+        out
     }
 
     /* ---------- Building ---------- */
@@ -1213,6 +1223,7 @@ impl SymbolStore {
                 })
                 .collect(),
             names,
+            name_kind: Vec::new(),
             refs: Vec::new(),
             call_refs: Vec::new(),
             dirty: HashSet::new(),
@@ -1220,6 +1231,7 @@ impl SymbolStore {
         // The walk is sorted and phase 1 sorted again; the zip above keeps that order.
         debug_assert!(store.files.windows(2).all(|w| w[0].path < w[1].path));
         store.rebuild_refs();
+        store.rebuild_name_kinds();
         Some(store)
     }
 
@@ -1366,6 +1378,9 @@ impl SymbolStore {
         // sort plus every occurrence list rewritten) can skip.
         if added || self.files.len() != before_len {
             self.renumber_after_edits();
+        }
+        if changed {
+            self.rebuild_name_kinds();
         }
         changed
     }
@@ -2080,6 +2095,7 @@ impl SymbolStore {
             root: stored_root,
             files,
             names,
+            name_kind: Vec::new(),
             refs,
             call_refs,
             dirty: HashSet::new(),
@@ -2114,6 +2130,7 @@ impl SymbolStore {
                 store.files[file as usize].call_words.push(name as u32);
             }
         }
+        store.rebuild_name_kinds();
         Some(store)
     }
 }

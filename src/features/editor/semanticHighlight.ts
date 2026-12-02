@@ -16,48 +16,87 @@ import {
 	wordHighlightSlot
 } from './wordHighlightState';
 
+/* ---------- Pre-allocated Decoration Singletons ---------- */
+
+const INACTIVE_LINE_DECO = Decoration.line({ class: 'cm-inactive-branch' });
+
+const SEMANTIC_DECO: Record<string, Decoration> = {
+	macro: Decoration.mark({ class: 'cm-sem-macro' }),
+	class: Decoration.mark({ class: 'cm-sem-type' }),
+	struct: Decoration.mark({ class: 'cm-sem-type' }),
+	interface: Decoration.mark({ class: 'cm-sem-type' }),
+	enum: Decoration.mark({ class: 'cm-sem-type' }),
+	type: Decoration.mark({ class: 'cm-sem-type' }),
+	module: Decoration.mark({ class: 'cm-sem-type' }),
+	constant: Decoration.mark({ class: 'cm-sem-const' }),
+	function: Decoration.mark({ class: 'cm-sem-fn' }),
+	method: Decoration.mark({ class: 'cm-sem-fn' }),
+	field: Decoration.mark({ class: 'cm-sem-field' }),
+	variable: Decoration.mark({ class: 'cm-sem-var' })
+};
+
+const HL_SLOT_DECO: Decoration[] = Array.from({ length: 8 }, (_, slot) =>
+	Decoration.mark({ class: `cm-hl-slot cm-hl-slot-${slot}` })
+);
+
+function hlSlotDeco(slot: number): Decoration {
+	return HL_SLOT_DECO[slot] ?? Decoration.mark({ class: `cm-hl-slot cm-hl-slot-${slot}` });
+}
+
 /* ---------- Effects & Decoration StateFields ---------- */
 
-const setSemanticKindsEffect = StateEffect.define<Record<string, string>>();
+const mergeSemanticKindsEffect = StateEffect.define<Record<string, string>>();
 const setInactiveRangesEffect = StateEffect.define<InactiveRange[]>();
 const refreshHighlightsEffect = StateEffect.define<void>();
-
-const SEMANTIC_CLASS: Record<string, string> = {
-	macro: 'cm-sem-macro',
-	class: 'cm-sem-type',
-	struct: 'cm-sem-type',
-	interface: 'cm-sem-type',
-	enum: 'cm-sem-type',
-	type: 'cm-sem-type',
-	module: 'cm-sem-type',
-	constant: 'cm-sem-const',
-	function: 'cm-sem-fn',
-	method: 'cm-sem-fn',
-	field: 'cm-sem-field',
-	variable: 'cm-sem-var'
-};
 
 const semanticKindsField = StateField.define<Record<string, string>>({
 	create: () => ({}),
 	update(value, tr) {
+		let next = value;
 		for (const e of tr.effects) {
-			if (e.is(setSemanticKindsEffect)) return e.value;
+			if (e.is(mergeSemanticKindsEffect)) {
+				next = next === value ? { ...value, ...e.value } : { ...next, ...e.value };
+			}
 		}
-		return value;
+		return next;
 	}
 });
 
-const inactiveRangesField = StateField.define<InactiveRange[]>({
-	create: () => [],
+/** Inactive preprocessor branch line decorations live in their own StateField so normal
+ *  viewport scrolling never rebuilds or re-sorts them. */
+const inactiveDecorationsField = StateField.define<DecorationSet>({
+	create: () => Decoration.none,
 	update(value, tr) {
+		let next = tr.docChanged ? value.map(tr.changes) : value;
 		for (const e of tr.effects) {
-			if (e.is(setInactiveRangesEffect)) return e.value;
+			if (e.is(setInactiveRangesEffect)) {
+				const ranges = e.value;
+				if (ranges.length === 0) {
+					next = Decoration.none;
+				} else {
+					const builder = new RangeSetBuilder<Decoration>();
+					const totalLines = tr.state.doc.lines;
+					let lastAddedLine = 0;
+					for (const range of ranges) {
+						const firstLine = Math.max(lastAddedLine + 1, range.startLine + 1);
+						const lastLine = Math.min(totalLines, range.endLine + 1);
+						for (let ln = firstLine; ln <= lastLine; ln++) {
+							const line = tr.state.doc.line(ln);
+							builder.add(line.from, line.from, INACTIVE_LINE_DECO);
+							lastAddedLine = ln;
+						}
+					}
+					next = builder.finish();
+				}
+			}
 		}
-		return value;
-	}
+		return next;
+	},
+	provide: (f) => EditorView.decorations.from(f)
 });
 
 const CPP_EXTS = new Set(['c', 'h', 'cpp', 'hpp', 'cc', 'hh', 'cxx', 'hxx', 'ipp', 'inc']);
+const IDENT_RE = /\b[A-Za-z_][A-Za-z0-9_]{1,63}\b/g;
 
 function isCppFile(fileName: string): boolean {
 	const dot = fileName.lastIndexOf('.');
@@ -65,66 +104,60 @@ function isCppFile(fileName: string): boolean {
 	return CPP_EXTS.has(fileName.slice(dot + 1).toLowerCase());
 }
 
-function collectViewportIdentifiers(view: EditorView): string[] {
-	const seen = new Set<string>();
+function collectViewportIdentifiers(view: EditorView, alreadyQueried: ReadonlySet<string>): string[] {
+	const unseen = new Set<string>();
 	for (const { from, to } of view.visibleRanges) {
 		const slice = view.state.sliceDoc(from, Math.min(to, from + 32_000));
-		for (const m of slice.matchAll(/\b[A-Za-z_][A-Za-z0-9_]{1,63}\b/g)) {
-			seen.add(m[0]);
-			if (seen.size >= 400) return [...seen];
+		IDENT_RE.lastIndex = 0;
+		let m: RegExpExecArray | null;
+		while ((m = IDENT_RE.exec(slice)) !== null) {
+			const word = m[0];
+			if (!alreadyQueried.has(word)) {
+				unseen.add(word);
+				if (unseen.size >= 400) return [...unseen];
+			}
 		}
 	}
-	return [...seen];
+	return [...unseen];
 }
 
-function buildDecorations(view: EditorView): DecorationSet {
+function buildVisibleDecorations(view: EditorView): DecorationSet {
 	const kinds = view.state.field(semanticKindsField);
-	const inactive = view.state.field(inactiveRangesField);
 	const hasSemantics = Object.keys(kinds).length > 0;
 	const hasPinned = hasWordHighlights();
+	if (!hasSemantics && !hasPinned) return Decoration.none;
 
-	const decos: { from: number; to: number; deco: Decoration }[] = [];
-
-	// 1. Inactive preprocessor lines
-	for (const range of inactive) {
-		const firstLine = Math.max(1, range.startLine + 1);
-		const lastLine = Math.min(view.state.doc.lines, range.endLine + 1);
-		for (let ln = firstLine; ln <= lastLine; ln++) {
-			const line = view.state.doc.line(ln);
-			decos.push({ from: line.from, to: line.from, deco: Decoration.line({ class: 'cm-inactive-branch' }) });
-		}
-	}
-
-	// 2. Visible-range identifier decorations (semantic coloring + multi-color highlights)
-	if (hasSemantics || hasPinned) {
-		for (const { from, to } of view.visibleRanges) {
-			const slice = view.state.sliceDoc(from, Math.min(to, from + 48_000));
-			const re = /\b[A-Za-z_][A-Za-z0-9_]{1,63}\b/g;
-			let m: RegExpExecArray | null;
-			while ((m = re.exec(slice)) !== null) {
-				const word = m[0];
-				const start = from + m.index;
-				const end = start + word.length;
+	// Visible ranges arrive sorted and regex matches walk left-to-right, so RangeSetBuilder
+	// can be populated in a single pass with zero intermediate array or sort.
+	const builder = new RangeSetBuilder<Decoration>();
+	for (const { from, to } of view.visibleRanges) {
+		const slice = view.state.sliceDoc(from, Math.min(to, from + 48_000));
+		IDENT_RE.lastIndex = 0;
+		let m: RegExpExecArray | null;
+		while ((m = IDENT_RE.exec(slice)) !== null) {
+			const word = m[0];
+			const start = from + m.index;
+			const end = start + word.length;
+			if (hasPinned) {
 				const slot = wordHighlightSlot(word);
 				if (slot !== undefined) {
-					decos.push({ from: start, to: end, deco: Decoration.mark({ class: `cm-hl-slot cm-hl-slot-${slot}` }) });
+					builder.add(start, end, hlSlotDeco(slot));
 				}
+			}
+			if (hasSemantics) {
 				const kind = kinds[word];
-				const cls = kind ? SEMANTIC_CLASS[kind] : undefined;
-				if (cls) {
-					decos.push({ from: start, to: end, deco: Decoration.mark({ class: cls }) });
+				const deco = kind ? SEMANTIC_DECO[kind] : undefined;
+				if (deco) {
+					builder.add(start, end, deco);
 				}
 			}
 		}
 	}
-
-	decos.sort((a, b) => a.from - b.from || a.to - b.to);
-	const builder = new RangeSetBuilder<Decoration>();
-	for (const item of decos) {
-		builder.add(item.from, item.to, item.deco);
-	}
 	return builder.finish();
 }
+
+/** Cache lifetime for resolved viewport identifiers before re-validating against the index. */
+const SEMANTIC_CACHE_TTL_MS = 30_000;
 
 function createSemanticPlugin(fileName: string): Extension {
 	const cpp = isCppFile(fileName);
@@ -134,10 +167,12 @@ function createSemanticPlugin(fileName: string): Extension {
 			private semTimer: ReturnType<typeof setTimeout> | null = null;
 			private preprocTimer: ReturnType<typeof setTimeout> | null = null;
 			private destroyed = false;
+			private readonly queried = new Set<string>();
+			private cacheEpoch = Date.now();
 			private readonly unsubscribe: () => void;
 
 			constructor(private readonly view: EditorView) {
-				this.decorations = buildDecorations(view);
+				this.decorations = buildVisibleDecorations(view);
 				this.unsubscribe = subscribeWordHighlights(() => {
 					if (this.destroyed) return;
 					this.view.dispatch({ effects: refreshHighlightsEffect.of(undefined) });
@@ -150,13 +185,12 @@ function createSemanticPlugin(fileName: string): Extension {
 				const effectsChanged = update.transactions.some((tr) =>
 					tr.effects.some(
 						(e) =>
-							e.is(setSemanticKindsEffect) ||
-							e.is(setInactiveRangesEffect) ||
+							e.is(mergeSemanticKindsEffect) ||
 							e.is(refreshHighlightsEffect)
 					)
 				);
 				if (update.docChanged || update.viewportChanged || effectsChanged) {
-					this.decorations = buildDecorations(update.view);
+					this.decorations = buildVisibleDecorations(update.view);
 				}
 				if (update.docChanged || update.viewportChanged) {
 					this.scheduleSemantics();
@@ -170,14 +204,23 @@ function createSemanticPlugin(fileName: string): Extension {
 				if (this.semTimer) clearTimeout(this.semTimer);
 				this.semTimer = setTimeout(() => {
 					if (this.destroyed) return;
-					const names = collectViewportIdentifiers(this.view);
+					const now = Date.now();
+					if (now - this.cacheEpoch > SEMANTIC_CACHE_TTL_MS) {
+						this.queried.clear();
+						this.cacheEpoch = now;
+					}
+					const names = collectViewportIdentifiers(this.view, this.queried);
 					if (names.length === 0) return;
+					for (const n of names) this.queried.add(n);
 					void symbolSemanticKinds(names)
 						.then((kinds) => {
 							if (this.destroyed || !kinds || typeof kinds !== 'object') return;
-							this.view.dispatch({ effects: setSemanticKindsEffect.of(kinds) });
+							if (Object.keys(kinds).length === 0) return;
+							this.view.dispatch({ effects: mergeSemanticKindsEffect.of(kinds) });
 						})
-						.catch(() => undefined);
+						.catch(() => {
+							for (const n of names) this.queried.delete(n);
+						});
 				}, 180);
 			}
 
@@ -209,5 +252,5 @@ function createSemanticPlugin(fileName: string): Extension {
 /** CodeMirror 6 extension bundle for semantic syntax coloring, multi-color persistent
  *  word highlights, and C/C++ conditional compilation dead-branch dimming. */
 export function semanticHighlightExtension(fileName: string): Extension[] {
-	return [semanticKindsField, inactiveRangesField, createSemanticPlugin(fileName)];
+	return [semanticKindsField, inactiveDecorationsField, createSemanticPlugin(fileName)];
 }

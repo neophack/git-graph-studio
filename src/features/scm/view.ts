@@ -339,30 +339,35 @@ export class SourceControlView {
 	private async refreshNow(): Promise<void> {
 		if (!this.repoPath || !this.isRepo) return;
 		const generation = this.generation;
+		// Fetch working-tree status, HEAD metadata, and submodules concurrently instead of
+		// three serial IPC round-trips.
+		const [statusResult, head] = await Promise.all([
+			scmStatus().then(
+				(value) => ({ ok: true as const, value }),
+				(error) => ({ ok: false as const, error })
+			),
+			repoHead().catch(() => null),
+			this.refreshSubmodules(generation)
+		]);
+		if (generation !== this.generation) return; // the folder switched mid-flight
 		let changes: ScmChange[];
-		try {
-			changes = await scmStatus();
-			if (generation !== this.generation) return; // the folder switched mid-flight
+		if (statusResult.ok) {
+			changes = statusResult.value;
 			this.changes = changes;
 			this.error = null;
-		} catch (error) {
-			if (generation !== this.generation) return;
+		} else {
 			// One transient failure — another git process, lock contention — keeps the
 			// last known change list (VS Code keeps its state too); the error is shown
 			// and the next healthy refresh clears it. Wiping the list here emptied the
 			// view on every failed refresh the watcher's batch burst triggered.
 			changes = this.changes;
-			this.error = String(error);
+			this.error = String(statusResult.error);
 		}
 		this.trackSelection(changes);
-		// The branch's own state rides along: the commit button's clean-tree roles (Push, Sync
-		// Changes, Publish Branch) read it. A backend build or scripted test without repo_head
-		// keeps the previous values; the workbench no longer needs its own follow-up fetch.
-		const head = await repoHead().catch(() => null);
-		if (generation !== this.generation) return;
 		// The fingerprint a swallowed `.git`-only batch is re-checked against (see
 		// `statusDiffers`): exactly what this refresh saw, nothing more.
-		this.lastSnapshot = JSON.stringify([changes, head]);
+		const snapshot = JSON.stringify([changes, head]);
+		this.lastSnapshot = snapshot;
 		if (head) {
 			this.branch = head.branch;
 			this.shortHash = head.shortHash;
@@ -371,8 +376,6 @@ export class SourceControlView {
 			this.upstream = head.upstream;
 		}
 		this.onHead?.(head);
-		await this.refreshSubmodules(generation);
-		if (generation !== this.generation) return;
 		const status: StatusMap = new Map();
 		for (const change of this.changes) {
 			status.set(toPosix(change.path), change.conflicted ? '!' : letterFor(change.staged ?? change.unstaged, change.untracked));

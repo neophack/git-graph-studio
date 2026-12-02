@@ -17,6 +17,8 @@
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::UNIX_EPOCH;
 
 use serde::{Deserialize, Serialize};
 
@@ -73,7 +75,9 @@ pub fn save_conditions(root: &str, config: &ConditionsConfig) -> Result<(), Stri
         fs::create_dir_all(parent).map_err(|e| e.to_string())?;
     }
     let json = serde_json::to_string_pretty(config).map_err(|e| e.to_string())?;
-    ggs_base::fsx::atomic_write(&path, json.as_bytes())
+    let res = ggs_base::fsx::atomic_write(&path, json.as_bytes());
+    invalidate_compile_commands_cache(root);
+    res
 }
 
 pub fn load_base_projects(root: &str) -> Vec<String> {
@@ -138,9 +142,82 @@ impl CompileCommandsDb {
     }
 }
 
+type CcFileStamp = Option<(u64, u128)>;
+type CcFingerprint = (CcFileStamp, CcFileStamp, CcFileStamp);
+
+struct CachedCompileCommandsDb {
+    fingerprint: CcFingerprint,
+    db: Arc<CompileCommandsDb>,
+}
+
+const CC_CACHE_MAX_ENTRIES: usize = 8;
+
+fn cc_cache() -> &'static Mutex<HashMap<String, CachedCompileCommandsDb>> {
+    static CACHE: OnceLock<Mutex<HashMap<String, CachedCompileCommandsDb>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn invalidate_compile_commands_cache(root: &str) {
+    if let Ok(mut guard) = cc_cache().lock() {
+        guard.remove(root);
+    }
+}
+
+fn file_stamp(path: &Path) -> CcFileStamp {
+    let meta = fs::metadata(path).ok()?;
+    let modified = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    Some((meta.len(), modified))
+}
+
+fn cc_fingerprint(root: &str) -> CcFingerprint {
+    let root_path = Path::new(root);
+    (
+        file_stamp(&root_path.join("compile_commands.json")),
+        file_stamp(&root_path.join("build").join("compile_commands.json")),
+        file_stamp(&conditions_path(root)),
+    )
+}
+
+/// Cached variant of [`load_compile_commands_db`]: avoids re-parsing multi-megabyte
+/// `compile_commands.json` files when neither `compile_commands.json` nor
+/// `.ggs/conditions.json` has changed on disk.
+pub fn load_compile_commands_db_cached(root: &str) -> Arc<CompileCommandsDb> {
+    let fingerprint = cc_fingerprint(root);
+    if let Ok(guard) = cc_cache().lock() {
+        if let Some(entry) = guard.get(root) {
+            if entry.fingerprint == fingerprint {
+                return Arc::clone(&entry.db);
+            }
+        }
+    }
+    let db = Arc::new(parse_compile_commands_db(root));
+    if let Ok(mut guard) = cc_cache().lock() {
+        if guard.len() >= CC_CACHE_MAX_ENTRIES && !guard.contains_key(root) {
+            guard.clear();
+        }
+        guard.insert(
+            root.to_owned(),
+            CachedCompileCommandsDb {
+                fingerprint,
+                db: Arc::clone(&db),
+            },
+        );
+    }
+    db
+}
+
 /// Load per-file `-D`/`-U` macros and `-I` include directories from `compile_commands.json`
 /// plus user overrides from `<root>/.ggs/conditions.json`.
 pub fn load_compile_commands_db(root: &str) -> CompileCommandsDb {
+    (*load_compile_commands_db_cached(root)).clone()
+}
+
+fn parse_compile_commands_db(root: &str) -> CompileCommandsDb {
     let mut db = CompileCommandsDb {
         user_overrides: load_conditions(root).macros,
         ..Default::default()

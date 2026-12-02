@@ -27,7 +27,8 @@ mod native;
 mod require;
 
 use std::cell::RefCell;
-use std::collections::HashMap;
+use std::cmp::Reverse;
+use std::collections::{BinaryHeap, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc;
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
@@ -306,7 +307,8 @@ impl Pump {
 /// everything that holds one lives here, reached through [`with_state`] by the natives).
 pub(crate) struct State {
     pump: Pump,
-    timers: Vec<Timer>,
+    timers: HashMap<u64, Timer>,
+    timer_heap: BinaryHeap<Reverse<(Instant, u64)>>,
     next_timer_id: u64,
     on_request: Option<JsValue>,
     on_workspace: Option<JsValue>,
@@ -401,7 +403,8 @@ impl State {
     fn new(pump: Pump, package_root: PathBuf) -> Self {
         State {
             pump,
-            timers: Vec::new(),
+            timers: HashMap::new(),
+            timer_heap: BinaryHeap::new(),
             next_timer_id: 0,
             on_request: None,
             on_workspace: None,
@@ -454,43 +457,64 @@ impl State {
     ) -> u64 {
         self.next_timer_id += 1;
         let id = self.next_timer_id;
-        self.timers.push(Timer {
+        let at = Instant::now() + Duration::from_secs_f64(millis / 1000.0);
+        self.timers.insert(
             id,
-            at: Instant::now() + Duration::from_secs_f64(millis / 1000.0),
-            interval: interval.map(|ms| Duration::from_secs_f64(ms / 1000.0)),
-            callable,
-            args,
-        });
+            Timer {
+                id,
+                at,
+                interval: interval.map(|ms| Duration::from_secs_f64(ms / 1000.0)),
+                callable,
+                args,
+            },
+        );
+        self.timer_heap.push(Reverse((at, id)));
         id
     }
 
     fn cancel_timer(&mut self, id: u64) {
-        self.timers.retain(|timer| timer.id != id);
+        self.timers.remove(&id);
     }
 
-    fn next_deadline(&self) -> Option<Instant> {
-        self.timers.iter().map(|timer| timer.at).min()
+    fn next_deadline(&mut self) -> Option<Instant> {
+        while let Some(&Reverse((at, id))) = self.timer_heap.peek() {
+            match self.timers.get(&id) {
+                Some(timer) if timer.at == at => return Some(at),
+                _ => {
+                    self.timer_heap.pop();
+                }
+            }
+        }
+        None
     }
 
     /// The due timers, intervals rescheduled in place; the rest stay.
     fn take_due_timers(&mut self, now: Instant) -> Vec<(JsValue, Vec<JsValue>)> {
         let mut due = Vec::new();
-        let mut kept = Vec::new();
-        for timer in std::mem::take(&mut self.timers) {
-            if timer.at <= now {
+        while let Some(&Reverse((at, id))) = self.timer_heap.peek() {
+            if at > now {
+                break;
+            }
+            self.timer_heap.pop();
+            let Some(timer) = self.timers.get(&id) else {
+                continue;
+            };
+            if timer.at != at {
+                continue;
+            }
+            let timer = self.timers.remove(&id).unwrap();
+            if let Some(interval) = timer.interval {
                 due.push((timer.callable.clone(), timer.args.clone()));
-                if let Some(interval) = timer.interval {
-                    let mut next = timer.at + interval;
-                    while next <= now {
-                        next += interval;
-                    }
-                    kept.push(Timer { at: next, ..timer });
+                let mut next = timer.at + interval;
+                while next <= now {
+                    next += interval;
                 }
+                self.timer_heap.push(Reverse((next, timer.id)));
+                self.timers.insert(timer.id, Timer { at: next, ..timer });
             } else {
-                kept.push(timer);
+                due.push((timer.callable, timer.args));
             }
         }
-        self.timers = kept;
         due
     }
 
@@ -2239,8 +2263,23 @@ fn js_to_json(context: &mut Context, value: JsValue) -> Result<Value, String> {
 /// Boa 0.20's `JsValue::to_json` instead hits a `todo!()` on any nested `undefined` —
 /// a panic that took the whole JS thread down on an ordinary command result.
 pub(crate) fn json_of(context: &mut Context, value: &JsValue) -> Result<Value, String> {
-    if value.is_undefined() {
+    // Fast path for primitives: avoid JS JSON.stringify + serde_json::from_str round-trip.
+    if value.is_undefined() || value.is_null() {
         return Ok(Value::Null);
+    }
+    if let Some(b) = value.as_boolean() {
+        return Ok(Value::Bool(b));
+    }
+    if let Some(n) = value.as_i32() {
+        return Ok(Value::Number(n.into()));
+    }
+    if let Some(f) = value.as_number() {
+        return Ok(serde_json::Number::from_f64(f)
+            .map(Value::Number)
+            .unwrap_or(Value::Null));
+    }
+    if let Some(s) = value.as_string() {
+        return Ok(Value::String(s.to_std_string_escaped()));
     }
     let json = context.intrinsics().objects().json();
     let stringify = json

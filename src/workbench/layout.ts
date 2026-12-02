@@ -176,7 +176,7 @@ export const layoutMethods: ThisType<Workbench> = {
 		if (view === 'extensions') void this.extensions.refresh();
 		if (view === 'analysis') void this.analysis.refresh();
 		if (view === 'symbolWindow') void this.symbolWindow.refresh();
-		if (view === 'sandbox') void this.sandbox.refresh();
+		if (view === 'sandbox') this.refreshSandboxView();
 		// explorer.autoReveal: a file that became the active editor while the Explorer was
 		// elsewhere (boot.ts parked it) reveals the moment the view returns.
 		if (view === 'explorer' && this.pendingReveal) {

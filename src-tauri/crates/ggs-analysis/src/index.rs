@@ -591,16 +591,25 @@ pub fn security_scan_files(
     files: &[String],
     sink: &mut dyn BatchSink<SecurityEvent>,
 ) -> (usize, usize) {
+    use rayon::prelude::*;
+    let results: Vec<(bool, Vec<Finding>)> = files
+        .par_iter()
+        .map(|path| {
+            let Ok(bytes) = std::fs::read(std::path::Path::new(root).join(path)) else {
+                return (false, Vec::new());
+            };
+            let text = String::from_utf8_lossy(&bytes);
+            let ext = path.rsplit_once('.').map(|(_, e)| e).unwrap_or("");
+            (true, security::scan_file(path, ext, &text))
+        })
+        .collect();
     let mut scanned = 0usize;
     let mut found = 0usize;
-    for path in files {
-        let Ok(bytes) = std::fs::read(std::path::Path::new(root).join(path)) else {
+    for (ok, findings) in results {
+        if !ok {
             continue;
-        };
+        }
         scanned += 1;
-        let text = String::from_utf8_lossy(&bytes);
-        let ext = path.rsplit_once('.').map(|(_, e)| e).unwrap_or("");
-        let findings = security::scan_file(path, ext, &text);
         found += findings.len();
         if !findings.is_empty() {
             let _ = sink.send(SecurityEvent::Batch { findings });

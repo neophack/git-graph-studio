@@ -311,6 +311,18 @@ pub async fn scm_open_diff(
 
 /* ---------- The palette's mutations (branch/remote/stash/tag) ---------- */
 
+/// Offload a blocking git CLI call onto Tokio's blocking pool so async IPC workers stay
+/// free for concurrent status refreshes, diffs, and symbol queries.
+async fn run_blocking<T, F>(f: F) -> Result<T, String>
+where
+    T: Send + 'static,
+    F: FnOnce() -> Result<T, String> + Send + 'static,
+{
+    tauri::async_runtime::spawn_blocking(f)
+        .await
+        .map_err(|e| e.to_string())?
+}
+
 #[tauri::command]
 pub async fn scm_rename_branch(
     roots: State<'_, WorkspaceRoots>,
@@ -318,7 +330,8 @@ pub async fn scm_rename_branch(
     new_name: String,
     repo: Option<String>,
 ) -> Result<(), String> {
-    ops::rename_branch(&git(&roots, repo)?, &old_name, &new_name)
+    let git = git(&roots, repo)?;
+    run_blocking(move || ops::rename_branch(&git, &old_name, &new_name)).await
 }
 
 #[tauri::command]
@@ -328,7 +341,8 @@ pub async fn scm_delete_branch(
     force: bool,
     repo: Option<String>,
 ) -> Result<(), String> {
-    ops::delete_branch(&git(&roots, repo)?, &branch_name, force)
+    let git = git(&roots, repo)?;
+    run_blocking(move || ops::delete_branch(&git, &branch_name, force)).await
 }
 
 #[tauri::command]
@@ -338,7 +352,8 @@ pub async fn scm_delete_remote_branch(
     branch: String,
     repo: Option<String>,
 ) -> Result<(), String> {
-    ops::delete_remote_branch(&git(&roots, repo)?, &remote, &branch)
+    let git = git(&roots, repo)?;
+    run_blocking(move || ops::delete_remote_branch(&git, &remote, &branch)).await
 }
 
 #[tauri::command]
@@ -348,7 +363,8 @@ pub async fn scm_delete_remote_tag(
     tag_name: String,
     repo: Option<String>,
 ) -> Result<(), String> {
-    ops::delete_remote_tag(&git(&roots, repo)?, &remote, &tag_name)
+    let git = git(&roots, repo)?;
+    run_blocking(move || ops::delete_remote_tag(&git, &remote, &tag_name)).await
 }
 
 #[tauri::command]
@@ -357,7 +373,8 @@ pub async fn scm_merge(
     name: String,
     repo: Option<String>,
 ) -> Result<(), String> {
-    ops::merge(&git(&roots, repo)?, &name)
+    let git = git(&roots, repo)?;
+    run_blocking(move || ops::merge(&git, &name)).await
 }
 
 #[tauri::command]
@@ -366,7 +383,8 @@ pub async fn scm_rebase(
     name: String,
     repo: Option<String>,
 ) -> Result<(), String> {
-    ops::rebase(&git(&roots, repo)?, &name)
+    let git = git(&roots, repo)?;
+    run_blocking(move || ops::rebase(&git, &name)).await
 }
 
 /// Whether a stopped merge or rebase is pending — the fact the view's abort entries
@@ -376,7 +394,8 @@ pub async fn scm_operation_state(
     roots: State<'_, WorkspaceRoots>,
     repo: Option<String>,
 ) -> Result<ops::OperationState, String> {
-    ops::operation_state(&git(&roots, repo)?)
+    let git = git(&roots, repo)?;
+    run_blocking(move || ops::operation_state(&git)).await
 }
 
 #[tauri::command]
@@ -384,7 +403,8 @@ pub async fn scm_abort_merge(
     roots: State<'_, WorkspaceRoots>,
     repo: Option<String>,
 ) -> Result<(), String> {
-    ops::abort_merge(&git(&roots, repo)?)
+    let git = git(&roots, repo)?;
+    run_blocking(move || ops::abort_merge(&git)).await
 }
 
 #[tauri::command]
@@ -392,7 +412,8 @@ pub async fn scm_abort_rebase(
     roots: State<'_, WorkspaceRoots>,
     repo: Option<String>,
 ) -> Result<(), String> {
-    ops::abort_rebase(&git(&roots, repo)?)
+    let git = git(&roots, repo)?;
+    run_blocking(move || ops::abort_rebase(&git)).await
 }
 
 #[tauri::command]
@@ -403,7 +424,8 @@ pub async fn scm_add_remote(
     fetch: bool,
     repo: Option<String>,
 ) -> Result<(), String> {
-    ops::add_remote(&git(&roots, repo)?, &name, &url, fetch)
+    let git = git(&roots, repo)?;
+    run_blocking(move || ops::add_remote(&git, &name, &url, fetch)).await
 }
 
 #[tauri::command]
@@ -412,7 +434,8 @@ pub async fn scm_delete_remote(
     name: String,
     repo: Option<String>,
 ) -> Result<(), String> {
-    ops::delete_remote(&git(&roots, repo)?, &name)
+    let git = git(&roots, repo)?;
+    run_blocking(move || ops::delete_remote(&git, &name)).await
 }
 
 #[tauri::command]
@@ -423,7 +446,8 @@ pub async fn scm_push_stash(
     staged: bool,
     repo: Option<String>,
 ) -> Result<(), String> {
-    ops::push_stash(&git(&roots, repo)?, &message, include_untracked, staged)
+    let git = git(&roots, repo)?;
+    run_blocking(move || ops::push_stash(&git, &message, include_untracked, staged)).await
 }
 
 #[tauri::command]
@@ -433,7 +457,8 @@ pub async fn scm_apply_stash(
     reinstate_index: bool,
     repo: Option<String>,
 ) -> Result<(), String> {
-    ops::apply_stash(&git(&roots, repo)?, &selector, reinstate_index)
+    let git = git(&roots, repo)?;
+    run_blocking(move || ops::apply_stash(&git, &selector, reinstate_index)).await
 }
 
 #[tauri::command]
@@ -443,7 +468,8 @@ pub async fn scm_pop_stash(
     reinstate_index: bool,
     repo: Option<String>,
 ) -> Result<(), String> {
-    ops::pop_stash(&git(&roots, repo)?, &selector, reinstate_index)
+    let git = git(&roots, repo)?;
+    run_blocking(move || ops::pop_stash(&git, &selector, reinstate_index)).await
 }
 
 #[tauri::command]
@@ -452,7 +478,8 @@ pub async fn scm_drop_stash(
     selector: String,
     repo: Option<String>,
 ) -> Result<(), String> {
-    ops::drop_stash(&git(&roots, repo)?, &selector)
+    let git = git(&roots, repo)?;
+    run_blocking(move || ops::drop_stash(&git, &selector)).await
 }
 
 #[tauri::command]
@@ -464,13 +491,8 @@ pub async fn scm_add_tag(
     force: bool,
     repo: Option<String>,
 ) -> Result<(), String> {
-    ops::add_tag(
-        &git(&roots, repo)?,
-        &tag_name,
-        &commit_hash,
-        &message,
-        force,
-    )
+    let git = git(&roots, repo)?;
+    run_blocking(move || ops::add_tag(&git, &tag_name, &commit_hash, &message, force)).await
 }
 
 #[tauri::command]
@@ -479,7 +501,8 @@ pub async fn scm_delete_tag(
     tag_name: String,
     repo: Option<String>,
 ) -> Result<(), String> {
-    ops::delete_tag(&git(&roots, repo)?, &tag_name)
+    let git = git(&roots, repo)?;
+    run_blocking(move || ops::delete_tag(&git, &tag_name)).await
 }
 
 /// The undone commit's message travels back, so the commit input can carry it.
@@ -488,7 +511,8 @@ pub async fn scm_undo_last_commit(
     roots: State<'_, WorkspaceRoots>,
     repo: Option<String>,
 ) -> Result<String, String> {
-    ops::undo_last_commit(&git(&roots, repo)?)
+    let git = git(&roots, repo)?;
+    run_blocking(move || ops::undo_last_commit(&git)).await
 }
 
 fn git(roots: &State<WorkspaceRoots>, repo: Option<String>) -> Result<Git, String> {
@@ -501,8 +525,11 @@ fn git(roots: &State<WorkspaceRoots>, repo: Option<String>) -> Result<Git, Strin
 #[tauri::command]
 pub async fn git_init(roots: State<'_, WorkspaceRoots>) -> Result<String, String> {
     let folder = open_repo(&roots, None)?;
-    Git::new(&folder).run(&["init"])?;
-    Ok(folder)
+    run_blocking(move || {
+        Git::new(&folder).run(&["init"])?;
+        Ok(folder)
+    })
+    .await
 }
 
 /// The batch writes' decode-replacement guard: git cannot address a file by the name it
@@ -538,7 +565,8 @@ pub async fn git_stage(
     paths: Vec<String>,
     repo: Option<String>,
 ) -> Result<(), String> {
-    stage_paths(&git(&roots, repo)?, &paths)
+    let git = git(&roots, repo)?;
+    run_blocking(move || stage_paths(&git, &paths)).await
 }
 
 #[tauri::command]
@@ -546,7 +574,8 @@ pub async fn git_stage_all(
     roots: State<'_, WorkspaceRoots>,
     repo: Option<String>,
 ) -> Result<(), String> {
-    git(&roots, repo)?.run(&["add", "--all"])
+    let git = git(&roots, repo)?;
+    run_blocking(move || git.run(&["add", "--all"])).await
 }
 
 /// Stage only the tracked files' changes ("Stage All Tracked Changes"): modifications and
@@ -556,7 +585,8 @@ pub async fn git_stage_all_tracked(
     roots: State<'_, WorkspaceRoots>,
     repo: Option<String>,
 ) -> Result<(), String> {
-    ops::stage_all_tracked(&git(&roots, repo)?)
+    let git = git(&roots, repo)?;
+    run_blocking(move || ops::stage_all_tracked(&git)).await
 }
 
 /// Stage only the untracked files ("Stage All Untracked Changes"); the tracked files'
@@ -566,7 +596,8 @@ pub async fn git_stage_all_untracked(
     roots: State<'_, WorkspaceRoots>,
     repo: Option<String>,
 ) -> Result<(), String> {
-    ops::stage_all_untracked(&git(&roots, repo)?)
+    let git = git(&roots, repo)?;
+    run_blocking(move || ops::stage_all_untracked(&git)).await
 }
 
 pub(crate) fn unstage_paths(git: &ggs_git::runner::Git, paths: &[String]) -> Result<(), String> {
@@ -589,7 +620,8 @@ pub async fn git_unstage(
     paths: Vec<String>,
     repo: Option<String>,
 ) -> Result<(), String> {
-    unstage_paths(&git(&roots, repo)?, &paths)
+    let git = git(&roots, repo)?;
+    run_blocking(move || unstage_paths(&git, &paths)).await
 }
 
 #[tauri::command]
@@ -598,11 +630,14 @@ pub async fn git_unstage_all(
     repo: Option<String>,
 ) -> Result<(), String> {
     let git = git(&roots, repo)?;
-    if git.run(&["rev-parse", "-q", "--verify", "HEAD"]).is_err() {
-        git.run(&["rm", "-q", "--cached", "-r", "--", "."])
-    } else {
-        git.run(&["reset", "-q", "HEAD"])
-    }
+    run_blocking(move || {
+        if git.run(&["rev-parse", "-q", "--verify", "HEAD"]).is_err() {
+            git.run(&["rm", "-q", "--cached", "-r", "--", "."])
+        } else {
+            git.run(&["reset", "-q", "HEAD"])
+        }
+    })
+    .await
 }
 
 /// Commit the index (`amend` re-does the last commit, `signoff` adds the
@@ -644,7 +679,8 @@ pub async fn git_commit(
     signoff: Option<bool>,
     repo: Option<String>,
 ) -> Result<(), String> {
-    commit_index(&git(&roots, repo)?, &message, amend, signoff == Some(true))
+    let git = git(&roots, repo)?;
+    run_blocking(move || commit_index(&git, &message, amend, signoff == Some(true))).await
 }
 
 /// Delete an untracked path through the same Recycle Bin / Trash engine the view's own
@@ -673,9 +709,10 @@ pub async fn git_discard(
     refuse_undecodable("Discard", std::slice::from_ref(&path))?;
     if untracked {
         let full = Path::new(&open_repo(&roots, repo)?).join(&path);
-        discard_untracked(&path, &full)
+        run_blocking(move || discard_untracked(&path, &full)).await
     } else {
-        git(&roots, repo)?.run(&["restore", "--", &path])
+        let git = git(&roots, repo)?;
+        run_blocking(move || git.run(&["restore", "--", &path])).await
     }
 }
 
@@ -691,7 +728,7 @@ pub async fn git_discard_all(
     repo: Option<String>,
 ) -> Result<(), String> {
     let git = git(&roots, repo)?;
-    match (&restore, &clean) {
+    run_blocking(move || match (&restore, &clean) {
         (None, None) => {
             git.run(&["restore", "--", "."])?;
             git.run(&["clean", "-fdq"])
@@ -701,7 +738,8 @@ pub async fn git_discard_all(
             &restore.unwrap_or_default(),
             &clean.unwrap_or_default(),
         ),
-    }
+    })
+    .await
 }
 
 /// Restore the listed tracked paths and delete the listed untracked ones (empty lists skip
@@ -833,7 +871,8 @@ pub async fn scm_checkout(
     name: String,
     repo: Option<String>,
 ) -> Result<(), String> {
-    ops::checkout(&git(&roots, repo)?, &name)
+    let git = git(&roots, repo)?;
+    run_blocking(move || ops::checkout(&git, &name)).await
 }
 
 #[tauri::command]
@@ -843,7 +882,8 @@ pub async fn scm_create_branch(
     from: Option<String>,
     repo: Option<String>,
 ) -> Result<(), String> {
-    ops::create_branch(&git(&roots, repo)?, &name, from.as_deref())
+    let git = git(&roots, repo)?;
+    run_blocking(move || ops::create_branch(&git, &name, from.as_deref())).await
 }
 
 #[tauri::command]
@@ -851,7 +891,8 @@ pub async fn scm_amend_last_commit(
     roots: State<'_, WorkspaceRoots>,
     repo: Option<String>,
 ) -> Result<(), String> {
-    ops::amend_last_commit(&git(&roots, repo)?)
+    let git = git(&roots, repo)?;
+    run_blocking(move || ops::amend_last_commit(&git)).await
 }
 
 #[tauri::command]
@@ -859,7 +900,8 @@ pub async fn scm_reset_to_remote(
     roots: State<'_, WorkspaceRoots>,
     repo: Option<String>,
 ) -> Result<String, String> {
-    ops::reset_to_remote(&git(&roots, repo)?)
+    let git = git(&roots, repo)?;
+    run_blocking(move || ops::reset_to_remote(&git)).await
 }
 
 #[tauri::command]
@@ -868,7 +910,8 @@ pub async fn scm_cherry_pick(
     target: String,
     repo: Option<String>,
 ) -> Result<String, String> {
-    ops::cherry_pick(&git(&roots, repo)?, &target)
+    let git = git(&roots, repo)?;
+    run_blocking(move || ops::cherry_pick(&git, &target)).await
 }
 
 #[tauri::command]
@@ -877,7 +920,8 @@ pub async fn scm_revert_commit(
     target: String,
     repo: Option<String>,
 ) -> Result<String, String> {
-    ops::revert_commit(&git(&roots, repo)?, &target)
+    let git = git(&roots, repo)?;
+    run_blocking(move || ops::revert_commit(&git, &target)).await
 }
 
 #[tauri::command]
@@ -888,7 +932,8 @@ pub async fn scm_reset_ref(
     repo: Option<String>,
 ) -> Result<(), String> {
     let mode = ops::ResetMode::parse(&mode)?;
-    ops::reset_ref(&git(&roots, repo)?, &target, mode)
+    let git = git(&roots, repo)?;
+    run_blocking(move || ops::reset_ref(&git, &target, mode)).await
 }
 
 #[tauri::command]
@@ -897,7 +942,8 @@ pub async fn scm_branch_merged(
     branch_name: String,
     repo: Option<String>,
 ) -> Result<bool, String> {
-    ops::branch_merged(&git(&roots, repo)?, &branch_name)
+    let git = git(&roots, repo)?;
+    run_blocking(move || ops::branch_merged(&git, &branch_name)).await
 }
 
 #[tauri::command]
@@ -908,7 +954,8 @@ pub async fn scm_push_branch(
     force: bool,
     repo: Option<String>,
 ) -> Result<(), String> {
-    ops::push_branch(&git(&roots, repo)?, &remote, &branch, force)
+    let git = git(&roots, repo)?;
+    run_blocking(move || ops::push_branch(&git, &remote, &branch, force)).await
 }
 
 #[tauri::command]
@@ -917,7 +964,8 @@ pub async fn scm_push_tags(
     remote: String,
     repo: Option<String>,
 ) -> Result<(), String> {
-    ops::push_tags(&git(&roots, repo)?, &remote)
+    let git = git(&roots, repo)?;
+    run_blocking(move || ops::push_tags(&git, &remote)).await
 }
 
 /// Clone into `parent`; the new repository's path is returned for the app to open. The
@@ -929,11 +977,10 @@ pub async fn scm_clone(
     parent: String,
     name: Option<String>,
 ) -> Result<String, String> {
-    tauri::async_runtime::spawn_blocking(move || {
+    run_blocking(move || {
         ops::clone(&url, Path::new(&parent), name.as_deref(), &[]).map(|p| p.display().to_string())
     })
     .await
-    .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
@@ -945,7 +992,7 @@ pub async fn gerrit_install_hook(
     let repo_path = open_repo(&roots, repo)?;
     // The hook download is network I/O on a blocking socket (ureq): off the async
     // runtime's workers, like every other git-and-IO body in this file.
-    tauri::async_runtime::spawn_blocking(move || {
+    run_blocking(move || {
         let git = Git::new(&repo_path);
         let url = ops::gerrit_hook_url(&git, &remote, "commit-msg")?;
         let content = ureq::get(&url)
@@ -955,7 +1002,6 @@ pub async fn gerrit_install_hook(
         ops::gerrit_install_hook_with(&git, "commit-msg", &content)
     })
     .await
-    .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
@@ -964,7 +1010,8 @@ pub async fn gerrit_push_ref(
     remote: String,
     repo: Option<String>,
 ) -> Result<Option<String>, String> {
-    ops::gerrit_push_ref(&git(&roots, repo)?, &remote)
+    let git = git(&roots, repo)?;
+    run_blocking(move || ops::gerrit_push_ref(&git, &remote)).await
 }
 
 /// The "Git" output channel: everything git printed so far.

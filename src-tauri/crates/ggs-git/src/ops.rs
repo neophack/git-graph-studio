@@ -406,10 +406,11 @@ pub fn operation_state(git: &Git) -> Result<OperationState, String> {
     })
 }
 
-/// `git rev-parse -q --verify MERGE_HEAD` succeeding: a merge left its state in the index.
+/// `MERGE_HEAD` present in the git dir: a merge left its state in the index.
 pub fn merge_in_progress(git: &Git) -> bool {
-    git.output(&["rev-parse", "-q", "--verify", "MERGE_HEAD"])
-        .is_ok()
+    git.git_dir()
+        .map(|dir| dir.join("MERGE_HEAD").is_file())
+        .unwrap_or(false)
 }
 
 /// The rebase's own state directories present in the git dir: `rebase-merge` (the merge

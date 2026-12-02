@@ -27,7 +27,7 @@ import { ExtensionsPanel } from '../features/extensions';
 import { clearBookmarks, listBookmarks, toggleBookmark } from '../features/editor';
 import { loadUserKeybindings, renderKeybindingsEditor, userKeybindingFor } from '../platform/keybindings';
 import { Panel } from './panel';
-import { SandboxView } from '../features/sandbox';
+import type { SandboxView } from '../features/sandbox';
 import { SearchView, SymbolWindowView } from '../features/search';
 import { SourceControlView } from '../features/scm';
 import { t } from '../platform/i18n';
@@ -218,7 +218,9 @@ export class Workbench {
 
 	readonly symbolWindow: SymbolWindowView;
 
-	readonly sandbox: SandboxView;
+	sandboxView: SandboxView | null = null;
+
+	sandboxViewPromise: Promise<SandboxView> | null = null;
 
 	readonly extensionHost: ExtensionHost;
 
@@ -276,10 +278,6 @@ export class Workbench {
 		this.scm = new SourceControlView(this.views.scm, commands);
 		this.analysis = new AnalysisView(this.views.analysis);
 		this.symbolWindow = new SymbolWindowView(this.views.symbolWindow);
-		this.sandbox = new SandboxView(this.views.sandbox, {
-			onOpenFolder: (dir) => void this.openFolder(dir),
-			onOpenExtensions: () => this.showView('extensions')
-		});
 		this.extensionHost = new ExtensionHost();
 		// The SCM view's contributed entries (the graph button and the Gerrit actions) run
 		// through the host like the palette's — with their menu arguments (the repository a
@@ -939,6 +937,58 @@ export class Workbench {
 
 	relationGeneration = 0;
 
+	/** Lazy-load SandboxView on first visit so cold startup never parses its 28 KB module. */
+	ensureSandboxView(): Promise<SandboxView> {
+		if (this.sandboxView) return Promise.resolve(this.sandboxView);
+		if (!this.sandboxViewPromise) {
+			this.sandboxViewPromise = import('../features/sandbox').then(({ SandboxView }) => {
+				const view = new SandboxView(this.views.sandbox, {
+					onOpenFolder: (dir) => void this.openFolder(dir),
+					onOpenExtensions: () => this.showView('extensions')
+				});
+				this.sandboxView = view;
+				return view;
+			});
+		}
+		return this.sandboxViewPromise;
+	}
+
+	refreshSandboxView(onlyIfLoaded = false): void {
+		if (onlyIfLoaded) {
+			if (this.sandboxView) void this.sandboxView.refresh();
+			return;
+		}
+		void this.ensureSandboxView().then((view) => view.refresh());
+	}
+
+	/** Short-lived in-flight deduplication for symbol-click IPCs shared across the
+	 *  Context, Definition, References and Relation panes so clicking one identifier
+	 *  serializes the document and invokes `symbolScopeLookup` / `symbolLookup` once. */
+	scopeLookupCache: { doc: object; key: string; at: number; promise: Promise<{ kind: string; name: string; line: number }[]> } | null = null;
+
+	symbolLookupCache: { name: string; at: number; promise: Promise<{ kind: string; name: string; path: string; line: number; endLine?: number }[]> } | null = null;
+
+	cachedScopeLookup(doc: { toString(): string }, name: string, line0: number, ext: string): Promise<{ kind: string; name: string; line: number }[]> {
+		const key = `${name}\u0000${line0}\u0000${ext}`;
+		const now = Date.now();
+		if (this.scopeLookupCache && this.scopeLookupCache.doc === doc && this.scopeLookupCache.key === key && now - this.scopeLookupCache.at < 2000) {
+			return this.scopeLookupCache.promise;
+		}
+		const promise = symbolScopeLookup(name, line0, docTextCached(doc), ext).then((res) => res ?? []);
+		this.scopeLookupCache = { doc, key, at: now, promise };
+		return promise;
+	}
+
+	cachedSymbolLookup(name: string): Promise<{ kind: string; name: string; path: string; line: number; endLine?: number }[]> {
+		const now = Date.now();
+		if (this.symbolLookupCache && this.symbolLookupCache.name === name && now - this.symbolLookupCache.at < 2000) {
+			return this.symbolLookupCache.promise;
+		}
+		const promise = symbolLookup(name).then((res) => res ?? []);
+		this.symbolLookupCache = { name, at: now, promise };
+		return promise;
+	}
+
 	followContextSymbol(editor: { kind: string; path?: string; line: number; column: number } | null): void {
 		// The view only follows while it is the one being looked at and not pinned;
 		// anything else leaves it as it is - never a background query per keystroke.
@@ -970,11 +1020,10 @@ export class Workbench {
 		const ext = editor.path ? (editor.path.split('.').pop() ?? '') : '';
 		if (editor.path && ext) {
 			try {
-				const text = view.state.doc.toString();
-				const locals = (await symbolScopeLookup(name, line0, text, ext)) ?? [];
+				const locals = await this.cachedScopeLookup(view.state.doc, name, line0, ext);
 				const local = locals[0];
 				if (local) {
-					const lines = text.split('\n');
+					const lines = docTextCached(view.state.doc).split('\n');
 					const from = Math.max(0, local.line - 2);
 					const to = Math.min(lines.length, local.line + 25);
 					const fragment = lines.slice(from, to).join('\n');
@@ -987,7 +1036,7 @@ export class Workbench {
 		}
 		let defs: { kind: string; name: string; path: string; line: number; endLine?: number }[] = [];
 		try {
-			defs = (await symbolLookup(name)) ?? [];
+			defs = await this.cachedSymbolLookup(name);
 		} catch {
 			defs = [];
 		}
@@ -1058,7 +1107,7 @@ export class Workbench {
 		const ext = editor.path ? (editor.path.split('.').pop() ?? '') : '';
 		if (page !== 'references' && editor.path && ext) {
 			try {
-				const locals = (await symbolScopeLookup(name, line0, view.state.doc.toString(), ext)) ?? [];
+				const locals = await this.cachedScopeLookup(view.state.doc, name, line0, ext);
 				const local = locals[0];
 				if (local) {
 					const relPath = relativeTo(this.repoPath, editor.path).replaceAll('\\', '/');
@@ -1071,7 +1120,7 @@ export class Workbench {
 		}
 		let defs: { kind: string; name: string; path: string; line: number; endLine?: number }[] = [];
 		try {
-			defs = (await symbolLookup(name)) ?? [];
+			defs = await this.cachedSymbolLookup(name);
 		} catch {
 			defs = [];
 		}
@@ -1124,11 +1173,10 @@ export class Workbench {
 		const before = line.text.slice(0, col0).trimEnd();
 		const isMember = before.endsWith('.') || before.endsWith('->') || before.endsWith('::');
 		const ext = editor.path.split('.').pop() ?? '';
-		const text = view.state.doc.toString();
 		const relPath = relativeTo(this.repoPath, editor.path).replaceAll('\\', '/');
 		if (ext && isMember) {
 			try {
-				const members = (await symbolMemberLookup(name, line0, col0, text, ext)) ?? [];
+				const members = (await symbolMemberLookup(name, line0, col0, docTextCached(view.state.doc), ext)) ?? [];
 				if (generation !== this.relationGeneration || !this.symbolWindow.isRelationLive()) return;
 				const member = members[0];
 				if (member) {
@@ -1141,7 +1189,7 @@ export class Workbench {
 		}
 		if (ext && !isMember) {
 			try {
-				const locals = (await symbolScopeLookup(name, line0, text, ext)) ?? [];
+				const locals = await this.cachedScopeLookup(view.state.doc, name, line0, ext);
 				if (generation !== this.relationGeneration || !this.symbolWindow.isRelationLive()) return;
 				const local = locals[0];
 				if (local) {
@@ -1154,7 +1202,7 @@ export class Workbench {
 		}
 		let defs: { kind: string; name: string; path: string; line: number; endLine?: number }[] = [];
 		try {
-			defs = (await symbolLookup(name)) ?? [];
+			defs = await this.cachedSymbolLookup(name);
 		} catch {
 			defs = [];
 		}
@@ -1499,6 +1547,17 @@ export class Workbench {
 
 	declare recoverBackups: () => Promise<void> ;
 
+}
+
+const DOC_TEXT_CACHE = new WeakMap<object, string>();
+
+export function docTextCached(doc: { toString(): string }): string {
+	let cached = DOC_TEXT_CACHE.get(doc);
+	if (cached === undefined) {
+		cached = doc.toString();
+		DOC_TEXT_CACHE.set(doc, cached);
+	}
+	return cached;
 }
 
 const RELATION_KEYWORDS = new Set([

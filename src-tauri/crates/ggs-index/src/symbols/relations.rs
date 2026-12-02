@@ -726,7 +726,7 @@ fn refs_to(
     let mut masks: HashMap<String, Option<CodeMask>> = HashMap::new();
     let mut inactive_by_file: HashMap<String, Option<Vec<crate::symbols::preprocessor::InactiveRange>>> =
         HashMap::new();
-    let cc_db = crate::symbols::preprocessor::load_compile_commands_db(root);
+    let cc_db = crate::symbols::preprocessor::load_compile_commands_db_cached(root);
     let mut truncated = false;
     let mut files_seen = 0usize;
     let mut hits_seen = 0usize;
@@ -1033,7 +1033,7 @@ fn refs_from(
     let body_mask = mask_for_ext(ext, &text);
     let is_c_cpp = lang_family(ext) == "c_cpp";
     let body_inactive = if is_c_cpp {
-        let cc_db = crate::symbols::preprocessor::load_compile_commands_db(store.root());
+        let cc_db = crate::symbols::preprocessor::load_compile_commands_db_cached(store.root());
         crate::symbols::preprocessor::eval_inactive_ranges_in_project(
             store.root(),
             &subject.path,
@@ -1409,7 +1409,7 @@ fn refs_by_files(
     let mut masks: HashMap<String, Option<CodeMask>> = HashMap::new();
     let mut inactive_by_file: HashMap<String, Option<Vec<crate::symbols::preprocessor::InactiveRange>>> =
         HashMap::new();
-    let cc_db = crate::symbols::preprocessor::load_compile_commands_db(root);
+    let cc_db = crate::symbols::preprocessor::load_compile_commands_db_cached(root);
     let mut truncated = false;
     let mut files_seen = 0usize;
     let mut hits_seen = 0usize;

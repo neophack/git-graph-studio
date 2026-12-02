@@ -1114,35 +1114,50 @@ pub fn classified_references_with_options(
     name: &str,
     include_comments: bool,
 ) -> Result<Vec<ClassifiedRefFile>, String> {
-    let raw = if include_comments {
-        let narrow = index.files_containing(root, name);
-        scan_references(root, name, narrow)?
+    let matcher = build_matcher(name, false, true, true)?;
+    let narrow = if include_comments {
+        index.files_containing(root, name)
     } else {
-        references_for(index, root, name)?
+        index.files_containing_code(root, name)
     };
+    let files: Vec<String> = match narrow {
+        Some(files) => files,
+        None => ggs_fs::walk_files(root)
+            .into_iter()
+            .filter(|file| is_symbol_source(file))
+            .collect(),
+    };
+    let mut decl_lines_by_file: HashMap<String, std::collections::HashSet<usize>> = HashMap::new();
+    if let Some(defs) = index.lookup(root, name) {
+        for sym in defs {
+            decl_lines_by_file
+                .entry(sym.path)
+                .or_default()
+                .insert(sym.line + 1);
+        }
+    }
     let cc_db = if !include_comments {
-        Some(crate::symbols::preprocessor::load_compile_commands_db(root))
+        Some(crate::symbols::preprocessor::load_compile_commands_db_cached(root))
     } else {
         None
     };
-    let mut out = Vec::with_capacity(raw.len());
-    for file in raw {
-        let decl_lines: std::collections::HashSet<usize> = index
-            .file_symbols(root, &file.path)
-            .unwrap_or_default()
-            .into_iter()
-            .filter(|s| s.name == name)
-            .map(|s| s.line + 1)
-            .collect();
-        let (code_mask, inactive_ranges) = if !include_comments {
-            let ext = file.path.rsplit_once('.').map(|(_, e)| e).unwrap_or("");
-            if let Some((bytes, _)) = read_searchable(&PathBuf::from(root).join(&file.path)) {
+    let out: Vec<ClassifiedRefFile> = files
+        .par_iter()
+        .filter_map(|relative| {
+            let (bytes, _) = read_searchable(&PathBuf::from(root).join(relative))?;
+            let raw_matches = scan_text(&bytes, &matcher);
+            if raw_matches.is_empty() {
+                return None;
+            }
+            let decl_lines = decl_lines_by_file.get(relative);
+            let (code_mask, inactive_ranges) = if !include_comments {
+                let ext = relative.rsplit_once('.').map(|(_, e)| e).unwrap_or("");
                 let text = String::from_utf8_lossy(&bytes);
                 let mask = Some(crate::symbols::mask::mask_for_ext(ext, &text));
                 let ranges = if crate::symbols::sites::lang_family(ext) == "c_cpp" {
                     cc_db.as_ref().map_or_else(Vec::new, |db| {
                         crate::symbols::preprocessor::eval_inactive_ranges_in_project(
-                            root, &file.path, &text, db,
+                            root, relative, &text, db,
                         )
                     })
                 } else {
@@ -1151,53 +1166,44 @@ pub fn classified_references_with_options(
                 (mask, ranges)
             } else {
                 (None, Vec::new())
-            }
-        } else {
-            (None, Vec::new())
-        };
-        let matches: Vec<ClassifiedRefMatch> = file
-            .matches
-            .into_iter()
-            .filter(|m| {
-                if include_comments {
-                    return true;
-                }
-                let line0 = m.line.saturating_sub(1);
-                if !inactive_ranges.is_empty()
-                    && crate::symbols::preprocessor::is_line_inactive(&inactive_ranges, line0)
-                {
-                    return false;
-                }
-                if let Some(ref mask) = code_mask {
-                    if mask.is_masked(line0, m.column.saturating_sub(1)) {
+            };
+            let matches: Vec<ClassifiedRefMatch> = raw_matches
+                .into_iter()
+                .filter(|m| {
+                    if include_comments {
+                        return true;
+                    }
+                    let line0 = m.line.saturating_sub(1);
+                    if !inactive_ranges.is_empty()
+                        && crate::symbols::preprocessor::is_line_inactive(&inactive_ranges, line0)
+                    {
                         return false;
                     }
-                }
-                true
-            })
-            .map(|m| {
-                let access = classify_reference_access(
-                    &m.text,
-                    m.column,
-                    m.length,
-                    decl_lines.contains(&m.line),
-                );
-                ClassifiedRefMatch {
-                    line: m.line,
-                    column: m.column,
-                    length: m.length,
-                    text: m.text,
-                    access,
-                }
-            })
-            .collect();
-        if !matches.is_empty() {
-            out.push(ClassifiedRefFile {
-                path: file.path,
+                    if let Some(ref mask) = code_mask {
+                        if mask.is_masked(line0, m.column.saturating_sub(1)) {
+                            return false;
+                        }
+                    }
+                    true
+                })
+                .map(|m| {
+                    let is_decl = decl_lines.is_some_and(|set| set.contains(&m.line));
+                    let access = classify_reference_access(&m.text, m.column, m.length, is_decl);
+                    ClassifiedRefMatch {
+                        line: m.line,
+                        column: m.column,
+                        length: m.length,
+                        text: m.text,
+                        access,
+                    }
+                })
+                .collect();
+            (!matches.is_empty()).then(|| ClassifiedRefFile {
+                path: relative.clone(),
                 matches,
-            });
-        }
-    }
+            })
+        })
+        .collect();
     Ok(out)
 }
 

@@ -20,6 +20,8 @@ use std::collections::HashMap;
 use std::fs::{self, File};
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::UNIX_EPOCH;
 
 use serde::Serialize;
 
@@ -120,6 +122,53 @@ pub struct VolumeSigReader {
     dir: PathBuf,
 }
 
+type FileStamp = (u64, u128);
+
+struct CachedXvol {
+    stamp: FileStamp,
+    bytes: Arc<Vec<u8>>,
+}
+
+const XVOL_CACHE_MAX_ENTRIES: usize = 16;
+
+fn xvol_stamp(path: &Path) -> Option<FileStamp> {
+    let meta = fs::metadata(path).ok()?;
+    let modified = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    Some((meta.len(), modified))
+}
+
+fn read_xvol_bytes_cached(path: &Path) -> Option<Arc<Vec<u8>>> {
+    static CACHE: OnceLock<Mutex<HashMap<PathBuf, CachedXvol>>> = OnceLock::new();
+    let stamp = xvol_stamp(path)?;
+    let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Ok(guard) = cache.lock() {
+        if let Some(entry) = guard.get(path) {
+            if entry.stamp == stamp {
+                return Some(Arc::clone(&entry.bytes));
+            }
+        }
+    }
+    let bytes = Arc::new(fs::read(path).ok()?);
+    if let Ok(mut guard) = cache.lock() {
+        if guard.len() >= XVOL_CACHE_MAX_ENTRIES && !guard.contains_key(path) {
+            guard.clear();
+        }
+        guard.insert(
+            path.to_path_buf(),
+            CachedXvol {
+                stamp,
+                bytes: Arc::clone(&bytes),
+            },
+        );
+    }
+    Some(bytes)
+}
+
 impl VolumeSigReader {
     pub fn new(dir: PathBuf) -> Self {
         Self { dir }
@@ -149,7 +198,7 @@ impl VolumeSigReader {
 
     fn filter_volume(&self, filename: &str, token: &str, files: &[String]) -> Option<Vec<String>> {
         let pair = sig_pair(token.as_bytes())?;
-        let bytes = fs::read(self.dir.join(filename)).ok()?;
+        let bytes = read_xvol_bytes_cached(&self.dir.join(filename))?;
         let records = xvol_records(&bytes)?;
         // Reject stale signature volumes whose file count no longer matches the live store.
         if records.len() != files.len() {
@@ -185,14 +234,14 @@ impl VolumeSigReader {
 /// query: reads `project.ggs_xc` from disk once so `refs_to`, `refs_by_files`, and all
 /// `has_refs_to_children` peeks share the loaded bitfield without repeated disk reads.
 pub struct XcBloomCache {
-    bytes: Vec<u8>,
+    bytes: Arc<Vec<u8>>,
     file_count: usize,
 }
 
 impl XcBloomCache {
     /// Load `project.ggs_xc` if present, valid, and matching `expected_files`.
     pub fn load(dir: &Path, expected_files: usize) -> Option<Self> {
-        let bytes = fs::read(dir.join(XC_VOL_FILE)).ok()?;
+        let bytes = read_xvol_bytes_cached(&dir.join(XC_VOL_FILE))?;
         let records = xvol_records(&bytes)?;
         if records.len() != expected_files {
             return None;
@@ -533,7 +582,7 @@ pub fn read_file_volume_metrics(dir: &Path) -> Option<HashMap<u32, FileVolumeMet
 /// Read per-file lexical event counts from `project.ggs_xr` into a dense `Vec<u32>`
 /// indexed by `file_id` (zero hash overhead).
 pub fn read_xr_event_counts_vec(dir: &Path, file_count: usize) -> Option<Vec<u32>> {
-    let bytes = fs::read(dir.join(XR_VOL_FILE)).ok()?;
+    let bytes = read_xvol_bytes_cached(&dir.join(XR_VOL_FILE))?;
     let records = xvol_records(&bytes)?;
     let mut out = vec![0u32; file_count];
     for (fid, rec) in records {
@@ -547,7 +596,7 @@ pub fn read_xr_event_counts_vec(dir: &Path, file_count: usize) -> Option<Vec<u32
 /// Read per-file lexical event counts from `project.ggs_xr` (`XVolSlot::event_count`),
 /// capturing full-text token activity density per file without reading source files.
 pub fn read_xr_event_counts(dir: &Path) -> Option<HashMap<u32, u32>> {
-    let bytes = fs::read(dir.join(XR_VOL_FILE)).ok()?;
+    let bytes = read_xvol_bytes_cached(&dir.join(XR_VOL_FILE))?;
     let records = xvol_records(&bytes)?;
     let mut map = HashMap::with_capacity(records.len());
     for (fid, rec) in records {

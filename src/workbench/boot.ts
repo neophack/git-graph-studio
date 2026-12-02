@@ -968,7 +968,7 @@ export const bootMethods: ThisType<Workbench> = {
 			for (const uri of event.payload?.uris ?? []) void this.extensionHost.handleUri(uri);
 		}).then((unlisten) => this.trackUnlisten(unlisten)).catch(() => undefined);
 		void listen('studio://sandbox-status', () => {
-			void this.sandbox.refresh();
+			this.refreshSandboxView(true);
 		}).then((unlisten) => this.trackUnlisten(unlisten)).catch(() => undefined);
 		// Remote Access (module 19): what this window shows, for the window picker's cards.
 		const stopSummary = hook('summaryReporter')({ tabs: () => this.editors.contentSummary(), scmChanges: () => this.scmChangeCount });

@@ -24,7 +24,7 @@ use ggs_index::symbols::index::{
 };
 use ggs_index::symbols::preprocessor::{
     eval_inactive_ranges, eval_inactive_ranges_in_project, expand_macro_at, load_base_projects,
-    load_compile_commands_db, load_conditions, save_base_projects, save_conditions,
+    load_compile_commands_db_cached, load_conditions, save_base_projects, save_conditions,
     ConditionsConfig, InactiveRange, MacroExpansion,
 };
 use ggs_index::symbols::relations::{
@@ -256,7 +256,7 @@ pub async fn symbol_inactive_ranges(
         Ok(r) => r,
         Err(_) => return Ok(Vec::new()),
     };
-    let db = load_compile_commands_db(&root);
+    let db = load_compile_commands_db_cached(&root);
     if let Some(p) = path {
         let rel = store_relative(&root, &p);
         return Ok(eval_inactive_ranges_in_project(&root, &rel, &text, &db));
