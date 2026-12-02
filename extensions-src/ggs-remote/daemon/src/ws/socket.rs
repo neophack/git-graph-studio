@@ -351,10 +351,9 @@ pub fn handle(daemon: &Arc<Daemon>, conn: &Arc<Conn>, mut frame: Frame) {
                 // Enforce `folder_input: false` server-side as well: when arbitrary folder
                 // entry is disabled, only paths already in the recent list may be spawned.
                 if !daemon.config().folder_input {
-                    let allowed_recent = spawn
-                        .folder
-                        .as_deref()
-                        .is_some_and(|f| daemon.recent.lock().unwrap().list().iter().any(|r| r == f));
+                    let allowed_recent = spawn.folder.as_deref().is_some_and(|f| {
+                        daemon.recent.lock().unwrap().list().iter().any(|r| r == f)
+                    });
                     if !allowed_recent {
                         notice(
                             &conn,

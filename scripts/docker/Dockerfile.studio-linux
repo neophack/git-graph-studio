@@ -35,18 +35,21 @@ FROM ${BASE_IMAGE}
 
 # Tauri 2's Linux build dependencies (the same set CI installs), plus the toolchain basics
 # and the rpm bundler's tool (rpmbuild, in rpm-build). xz unpacks the Node tarball.
+# libcap's development headers build the sandbox sidecar's bubblewrap backend
+# (hanafubuki-agent-sandbox's build script pkg-config-probes libcap and panics without it).
 RUN if command -v apt-get >/dev/null 2>&1; then \
         DEBIAN_FRONTEND=noninteractive apt-get update && \
         DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
             build-essential ca-certificates curl file git pkg-config xz-utils \
             libwebkit2gtk-4.1-dev libgtk-3-dev libayatana-appindicator3-dev \
-            librsvg2-dev libxdo-dev libssl-dev \
+            librsvg2-dev libxdo-dev libssl-dev libcap-dev \
         && rm -rf /var/lib/apt/lists/*; \
     else \
         dnf install -y --setopt=install_weak_deps=False \
             gcc gcc-c++ ca-certificates curl file git pkgconfig xz \
             webkit2gtk4.1-devel gtk3-devel libappindicator-gtk3-devel \
             librsvg2-devel libxdo-devel openssl-devel rpm-build findutils diffutils \
+            libcap-devel \
         && dnf clean all; \
     fi
 

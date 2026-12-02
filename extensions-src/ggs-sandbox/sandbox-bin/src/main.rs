@@ -308,7 +308,10 @@ fn run_sandboxed(args: &[String]) -> i32 {
         };
 
     if let Some(port) = proxy_port {
-        patch_macos_seatbelt_network(&mut wrapped, network_mode, port);
+        if let Err(err) = patch_macos_seatbelt_network(&mut wrapped, network_mode, port) {
+            eprintln!("ggs-sandbox: {err}");
+            return 126;
+        }
     }
 
     let Some((prog, rest)) = wrapped.split_first() else {

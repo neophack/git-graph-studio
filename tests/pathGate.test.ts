@@ -51,7 +51,7 @@ describe('the gate table', () => {
 
 	it('refuses the commands that would widen the boundary', () => {
 		const roots = [ROOT];
-		for (const command of ['open_workspace', 'open_single_file', 'scm_clone', 'ext_install_from_vsix']) {
+		for (const command of ['open_workspace', 'open_single_file', 'scm_clone']) {
 			// The idempotent same-root call passes; anything new is refused.
 			expect(() => gateInvoke(command, { path: ROOT }, roots), command).not.toThrow();
 			const arg = command === 'scm_clone' ? 'parent' : 'path';
@@ -69,7 +69,10 @@ describe('the gate table', () => {
 		// context_menu_apply/jump_list_apply/providers_shell_refresh are the PC's own
 		// machine-level integrations — the taskbar jump list is the PC's shell, exactly
 		// the "open with" registrations are (user_path_apply is no command at all —
-		// boot-time, unreachable). Workspace-rooted arguments change nothing: the refusal
+		// boot-time, unreachable). ext_install_from_vsix installs a package with a
+		// backend process — the desktop's extension platform owns it (its siblings
+		// ext_install_bundled/ext_gallery_install/ext_uninstall refuse the same way).
+		// Workspace-rooted arguments change nothing: the refusal
 		// is the command's, not the path's.
 		for (const command of [
 			'open_folder',
@@ -78,7 +81,8 @@ describe('the gate table', () => {
 			'assoc_apply',
 			'context_menu_apply',
 			'jump_list_apply',
-			'providers_shell_refresh'
+			'providers_shell_refresh',
+			'ext_install_from_vsix'
 		]) {
 			expect(() => gateInvoke(command, { path: ROOT, contents: '{}', extensions: [], on: true, label: 'x' }, roots), command).toThrow(
 				/the desktop's own/

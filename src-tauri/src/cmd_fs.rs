@@ -239,6 +239,7 @@ pub fn encodings() -> Vec<[&'static str; 2]> {
 /// files skip the reload entirely instead of visibly rebuilding their viewer.
 #[tauri::command]
 pub async fn file_fingerprint(path: String) -> Result<Option<String>, String> {
+    guard_global_sandbox(&path, false)?;
     let meta = match fs::metadata(&path) {
         Ok(meta) => meta,
         Err(_) => return Ok(None),
@@ -404,6 +405,7 @@ pub fn fs_write_chunk(
             .ok_or_else(|| format!("missing {name}"))
     };
     let path = ggs_base::fsx::percent_decode(&header("x-ggs-path")?);
+    guard_global_sandbox(&path, true)?;
     let offset: u64 = header("x-ggs-offset")?
         .parse()
         .map_err(|_| "bad x-ggs-offset")?;
@@ -676,6 +678,7 @@ pub fn fs_upload_offset(
     path: String,
     size: u64,
 ) -> Result<u64, String> {
+    guard_global_sandbox(&path, false)?;
     let open: Vec<PathBuf> = roots.inner().list().iter().map(PathBuf::from).collect();
     if !upload_allowed(Path::new(&path), &open) {
         return Err(format!("{path}: uploads land inside the open folders only"));

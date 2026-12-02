@@ -523,7 +523,10 @@ pub async fn pair_sandbox_get(
         return error(StatusCode::FORBIDDEN, "locked");
     }
     let cfg = crate::sandbox::SandboxConfig::load(&daemon.paths);
-    json_response(StatusCode::OK, serde_json::to_value(cfg).unwrap_or_default())
+    json_response(
+        StatusCode::OK,
+        serde_json::to_value(cfg).unwrap_or_default(),
+    )
 }
 
 #[derive(Deserialize, Default)]
@@ -627,7 +630,11 @@ pub async fn sandbox_unlock(
         .issue_sandbox_unlock(&session.token_hash);
     json_response(
         StatusCode::OK,
-        serde_json::json!({ "ok": true, "sandboxToken": sandbox_token }),
+        serde_json::json!({
+            "ok": true,
+            "sandboxToken": sandbox_token,
+            "expiresInSecs": crate::state::UNLOCK_TTL.as_secs(),
+        }),
     )
 }
 
@@ -640,10 +647,7 @@ fn sandbox_token_from(headers: &HeaderMap) -> Option<String> {
         .map(str::to_owned)
 }
 
-pub async fn sandbox_get(
-    State(daemon): State<Arc<Daemon>>,
-    headers: HeaderMap,
-) -> Response {
+pub async fn sandbox_get(State(daemon): State<Arc<Daemon>>, headers: HeaderMap) -> Response {
     let Some(session) = session_of(&daemon, &headers) else {
         return error(StatusCode::UNAUTHORIZED, "no-session");
     };
@@ -659,7 +663,10 @@ pub async fn sandbox_get(
         return error(StatusCode::FORBIDDEN, "sandbox-2fa-required");
     }
     let cfg = crate::sandbox::SandboxConfig::load(&daemon.paths);
-    json_response(StatusCode::OK, serde_json::to_value(cfg).unwrap_or_default())
+    json_response(
+        StatusCode::OK,
+        serde_json::to_value(cfg).unwrap_or_default(),
+    )
 }
 
 pub async fn sandbox_put(

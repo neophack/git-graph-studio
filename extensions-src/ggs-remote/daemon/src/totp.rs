@@ -32,11 +32,7 @@ pub fn render_qr_terminal(text: &str) -> Option<String> {
         return None;
     }
     let code = QrCode::new(text.as_bytes()).ok()?;
-    Some(
-        code.render::<unicode::Dense1x2>()
-            .quiet_zone(true)
-            .build(),
-    )
+    Some(code.render::<unicode::Dense1x2>().quiet_zone(true).build())
 }
 
 /// Compute the 6-digit TOTP code for a given Unix timestamp.

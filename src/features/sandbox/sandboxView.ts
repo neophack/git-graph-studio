@@ -73,6 +73,7 @@ export class SandboxView {
 	private remoteConfig: SandboxPluginConfig | null = null;
 	private remoteUnlockError = '';
 	private remoteUnlockBusy = false;
+	private remoteRelockTimer: ReturnType<typeof setTimeout> | null = null;
 	private readonly body: HTMLElement;
 	private readonly statusBadge: HTMLElement;
 
@@ -90,6 +91,26 @@ export class SandboxView {
 		]);
 		this.body = el('div', 'sandbox-body');
 		this.container.replaceChildren(header, this.body);
+	}
+
+	private clearRemoteSession(errorMessage = ''): void {
+		this.remoteToken = '';
+		this.remoteConfig = null;
+		this.remoteUnlockError = errorMessage;
+		if (this.remoteRelockTimer !== null) {
+			clearTimeout(this.remoteRelockTimer);
+			this.remoteRelockTimer = null;
+		}
+	}
+
+	private armRemoteRelock(ttlSecs: number): void {
+		if (this.remoteRelockTimer !== null) {
+			clearTimeout(this.remoteRelockTimer);
+		}
+		this.remoteRelockTimer = setTimeout(() => {
+			this.clearRemoteSession(t('sandbox.remoteExpired'));
+			this.render();
+		}, Math.max(10, ttlSecs) * 1000);
 	}
 
 	private remoteBasePath(): string | null {
@@ -129,8 +150,7 @@ export class SandboxView {
 		}
 		const url = this.remoteApiUrl('api/sandbox/config');
 		if (!url) {
-			this.remoteToken = '';
-			this.remoteConfig = null;
+			this.clearRemoteSession();
 			this.render();
 			return;
 		}
@@ -143,13 +163,9 @@ export class SandboxView {
 				this.remoteConfig = (await res.json()) as SandboxPluginConfig;
 				this.remoteUnlockError = '';
 			} else if (res.status === 403) {
-				this.remoteToken = '';
-				this.remoteConfig = null;
-				this.remoteUnlockError = t('sandbox.remoteExpired');
+				this.clearRemoteSession(t('sandbox.remoteExpired'));
 			} else if (res.status === 401) {
-				this.remoteToken = '';
-				this.remoteConfig = null;
-				this.remoteUnlockError = t('sandbox.remoteSessionRequired');
+				this.clearRemoteSession(t('sandbox.remoteSessionRequired'));
 			}
 		} catch (error) {
 			notify('error', String(error));
@@ -170,14 +186,21 @@ export class SandboxView {
 				headers: { 'content-type': 'application/json' },
 				body: JSON.stringify({ totpCode })
 			});
-			let data: { ok?: boolean; sandboxToken?: string; error?: string; retryAfter?: number } | null = null;
+			let data: { ok?: boolean; sandboxToken?: string; expiresInSecs?: number; error?: string; retryAfter?: number } | null = null;
 			try {
-				data = (await res.json()) as { ok?: boolean; sandboxToken?: string; error?: string; retryAfter?: number };
+				data = (await res.json()) as {
+					ok?: boolean;
+					sandboxToken?: string;
+					expiresInSecs?: number;
+					error?: string;
+					retryAfter?: number;
+				};
 			} catch {
 				data = null;
 			}
 			if (res.ok && data?.sandboxToken) {
 				this.remoteToken = data.sandboxToken;
+				this.armRemoteRelock(Number(data.expiresInSecs) || 300);
 				this.remoteUnlockBusy = false;
 				await this.refreshRemote();
 				return;
@@ -533,9 +556,7 @@ export class SandboxView {
 		const lockBtn = el('button', 'sandbox-secondary-btn', [icon('lock'), el('span', '', [t('sandbox.remoteLock')])]);
 		lockBtn.type = 'button';
 		lockBtn.addEventListener('click', () => {
-			this.remoteToken = '';
-			this.remoteConfig = null;
-			this.remoteUnlockError = '';
+			this.clearRemoteSession();
 			this.render();
 		});
 		this.body.appendChild(

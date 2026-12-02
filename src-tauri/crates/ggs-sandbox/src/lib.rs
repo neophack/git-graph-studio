@@ -223,19 +223,63 @@ pub fn sandbox_config_path(ggs_home: &Path) -> PathBuf {
     sandbox_config_dir(ggs_home).join("config.json")
 }
 
-/// Read `<ggs_home>/sandbox/config.json` (returning defaults if absent or invalid).
-pub fn read_sandbox_plugin_config(ggs_home: &Path) -> SandboxPluginConfig {
-    let path = sandbox_config_path(ggs_home);
-    if let Ok(s) = std::fs::read_to_string(&path) {
-        if let Ok(mut cfg) = serde_json::from_str::<SandboxPluginConfig>(&s) {
-            cfg.normalize();
-            return cfg;
-        }
-    }
-    SandboxPluginConfig::default()
+#[derive(Clone)]
+struct CachedConfigEntry {
+    stamp: Option<(std::time::SystemTime, u64)>,
+    config: SandboxPluginConfig,
 }
 
-/// Persist `<ggs_home>/sandbox/config.json` atomically.
+fn config_cache() -> &'static Mutex<HashMap<PathBuf, CachedConfigEntry>> {
+    static CACHE: OnceLock<Mutex<HashMap<PathBuf, CachedConfigEntry>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn file_stamp(path: &Path) -> Option<(std::time::SystemTime, u64)> {
+    let meta = std::fs::metadata(path).ok()?;
+    let modified = meta.modified().ok()?;
+    Some((modified, meta.len()))
+}
+
+/// Read `<ggs_home>/sandbox/config.json` (returning defaults if absent or invalid).
+/// Uses a lightweight `(mtime, size)`-validated in-memory cache so hot-path filesystem
+/// guards avoid repeated file reads and JSON parses.
+pub fn read_sandbox_plugin_config(ggs_home: &Path) -> SandboxPluginConfig {
+    let path = sandbox_config_path(ggs_home);
+    let stamp = file_stamp(&path);
+    {
+        let cache = config_cache().lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(hit) = cache.get(&path) {
+            if hit.stamp == stamp {
+                return hit.config.clone();
+            }
+        }
+    }
+    let cfg = if stamp.is_some() {
+        std::fs::read_to_string(&path)
+            .ok()
+            .and_then(|s| serde_json::from_str::<SandboxPluginConfig>(&s).ok())
+            .map(|mut c| {
+                c.normalize();
+                c
+            })
+            .unwrap_or_default()
+    } else {
+        SandboxPluginConfig::default()
+    };
+    config_cache()
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .insert(
+            path,
+            CachedConfigEntry {
+                stamp,
+                config: cfg.clone(),
+            },
+        );
+    cfg
+}
+
+/// Persist `<ggs_home>/sandbox/config.json` atomically and refresh the in-memory cache.
 pub fn write_sandbox_plugin_config(
     ggs_home: &Path,
     cfg: &SandboxPluginConfig,
@@ -248,7 +292,19 @@ pub fn write_sandbox_plugin_config(
     let path = sandbox_config_path(ggs_home);
     let payload = serde_json::to_string_pretty(&normalized)
         .map_err(|e| format!("serialize sandbox config: {e}"))?;
-    ggs_base::fsx::atomic_write(&path, format!("{payload}\n").as_bytes())
+    ggs_base::fsx::atomic_write(&path, format!("{payload}\n").as_bytes())?;
+    let stamp = file_stamp(&path);
+    config_cache()
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .insert(
+            path,
+            CachedConfigEntry {
+                stamp,
+                config: normalized,
+            },
+        );
+    Ok(())
 }
 
 /// Currently open local workspace roots tracked in-memory for the sandbox (kept strictly
@@ -556,12 +612,12 @@ pub fn merge_path_env(
 /// path into `(resolved_executable, read_only_dirs_to_grant)`. Cached in-memory to avoid
 /// repeated PATH scans and symlink canonicalization on every child spawn.
 pub fn resolve_sandbox_command(entry: &str) -> (Option<PathBuf>, Vec<PathBuf>) {
+    type ResolvedCommandCache = HashMap<String, (Option<PathBuf>, Vec<PathBuf>)>;
     let trimmed = entry.trim();
     if trimmed.is_empty() {
         return (None, Vec::new());
     }
-    static CACHE: OnceLock<Mutex<HashMap<String, (Option<PathBuf>, Vec<PathBuf>)>>> =
-        OnceLock::new();
+    static CACHE: OnceLock<Mutex<ResolvedCommandCache>> = OnceLock::new();
     let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
     if let Some(hit) = cache.lock().unwrap_or_else(|p| p.into_inner()).get(trimmed) {
         return hit.clone();
@@ -722,17 +778,23 @@ fn is_executable_file(path: &Path) -> bool {
     }
 }
 
-/// Probe `<plugin_bin> status` (cached per binary path) to verify the OS sandbox backend
-/// can actually be nested/created in this environment before wrapping child processes.
+/// Probe `<plugin_bin> status` (cached per binary `(path, mtime, size)`) to verify the OS
+/// sandbox backend can actually be nested/created in this environment before wrapping child
+/// processes. Keying by file stamp ensures plugin upgrades immediately invalidate stale cache.
 pub fn sandbox_plugin_available(plugin_bin: &Path) -> bool {
-    static CACHE: OnceLock<Mutex<HashMap<PathBuf, bool>>> = OnceLock::new();
+    type AvailabilityCache = HashMap<PathBuf, (Option<(std::time::SystemTime, u64)>, bool)>;
+    static CACHE: OnceLock<Mutex<AvailabilityCache>> = OnceLock::new();
     let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
-    if let Some(&cached) = cache
+    let stamp = file_stamp(plugin_bin);
+    if let Some((cached_stamp, available)) = cache
         .lock()
         .unwrap_or_else(|p| p.into_inner())
         .get(plugin_bin)
+        .copied()
     {
-        return cached;
+        if cached_stamp == stamp && stamp.is_some() {
+            return available;
+        }
     }
     let mut cmd = Command::new(plugin_bin);
     cmd.arg("status")
@@ -752,10 +814,12 @@ pub fn sandbox_plugin_available(plugin_bin: &Path) -> bool {
         .and_then(|out| serde_json::from_slice::<Value>(&out.stdout).ok())
         .and_then(|val| val.get("available").and_then(Value::as_bool))
         .unwrap_or(false);
-    cache
-        .lock()
-        .unwrap_or_else(|p| p.into_inner())
-        .insert(plugin_bin.to_path_buf(), available);
+    if stamp.is_some() {
+        cache
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .insert(plugin_bin.to_path_buf(), (stamp, available));
+    }
     available
 }
 
@@ -853,13 +917,33 @@ pub fn find_installed_sandbox_plugin_bin(ggs_home: &Path) -> Option<PathBuf> {
     matches.pop()
 }
 
-/// Resolve `path` leniently by canonicalizing its nearest existing ancestor and re-appending
-/// any non-existent trailing components (blocks `..` and symlink escapes).
+/// Lexically normalize `.` and `..` components without touching the filesystem.
+fn lexical_normalize(path: &Path) -> PathBuf {
+    use std::path::Component;
+    let mut out = PathBuf::new();
+    for comp in path.components() {
+        match comp {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if !out.pop() && !out.has_root() {
+                    out.push(comp.as_os_str());
+                }
+            }
+            other => out.push(other.as_os_str()),
+        }
+    }
+    out
+}
+
+/// Resolve `path` leniently by lexically folding `.`/`..` first, then canonicalizing its
+/// nearest existing ancestor and re-appending any non-existent normal trailing components
+/// (prevents `..` traversal bypasses inside non-existent subpaths as well as symlink escapes).
 fn lenient_canonical(path: &Path) -> PathBuf {
-    if let Ok(canon) = std::fs::canonicalize(path) {
+    let normalized = lexical_normalize(path);
+    if let Ok(canon) = std::fs::canonicalize(&normalized) {
         return canon;
     }
-    let mut cur = path.to_path_buf();
+    let mut cur = normalized;
     let mut tail = Vec::new();
     while !cur.exists() {
         if let Some(name) = cur.file_name() {
@@ -1096,5 +1180,38 @@ mod tests {
         let (exe, dirs) = resolve_sandbox_command(cmd);
         assert!(exe.is_some(), "expected {cmd} to resolve in PATH");
         assert!(!dirs.is_empty(), "expected at least one granted dir for {cmd}");
+    }
+
+    #[test]
+    fn global_sandbox_blocks_dotdot_traversal_in_nonexistent_subpaths() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ggs_home = tmp.path().join("ggs_home");
+        let allowed = tmp.path().join("allowed");
+        let secret = tmp.path().join("secret");
+        std::fs::create_dir_all(&ggs_home).unwrap();
+        std::fs::create_dir_all(&allowed).unwrap();
+        std::fs::create_dir_all(&secret).unwrap();
+
+        let cfg = SandboxPluginConfig {
+            allowed_paths: vec![allowed.to_string_lossy().into_owned()],
+            global_sandbox: true,
+            ..SandboxPluginConfig::default()
+        };
+        write_sandbox_plugin_config(&ggs_home, &cfg).unwrap();
+
+        // A path with `..` after a non-existent segment MUST NOT bypass confinement.
+        let escape = allowed
+            .join("does_not_exist")
+            .join("..")
+            .join("..")
+            .join("secret")
+            .join("token.txt");
+        assert!(
+            check_global_sandbox_path(&ggs_home, &escape, false).is_err(),
+            "dotdot traversal through non-existent dir must be denied"
+        );
+        // Legitimate nested non-existent path inside allowed still passes.
+        let ok_nested = allowed.join("new_sub").join(".").join("file.txt");
+        assert!(check_global_sandbox_path(&ggs_home, &ok_nested, true).is_ok());
     }
 }

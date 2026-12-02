@@ -1,7 +1,13 @@
 use std::io::{Read, Write};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpListener, TcpStream, ToSocketAddrs};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Arc;
 use std::thread;
 use std::time::Duration;
+
+/// Maximum concurrent connections handled by the in-process filtering proxy to prevent
+/// thread exhaustion / DoS from runaway sandboxed processes.
+const MAX_CONCURRENT_CONNS: usize = 256;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum NetworkMode {
@@ -94,14 +100,14 @@ pub fn resolve_and_filter(
     host: &str,
     port: u16,
     mode: NetworkMode,
-) -> Result<SocketAddr, String> {
+) -> Result<Vec<SocketAddr>, String> {
     let trimmed = host.trim().trim_start_matches('[').trim_end_matches(']');
     if trimmed.is_empty() {
         return Err("empty target host".to_owned());
     }
     if let Ok(ip) = trimmed.parse::<IpAddr>() {
         if ip_allowed_for_mode(ip, mode) {
-            return Ok(SocketAddr::new(ip, port));
+            return Ok(vec![SocketAddr::new(ip, port)]);
         }
         return Err(format!(
             "target {ip}:{port} blocked by sandbox network mode ({})",
@@ -124,7 +130,28 @@ pub fn resolve_and_filter(
             ));
         }
     }
-    Ok(addrs[0])
+    Ok(addrs)
+}
+
+fn connect_first_reachable(addrs: &[SocketAddr], timeout: Duration) -> std::io::Result<TcpStream> {
+    let mut last_err = None;
+    for addr in addrs {
+        match TcpStream::connect_timeout(addr, timeout) {
+            Ok(stream) => return Ok(stream),
+            Err(err) => last_err = Some(err),
+        }
+    }
+    Err(last_err.unwrap_or_else(|| {
+        std::io::Error::new(std::io::ErrorKind::AddrNotAvailable, "no target addresses")
+    }))
+}
+
+struct ConnGuard(Arc<AtomicUsize>);
+
+impl Drop for ConnGuard {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
 }
 
 pub fn start_filtering_proxy(mode: NetworkMode) -> Result<u16, String> {
@@ -134,12 +161,21 @@ pub fn start_filtering_proxy(mode: NetworkMode) -> Result<u16, String> {
         .local_addr()
         .map_err(|e| format!("proxy local_addr: {e}"))?
         .port();
+    let active = Arc::new(AtomicUsize::new(0));
     thread::spawn(move || {
         for incoming in listener.incoming() {
             let Ok(stream) = incoming else {
                 continue;
             };
+            let prev = active.fetch_add(1, Ordering::AcqRel);
+            if prev >= MAX_CONCURRENT_CONNS {
+                active.fetch_sub(1, Ordering::AcqRel);
+                drop(stream);
+                continue;
+            }
+            let guard = ConnGuard(Arc::clone(&active));
             thread::spawn(move || {
+                let _guard = guard;
                 let _ = handle_proxy_client(stream, mode);
             });
         }
@@ -203,14 +239,14 @@ fn handle_socks5(mut client: TcpStream, mode: NetworkMode) -> std::io::Result<()
     client.read_exact(&mut port_bytes)?;
     let port = u16::from_be_bytes(port_bytes);
 
-    let target = match resolve_and_filter(&host, port, mode) {
-        Ok(addr) => addr,
+    let targets = match resolve_and_filter(&host, port, mode) {
+        Ok(addrs) => addrs,
         Err(_) => {
             client.write_all(&[0x05, 0x02, 0x00, 0x01, 0, 0, 0, 0, 0, 0])?;
             return Ok(());
         }
     };
-    let upstream = match TcpStream::connect_timeout(&target, Duration::from_secs(15)) {
+    let upstream = match connect_first_reachable(&targets, Duration::from_secs(15)) {
         Ok(s) => s,
         Err(_) => {
             client.write_all(&[0x05, 0x05, 0x00, 0x01, 0, 0, 0, 0, 0, 0])?;
@@ -251,6 +287,32 @@ fn send_http_error(client: &mut TcpStream, status: &str, body: &str) -> std::io:
         body.len()
     );
     client.write_all(resp.as_bytes())
+}
+
+/// Rewrite a plain-HTTP proxy request to origin-form and force `Connection: close` so
+/// keep-alive pipelining cannot smuggle a second request to a blocked host without re-checking.
+fn rewrite_plain_http_request(
+    head_str: &str,
+    method: &str,
+    origin_path: &str,
+    version: &str,
+) -> String {
+    let mut rebuilt = format!("{method} {origin_path} {version}\r\n");
+    for line in head_str.split("\r\n").skip(1) {
+        if line.is_empty() {
+            continue;
+        }
+        if line.split_once(':').is_some_and(|(k, _)| {
+            let key = k.trim();
+            key.eq_ignore_ascii_case("proxy-connection") || key.eq_ignore_ascii_case("connection")
+        }) {
+            continue;
+        }
+        rebuilt.push_str(line);
+        rebuilt.push_str("\r\n");
+    }
+    rebuilt.push_str("Connection: close\r\n\r\n");
+    rebuilt
 }
 
 fn handle_http_proxy(
@@ -295,11 +357,11 @@ fn handle_http_proxy(
         let Some((host, port)) = parse_host_port(target_uri, 443) else {
             return send_http_error(&mut client, "400 Bad Request", "invalid CONNECT target");
         };
-        let target = match resolve_and_filter(&host, port, mode) {
-            Ok(addr) => addr,
+        let targets = match resolve_and_filter(&host, port, mode) {
+            Ok(addrs) => addrs,
             Err(reason) => return send_http_error(&mut client, "403 Forbidden", &reason),
         };
-        let upstream = match TcpStream::connect_timeout(&target, Duration::from_secs(15)) {
+        let upstream = match connect_first_reachable(&targets, Duration::from_secs(15)) {
             Ok(s) => s,
             Err(err) => {
                 return send_http_error(
@@ -341,11 +403,11 @@ fn handle_http_proxy(
     let Some((host, port)) = parse_host_port(host_port_str, 80) else {
         return send_http_error(&mut client, "400 Bad Request", "missing target host");
     };
-    let target = match resolve_and_filter(&host, port, mode) {
-        Ok(addr) => addr,
+    let targets = match resolve_and_filter(&host, port, mode) {
+        Ok(addrs) => addrs,
         Err(reason) => return send_http_error(&mut client, "403 Forbidden", &reason),
     };
-    let mut upstream = match TcpStream::connect_timeout(&target, Duration::from_secs(15)) {
+    let mut upstream = match connect_first_reachable(&targets, Duration::from_secs(15)) {
         Ok(s) => s,
         Err(err) => {
             return send_http_error(
@@ -358,21 +420,7 @@ fn handle_http_proxy(
     let _ = upstream.set_nodelay(true);
     let _ = client.set_read_timeout(None);
 
-    let mut rebuilt = format!("{method} {origin_path} {version}\r\n");
-    for line in head_str.split("\r\n").skip(1) {
-        if line.is_empty() {
-            continue;
-        }
-        if line
-            .split_once(':')
-            .is_some_and(|(k, _)| k.trim().eq_ignore_ascii_case("proxy-connection"))
-        {
-            continue;
-        }
-        rebuilt.push_str(line);
-        rebuilt.push_str("\r\n");
-    }
-    rebuilt.push_str("\r\n");
+    let rebuilt = rewrite_plain_http_request(&head_str, method, origin_path, version);
     upstream.write_all(rebuilt.as_bytes())?;
     if buf.len() > header_end {
         upstream.write_all(&buf[header_end..])?;
@@ -395,21 +443,25 @@ fn tunnel_bidirectional(mut client: TcpStream, mut upstream: TcpStream) -> std::
 
 /// On macOS, tighten the Seatbelt profile generated by `hanafubuki-agent-sandbox` so
 /// processes under `external` or `internal` network mode cannot bypass the local filtering
-/// proxy with direct outbound sockets.
-pub fn patch_macos_seatbelt_network(wrapped: &mut [String], mode: NetworkMode, proxy_port: u16) {
+/// proxy with direct outbound sockets. Fails closed (`Err`) if a Seatbelt profile is present
+/// but its network allow rules could not be replaced.
+pub fn patch_macos_seatbelt_network(
+    wrapped: &mut [String],
+    mode: NetworkMode,
+    proxy_port: u16,
+) -> Result<(), String> {
     if !mode.needs_proxy() {
-        return;
+        return Ok(());
     }
     if wrapped.first().map(String::as_str) != Some("/usr/bin/sandbox-exec") {
-        return;
+        return Ok(());
     }
     let Some(p_idx) = wrapped.iter().position(|a| a == "-p") else {
-        return;
+        return Err("seatbelt invocation missing -p policy argument".to_owned());
     };
     let Some(policy) = wrapped.get_mut(p_idx + 1) else {
-        return;
+        return Err("seatbelt invocation missing policy body".to_owned());
     };
-    let needle = "(allow network-outbound)\n(allow network-inbound)";
     let replacement = match mode {
         NetworkMode::External => format!(
             "(allow network-outbound (remote ip \"localhost:{proxy_port}\"))\n\
@@ -421,11 +473,24 @@ pub fn patch_macos_seatbelt_network(wrapped: &mut [String], mode: NetworkMode, p
              (allow network-inbound (local ip \"localhost:*\"))"
                 .to_owned()
         }
-        NetworkMode::All | NetworkMode::None => return,
+        NetworkMode::All | NetworkMode::None => return Ok(()),
     };
+    let needle = "(allow network-outbound)\n(allow network-inbound)";
     if policy.contains(needle) {
         *policy = policy.replace(needle, &replacement);
+        return Ok(());
     }
+    if policy.contains("(allow network-outbound)") {
+        let mut updated = policy.replace("(allow network-outbound)", &replacement);
+        updated = updated.replace("(allow network-inbound)\n", "");
+        updated = updated.replace("(allow network-inbound)", "");
+        *policy = updated;
+        return Ok(());
+    }
+    Err(format!(
+        "failed to tighten macOS Seatbelt network rules for mode {}",
+        mode.as_str()
+    ))
 }
 
 /// Environment variables directing sandboxed child processes through the local loopback
@@ -493,15 +558,34 @@ mod tests {
         ];
 
         let mut ext = base.clone();
-        patch_macos_seatbelt_network(&mut ext, NetworkMode::External, 45678);
+        patch_macos_seatbelt_network(&mut ext, NetworkMode::External, 45678).unwrap();
         assert!(ext[2].contains("(allow network-outbound (remote ip \"localhost:45678\"))"));
         assert!(!ext[2].contains("(allow network-outbound)\n"));
         assert!(!ext[2].contains("(allow network-inbound)"));
 
         let mut int = base;
-        patch_macos_seatbelt_network(&mut int, NetworkMode::Internal, 45678);
+        patch_macos_seatbelt_network(&mut int, NetworkMode::Internal, 45678).unwrap();
         assert!(int[2].contains("(allow network-outbound (remote ip \"localhost:*\"))"));
         assert!(int[2].contains("(allow network-inbound (local ip \"localhost:*\"))"));
         assert!(!int[2].contains("(allow network-outbound)\n"));
+
+        let mut unpatchable = vec![
+            "/usr/bin/sandbox-exec".to_owned(),
+            "-p".to_owned(),
+            "(version 1)\n(allow file-read*)".to_owned(),
+            "--".to_owned(),
+            "true".to_owned(),
+        ];
+        assert!(patch_macos_seatbelt_network(&mut unpatchable, NetworkMode::External, 45678).is_err());
+    }
+
+    #[test]
+    fn rewrites_plain_http_proxy_headers_with_connection_close() {
+        let raw = "GET http://example.com/a HTTP/1.1\r\nHost: example.com\r\nProxy-Connection: keep-alive\r\nConnection: keep-alive\r\nUser-Agent: test\r\n\r\n";
+        let rebuilt = rewrite_plain_http_request(raw, "GET", "/a", "HTTP/1.1");
+        assert!(rebuilt.starts_with("GET /a HTTP/1.1\r\n"));
+        assert!(!rebuilt.to_ascii_lowercase().contains("proxy-connection"));
+        assert!(!rebuilt.to_ascii_lowercase().contains("keep-alive"));
+        assert!(rebuilt.ends_with("Connection: close\r\n\r\n"));
     }
 }

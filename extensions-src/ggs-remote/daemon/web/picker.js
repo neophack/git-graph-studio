@@ -275,6 +275,16 @@ document.getElementById('password-form').addEventListener('submit', async (event
 });
 
 let sandboxToken = '';
+let sandboxRelockTimer;
+
+function lockRemoteSandbox(message = '') {
+	sandboxToken = '';
+	clearTimeout(sandboxRelockTimer);
+	document.getElementById('remote-sandbox-form').hidden = true;
+	document.getElementById('sandbox-unlock-form').hidden = false;
+	document.getElementById('rsb-error').textContent = '';
+	if (message) document.getElementById('sb-unlock-error').textContent = message;
+}
 
 document.getElementById('sandbox-unlock-form').addEventListener('submit', async (event) => {
 	event.preventDefault();
@@ -285,6 +295,9 @@ document.getElementById('sandbox-unlock-form').addEventListener('submit', async 
 	});
 	if (response.ok && response.data?.sandboxToken) {
 		sandboxToken = response.data.sandboxToken;
+		const ttlSecs = Number(response.data?.expiresInSecs) || 300;
+		clearTimeout(sandboxRelockTimer);
+		sandboxRelockTimer = setTimeout(() => lockRemoteSandbox(t('relocked')), ttlSecs * 1000);
 		document.getElementById('sb-unlock-totp').value = '';
 		const cfgRes = await fetch('api/sandbox/config', {
 			credentials: 'same-origin',
@@ -334,10 +347,7 @@ document.getElementById('remote-sandbox-form').addEventListener('submit', async 
 	if (response.ok) {
 		error.textContent = t('saved');
 	} else if (response.status === 403) {
-		sandboxToken = '';
-		document.getElementById('remote-sandbox-form').hidden = true;
-		document.getElementById('sandbox-unlock-form').hidden = false;
-		error.textContent = '';
+		lockRemoteSandbox(t('relocked'));
 	} else {
 		error.textContent = String(response.status);
 	}

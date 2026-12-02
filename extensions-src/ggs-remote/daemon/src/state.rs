@@ -61,9 +61,10 @@ pub const DOWNLOAD_TTL: Duration = Duration::from_secs(60);
 
 impl Tickets {
     pub fn issue_pair(&mut self) -> String {
+        let now = Instant::now();
+        self.pair.retain(|_, until| *until > now);
         let t = token(24);
-        self.pair
-            .insert(t.clone(), Instant::now() + PAIR_TICKET_TTL);
+        self.pair.insert(t.clone(), now + PAIR_TICKET_TTL);
         t
     }
 
@@ -76,8 +77,10 @@ impl Tickets {
     }
 
     pub fn issue_unlock(&mut self) -> String {
+        let now = Instant::now();
+        self.unlock.retain(|_, until| *until > now);
         let t = token(24);
-        self.unlock.insert(t.clone(), Instant::now() + UNLOCK_TTL);
+        self.unlock.insert(t.clone(), now + UNLOCK_TTL);
         t
     }
 
@@ -90,11 +93,11 @@ impl Tickets {
     /// Short-lived token bound to a remote session after passing 2FA (password + TOTP) to
     /// access or modify sandbox settings remotely.
     pub fn issue_sandbox_unlock(&mut self, session_token_hash: &str) -> String {
+        let now = Instant::now();
+        self.sandbox_unlock.retain(|_, (until, _)| *until > now);
         let t = token(24);
-        self.sandbox_unlock.insert(
-            t.clone(),
-            (Instant::now() + UNLOCK_TTL, session_token_hash.to_owned()),
-        );
+        self.sandbox_unlock
+            .insert(t.clone(), (now + UNLOCK_TTL, session_token_hash.to_owned()));
         t
     }
 
@@ -107,9 +110,11 @@ impl Tickets {
     }
 
     pub fn issue_download(&mut self, ticket: DownloadTicket) -> String {
+        let now = Instant::now();
+        self.download.retain(|_, (until, _)| *until > now);
         let t = token(24);
         self.download
-            .insert(t.clone(), (Instant::now() + DOWNLOAD_TTL, ticket));
+            .insert(t.clone(), (now + DOWNLOAD_TTL, ticket));
         t
     }
 

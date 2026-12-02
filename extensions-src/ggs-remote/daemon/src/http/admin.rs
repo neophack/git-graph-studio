@@ -118,7 +118,7 @@ pub fn status_json(daemon: &Daemon, open: bool) -> serde_json::Value {
         let all = qr_links(hub_base.as_deref(), &links);
         status["links"] = serde_json::json!(all);
         status["link"] = hub_base.or_else(|| links.first().cloned()).into();
-        let totp_secret = daemon.auth.totp_secret();
+        let totp_secret = daemon.auth.ensure_totp_secret();
         let totp_uri = daemon.auth.totp_uri();
         status["totpEnabled"] = serde_json::json!(totp_secret.is_some());
         status["totpSecret"] = serde_json::json!(totp_secret);
@@ -179,7 +179,10 @@ pub async fn password(
 pub async fn sandbox_get(State(daemon): State<Arc<Daemon>>, headers: HeaderMap) -> Response {
     admin_only!(daemon, headers);
     let cfg = crate::sandbox::SandboxConfig::load(&daemon.paths);
-    json_response(StatusCode::OK, serde_json::to_value(cfg).unwrap_or_default())
+    json_response(
+        StatusCode::OK,
+        serde_json::to_value(cfg).unwrap_or_default(),
+    )
 }
 
 pub async fn sandbox_put(

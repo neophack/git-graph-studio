@@ -263,6 +263,32 @@ impl Auth {
         }
     }
 
+    /// Ensure an existing password-protected installation has a persisted TOTP secret
+    /// without forcing a password reset (seamlessly upgrades pre-TOTP `auth.json` files).
+    pub fn ensure_totp_secret(&self) -> Option<String> {
+        if let Some(existing) = self.totp_secret() {
+            return Some(existing);
+        }
+        if !self.is_set() {
+            return None;
+        }
+        let secret = crate::totp::generate_secret();
+        let mut file = self.file.lock().unwrap();
+        if !file.totp_secret.is_empty() {
+            return Some(file.totp_secret.clone());
+        }
+        let mut next = file.clone();
+        next.totp_secret = secret.clone();
+        next.updated_at = crate::util::now_secs();
+        if let Ok(json) = serde_json::to_vec_pretty(&next) {
+            if write_private(&self.path, &json).is_ok() {
+                *file = next;
+                return Some(secret);
+            }
+        }
+        None
+    }
+
     /// Standard `otpauth://` URI for Google Authenticator.
     pub fn totp_uri(&self) -> Option<String> {
         let secret = self.totp_secret()?;

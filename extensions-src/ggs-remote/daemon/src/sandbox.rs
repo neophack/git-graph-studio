@@ -213,11 +213,29 @@ impl SandboxConfig {
     }
 }
 
+fn lexical_normalize(path: &Path) -> PathBuf {
+    use std::path::Component;
+    let mut out = PathBuf::new();
+    for comp in path.components() {
+        match comp {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if !out.pop() && !out.has_root() {
+                    out.push(comp.as_os_str());
+                }
+            }
+            other => out.push(other.as_os_str()),
+        }
+    }
+    out
+}
+
 fn lenient_canonical(path: &Path) -> PathBuf {
-    if let Ok(canon) = std::fs::canonicalize(path) {
+    let normalized = lexical_normalize(path);
+    if let Ok(canon) = std::fs::canonicalize(&normalized) {
         return canon;
     }
-    let mut cur = path.to_path_buf();
+    let mut cur = normalized;
     let mut tail = Vec::new();
     while !cur.exists() {
         if let Some(name) = cur.file_name() {
@@ -265,6 +283,17 @@ mod tests {
         assert_eq!(reloaded.remote_path_scope, "sandbox-only");
         assert!(reloaded.remote_path_allowed(&allowed.join("sub").to_string_lossy()));
         assert!(!reloaded.remote_path_allowed(&outside.to_string_lossy()));
+
+        // A `..` traversal through a non-existent segment must be rejected.
+        let escape = allowed
+            .join("nonexistent")
+            .join("..")
+            .join("..")
+            .join("secret");
+        assert!(
+            !reloaded.remote_path_allowed(&escape.to_string_lossy()),
+            "dotdot traversal through non-existent dir must be rejected"
+        );
 
         let mut all_cfg = reloaded;
         all_cfg

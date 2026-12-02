@@ -55,35 +55,52 @@ function resolveNetworkMode(fromDisk, cfg) {
 	return 'all';
 }
 
-function readConfigPayload(existing) {
+function readConfigPayload(existing, overrides = {}) {
 	const cfg = vscode.workspace.getConfiguration('ggsSandbox');
-	const fromDisk = existing || {};
+	const fromDisk = existing && typeof existing === 'object' ? existing : {};
 	const pickList = (key) => {
+		if (Array.isArray(overrides[key])) return overrides[key];
+		if (Array.isArray(fromDisk[key])) return fromDisk[key];
 		const v = cfg.get(key);
-		if (Array.isArray(v) && v.length > 0) return v;
-		return Array.isArray(fromDisk[key]) ? fromDisk[key] : [];
+		return Array.isArray(v) ? v : [];
 	};
-	const networkMode = resolveNetworkMode(fromDisk, cfg);
+	const validNet = new Set(['all', 'external', 'internal', 'none']);
+	const networkMode =
+		typeof overrides.networkMode === 'string' && validNet.has(overrides.networkMode)
+			? overrides.networkMode
+			: resolveNetworkMode(fromDisk, cfg);
+	const remotePathScope =
+		overrides.remotePathScope === 'all' || overrides.remotePathScope === 'sandbox-only'
+			? overrides.remotePathScope
+			: fromDisk.remotePathScope === 'all' || fromDisk.remotePathScope === 'sandbox-only'
+				? fromDisk.remotePathScope
+				: 'sandbox-only';
 	return {
-		enabled: fromDisk.enabled ?? cfg.get('enabled', true),
-		globalSandbox: fromDisk.globalSandbox ?? cfg.get('globalSandbox', false),
-		localMode: fromDisk.localMode ?? cfg.get('localMode', 'plugin'),
+		...fromDisk,
+		enabled: overrides.enabled ?? fromDisk.enabled ?? cfg.get('enabled', true),
+		globalSandbox: overrides.globalSandbox ?? fromDisk.globalSandbox ?? cfg.get('globalSandbox', false),
+		localMode: overrides.localMode ?? fromDisk.localMode ?? cfg.get('localMode', 'plugin'),
 		allowedPaths: pickList('allowedPaths'),
 		readablePaths: pickList('readablePaths'),
+		sandboxedFolders: pickList('sandboxedFolders'),
 		allowedCommands: pickList('allowedCommands'),
 		pathDirs: pickList('pathDirs'),
 		networkMode,
 		networkAccess: networkMode !== 'none',
+		remotePathScope,
 		pluginPath: extensionPath
 	};
 }
 
-function syncConfigToDisk() {
+function syncConfigToDisk(overrides = {}) {
 	try {
 		const target = configFilePath();
 		fs.mkdirSync(path.dirname(target), { recursive: true });
 		const existing = readExistingDiskConfig();
-		fs.writeFileSync(target, JSON.stringify(readConfigPayload(existing), null, 2) + '\n', 'utf8');
+		const payload = JSON.stringify(readConfigPayload(existing, overrides), null, 2) + '\n';
+		const tmp = `${target}.${process.pid}.${Date.now()}.tmp`;
+		fs.writeFileSync(tmp, payload, 'utf8');
+		fs.renameSync(tmp, target);
 	} catch {
 		// Non-fatal in restricted frames
 	}
@@ -108,9 +125,10 @@ function queryBackendStatus() {
 
 async function configureFlow() {
 	const cfg = vscode.workspace.getConfiguration('ggsSandbox');
-	const allowed = [...(Array.isArray(cfg.get('allowedPaths')) ? cfg.get('allowedPaths') : [])];
-	const localMode = cfg.get('localMode', 'plugin');
-	const networkMode = cfg.get('networkMode', 'all');
+	const disk = readConfigPayload(readExistingDiskConfig());
+	const allowed = [...disk.allowedPaths];
+	const localMode = disk.localMode;
+	const networkMode = disk.networkMode;
 	const pick = await vscode.window.showQuickPick(
 		[
 			{ label: '+ Add Allowed Local Path (Read/Write)', value: 'add-rw' },
@@ -135,7 +153,7 @@ async function configureFlow() {
 		if (!allowed.includes(dir)) {
 			allowed.push(dir);
 			await cfg.update('allowedPaths', allowed, vscode.ConfigurationTarget.Global);
-			syncConfigToDisk();
+			syncConfigToDisk({ allowedPaths: allowed });
 			vscode.window.showInformationMessage(`Sandbox allowed path added: ${dir}`);
 		}
 	} else if (pick.value === 'remove-rw') {
@@ -146,7 +164,7 @@ async function configureFlow() {
 		if (!target) return;
 		const next = allowed.filter((p) => p !== target.value);
 		await cfg.update('allowedPaths', next, vscode.ConfigurationTarget.Global);
-		syncConfigToDisk();
+		syncConfigToDisk({ allowedPaths: next });
 		vscode.window.showInformationMessage(`Sandbox allowed path removed: ${target.value}`);
 	} else if (pick.value === 'mode') {
 		const nextMode = await vscode.window.showQuickPick(
@@ -160,7 +178,7 @@ async function configureFlow() {
 		);
 		if (!nextMode) return;
 		await cfg.update('localMode', nextMode.label, vscode.ConfigurationTarget.Global);
-		syncConfigToDisk();
+		syncConfigToDisk({ localMode: nextMode.label });
 		vscode.window.showInformationMessage(`Sandbox mode set to: ${nextMode.label}`);
 	} else if (pick.value === 'network') {
 		const nextNet = await vscode.window.showQuickPick(
@@ -174,7 +192,7 @@ async function configureFlow() {
 		);
 		if (!nextNet) return;
 		await cfg.update('networkMode', nextNet.label, vscode.ConfigurationTarget.Global);
-		syncConfigToDisk();
+		syncConfigToDisk({ networkMode: nextNet.label });
 		vscode.window.showInformationMessage(`Sandbox network mode set to: ${nextNet.label}`);
 	} else if (pick.value === 'status') {
 		await showStatus();

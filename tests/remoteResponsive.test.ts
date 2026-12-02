@@ -457,7 +457,7 @@ describe('navigation rail', () => {
 		// tablet's left rail must also carry Search, Extensions and Terminal): the
 		// launchers and containers ride between Changes and Terminal
 		// when installed.
-		expect(ids()).toEqual(['explorer', 'editor', 'search', 'scm', 'panel', 'extensions', 'analysis']);
+		expect(ids()).toEqual(['explorer', 'editor', 'search', 'scm', 'panel', 'extensions', 'analysis', 'sandbox']);
 		expect(rail.querySelector<HTMLButtonElement>('button[data-tab="extensions"]')!.getAttribute('aria-label')).toBe('Extensions');
 		expect(rail.querySelector<HTMLButtonElement>('button[data-tab="panel"]')!.getAttribute('aria-label')).toBe('Terminal');
 		// The landscape phone's rail keeps the capped five — its height is the scarce side.
@@ -864,12 +864,12 @@ describe('horizontal pager', () => {
 		for (const item of document.querySelectorAll<HTMLElement>('#activitybar .activity-item')) {
 			item.classList.toggle('active', item.dataset.view === 'extensions');
 		}
-		expect(currentPage()).toBe('extensions');
-		touch(sidebar, 'pointerdown', 60);
-		touch(sidebar, 'pointermove', 180);
-		touch(sidebar, 'pointerup', 260);
-		await vi.advanceTimersByTimeAsync(130 + 190 + 10);
-		expect(ran).toContain('workbench.showSearch');
+	expect(currentPage()).toBe('extensions');
+	touch(sidebar, 'pointerdown', 60);
+	touch(sidebar, 'pointermove', 180);
+	touch(sidebar, 'pointerup', 260);
+	await vi.advanceTimersByTimeAsync(130 + 190 + 10);
+	expect(ran).toContain('workbench.showSearch');
 		vi.useRealTimers();
 	});
 
