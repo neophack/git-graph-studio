@@ -1413,6 +1413,7 @@ export const zhCn: typeof en = {
 	'remote.nav.label': '页面',
 	'remote.page.scm': '源代码管理',
 	'remote.page.analysis': '代码分析',
+	'remote.page.symbols': '符号',
 	'remote.page.extensions': '扩展',
 	'remote.appbar.changes': '{0} 个变更',
 	'remote.appbar.noChanges': '没有变更',

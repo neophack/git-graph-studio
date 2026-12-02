@@ -18,13 +18,19 @@
    desktop; a finger has no hover. */
 :root.remote-shell[data-pointer="coarse"] .pane-header .actions { visibility: visible !important; }
 
-/* ---------- Tablet: the side bar becomes a drawer over the editor ---------- */
-:root.remote-shell[data-form-factor="tablet"] #sidebar:not([hidden]) {
+/* ---------- Full-viewport height stability across iOS / iPadOS Safari ---------- */
+:root.remote-shell body {
+	height: 100dvh;
+	height: var(--vvh, 100vh);
+}
+
+/* ---------- Tablet: fallback overlay drawer before layout host settles ---------- */
+:root.remote-shell[data-form-factor="tablet"]:not([data-layout="tablet-landscape"]) #sidebar:not([hidden]) {
 	position: fixed; z-index: 40; left: var(--activity-size); top: 35px; bottom: var(--status-height);
 	width: min(360px, 70vw) !important;
-	box-shadow: 0 0 16px rgba(0, 0, 0, 0.35);
+	box-shadow: 0 8px 28px rgba(0, 0, 0, 0.38);
 }
-:root.remote-shell[data-form-factor="tablet"] #sidebarSash { display: none !important; }
+:root.remote-shell[data-form-factor="tablet"]:not([data-layout="tablet-landscape"]) #sidebarSash { display: none !important; }
 
 /* ===================================================================================
    Phone: an app, not a shrunken desktop. One column of full-screen pages (pages.ts):
@@ -38,11 +44,14 @@
 	--row-height: 40px;
 	--tab-height: 40px;
 	--ggs-sep: var(--vscode-widget-border, var(--vscode-panel-border, rgba(128, 128, 128, 0.25)));
+	--ggs-sep-subtle: rgba(128, 128, 128, 0.16);
 	--ggs-accent: var(--vscode-activityBar-activeBorder, var(--vscode-focusBorder));
 	--ggs-muted: var(--vscode-descriptionForeground);
 	--ggs-press: var(--vscode-toolbar-activeBackground, var(--vscode-toolbar-hoverBackground, rgba(128, 128, 128, 0.2)));
 	--ggs-dirty: var(--vscode-gitDecoration-modifiedResourceForeground, #e2c08d);
 	--ggs-ease: cubic-bezier(0.2, 0.8, 0.2, 1);
+	--ggs-spring: cubic-bezier(0.22, 1, 0.36, 1);
+	--ggs-shadow-elevated: 0 12px 36px rgba(0, 0, 0, 0.38), 0 2px 8px rgba(0, 0, 0, 0.2);
 	/* No double-tap zoom delay; no pull-to-refresh (it would reload the workbench). */
 	touch-action: manipulation;
 	overscroll-behavior: none;
@@ -88,27 +97,37 @@
 .ggs-appbar {
 	flex: none; display: flex; align-items: center; gap: 2px; position: relative; z-index: 50;
 	height: calc(var(--ggs-appbar-h) + env(safe-area-inset-top));
-	padding: env(safe-area-inset-top) max(4px, env(safe-area-inset-right)) 0 max(4px, env(safe-area-inset-left));
+	padding: env(safe-area-inset-top) max(6px, env(safe-area-inset-right)) 0 max(6px, env(safe-area-inset-left));
 	box-sizing: border-box;
 	background: var(--vscode-titleBar-activeBackground, var(--vscode-sideBar-background));
 	color: var(--vscode-titleBar-activeForeground, var(--vscode-foreground));
 	border-bottom: 1px solid var(--vscode-titleBar-border, var(--ggs-sep));
-	user-select: none;
+	user-select: none; -webkit-user-select: none;
+}
+@supports (backdrop-filter: blur(12px)) {
+	.ggs-appbar { backdrop-filter: blur(14px) saturate(1.15); -webkit-backdrop-filter: blur(14px) saturate(1.15); }
 }
 .ggs-appbar-btn {
 	width: 44px; height: 44px; flex: none; display: inline-flex; align-items: center; justify-content: center;
-	padding: 0; border: 0; border-radius: 12px; background: transparent; color: inherit;
+	padding: 0; border: 0; border-radius: 12px; background: transparent; color: inherit; cursor: pointer;
+	transition: background-color 140ms var(--ggs-ease), transform 120ms var(--ggs-ease);
 }
 .ggs-appbar-btn .codicon { font-size: 20px; }
-.ggs-appbar-btn:active { background: var(--ggs-press); }
-.ggs-appbar-actions { display: flex; align-items: center; flex: none; }
+.ggs-appbar-btn:active { background: var(--ggs-press); transform: scale(0.92); }
+.ggs-appbar-btn:focus-visible { outline: 2px solid var(--ggs-accent, var(--vscode-focusBorder)); outline-offset: -2px; }
+.ggs-appbar-actions { display: flex; align-items: center; gap: 2px; flex: none; }
 .ggs-appbar-heading {
 	flex: 1; min-width: 0; height: 44px; display: flex; flex-direction: column; align-items: flex-start; justify-content: center;
-	padding: 0 8px; border: 0; border-radius: 10px; background: transparent; color: inherit; text-align: left; cursor: default;
+	padding: 0 10px; border: 0; border-radius: 12px; background: transparent; color: inherit; text-align: left; cursor: default;
+	transition: background-color 140ms var(--ggs-ease);
 }
 .ggs-appbar-heading.switcher { cursor: pointer; }
 .ggs-appbar-heading.switcher:active { background: var(--ggs-press); }
-.ggs-appbar-heading .title { display: flex; align-items: center; gap: 6px; max-width: 100%; font-size: 16px; font-weight: 600; line-height: 21px; }
+.ggs-appbar-heading:focus-visible { outline: 2px solid var(--ggs-accent, var(--vscode-focusBorder)); outline-offset: -2px; }
+.ggs-appbar-heading .title { display: flex; align-items: center; gap: 6px; max-width: 100%; font-size: 16px; font-weight: 600; letter-spacing: -0.01em; line-height: 21px; }
+@media (hover: hover) {
+	.ggs-appbar-btn:hover, .ggs-appbar-heading.switcher:hover { background: var(--vscode-toolbar-hoverBackground, rgba(128, 128, 128, 0.14)); }
+}
 .ggs-appbar-heading .title .text { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .ggs-appbar-heading .chevron { font-size: 14px; opacity: 0.7; }
 .ggs-appbar-heading .chevron[hidden] { display: none !important; }
@@ -131,22 +150,27 @@
 :root[data-keyboard] .ggs-bottom-tabs { display: none; }
 .ggs-bottom-tabs button {
 	flex: 1 1 0; min-width: 0; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 3px;
-	padding: 6px 2px 4px; border: 0; background: none;
+	padding: 6px 2px 4px; border: 0; background: none; cursor: pointer;
 	color: var(--vscode-activityBar-inactiveForeground, var(--ggs-muted)); font-size: 11px;
+	transition: color 150ms var(--ggs-ease);
 }
+.ggs-bottom-tabs button:focus-visible { outline: 2px solid var(--ggs-accent, var(--vscode-focusBorder)); outline-offset: -3px; border-radius: 10px; }
 .ggs-bottom-tabs .pill {
-	position: relative; width: 56px; max-width: 100%; height: 30px; border-radius: 15px;
+	position: relative; width: 56px; max-width: 100%; height: 30px; border-radius: 999px;
 	display: flex; align-items: center; justify-content: center;
-	transition: background-color 160ms var(--ggs-ease);
+	transition: background-color 180ms var(--ggs-ease), transform 140ms var(--ggs-ease);
 }
-.ggs-bottom-tabs button:active .pill { background: var(--ggs-press); }
+.ggs-bottom-tabs button:active .pill { background: var(--ggs-press); transform: scale(0.9); }
 .ggs-bottom-tabs button.active { color: var(--vscode-activityBar-foreground, var(--vscode-foreground)); }
 .ggs-bottom-tabs button.active .pill { background: var(--vscode-list-inactiveSelectionBackground, var(--ggs-press)); }
 @supports (background: color-mix(in srgb, red 50%, transparent)) {
-	.ggs-bottom-tabs button.active .pill { background: color-mix(in srgb, var(--ggs-accent) 24%, transparent); }
+	.ggs-bottom-tabs button.active .pill { background: color-mix(in srgb, var(--ggs-accent) 22%, transparent); }
 }
-.ggs-bottom-tabs .codicon { font-size: 22px; }
-.ggs-bottom-tabs .ext-icon { width: 22px; height: 22px; object-fit: contain; }
+@media (hover: hover) {
+	.ggs-bottom-tabs button:not(.active):hover .pill { background: var(--vscode-toolbar-hoverBackground, rgba(128, 128, 128, 0.14)); }
+}
+.ggs-bottom-tabs .codicon { font-size: 21px; }
+.ggs-bottom-tabs .ext-icon { width: 21px; height: 21px; object-fit: contain; }
 .ext-icon-mask {
 	display: inline-block;
 	background-color: currentColor;
@@ -157,17 +181,14 @@
 .ggs-bottom-tabs button.active .label { font-weight: 600; }
 .ggs-bottom-tabs .badge {
 	position: absolute; top: -3px; left: calc(50% + 5px);
-	min-width: 16px; height: 16px; padding: 0 4px; box-sizing: border-box; border-radius: 8px;
+	min-width: 16px; height: 16px; padding: 0 4px; box-sizing: border-box; border-radius: 999px;
 	background: var(--vscode-activityBarBadge-background); color: var(--vscode-activityBarBadge-foreground);
-	font-size: 10px; font-weight: 600; line-height: 16px; text-align: center;
+	font-size: 10px; font-weight: 600; line-height: 16px; text-align: center; font-variant-numeric: tabular-nums;
 	box-shadow: 0 0 0 2px var(--vscode-activityBar-background, var(--vscode-sideBar-background));
 }
 .ggs-bottom-tabs .badge[hidden] { display: none; }
 /* An unsaved editor: the count wears the modified colour. */
 .ggs-bottom-tabs .badge.dirty { background: var(--ggs-dirty); color: #1f1f1f; }
-/* The pill answers the finger with a press-down of its own beside the colour. */
-.ggs-bottom-tabs .pill { transition: background-color 160ms var(--ggs-ease), transform 160ms var(--ggs-ease); }
-.ggs-bottom-tabs button:active .pill { transform: scale(0.88); }
 
 /* ---------- The horizontal pager (swipeNav.ts) ----------
    A sideways drag over the page column follows the finger: the column translates, an edge
@@ -175,7 +196,7 @@
    page out in the swipe direction, the destination in from the other side). The bars stay
    put — only the page moves, the Material tab-pager shape. The arrangement clips so the
    translated page never pokes a horizontal scrollbar out of the viewport. */
-:root.remote-shell[data-page-stack] .ggs-arrange { overflow: clip; }
+:root.remote-shell[data-page-stack] .ggs-arrange { overflow: hidden; overflow: clip; }
 #workbench.ggs-swipe-drag { will-change: transform; }
 #workbench.ggs-swipe-drag::before,
 #workbench.ggs-swipe-drag::after {
@@ -239,60 +260,72 @@
 	padding: max(32px, 7vh) max(20px, env(safe-area-inset-right)) 32px max(20px, env(safe-area-inset-left));
 	background: var(--vscode-editor-background); text-align: center;
 }
-.ggs-editor-empty .inner { margin: 0 auto; width: 100%; max-width: 400px; display: flex; flex-direction: column; align-items: stretch; }
+.ggs-editor-empty .inner { margin: 0 auto; width: 100%; max-width: 440px; display: flex; flex-direction: column; align-items: stretch; }
+:root[data-layout="tablet-portrait"] .ggs-editor-empty .inner { max-width: 540px; }
 .ggs-editor-empty .mark {
-	align-self: center; width: 56px; height: 56px; border-radius: 16px;
+	align-self: center; width: 60px; height: 60px; border-radius: 18px;
 	display: grid; place-items: center;
+	border: 1px solid var(--ggs-sep-subtle, rgba(128, 128, 128, 0.16));
 	background: var(--vscode-list-inactiveSelectionBackground, rgba(128, 128, 128, 0.15));
 }
 @supports (background: color-mix(in srgb, red 50%, transparent)) {
-	.ggs-editor-empty .mark { background: color-mix(in srgb, var(--ggs-accent, var(--vscode-focusBorder)) 15%, transparent); }
+	.ggs-editor-empty .mark {
+		background: color-mix(in srgb, var(--ggs-accent, var(--vscode-focusBorder)) 14%, transparent);
+		border-color: color-mix(in srgb, var(--ggs-accent, var(--vscode-focusBorder)) 28%, transparent);
+	}
 }
-.ggs-editor-empty .mark .codicon { font-size: 27px; color: var(--ggs-accent, var(--vscode-focusBorder)); }
-.ggs-editor-empty .title { margin-top: 14px; font-size: 19px; font-weight: 600; }
+.ggs-editor-empty .mark .codicon { font-size: 28px; color: var(--ggs-accent, var(--vscode-focusBorder)); }
+.ggs-editor-empty .title { margin-top: 14px; font-size: 20px; font-weight: 600; letter-spacing: -0.015em; }
 .ggs-editor-empty .subtitle { margin-top: 4px; font-size: 13px; color: var(--vscode-descriptionForeground, var(--ggs-muted)); }
 .ggs-editor-empty .subtitle:empty, .ggs-editor-empty .subtitle[hidden] { display: none; }
 /* The repository card: the branch, ahead/behind and the pending changes — one tap from
    the Source Control page. */
 .ggs-editor-empty .ggs-empty-repo {
-	display: flex; align-items: center; gap: 8px; min-height: 52px; margin-top: 20px; padding: 0 12px;
-	border: 1px solid var(--vscode-input-border, var(--ggs-sep)); border-radius: 12px;
+	display: flex; align-items: center; gap: 10px; min-height: 54px; margin-top: 22px; padding: 0 14px;
+	border: 1px solid var(--vscode-input-border, var(--ggs-sep)); border-radius: 14px;
 	background: var(--vscode-editorWidget-background, var(--vscode-sideBar-background));
-	color: var(--vscode-foreground); text-align: left;
+	color: var(--vscode-foreground); text-align: left; cursor: pointer;
+	transition: background-color 140ms var(--ggs-ease), border-color 140ms var(--ggs-ease), transform 120ms var(--ggs-ease);
 }
 .ggs-editor-empty .ggs-empty-repo[hidden] { display: none; }
 .ggs-editor-empty .ggs-empty-repo > .codicon-git-branch { flex: none; font-size: 16px; color: var(--vscode-gitDecoration-untrackedResourceForeground, var(--ggs-accent, inherit)); }
 .ggs-editor-empty .ggs-empty-repo .name { flex: 1 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 14px; font-weight: 600; }
-.ggs-editor-empty .ggs-empty-repo .meta { flex: none; display: inline-flex; align-items: center; gap: 2px; font-size: 12px; color: var(--vscode-descriptionForeground); }
+.ggs-editor-empty .ggs-empty-repo .meta { flex: none; display: inline-flex; align-items: center; gap: 2px; font-size: 12px; color: var(--vscode-descriptionForeground); font-variant-numeric: tabular-nums; }
 .ggs-editor-empty .ggs-empty-repo .meta:empty { display: none; }
 .ggs-editor-empty .ggs-empty-repo .meta .pair { display: inline-flex; align-items: center; gap: 2px; }
 .ggs-editor-empty .ggs-empty-repo .meta .pair + .pair { margin-left: 6px; }
 .ggs-editor-empty .ggs-empty-repo .meta .codicon { font-size: 13px; }
 .ggs-editor-empty .ggs-empty-repo .chip {
-	flex: none; min-width: 20px; height: 20px; padding: 0 7px; box-sizing: border-box; border-radius: 10px;
+	flex: none; min-width: 22px; height: 22px; padding: 0 8px; box-sizing: border-box; border-radius: 999px;
 	background: var(--vscode-badge-background); color: var(--vscode-badge-foreground);
-	font-size: 11px; font-weight: 600; line-height: 20px; white-space: nowrap;
+	font-size: 11px; font-weight: 600; line-height: 22px; white-space: nowrap; font-variant-numeric: tabular-nums;
 }
 .ggs-editor-empty .ggs-empty-repo .chip.clean { background: var(--ggs-accent, var(--vscode-focusBorder)); color: #ffffff; }
 .ggs-editor-empty .ggs-empty-repo .chev { flex: none; font-size: 16px; color: var(--vscode-descriptionForeground); }
-.ggs-editor-empty .ggs-empty-repo:active { background: var(--vscode-list-hoverBackground, var(--ggs-press)); }
+.ggs-editor-empty .ggs-empty-repo:active { background: var(--vscode-list-hoverBackground, var(--ggs-press)); transform: scale(0.985); }
+.ggs-editor-empty .ggs-empty-repo:focus-visible { outline: 2px solid var(--ggs-accent, var(--vscode-focusBorder)); outline-offset: 1px; }
 /* The three ways to something open, as tiles. */
-.ggs-editor-empty .tiles { display: grid; grid-template-columns: repeat(3, 1fr); gap: 8px; margin-top: 12px; }
+.ggs-editor-empty .tiles { display: grid; grid-template-columns: repeat(3, 1fr); gap: 10px; margin-top: 14px; }
 .ggs-editor-empty .tiles button {
-	display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 8px;
-	min-height: 88px; padding: 14px 6px 12px; border-radius: 12px;
+	display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 9px;
+	min-height: 92px; padding: 14px 8px 12px; border-radius: 14px; cursor: pointer;
 	border: 1px solid var(--vscode-button-border, var(--ggs-sep));
-	background: var(--vscode-button-secondaryBackground, transparent);
+	background: var(--vscode-editorWidget-background, var(--vscode-button-secondaryBackground, transparent));
 	color: var(--vscode-button-secondaryForeground, inherit);
 	font-size: 13px; font-weight: 500;
+	transition: background-color 140ms var(--ggs-ease), border-color 140ms var(--ggs-ease), transform 120ms var(--ggs-ease);
 }
-.ggs-editor-empty .tiles button:active { background: var(--ggs-press, rgba(128, 128, 128, 0.2)); }
+.ggs-editor-empty .tiles button:active { background: var(--ggs-press, rgba(128, 128, 128, 0.2)); transform: scale(0.96); }
+.ggs-editor-empty .tiles button:focus-visible { outline: 2px solid var(--ggs-accent, var(--vscode-focusBorder)); outline-offset: 1px; }
+@media (hover: hover) {
+	.ggs-editor-empty .ggs-empty-repo:hover, .ggs-editor-empty .tiles button:hover { background: var(--vscode-list-hoverBackground, var(--ggs-press)); }
+}
 .ggs-editor-empty .tiles .glyph {
-	width: 36px; height: 36px; border-radius: 10px; display: grid; place-items: center;
+	width: 38px; height: 38px; border-radius: 11px; display: grid; place-items: center;
 	background: var(--vscode-list-inactiveSelectionBackground, rgba(128, 128, 128, 0.15));
 }
 @supports (background: color-mix(in srgb, red 50%, transparent)) {
-	.ggs-editor-empty .tiles .glyph { background: color-mix(in srgb, var(--ggs-accent, var(--vscode-focusBorder)) 13%, transparent); }
+	.ggs-editor-empty .tiles .glyph { background: color-mix(in srgb, var(--ggs-accent, var(--vscode-focusBorder)) 14%, transparent); }
 }
 .ggs-editor-empty .tiles .glyph .codicon { font-size: 19px; color: var(--ggs-accent, var(--vscode-focusBorder)); }
 .ggs-editor-empty .tiles button.primary .glyph { background: var(--vscode-button-background); }
@@ -301,7 +334,7 @@
 /* The lists: what is already open, and this device's recents. */
 .ggs-editor-empty .open-list, .ggs-editor-empty .recent-list { margin-top: 24px; text-align: left; }
 .ggs-editor-empty .open-list:empty, .ggs-editor-empty .recent-list:empty { display: none; }
-.ggs-editor-empty .section { padding: 0 4px 6px; font-size: 11px; font-weight: 600; letter-spacing: 0.06em; text-transform: uppercase; color: var(--ggs-muted); }
+.ggs-editor-empty .section { padding: 0 6px 8px; font-size: 11px; font-weight: 600; letter-spacing: 0.06em; text-transform: uppercase; color: var(--ggs-muted); }
 
 /* The editor's lock toggle in the app bar (editLock.ts): a phone opens files read-only; the
    open lock is tinted so an editable file reads at a glance. */
@@ -311,7 +344,7 @@
 /* The editing row above the keyboard (editorAccessory.ts). */
 .ggs-editor-accessory {
 	display: none; flex: none; gap: 6px; align-items: center;
-	padding: 5px max(6px, env(safe-area-inset-right)) 5px max(6px, env(safe-area-inset-left));
+	padding: 6px max(8px, env(safe-area-inset-right)) max(6px, env(safe-area-inset-bottom)) max(8px, env(safe-area-inset-left));
 	overflow-x: auto; scrollbar-width: none;
 	background: var(--vscode-editorWidget-background, var(--vscode-sideBar-background));
 	border-top: 1px solid var(--ggs-sep);
@@ -320,14 +353,16 @@
 :root[data-keyboard][data-editor-focus] .ggs-editor-accessory:not([hidden]) { display: flex; }
 .ggs-editor-accessory button {
 	flex: none; display: inline-flex; align-items: center; justify-content: center; gap: 4px;
-	min-width: 44px; height: 38px; padding: 0 10px; border-radius: 8px;
-	border: 1px solid var(--vscode-input-border, transparent);
+	min-width: 44px; height: 38px; padding: 0 11px; border-radius: 9px; cursor: pointer;
+	border: 1px solid var(--vscode-input-border, var(--ggs-sep-subtle, rgba(128, 128, 128, 0.18)));
 	background: var(--vscode-button-secondaryBackground, var(--vscode-input-background));
 	color: var(--vscode-button-secondaryForeground, var(--vscode-foreground));
-	font-size: 13px;
+	box-shadow: 0 1px 0 rgba(0, 0, 0, 0.18);
+	font-size: 13px; font-weight: 500;
+	transition: background-color 110ms var(--ggs-ease), transform 100ms var(--ggs-ease);
 }
 .ggs-editor-accessory button .codicon { font-size: 17px; }
-.ggs-editor-accessory button:active { background: var(--vscode-button-background); color: var(--vscode-button-foreground); }
+.ggs-editor-accessory button:active { background: var(--vscode-button-background); color: var(--vscode-button-foreground); transform: scale(0.94); }
 .ggs-editor-accessory button[data-key="done"] { margin-left: auto; }
 
 /* ---------- Side-view pages (Files, Search, Changes, an extension's) ---------- */
@@ -387,7 +422,7 @@
 
 /* The terminal's extra key row, at the page's foot — on the Terminal view only. */
 .ggs-terminal-keys {
-	display: flex; gap: 6px; padding: 5px max(6px, env(safe-area-inset-right)) 5px max(6px, env(safe-area-inset-left));
+	display: flex; gap: 6px; padding: 6px max(8px, env(safe-area-inset-right)) max(6px, env(safe-area-inset-bottom)) max(8px, env(safe-area-inset-left));
 	overflow-x: auto; flex: none; scrollbar-width: none;
 	background: var(--vscode-panel-background); border-top: 1px solid var(--vscode-panel-border);
 }
@@ -395,59 +430,82 @@
 .ggs-terminal-keys[hidden] { display: none; }
 :root[data-panel-view]:not([data-panel-view="terminal"]):not([data-panel-view=""]) .ggs-terminal-keys { display: none; }
 .ggs-terminal-keys button {
-	flex: none; min-width: 44px; min-height: 38px; padding: 0 10px; border-radius: 8px; font-size: 13px;
+	flex: none; min-width: 44px; min-height: 38px; padding: 0 11px; border-radius: 9px; font-size: 13px; font-weight: 500; cursor: pointer;
 	background: var(--vscode-button-secondaryBackground, var(--vscode-input-background));
 	color: var(--vscode-button-secondaryForeground, var(--vscode-foreground));
-	border: 1px solid var(--vscode-input-border, transparent);
+	border: 1px solid var(--vscode-input-border, var(--ggs-sep-subtle, rgba(128, 128, 128, 0.18)));
+	box-shadow: 0 1px 0 rgba(0, 0, 0, 0.18);
+	transition: background-color 110ms var(--ggs-ease), transform 100ms var(--ggs-ease);
 }
-.ggs-terminal-keys button:active { background: var(--vscode-button-hoverBackground, var(--vscode-button-background)); color: var(--vscode-button-foreground); }
-.ggs-terminal-keys button.on { background: var(--vscode-button-background); color: var(--vscode-button-foreground); }
+.ggs-terminal-keys button:active { background: var(--vscode-button-hoverBackground, var(--vscode-button-background)); color: var(--vscode-button-foreground); transform: scale(0.94); }
+.ggs-terminal-keys button.on { background: var(--vscode-button-background); color: var(--vscode-button-foreground); border-color: transparent; }
 
 /* ---------- Bottom sheets (actionSheet.ts) ---------- */
 .ggs-action-sheet-backdrop {
 	position: fixed; inset: 0; z-index: 1000; display: flex; align-items: flex-end; justify-content: center;
-	background: rgba(0, 0, 0, 0); transition: background-color 200ms ease;
+	background: rgba(0, 0, 0, 0); transition: background-color 220ms var(--ggs-ease, ease);
 }
-.ggs-action-sheet-backdrop.open { background: rgba(0, 0, 0, 0.45); }
+.ggs-action-sheet-backdrop.open { background: rgba(0, 0, 0, 0.48); }
+@supports (backdrop-filter: blur(4px)) {
+	.ggs-action-sheet-backdrop.open { backdrop-filter: blur(4px); -webkit-backdrop-filter: blur(4px); }
+}
 .ggs-action-sheet {
 	width: 100%; max-width: 560px; display: flex; flex-direction: column;
 	max-height: min(82vh, calc(var(--vvh, 100vh) - 40px));
 	padding-bottom: env(safe-area-inset-bottom); box-sizing: border-box;
 	background: var(--vscode-menu-background, var(--vscode-editorWidget-background));
 	color: var(--vscode-menu-foreground, var(--vscode-foreground));
-	border: 1px solid var(--vscode-menu-border, transparent); border-bottom: 0;
-	border-top-left-radius: 16px; border-top-right-radius: 16px;
-	box-shadow: 0 -8px 28px rgba(0, 0, 0, 0.35);
-	transform: translateY(100%); transition: transform 260ms var(--ggs-ease, ease-out);
-	user-select: none;
+	border: 1px solid var(--vscode-menu-border, var(--ggs-sep, rgba(128, 128, 128, 0.2))); border-bottom: 0;
+	border-top-left-radius: 20px; border-top-right-radius: 20px;
+	box-shadow: 0 -10px 36px rgba(0, 0, 0, 0.38), inset 0 1px 0 rgba(255, 255, 255, 0.06);
+	transform: translateY(100%); transition: transform 280ms var(--ggs-spring, cubic-bezier(0.22, 1, 0.36, 1));
+	user-select: none; -webkit-user-select: none;
+}
+/* On tablet and wide viewports, present sheets as a centered floating card. */
+@media (min-width: 600px) {
+	.ggs-action-sheet {
+		max-width: 480px;
+		margin-bottom: max(20px, env(safe-area-inset-bottom));
+		padding-bottom: 4px;
+		border-radius: 20px;
+		border-bottom: 1px solid var(--vscode-menu-border, var(--ggs-sep, rgba(128, 128, 128, 0.2)));
+		box-shadow: var(--ggs-shadow-elevated, 0 12px 36px rgba(0, 0, 0, 0.38));
+	}
 }
 .ggs-action-sheet-backdrop.open .ggs-action-sheet { transform: none; }
 .ggs-action-sheet.dragging { transition: none; }
-.ggs-action-sheet .grabber { flex: none; width: 36px; height: 5px; margin: 8px auto 4px; border-radius: 3px; background: var(--vscode-scrollbarSlider-background, rgba(128, 128, 128, 0.45)); touch-action: none; }
+.ggs-action-sheet .grabber { flex: none; width: 38px; height: 4px; margin: 9px auto 5px; border-radius: 999px; background: var(--vscode-scrollbarSlider-background, rgba(128, 128, 128, 0.45)); touch-action: none; }
 .ggs-sheet-header {
-	flex: none; display: flex; align-items: center; gap: 4px; min-height: 48px; padding: 0 8px 4px 20px;
+	flex: none; display: flex; align-items: center; gap: 4px; min-height: 48px; padding: 0 8px 6px 20px;
 	border-bottom: 1px solid var(--vscode-menu-separatorBackground, var(--ggs-sep, rgba(128, 128, 128, 0.25)));
 	touch-action: none;
 }
 .ggs-sheet-header > .ggs-sheet-btn:first-child { margin-left: -14px; }
 .ggs-sheet-header .titles { flex: 1; min-width: 0; }
-.ggs-sheet-header .title { font-size: 15px; font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.ggs-sheet-header .title { font-size: 15px; font-weight: 600; letter-spacing: -0.01em; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .ggs-sheet-header .subtitle { font-size: 12px; color: var(--vscode-descriptionForeground); }
 .ggs-sheet-btn {
 	flex: none; width: 44px; height: 44px; display: inline-flex; align-items: center; justify-content: center;
-	padding: 0; border: 0; border-radius: 12px; background: transparent; color: inherit;
+	padding: 0; border: 0; border-radius: 12px; background: transparent; color: inherit; cursor: pointer;
+	transition: background-color 130ms var(--ggs-ease);
 }
 .ggs-sheet-btn .codicon { font-size: 18px; }
 .ggs-sheet-btn:active { background: var(--ggs-press, rgba(128, 128, 128, 0.2)); }
+.ggs-sheet-btn:focus-visible { outline: 2px solid var(--ggs-accent, var(--vscode-focusBorder)); outline-offset: -2px; }
 .ggs-sheet-body { flex: 1 1 auto; min-height: 0; overflow-y: auto; overscroll-behavior: contain; padding: 4px 0 6px; }
 .ggs-action-sheet .row {
-	display: flex; align-items: center; gap: 12px; width: 100%; min-height: 48px; padding: 0 20px;
+	display: flex; align-items: center; gap: 12px; width: 100%; min-height: 48px; padding: 0 20px; cursor: pointer;
 	text-align: left; background: none; border: 0; color: inherit; font-size: 15px;
+	transition: background-color 110ms var(--ggs-ease);
 }
 .ggs-action-sheet .row .label { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .ggs-action-sheet .row .trail { font-size: 16px; opacity: 0.7; }
 .ggs-action-sheet .row.checked .codicon-check { color: var(--ggs-accent, var(--vscode-focusBorder)); opacity: 1; }
 .ggs-action-sheet .row:active:not(:disabled) { background: var(--vscode-menu-selectionBackground, var(--vscode-list-hoverBackground)); color: var(--vscode-menu-selectionForeground, inherit); }
+.ggs-action-sheet .row:focus-visible { outline: 2px solid var(--ggs-accent, var(--vscode-focusBorder)); outline-offset: -2px; }
+@media (hover: hover) {
+	.ggs-action-sheet .row:hover:not(:disabled), .ggs-sheet-btn:hover { background: var(--vscode-list-hoverBackground, rgba(128, 128, 128, 0.14)); }
+}
 .ggs-action-sheet .row:disabled { opacity: 0.4; }
 .ggs-action-sheet .row.cancel { justify-content: center; font-weight: 600; margin-top: 4px; border-top: 1px solid var(--vscode-menu-separatorBackground, var(--vscode-panel-border)); }
 .ggs-action-sheet .separator { height: 1px; margin: 4px 20px; background: var(--vscode-menu-separatorBackground, var(--vscode-panel-border)); }
@@ -470,33 +528,45 @@
 .ggs-editor-empty .ggs-editor-row { border-radius: 10px; padding-left: 12px; }
 
 /* ---------- The navigation drawer (navDrawer.ts) ---------- */
-.ggs-drawer-backdrop { position: fixed; inset: 0; z-index: 900; background: rgba(0, 0, 0, 0); transition: background-color 200ms ease; }
-.ggs-drawer-backdrop.open { background: rgba(0, 0, 0, 0.45); }
+.ggs-drawer-backdrop { position: fixed; inset: 0; z-index: 900; background: rgba(0, 0, 0, 0); transition: background-color 220ms var(--ggs-ease, ease); }
+.ggs-drawer-backdrop.open { background: rgba(0, 0, 0, 0.48); }
+@supports (backdrop-filter: blur(4px)) {
+	.ggs-drawer-backdrop.open { backdrop-filter: blur(4px); -webkit-backdrop-filter: blur(4px); }
+}
 .ggs-drawer {
 	position: absolute; top: 0; bottom: 0; left: 0; width: min(86vw, 340px); box-sizing: border-box;
 	display: flex; flex-direction: column;
 	padding: env(safe-area-inset-top) 0 env(safe-area-inset-bottom) env(safe-area-inset-left);
 	background: var(--vscode-sideBar-background, var(--vscode-editor-background));
 	color: var(--vscode-sideBar-foreground, var(--vscode-foreground));
-	border-right: 1px solid var(--vscode-sideBar-border, transparent);
-	box-shadow: 8px 0 28px rgba(0, 0, 0, 0.35);
-	transform: translateX(-100%); transition: transform 260ms var(--ggs-ease, ease-out);
-	touch-action: pan-y; user-select: none;
+	border-right: 1px solid var(--vscode-sideBar-border, var(--ggs-sep, transparent));
+	box-shadow: 12px 0 36px rgba(0, 0, 0, 0.4);
+	transform: translateX(-100%); transition: transform 280ms var(--ggs-spring, cubic-bezier(0.22, 1, 0.36, 1));
+	touch-action: pan-y; user-select: none; -webkit-user-select: none;
 }
 .ggs-drawer-backdrop.open .ggs-drawer { transform: none; }
 .ggs-drawer.dragging { transition: none; }
 .ggs-drawer-header { flex: none; padding: 20px 20px 16px; border-bottom: 1px solid var(--ggs-sep, var(--vscode-panel-border)); }
-.ggs-drawer-header .product { font-size: 11px; font-weight: 600; letter-spacing: 0.08em; text-transform: uppercase; color: var(--ggs-accent, var(--vscode-focusBorder)); }
-.ggs-drawer-header .workspace { margin-top: 6px; font-size: 19px; font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.ggs-drawer-header .meta { margin-top: 4px; font-size: 12px; color: var(--vscode-descriptionForeground); display: flex; align-items: center; gap: 2px; }
+.ggs-drawer-header .product { font-size: 11px; font-weight: 700; letter-spacing: 0.09em; text-transform: uppercase; color: var(--ggs-accent, var(--vscode-focusBorder)); }
+.ggs-drawer-header .workspace { margin-top: 6px; font-size: 19px; font-weight: 600; letter-spacing: -0.015em; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.ggs-drawer-header .meta {
+	margin-top: 8px; font-size: 12px; color: var(--vscode-descriptionForeground);
+	display: inline-flex; align-items: center; gap: 4px; max-width: 100%;
+	padding: 3px 9px; border-radius: 999px; background: var(--vscode-list-hoverBackground, rgba(128, 128, 128, 0.14));
+}
 .ggs-drawer-header .meta:empty { display: none; }
 .ggs-drawer-body { flex: 1; min-height: 0; overflow-y: auto; overscroll-behavior: contain; padding: 4px 0 12px; }
 .ggs-drawer-section .heading { padding: 14px 20px 6px; font-size: 11px; font-weight: 600; letter-spacing: 0.06em; text-transform: uppercase; color: var(--vscode-descriptionForeground); }
 .ggs-drawer-row {
-	display: flex; align-items: center; gap: 14px; width: calc(100% - 16px); margin: 0 8px; min-height: 46px; padding: 0 12px;
+	display: flex; align-items: center; gap: 14px; width: calc(100% - 16px); margin: 0 8px; min-height: 46px; padding: 0 12px; cursor: pointer;
 	border: 0; border-radius: 12px; background: none; color: inherit; font-size: 14px; text-align: left;
+	transition: background-color 120ms var(--ggs-ease);
 }
 .ggs-drawer-row:active:not(:disabled) { background: var(--vscode-list-hoverBackground); }
+.ggs-drawer-row:focus-visible { outline: 2px solid var(--ggs-accent, var(--vscode-focusBorder)); outline-offset: -2px; }
+@media (hover: hover) {
+	.ggs-drawer-row:hover:not(:disabled), .ggs-editor-row:hover { background: var(--vscode-list-hoverBackground); }
+}
 .ggs-drawer-row:disabled { opacity: 0.4; }
 .ggs-drawer-row.active { background: var(--vscode-list-inactiveSelectionBackground, var(--vscode-list-hoverBackground)); font-weight: 600; }
 @supports (background: color-mix(in srgb, red 50%, transparent)) {
@@ -530,46 +600,52 @@ button.ggs-drawer-footer:active { background: var(--vscode-list-hoverBackground)
 /* ---------- The phone's Settings page (settingsPage.ts) ---------- */
 /* A full-screen page, not a dialog: the desktop Settings window's two panes cannot fit a
    390 px screen. Levels stack like a phone app's navigation — one column, slide-in from the
-   right, the back step in the header — and the rows are thumb-sized. */
+   right, the back step in the header — and the rows are thumb-sized. Header absorbs the
+   top safe-area inset so there is zero notch/Dynamic Island gap. */
 .ggs-settings-page {
 	position: fixed; left: 0; right: 0; z-index: 950;
-	top: calc(var(--vv-top, 0px) + env(safe-area-inset-top, 0px));
-	height: calc(100dvh - env(safe-area-inset-top, 0px));
-	height: calc(var(--vvh, 100vh) - env(safe-area-inset-top, 0px));
+	top: var(--vv-top, 0px);
+	height: 100dvh;
+	height: var(--vvh, 100vh);
 	display: flex; flex-direction: column;
 	background: var(--vscode-editor-background); color: var(--vscode-editor-foreground, var(--vscode-foreground));
-	transform: translateX(100%); transition: transform 260ms var(--ggs-ease, ease-out);
+	transform: translateX(100%); transition: transform 280ms var(--ggs-spring, cubic-bezier(0.22, 1, 0.36, 1));
 	touch-action: manipulation; overscroll-behavior: none;
 }
 .ggs-settings-page.open { transform: none; }
 .ggs-settings-header {
 	flex: none; display: flex; align-items: center; gap: 2px;
-	height: calc(var(--ggs-appbar-h, 52px));
-	padding: 0 max(4px, env(safe-area-inset-right)) 0 max(4px, env(safe-area-inset-left));
+	height: calc(var(--ggs-appbar-h, 52px) + env(safe-area-inset-top, 0px));
+	padding: env(safe-area-inset-top, 0px) max(6px, env(safe-area-inset-right)) 0 max(6px, env(safe-area-inset-left));
 	box-sizing: border-box;
 	background: var(--vscode-titleBar-activeBackground, var(--vscode-sideBar-background));
 	color: var(--vscode-titleBar-activeForeground, var(--vscode-foreground));
 	border-bottom: 1px solid var(--vscode-titleBar-border, var(--ggs-sep));
-	user-select: none;
+	user-select: none; -webkit-user-select: none;
 }
 .ggs-settings-back {
 	width: 44px; height: 44px; flex: none; display: inline-flex; align-items: center; justify-content: center;
-	padding: 0; border: 0; border-radius: 12px; background: transparent; color: inherit;
+	padding: 0; border: 0; border-radius: 12px; background: transparent; color: inherit; cursor: pointer;
+	transition: background-color 130ms var(--ggs-ease), transform 110ms var(--ggs-ease);
 }
 .ggs-settings-back .codicon { font-size: 20px; }
-.ggs-settings-back:active { background: var(--ggs-press); }
-.ggs-settings-title { flex: 1; min-width: 0; padding: 0 8px; font-size: 16px; font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.ggs-settings-back:active { background: var(--ggs-press); transform: scale(0.92); }
+.ggs-settings-back:focus-visible { outline: 2px solid var(--ggs-accent, var(--vscode-focusBorder)); outline-offset: -2px; }
+.ggs-settings-title { flex: 1; min-width: 0; padding: 0 8px; font-size: 16px; font-weight: 600; letter-spacing: -0.01em; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .ggs-settings-searchbar { flex: none; padding: 8px max(12px, env(safe-area-inset-right)) 8px max(12px, env(safe-area-inset-left)); }
 .ggs-settings-searchbar[hidden] { display: none !important; }
 .ggs-settings-searchbar input {
-	width: 100%; height: 40px; box-sizing: border-box; padding: 0 12px; border-radius: 10px;
+	width: 100%; height: 42px; box-sizing: border-box; padding: 0 12px; border-radius: 10px;
 	border: 1px solid var(--vscode-input-border, transparent);
 	background: var(--vscode-input-background); color: var(--vscode-input-foreground, inherit);
+	transition: border-color 140ms var(--ggs-ease);
 }
+.ggs-settings-searchbar input:focus-visible { outline: none; border-color: var(--ggs-accent, var(--vscode-focusBorder)); }
 .ggs-settings-levels { flex: 1; min-height: 0; position: relative; overflow: hidden; }
 .ggs-settings-level {
 	position: absolute; inset: 0; overflow-y: auto; overscroll-behavior: contain;
-	-webkit-overflow-scrolling: touch; padding: 6px 0 calc(16px + env(safe-area-inset-bottom));
+	-webkit-overflow-scrolling: touch;
+	padding: 6px env(safe-area-inset-right) calc(16px + env(safe-area-inset-bottom)) env(safe-area-inset-left);
 }
 .ggs-settings-level.slide { transition: transform 260ms var(--ggs-ease, ease-out); }
 .ggs-settings-level.from-right { transform: translateX(100%); }
@@ -616,20 +692,21 @@ button.ggs-drawer-footer:active { background: var(--vscode-list-hoverBackground)
 	padding: 4px 12px 6px;
 }
 .ggs-traffic-cell {
-	display: flex; flex-direction: column; gap: 3px; padding: 10px 12px;
+	display: flex; flex-direction: column; gap: 3px; padding: 11px 13px;
 	border-radius: 12px; background: var(--vscode-sideBar-background);
+	border: 1px solid var(--ggs-sep-subtle, rgba(128, 128, 128, 0.16));
 	min-width: 0;
 }
 .ggs-traffic-cell .name { font-size: 11px; color: var(--vscode-descriptionForeground); }
-.ggs-traffic-cell .value { font-size: 15px; font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.ggs-traffic-table { width: calc(100% - 24px); margin: 2px 12px 10px; border-collapse: collapse; font-size: 13px; }
+.ggs-traffic-cell .value { font-size: 15px; font-weight: 600; font-variant-numeric: tabular-nums; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.ggs-traffic-table { width: calc(100% - 24px); margin: 2px 12px 10px; border-collapse: collapse; font-size: 13px; font-variant-numeric: tabular-nums; }
 .ggs-traffic-table th {
 	text-align: left; padding: 6px 8px; font-weight: 500; font-size: 11px;
 	color: var(--vscode-descriptionForeground); border-bottom: 1px solid var(--ggs-sep, var(--vscode-panel-border));
 }
 .ggs-traffic-table th:not(:first-child), .ggs-traffic-table td:not(:first-child) { text-align: right; white-space: nowrap; }
 .ggs-traffic-table td {
-	padding: 6px 8px; border-bottom: 1px solid var(--ggs-sep, var(--vscode-panel-border));
+	padding: 7px 8px; border-bottom: 1px solid var(--ggs-sep, var(--vscode-panel-border));
 	overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 0;
 }
 .ggs-traffic-table td:not(:first-child) { max-width: none; }
@@ -637,16 +714,17 @@ button.ggs-drawer-footer:active { background: var(--vscode-list-hoverBackground)
 /* The number stepper sheet: − value + in a row a thumb can hit. */
 .ggs-number-picker { display: flex; align-items: center; gap: 10px; padding: 10px 20px 18px; }
 .ggs-number-picker button {
-	flex: none; width: 48px; height: 48px; display: inline-flex; align-items: center; justify-content: center;
+	flex: none; width: 48px; height: 48px; display: inline-flex; align-items: center; justify-content: center; cursor: pointer;
 	border-radius: 12px; border: 1px solid var(--vscode-input-border, transparent);
 	background: var(--vscode-button-secondaryBackground, var(--vscode-input-background));
 	color: var(--vscode-button-secondaryForeground, var(--vscode-foreground));
+	transition: background-color 120ms var(--ggs-ease), transform 110ms var(--ggs-ease);
 }
 .ggs-number-picker button .codicon { font-size: 18px; }
-.ggs-number-picker button:active { background: var(--vscode-button-background); color: var(--vscode-button-foreground); }
+.ggs-number-picker button:active { background: var(--vscode-button-background); color: var(--vscode-button-foreground); transform: scale(0.94); }
 .ggs-number-picker input {
 	flex: 1; min-width: 0; height: 48px; box-sizing: border-box; padding: 0 14px; border-radius: 10px;
-	border: 1px solid var(--vscode-input-border, transparent); text-align: center;
+	border: 1px solid var(--vscode-input-border, transparent); text-align: center; font-variant-numeric: tabular-nums;
 	background: var(--vscode-input-background); color: var(--vscode-input-foreground, inherit);
 }
 /* The text / JSON edit sheet: an input and its Save row. */
@@ -660,12 +738,18 @@ button.ggs-drawer-footer:active { background: var(--vscode-list-hoverBackground)
 
 /* ---------- Full-screen surfaces and toasts on a phone ---------- */
 /* The quick input (the palette, quick picks, file picks) as a full-screen page (§11.3):
-   the 600 px desktop card is a thumb-hostile strip at the top of a 390 px screen. */
+   the 600 px desktop card is a thumb-hostile strip at the top of a 390 px screen.
+   Absorbs safe-area insets internally so the notch/Dynamic Island never bleeds through. */
 :root.remote-shell[data-page-stack] .quick-input {
-	top: calc(var(--vv-top, 0px) + env(safe-area-inset-top)); left: 0; transform: none;
+	top: var(--vv-top, 0px); left: 0; transform: none;
 	width: 100vw; max-width: none;
-	height: calc(100dvh - env(safe-area-inset-top));
-	height: calc(var(--vvh, 100vh) - env(safe-area-inset-top));
+	height: 100dvh;
+	height: var(--vvh, 100vh);
+	padding-top: max(6px, env(safe-area-inset-top));
+	padding-left: max(8px, env(safe-area-inset-left));
+	padding-right: max(8px, env(safe-area-inset-right));
+	padding-bottom: env(safe-area-inset-bottom);
+	box-sizing: border-box;
 	display: flex; flex-direction: column; border-radius: 0; border: 0;
 }
 :root.remote-shell[data-page-stack] .quick-input .input { height: 44px; font-size: 16px; }
@@ -700,18 +784,28 @@ button.ggs-drawer-footer:active { background: var(--vscode-list-hoverBackground)
 :root.remote-shell[data-page-stack] .notification { border-radius: 12px; }
 
 /* The transport's banner (relay restored, PC reconnecting, a new version). */
+@keyframes ggs-banner-in {
+	from { opacity: 0; transform: translate(-50%, -8px); }
+	to { opacity: 1; transform: translate(-50%, 0); }
+}
 .remote-banner {
-	position: fixed; z-index: 2000; top: max(8px, env(safe-area-inset-top)); left: 50%; transform: translateX(-50%);
-	max-width: calc(100vw - 32px); display: flex; gap: 12px; align-items: center; padding: 8px 14px; border-radius: 10px;
+	position: fixed; z-index: 2000; top: max(10px, env(safe-area-inset-top)); left: 50%; transform: translateX(-50%);
+	max-width: calc(100vw - 32px); display: flex; gap: 12px; align-items: center; padding: 9px 15px; border-radius: 12px;
 	background: var(--vscode-notifications-background, var(--vscode-editorWidget-background));
 	color: var(--vscode-notifications-foreground, var(--vscode-foreground));
 	border: 1px solid var(--vscode-notifications-border, var(--vscode-widget-border, transparent));
-	box-shadow: 0 2px 8px rgba(0, 0, 0, 0.3); font-size: 13px;
+	box-shadow: 0 6px 20px rgba(0, 0, 0, 0.32); font-size: 13px;
+	animation: ggs-banner-in 200ms var(--ggs-ease, ease-out) both;
+}
+@supports (backdrop-filter: blur(10px)) {
+	.remote-banner { backdrop-filter: blur(12px); -webkit-backdrop-filter: blur(12px); }
 }
 :root.remote-shell[data-page-stack] .remote-banner { top: calc(env(safe-area-inset-top) + var(--ggs-appbar-h) + 8px); }
+/* Portrait tablet has no app bar, so the banner sits cleanly at the top safe edge. */
+:root.remote-shell[data-layout="tablet-portrait"] .remote-banner { top: max(12px, env(safe-area-inset-top)); }
 .remote-banner button {
-	background: var(--vscode-button-background); color: var(--vscode-button-foreground);
-	border: 0; border-radius: 6px; padding: 4px 10px; min-height: 32px;
+	background: var(--vscode-button-background); color: var(--vscode-button-foreground); cursor: pointer;
+	border: 0; border-radius: 8px; padding: 5px 12px; min-height: 34px; font-weight: 500;
 }
 
 /* Data Saver: drop the purely decorative surfaces. */
@@ -724,7 +818,8 @@ button.ggs-drawer-footer:active { background: var(--vscode-list-hoverBackground)
 
 @media (prefers-reduced-motion: reduce) {
 	.ggs-action-sheet, .ggs-drawer, .ggs-action-sheet-backdrop, .ggs-drawer-backdrop, .ggs-bottom-tabs .pill,
-	.ggs-settings-page, .ggs-settings-level { transition: none !important; }
+	.ggs-settings-page, .ggs-settings-level, .ggs-nav-rail button .pill, .ggs-appbar-btn { transition: none !important; }
+	.remote-banner { animation: none !important; }
 }
 
 /* ---- Replica mode (docs/ggs-remote-plan.md §22): the PC window's live copy ---- */

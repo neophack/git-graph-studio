@@ -9,6 +9,7 @@ import { el, icon, notify } from '../../../platform/ui';
 import { listDirPage } from '../../../platform/ipc/fs';
 import { t } from '../../../platform/i18n';
 import { showActionSheet } from '../../actionSheet';
+import { copyTextWithFallback } from '../../widgets';
 import type { MenuEntry } from '../../../platform/ui';
 
 function segments(dir: string, root: string): { name: string; path: string }[] {
@@ -23,23 +24,10 @@ function segments(dir: string, root: string): { name: string; path: string }[] {
 	return out;
 }
 
-/** Copy with the §10.2 item 9 fallback (Firefox pages cannot always read, but writing
- *  falls back to the deprecated execCommand). */
+/** Copy with the §10.2 item 9 fallback (works on HTTP LAN and older browsers). */
 async function copyPath(path: string): Promise<void> {
-	try {
-		await navigator.clipboard.writeText(path);
-		notify('info', t('remote.files.pathCopied'));
-	} catch {
-		const field = document.createElement('textarea');
-		field.value = path;
-		field.style.position = 'fixed';
-		field.style.opacity = '0';
-		document.body.appendChild(field);
-		field.select();
-		const done = document.execCommand('copy');
-		field.remove();
-		notify(done ? 'info' : 'error', done ? t('remote.files.pathCopied') : t('remote.files.copyFailed'));
-	}
+	const done = await copyTextWithFallback(path);
+	notify(done ? 'info' : 'error', done ? t('remote.files.pathCopied') : t('remote.files.copyFailed'));
 }
 
 function chip(name: string, path: string, onTap: (path: string) => void, onLongPress: (path: string) => void): HTMLElement {
@@ -121,15 +109,23 @@ export function createPathBar(go: (dir: string) => void) {
 		set(dir: string, workspaceRoot: string): void {
 			current = dir;
 			rootDir = workspaceRoot;
-			const home = el('button', 'ggs-path-chip home');
+			const parts = segments(dir, workspaceRoot);
+			const home = el('button', parts.length === 0 ? 'ggs-path-chip home current' : 'ggs-path-chip home');
 			home.type = 'button';
 			home.title = workspaceRoot;
+			if (parts.length === 0) home.setAttribute('aria-current', 'location');
 			home.appendChild(icon('root-folder'));
 			home.addEventListener('click', () => go(workspaceRoot));
 			track.replaceChildren(home);
-			for (const segment of segments(dir, workspaceRoot)) {
-				track.appendChild(chip(segment.name, segment.path, go, (path) => void copyPath(path)));
-			}
+			parts.forEach((segment, index) => {
+				const node = chip(segment.name, segment.path, go, (path) => void copyPath(path));
+				if (index === parts.length - 1) {
+					node.classList.add('current');
+					node.setAttribute('aria-current', 'location');
+				}
+				track.appendChild(node);
+			});
+			siblings.hidden = parentOf(dir, workspaceRoot) === null;
 			root.replaceChildren(track, siblings);
 			// New directory: the bar scrolls so the LAST chip is in view (§6.1). The
 			// scrollLeft write is the whole effect — scrollTo's options form buys nothing

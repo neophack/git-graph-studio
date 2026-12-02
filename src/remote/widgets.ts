@@ -21,3 +21,33 @@ export function toggleSwitch(on: boolean): HTMLElement {
 	track.appendChild(document.createElement('i'));
 	return track;
 }
+
+/** Write plain text to the clipboard with a legacy textarea fallback for HTTP LAN sessions
+ *  and older browsers where `navigator.clipboard.writeText` is unavailable or rejected. */
+export async function copyTextWithFallback(text: string): Promise<boolean> {
+	try {
+		if (navigator.clipboard?.writeText) {
+			await navigator.clipboard.writeText(text);
+			return true;
+		}
+	} catch {
+		/* fall through to execCommand */
+	}
+	try {
+		const field = document.createElement('textarea');
+		field.value = text;
+		field.setAttribute('readonly', '');
+		field.style.position = 'fixed';
+		field.style.top = '-9999px';
+		field.style.left = '-9999px';
+		field.style.opacity = '0';
+		document.body.appendChild(field);
+		field.select();
+		field.setSelectionRange(0, field.value.length);
+		const done = document.execCommand('copy');
+		field.remove();
+		return done;
+	} catch {
+		return false;
+	}
+}

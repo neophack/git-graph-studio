@@ -17,6 +17,7 @@ import { uploadInto, transferMenuEntries } from '../../../features/explorer';
 import { withinRoots } from '../../pathGate';
 import { openSheet, showActionSheet, closeActionSheet } from '../../actionSheet';
 import { registerFilesActions } from '../../appBar';
+import { copyTextWithFallback } from '../../widgets';
 import { createFileList, SORT_KEYS, defaultSort, type FilesSort } from './fileList';
 import { createPathBar } from './pathBar';
 import { createMultiSelect } from './multiSelect';
@@ -124,12 +125,8 @@ export function installFilesPage(): void {
 	 *  own navigator.clipboard — the pattern pathBar's chip long-press and the selection's
 	 *  bars use; the Tauri plugin shim is the workbench's seam, not this page's). */
 	async function copyText(text: string): Promise<void> {
-		try {
-			await navigator.clipboard.writeText(text);
-			notify('info', t('remote.files.pathCopied'));
-		} catch {
-			notify('error', t('remote.files.copyFailed'));
-		}
+		const done = await copyTextWithFallback(text);
+		notify(done ? 'info' : 'error', done ? t('remote.files.pathCopied') : t('remote.files.copyFailed'));
 	}
 
 	const list = createFileList({

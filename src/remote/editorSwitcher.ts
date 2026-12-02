@@ -101,6 +101,8 @@ export function openEditorsSheet(): void {
 export function editorActionEntries(): MenuEntry[] {
 	const tab = activeTab();
 	const isFile = tab?.dataset.kind === 'file';
+	const activeInput = currentWorkbench?.editors.activeInput;
+	const isMarkdownPreview = activeInput?.kind === 'markdown';
 	const markdown = isFile && /\.(md|markdown)$/i.test(tab?.title ?? '');
 	const entries: MenuEntry[] = [
 		commandEntry('workbench.save', t('remote.editor.save')),
@@ -118,7 +120,11 @@ export function editorActionEntries(): MenuEntry[] {
 		commandEntry('editor.toggleWordWrap', t('remote.editor.wordWrap')),
 		'separator'
 	];
-	if (markdown) entries.push(commandEntry('markdown.showPreview', t('remote.editor.preview')));
+	if (isMarkdownPreview) {
+		entries.push({ label: t('remote.editor.source'), run: () => void currentWorkbench?.editors.openFile(activeInput.path) });
+	} else if (markdown) {
+		entries.push(commandEntry('markdown.showPreview', t('remote.editor.preview')));
+	}
 	if (isFile) {
 		entries.push(commandEntry('git.openFileHistory', t('remote.editor.history')));
 		entries.push(commandEntry('git.toggleBlame', t('remote.editor.blame')));

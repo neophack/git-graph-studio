@@ -1418,6 +1418,7 @@ export const en = {
 	'remote.nav.label': 'Pages',
 	'remote.page.scm': 'Source Control',
 	'remote.page.analysis': 'Code Analysis',
+	'remote.page.symbols': 'Symbols',
 	'remote.page.extensions': 'Extensions',
 	'remote.appbar.changes': '{0} changes',
 	'remote.appbar.noChanges': 'No changes',

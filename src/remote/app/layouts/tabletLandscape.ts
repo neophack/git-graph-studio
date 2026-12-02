@@ -18,23 +18,28 @@
 // page, the workspace actions, the transfers, the full application menus, Settings — opens
 // from the activity rail's first item instead, the same surface the phone's app bar and
 // the portrait tablet's rail head open.
-import { t } from '../../../platform/i18n';
+import { onLocaleChange, t } from '../../../platform/i18n';
 import { codicon } from '../../widgets';
 import { openWorkbenchDrawer } from '../../navDrawer';
 import type { LayoutInstance, LayoutParts } from './shared';
 import { noopDispose, parkRest } from './shared';
 
 /** The menu button riding the activity rail's head; removed by the layout's dispose. */
-function installActivityMenu(activitybar: HTMLElement): HTMLElement {
+function installActivityMenu(activitybar: HTMLElement): { item: HTMLElement; offLocale: () => void } {
 	const item = document.createElement('button');
 	item.type = 'button';
 	item.className = 'activity-item ggs-activity-menu';
-	item.title = t('remote.menu');
-	item.setAttribute('aria-label', t('remote.menu'));
+	const syncLabel = () => {
+		const text = t('remote.menu');
+		item.title = text;
+		item.setAttribute('aria-label', text);
+	};
+	syncLabel();
 	item.appendChild(codicon('menu'));
 	item.addEventListener('click', () => openWorkbenchDrawer());
 	activitybar.prepend(item);
-	return item;
+	const offLocale = onLocaleChange(syncLabel);
+	return { item, offLocale };
 }
 
 export function buildTabletLandscape(parts: LayoutParts): LayoutInstance {
@@ -45,10 +50,11 @@ export function buildTabletLandscape(parts: LayoutParts): LayoutInstance {
 	parkRest(root, parts, [parts.titlebar, parts.workbench, parts.statusbar]);
 	const activitybar = parts.workbench.querySelector<HTMLElement>('#activitybar');
 	if (!activitybar) return { root, dispose: noopDispose };
-	const menu = installActivityMenu(activitybar);
+	const { item: menu, offLocale } = installActivityMenu(activitybar);
 	return {
 		root,
 		dispose(): void {
+			offLocale();
 			menu.remove();
 		}
 	};

@@ -10,6 +10,17 @@
 .ggs-arrange { flex: 1 1 auto; min-height: 0; min-width: 0; display: flex; flex-direction: column; }
 .ggs-arrange-row { flex-direction: row; }
 .ggs-arrange-main { flex: 1 1 auto; min-height: 0; min-width: 0; display: flex; flex-direction: column; }
+/* Tablet portrait uses a 2-column CSS Grid so the persistent DOM order (rail, workbench,
+   editorAccessory) stays unchanged while the editing row docks cleanly at the bottom of
+   the stage above the soft keyboard instead of sitting beside #workbench. */
+.ggs-layout[data-layout="tablet-portrait"] .ggs-arrange {
+	display: grid;
+	grid-template-columns: auto minmax(0, 1fr);
+	grid-template-rows: minmax(0, 1fr) auto;
+}
+.ggs-layout[data-layout="tablet-portrait"] .ggs-nav-rail { grid-column: 1; grid-row: 1 / -1; }
+.ggs-layout[data-layout="tablet-portrait"] #workbench { grid-column: 2; grid-row: 1; }
+.ggs-layout[data-layout="tablet-portrait"] .ggs-editor-accessory { grid-column: 2; grid-row: 2; }
 
 /* ---------- Which chrome each arrangement shows ----------
    Every part is always in the DOM; the layouts park what they do not show, and these rules
@@ -45,17 +56,25 @@
    button goes beneath the left rail) stays reachable however many destinations ride above it. */
 .ggs-rail-body {
 	flex: 1 1 auto; min-height: 0; display: flex; flex-direction: column; align-items: stretch; gap: 2px;
-	overflow-y: auto;
+	overflow-y: auto; scrollbar-width: none;
 }
-.ggs-rail-foot { flex: none; }
+.ggs-rail-body::-webkit-scrollbar { display: none; }
+.ggs-rail-foot { flex: none; display: flex; flex-direction: column; align-items: stretch; gap: 2px; }
+.ggs-layout[data-layout="tablet-portrait"] .ggs-nav-rail .ggs-rail-foot.has-controls {
+	margin-top: 6px; padding-top: 8px;
+	border-top: 1px solid var(--vscode-activityBar-border, var(--ggs-sep, rgba(128, 128, 128, 0.25)));
+}
 .ggs-nav-rail button {
-	flex: 0 0 auto; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 2px;
-	min-height: 52px; padding: 4px 2px; border: 0; border-radius: 12px;
+	position: relative; flex: 0 0 auto; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 2px;
+	min-height: 46px; padding: 4px 2px; border: 0; border-radius: 12px; cursor: pointer;
 	background: transparent; color: var(--vscode-activityBar-inactiveForeground, var(--vscode-foreground));
+	transition: color 150ms var(--ggs-ease, ease);
 }
+.ggs-nav-rail button:focus-visible { outline: 2px solid var(--ggs-accent, var(--vscode-focusBorder)); outline-offset: -2px; }
 .ggs-nav-rail button .pill {
 	position: relative; display: inline-flex; align-items: center; justify-content: center;
-	width: 32px; height: 32px; border-radius: 999px;
+	width: 36px; height: 36px; border-radius: 12px;
+	transition: background-color 150ms var(--ggs-ease, ease), transform 120ms var(--ggs-ease, ease);
 }
 .ggs-nav-rail button .codicon { font-size: 20px; }
 .ggs-nav-rail button .ext-icon { width: 20px; height: 20px; object-fit: contain; }
@@ -65,14 +84,25 @@
 	mask-repeat: no-repeat; mask-position: center; mask-size: contain;
 	-webkit-mask-repeat: no-repeat; -webkit-mask-position: center; -webkit-mask-size: contain;
 }
-.ggs-nav-rail button:active .pill { background: var(--ggs-press, rgba(128, 128, 128, 0.2)); }
+.ggs-nav-rail button:active .pill { background: var(--ggs-press, rgba(128, 128, 128, 0.2)); transform: scale(0.9); }
+@media (hover: hover) {
+	.ggs-nav-rail button:not(.active):hover .pill { background: var(--vscode-toolbar-hoverBackground, rgba(128, 128, 128, 0.14)); }
+}
 .ggs-nav-rail button.active { color: var(--vscode-activityBar-foreground, var(--vscode-foreground)); }
-.ggs-nav-rail button.active .pill { background: var(--vscode-list-inactiveSelectionBackground, rgba(128, 128, 128, 0.15)); }
+.ggs-nav-rail button.active::before {
+	content: ''; position: absolute; left: -4px; top: 10px; bottom: 10px; width: 3px; border-radius: 0 3px 3px 0;
+	background: var(--ggs-accent, var(--vscode-focusBorder));
+}
+.ggs-nav-rail button.active .pill { background: var(--vscode-list-inactiveSelectionBackground, rgba(128, 128, 128, 0.18)); }
+@supports (background: color-mix(in srgb, red 50%, transparent)) {
+	.ggs-nav-rail button.active .pill { background: color-mix(in srgb, var(--ggs-accent, var(--vscode-focusBorder)) 20%, transparent); }
+}
 .ggs-nav-rail .badge {
-	position: absolute; top: -2px; right: -6px; min-width: 16px; height: 16px; padding: 0 4px;
-	box-sizing: border-box; border-radius: 999px;
+	position: absolute; top: -2px; right: -5px; min-width: 16px; height: 16px; padding: 0 4px;
+	box-sizing: border-box; border-radius: 999px; font-variant-numeric: tabular-nums;
 	background: var(--vscode-activityBarBadge-background, #0078d4); color: var(--vscode-activityBarBadge-foreground, #fff);
 	font-size: 10px; font-weight: 600; line-height: 16px; text-align: center;
+	box-shadow: 0 0 0 2px var(--vscode-activityBar-background, var(--vscode-sideBar-background));
 }
 .ggs-nav-rail .badge[hidden] { display: none; }
 .ggs-nav-rail .badge.dirty { background: var(--ggs-dirty, #e2c08d); color: #1f1f1f; }
@@ -82,21 +112,15 @@
    destinations by a hairline. The landscape phone's app bar carries its own ☰; its rail
    shows none. */
 .ggs-layout[data-layout="tablet-portrait"] .ggs-nav-rail .ggs-rail-menu {
-	margin-bottom: 8px; padding-bottom: 10px;
+	margin-bottom: 6px; padding-bottom: 8px; border-radius: 0;
 	border-bottom: 1px solid var(--vscode-activityBar-border, var(--ggs-sep, rgba(128, 128, 128, 0.25)));
 }
 .ggs-layout[data-layout="phone-landscape"] .ggs-nav-rail .ggs-rail-menu { display: none; }
 /* The rail's ‹ (§5.1's hierarchy rule: a full-screen page over the editor pops back to it): the
    portrait tablet's own back entry — the form draws no app bar, so the ‹ the phone's app
    bar carries rides the rail's foot (the owner's 2026-10-16 direction: in tablet mode the
-   back button goes beneath the left rail), set off from the destinations by a hairline like the head ☰'s, only while a
-   page covers the editor. The landscape phone's app bar carries its own ‹; its rail shows
-   none. */
+   back button goes beneath the left rail), only while a page covers the editor. */
 .ggs-nav-rail .ggs-rail-back[hidden] { display: none; }
-.ggs-layout[data-layout="tablet-portrait"] .ggs-nav-rail .ggs-rail-back {
-	margin-top: 8px; padding-top: 10px;
-	border-top: 1px solid var(--vscode-activityBar-border, var(--ggs-sep, rgba(128, 128, 128, 0.25)));
-}
 .ggs-layout[data-layout="phone-landscape"] .ggs-nav-rail .ggs-rail-back { display: none; }
 /* The rail's ⋯ (the portrait tablet's page actions — the phone app bar's trailing cluster:
    the editor's actions sheet, the git commands, the terminal's new/kill, the files page's
@@ -130,15 +154,39 @@
    rail's head ☰ opens the drawer that carries the menus (the owner's 2026-10-16
    direction, the tablet UI has no menu entry). */
 .ggs-layout[data-layout="tablet-landscape"] #titlebar { display: none !important; }
+/* The landscape tablet's activity bar carries ☰ plus every built-in and extension icon
+   (Explorer, Search, SCM, Code Analysis, Symbols, Sandbox, Extensions, plugins, Terminal):
+   allow vertical scrolling when the height is tight, and respect safe-area insets on iPads. */
+.ggs-layout[data-layout="tablet-landscape"] #activitybar {
+	overflow-y: auto; scrollbar-width: none;
+	padding-top: env(safe-area-inset-top); padding-left: env(safe-area-inset-left);
+	box-sizing: border-box;
+}
+.ggs-layout[data-layout="tablet-landscape"] #activitybar::-webkit-scrollbar { display: none; }
+.ggs-layout[data-layout="tablet-landscape"] #activitybar .activity-item { flex: none; }
 /* The rail's head ☰: a native button for the touch form, reset onto the activity item's
    own chrome (the bar's items are divs; this one is the form's menu entry, opening the
    drawer from the activity rail's first slot). */
 .ggs-layout[data-layout="tablet-landscape"] #activitybar .ggs-activity-menu {
 	border: 0; padding: 0; background: transparent; font: inherit; cursor: pointer;
+	border-bottom: 1px solid var(--vscode-activityBar-border, rgba(128, 128, 128, 0.22));
+	margin-bottom: 4px;
 }
-/* The side bar is a static column again, not the portrait tablet's drawer. */
+.ggs-layout[data-layout="tablet-landscape"] #activitybar .ggs-activity-menu:focus-visible {
+	outline: 2px solid var(--vscode-focusBorder); outline-offset: -2px;
+}
+/* The side bar is a static resizable column again, not the portrait tablet's drawer. */
+:root.remote-shell .ggs-layout[data-layout="tablet-landscape"] #sidebar:not([hidden]),
 .ggs-layout[data-layout="tablet-landscape"] #sidebar:not([hidden]) {
-	position: static; width: min(320px, 34vw) !important; box-shadow: none;
+	position: static; width: min(320px, 34vw); min-width: 220px; max-width: 48vw; box-shadow: none;
+}
+.ggs-layout[data-layout="tablet-landscape"] #editorPart { padding-right: env(safe-area-inset-right); }
+.ggs-layout[data-layout="tablet-landscape"] #statusbar {
+	padding-left: max(8px, env(safe-area-inset-left));
+	padding-right: max(8px, env(safe-area-inset-right));
+	padding-bottom: env(safe-area-inset-bottom);
+	height: calc(var(--status-height, 22px) + env(safe-area-inset-bottom));
+	box-sizing: border-box;
 }
 
 /* ---------- The desktop browser's remote indicator (§5.5) ----------
@@ -168,29 +216,44 @@
    visible pill, the same raised background vocabulary as the toolbar's branch chip. */
 .ggs-path-bar {
 	flex: none; display: flex; align-items: center; gap: 4px;
-	height: 40px; padding: 0 max(4px, env(safe-area-inset-right)) 0 max(4px, env(safe-area-inset-left));
+	height: 44px; padding: 0 max(8px, env(safe-area-inset-right)) 0 max(8px, env(safe-area-inset-left));
 	border-bottom: 1px solid var(--ggs-sep, rgba(128, 128, 128, 0.25));
 	background: var(--vscode-sideBar-background, transparent);
 }
 .ggs-path-track {
 	flex: 1 1 auto; min-width: 0; display: flex; align-items: center; gap: 6px;
-	overflow-x: auto; scrollbar-width: none;
+	overflow-x: auto; scrollbar-width: none; scroll-behavior: smooth;
 }
 .ggs-path-track::-webkit-scrollbar { display: none; }
 .ggs-path-chip {
-	flex: none; display: inline-flex; align-items: center; gap: 4px;
+	flex: none; display: inline-flex; align-items: center; gap: 4px; cursor: pointer;
 	height: 32px; padding: 0 12px; box-sizing: border-box;
 	border: 1px solid var(--vscode-input-border, transparent); border-radius: 999px;
 	background: var(--vscode-button-secondaryBackground, var(--vscode-input-background));
 	color: var(--vscode-button-secondaryForeground, var(--vscode-foreground)); font-size: 13px; white-space: nowrap;
+	transition: background-color 130ms var(--ggs-ease, ease), border-color 130ms var(--ggs-ease, ease), transform 110ms var(--ggs-ease, ease);
 }
-.ggs-path-chip:active { background: var(--ggs-press, rgba(128, 128, 128, 0.2)); }
+.ggs-path-chip.current {
+	font-weight: 600;
+	border-color: var(--ggs-accent, var(--vscode-focusBorder));
+	background: var(--vscode-list-inactiveSelectionBackground, var(--vscode-button-secondaryBackground));
+}
+@supports (background: color-mix(in srgb, red 50%, transparent)) {
+	.ggs-path-chip.current {
+		background: color-mix(in srgb, var(--ggs-accent, var(--vscode-focusBorder)) 18%, transparent);
+		border-color: color-mix(in srgb, var(--ggs-accent, var(--vscode-focusBorder)) 45%, transparent);
+	}
+}
+.ggs-path-chip:active { background: var(--ggs-press, rgba(128, 128, 128, 0.2)); transform: scale(0.95); }
+.ggs-path-chip:focus-visible { outline: 2px solid var(--ggs-accent, var(--vscode-focusBorder)); outline-offset: 1px; }
 .ggs-path-chip.home { width: 32px; padding: 0; justify-content: center; }
 .ggs-path-chip.home .codicon { font-size: 16px; color: var(--ggs-accent, var(--vscode-focusBorder)); }
 .ggs-path-siblings {
-	flex: none; width: 36px; height: 32px; display: inline-flex; align-items: center; justify-content: center;
+	flex: none; width: 36px; height: 34px; display: inline-flex; align-items: center; justify-content: center; cursor: pointer;
 	border: 0; border-radius: 999px; background: transparent; color: var(--vscode-descriptionForeground);
+	transition: background-color 130ms var(--ggs-ease, ease);
 }
+.ggs-path-siblings[hidden] { display: none; }
 .ggs-path-siblings:active { background: var(--ggs-press, rgba(128, 128, 128, 0.2)); }
 
 /* The toolbar: the filter box, the sort button and the actions ＋ (the owner's
@@ -199,20 +262,24 @@
    (codicon-add ahead of the ggs-appbar-btn) — this toolbar copy shows only on the form that
    draws no app bar (the tablet portrait, §5.3); the phone forms' bar owns the ＋. */
 .ggs-files-toolbar {
-	flex: none; display: flex; align-items: center; gap: 6px; padding: 6px max(8px, env(safe-area-inset-right)) 6px max(8px, env(safe-area-inset-left));
+	flex: none; display: flex; align-items: center; gap: 6px; padding: 7px max(8px, env(safe-area-inset-right)) 7px max(8px, env(safe-area-inset-left));
 	border-bottom: 1px solid var(--ggs-sep, rgba(128, 128, 128, 0.25));
 }
 .ggs-files-filter {
-	flex: 1 1 auto; min-width: 0; height: 36px; padding: 0 10px; border-radius: 8px;
+	flex: 1 1 auto; min-width: 0; height: 40px; padding: 0 12px; border-radius: 10px;
 	border: 1px solid var(--vscode-input-border, transparent);
 	background: var(--vscode-input-background); color: var(--vscode-input-foreground);
 	font-size: 16px; /* iOS never zooms (§10.2 item 6) */
+	transition: border-color 140ms var(--ggs-ease, ease);
 }
+.ggs-files-filter:focus-visible { outline: none; border-color: var(--ggs-accent, var(--vscode-focusBorder)); }
 .ggs-files-toolbtn {
-	flex: none; width: 36px; height: 36px; display: inline-flex; align-items: center; justify-content: center;
-	border: 0; border-radius: 8px; background: transparent; color: var(--vscode-foreground);
+	flex: none; width: 40px; height: 40px; display: inline-flex; align-items: center; justify-content: center; cursor: pointer;
+	border: 0; border-radius: 10px; background: transparent; color: var(--vscode-foreground);
+	transition: background-color 130ms var(--ggs-ease, ease), transform 110ms var(--ggs-ease, ease);
 }
-.ggs-files-toolbtn:active { background: var(--ggs-press, rgba(128, 128, 128, 0.2)); }
+.ggs-files-toolbtn:active { background: var(--ggs-press, rgba(128, 128, 128, 0.2)); transform: scale(0.93); }
+.ggs-files-toolbtn:focus-visible { outline: 2px solid var(--ggs-accent, var(--vscode-focusBorder)); outline-offset: -2px; }
 /* The ＋'s two homes: the app bar carries it on the phone forms (the owner's continued
    2026-10-16 direction), and the toolbar copy stands in only where no app bar exists. */
 .ggs-files-addbtn { display: none; }
@@ -221,23 +288,35 @@
    switch button): the current branch at the toolbar's leading edge, one tap from the switch sheet. It
    yields its width to the filter — the name truncates, never the field. */
 .ggs-files-branch {
-	flex: 0 1 auto; min-width: 0; max-width: 42%; height: 36px; display: inline-flex; align-items: center; gap: 6px;
-	padding: 0 10px; border: 1px solid var(--vscode-input-border, transparent); border-radius: 8px;
+	flex: 0 1 auto; min-width: 0; max-width: 42%; height: 40px; display: inline-flex; align-items: center; gap: 6px; cursor: pointer;
+	padding: 0 12px; border: 1px solid var(--vscode-input-border, transparent); border-radius: 10px;
 	background: var(--vscode-button-secondaryBackground, var(--vscode-input-background));
-	color: var(--vscode-button-secondaryForeground, var(--vscode-foreground)); font-size: 13px; white-space: nowrap;
+	color: var(--vscode-button-secondaryForeground, var(--vscode-foreground)); font-size: 13px; font-weight: 500; white-space: nowrap;
+	transition: background-color 130ms var(--ggs-ease, ease), transform 110ms var(--ggs-ease, ease);
 }
 .ggs-files-branch[hidden] { display: none; }
 .ggs-files-branch .codicon { flex: none; font-size: 16px; color: var(--vscode-gitDecoration-untrackedResourceForeground, var(--ggs-accent, inherit)); }
 .ggs-files-branch .name { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
-.ggs-files-branch:active { background: var(--ggs-press, rgba(128, 128, 128, 0.2)); }
+.ggs-files-branch:active { background: var(--ggs-press, rgba(128, 128, 128, 0.2)); transform: scale(0.96); }
+.ggs-files-branch:focus-visible { outline: 2px solid var(--ggs-accent, var(--vscode-focusBorder)); outline-offset: 1px; }
+@media (hover: hover) {
+	.ggs-path-chip:hover, .ggs-path-siblings:hover, .ggs-files-toolbtn:hover, .ggs-files-branch:hover {
+		background: var(--vscode-toolbar-hoverBackground, rgba(128, 128, 128, 0.14));
+	}
+}
 
 /* The rows (§12.1's heights): two lines, the git letter at the right edge, the folder's ›. */
 .ggs-file-list { display: block; }
 .ggs-file-row {
-	display: flex; align-items: center; gap: 10px;
+	display: flex; align-items: center; gap: 10px; cursor: pointer;
 	min-height: 60px; padding: 4px max(12px, env(safe-area-inset-right)) 4px max(12px, env(safe-area-inset-left));
 	user-select: none; -webkit-touch-callout: none; touch-action: pan-y;
+	border-bottom: 1px solid var(--ggs-sep-subtle, rgba(128, 128, 128, 0.16));
 	border-bottom: 1px solid color-mix(in srgb, var(--ggs-sep, rgba(128, 128, 128, 0.25)) 45%, transparent);
+	transition: background-color 120ms var(--ggs-ease, ease);
+}
+@media (hover: hover) {
+	.ggs-file-row:hover { background: var(--vscode-list-hoverBackground); }
 }
 [data-layout="phone-landscape"] .ggs-file-row,
 [data-layout="tablet-portrait"] .ggs-file-row,
@@ -294,19 +373,23 @@
 }
 .ggs-select-bar .count { flex: 1 1 auto; font-size: 14px; font-weight: 600; color: var(--vscode-list-activeSelectionForeground, var(--vscode-foreground)); }
 .ggs-select-actions {
-	display: none; flex: none; gap: 4px; padding: 6px max(8px, env(safe-area-inset-right)) 6px max(8px, env(safe-area-inset-left));
-	padding-bottom: calc(6px + env(safe-area-inset-bottom));
+	display: none; flex: none; gap: 6px; padding: 7px max(8px, env(safe-area-inset-right)) 7px max(8px, env(safe-area-inset-left));
+	padding-bottom: calc(7px + env(safe-area-inset-bottom));
+	overflow-x: auto; scrollbar-width: none;
 	border-top: 1px solid var(--ggs-sep, rgba(128, 128, 128, 0.25));
 	background: var(--vscode-editorWidget-background, var(--vscode-sideBar-background));
 }
+.ggs-select-actions::-webkit-scrollbar { display: none; }
 .ggs-select-actions:not(:empty) { display: flex; }
 .ggs-select-btn {
-	flex: 1 1 0; min-height: 44px; padding: 0 10px; border-radius: 10px;
+	flex: 1 0 auto; min-height: 44px; padding: 0 12px; border-radius: 10px; cursor: pointer; white-space: nowrap;
 	border: 1px solid var(--vscode-input-border, transparent);
 	background: var(--vscode-button-secondaryBackground, var(--vscode-input-background));
 	color: var(--vscode-button-secondaryForeground, var(--vscode-foreground));
-	font-size: 13px;
+	font-size: 13px; font-weight: 500;
+	transition: background-color 120ms var(--ggs-ease, ease), transform 110ms var(--ggs-ease, ease);
 }
+.ggs-select-btn:active:not(:disabled) { transform: scale(0.96); }
 .ggs-select-btn:disabled { opacity: 0.45; }
 .ggs-select-btn.primary { background: var(--vscode-button-background); color: var(--vscode-button-foreground); border-color: transparent; }
 
@@ -381,10 +464,16 @@
    uncovers the row's own stage / unstage / discard (§6.3's gesture). */
 .ggs-scm-group { display: flex; flex-direction: column; }
 .ggs-scm-grouphead {
-	display: flex; align-items: center; gap: 8px; min-height: 48px;
-	padding: 0 max(4px, env(safe-area-inset-right)) 0 max(12px, env(safe-area-inset-left));
-	border: 0; border-bottom: 1px solid color-mix(in srgb, var(--ggs-sep, rgba(128, 128, 128, 0.25)) 45%, transparent);
+	display: flex; align-items: center; gap: 8px; min-height: 48px; cursor: pointer;
+	padding: 0 max(6px, env(safe-area-inset-right)) 0 max(12px, env(safe-area-inset-left));
+	border: 0;
+	border-bottom: 1px solid var(--ggs-sep-subtle, rgba(128, 128, 128, 0.16));
+	border-bottom: 1px solid color-mix(in srgb, var(--ggs-sep, rgba(128, 128, 128, 0.25)) 45%, transparent);
 	background: transparent; color: var(--vscode-foreground); text-align: left;
+	transition: background-color 120ms var(--ggs-ease, ease);
+}
+@media (hover: hover) {
+	.ggs-scm-grouphead:hover, .ggs-scm-row:hover { background: var(--vscode-list-hoverBackground); }
 }
 .ggs-scm-grouphead .twistie { flex: none; font-size: 16px; color: var(--vscode-descriptionForeground); }
 .ggs-scm-grouphead .gicon { flex: none; display: inline-flex; width: 24px; justify-content: center; color: var(--vscode-descriptionForeground); }
@@ -403,10 +492,12 @@
 .ggs-scm-groupbtn:active { background: var(--ggs-press, rgba(128, 128, 128, 0.2)); }
 .ggs-scm-groupbtn .codicon-discard { color: var(--vscode-errorForeground, #f14c4c); }
 .ggs-scm-row {
-	display: flex; align-items: center; gap: 10px; min-height: 56px;
+	display: flex; align-items: center; gap: 10px; min-height: 56px; cursor: pointer;
 	padding: 4px max(12px, env(safe-area-inset-right)) 4px max(12px, env(safe-area-inset-left));
 	user-select: none; -webkit-touch-callout: none; touch-action: pan-y;
+	border-bottom: 1px solid var(--ggs-sep-subtle, rgba(128, 128, 128, 0.16));
 	border-bottom: 1px solid color-mix(in srgb, var(--ggs-sep, rgba(128, 128, 128, 0.25)) 45%, transparent);
+	transition: background-color 120ms var(--ggs-ease, ease);
 }
 [data-layout="phone-landscape"] .ggs-scm-row,
 [data-layout="tablet-portrait"] .ggs-scm-row,

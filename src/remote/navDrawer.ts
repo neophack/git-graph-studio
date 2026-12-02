@@ -56,6 +56,7 @@ export function drawerPages(): { id: PageId; label: string }[] {
 	pages.push({ id: 'panel', label: t('remote.tabs.panel') });
 	pages.push({ id: 'extensions', label: BUILTIN_VIEWS['extensions']!.label() });
 	pages.push({ id: 'analysis', label: BUILTIN_VIEWS['analysis']!.label() });
+	pages.push({ id: 'symbolWindow', label: BUILTIN_VIEWS['symbolWindow']!.label() });
 	pages.push({ id: 'sandbox', label: BUILTIN_VIEWS['sandbox']!.label() });
 	return pages;
 }

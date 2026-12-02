@@ -457,8 +457,11 @@ describe('navigation rail', () => {
 		// tablet's left rail must also carry Search, Extensions and Terminal): the
 		// launchers and containers ride between Changes and Terminal
 		// when installed.
-		expect(ids()).toEqual(['explorer', 'editor', 'search', 'scm', 'panel', 'extensions', 'analysis', 'sandbox']);
+		expect(ids()).toEqual(['explorer', 'editor', 'search', 'scm', 'panel', 'extensions', 'analysis', 'symbolWindow', 'sandbox']);
 		expect(rail.querySelector<HTMLButtonElement>('button[data-tab="extensions"]')!.getAttribute('aria-label')).toBe('Extensions');
+		expect(rail.querySelector<HTMLButtonElement>('button[data-tab="analysis"]')!.title).toBe('Code Analysis');
+		expect(rail.querySelector<HTMLButtonElement>('button[data-tab="symbolWindow"]')!.title).toBe('Symbols');
+		expect(rail.querySelector<HTMLButtonElement>('button[data-tab="sandbox"]')!.title).toBe('Sandbox');
 		expect(rail.querySelector<HTMLButtonElement>('button[data-tab="panel"]')!.getAttribute('aria-label')).toBe('Terminal');
 		// The landscape phone's rail keeps the capped five — its height is the scarce side.
 		setWidth(844, 390);

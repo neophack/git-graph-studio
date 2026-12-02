@@ -9,7 +9,7 @@
 // rail must have search, extensions and terminal): the portrait tablet's rail carries the drawer's full page
 // list uncapped (railTabs), the landscape phone's keeps the bottom bar's five-cap economy.
 import { onLocaleChange, t } from '../platform/i18n';
-import { currentPage, extensionContainers, goTo, onWorkbenchChange, pageIcon, type PageId } from './pages';
+import { BUILTIN_VIEWS, currentPage, extensionContainers, goTo, onWorkbenchChange, pageIcon, type PageId } from './pages';
 import { pageBack, pageBackAvailable } from './pageBack';
 import { bottomTabs, tabBadge } from './bottomTabs';
 import { drawerPages } from './navDrawer';
@@ -25,6 +25,7 @@ function railButton(id: PageId, label: string, onTap: () => void): HTMLButtonEle
 	if (id.startsWith('ext-container:') || id.startsWith('launch:')) button.dataset.ext = '';
 	button.setAttribute('role', 'tab');
 	button.setAttribute('aria-label', label);
+	button.title = label;
 	const pill = document.createElement('span');
 	pill.className = 'pill';
 	pill.appendChild(pageIcon(id));
@@ -39,12 +40,25 @@ function railButton(id: PageId, label: string, onTap: () => void): HTMLButtonEle
 
 /** Mark the page showing and refresh the badges (the bar's own syncActive answers for the
  *  buttons themselves — the rail's buttons carry the same classes and badge structure). */
+function scrollPageToTop(): void {
+	const sidebar = document.getElementById('sidebar');
+	if (!sidebar) return;
+	for (const scroller of sidebar.querySelectorAll<HTMLElement>('.view, .ggs-files-scroll, .ggs-scm-scroll, .pane-body, .tree, .list')) {
+		if (scroller.scrollTop > 0 && scroller.offsetParent !== null) scroller.scrollTo({ top: 0, behavior: 'smooth' });
+	}
+}
+
 function syncRail(bar: HTMLElement): void {
 	const page = currentPage();
 	const back = bar.querySelector<HTMLButtonElement>('.ggs-rail-back');
 	if (back) back.hidden = !pageBackAvailable();
 	const actions = bar.querySelector<HTMLButtonElement>('.ggs-rail-actions');
 	if (actions) actions.hidden = pageActions(page) === null;
+	const foot = bar.querySelector<HTMLElement>('.ggs-rail-foot');
+	if (foot) {
+		const hasVisible = [...foot.children].some((child) => !(child as HTMLElement).hidden);
+		foot.classList.toggle('has-controls', hasVisible);
+	}
 	for (const button of bar.querySelectorAll<HTMLButtonElement>('button[data-tab]')) {
 		const id = button.dataset.tab ?? '';
 		const active = id === page;
@@ -64,6 +78,7 @@ function syncRail(bar: HTMLElement): void {
 function railMenuButton(open: () => void): HTMLButtonElement {
 	const button = document.createElement('button');
 	button.className = 'ggs-rail-menu';
+	button.title = t('remote.menu');
 	button.setAttribute('aria-label', t('remote.menu'));
 	const pill = document.createElement('span');
 	pill.className = 'pill';
@@ -81,6 +96,7 @@ function railMenuButton(open: () => void): HTMLButtonElement {
 function railBackButton(): HTMLButtonElement {
 	const button = document.createElement('button');
 	button.className = 'ggs-rail-back';
+	button.title = t('remote.page.back');
 	button.setAttribute('aria-label', t('remote.page.back'));
 	const pill = document.createElement('span');
 	pill.className = 'pill';
@@ -110,6 +126,7 @@ function pageActions(page: PageId): (() => void) | null {
 function railActionsButton(): HTMLButtonElement {
 	const button = document.createElement('button');
 	button.className = 'ggs-rail-actions';
+	button.title = t('remote.appbar.more');
 	button.setAttribute('aria-label', t('remote.appbar.more'));
 	const pill = document.createElement('span');
 	pill.className = 'pill';
@@ -136,7 +153,7 @@ function railTabs(): { id: PageId; label: string }[] {
  * (the bar's key already says so). */
 function syncButtons(bar: HTMLElement, onTap: (page: PageId) => void, menu: HTMLButtonElement | null, back: HTMLButtonElement | null, actions: HTMLButtonElement | null): void {
 	const tabs = railTabs();
-	const images = extensionContainers().map((container) => container.image ?? '').join(' ');
+	const images = extensionContainers().map((container) => `${container.image ?? ''}:${container.isMask ? '1' : '0'}`).join(' ');
 	const key = `${currentDeviceClass() ?? ''}#${tabs.map((tab) => `${tab.id}|${tab.label}`).join(' ')}#${images}`;
 	if (bar.dataset.tabsKey !== key) {
 		bar.dataset.tabsKey = key;
@@ -152,7 +169,11 @@ function syncButtons(bar: HTMLElement, onTap: (page: PageId) => void, menu: HTML
 		for (const tab of tabs) {
 			body.appendChild(
 				railButton(tab.id, tab.label, () => {
-					if (currentPage() !== tab.id) void goTo(tab.id).then(() => syncRail(bar));
+					if (currentPage() === tab.id) {
+						if (BUILTIN_VIEWS[tab.id] || tab.id.startsWith('ext-container:')) scrollPageToTop();
+					} else {
+						void goTo(tab.id).then(() => syncRail(bar));
+					}
 					onTap(tab.id);
 				})
 			);
@@ -188,8 +209,13 @@ export function createNavRail(onTap: (page: PageId) => void = () => undefined, o
 	// the new locale replaces the buttons.
 	onLocaleChange(() => {
 		bar.setAttribute('aria-label', t('remote.nav.label'));
+		back.title = t('remote.page.back');
 		back.setAttribute('aria-label', t('remote.page.back'));
-		menu?.setAttribute('aria-label', t('remote.menu'));
+		if (menu) {
+			menu.title = t('remote.menu');
+			menu.setAttribute('aria-label', t('remote.menu'));
+		}
+		actions.title = t('remote.appbar.more');
 		actions.setAttribute('aria-label', t('remote.appbar.more'));
 		syncButtons(bar, onTap, menu, back, actions);
 	});

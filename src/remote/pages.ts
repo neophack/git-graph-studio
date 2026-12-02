@@ -25,6 +25,7 @@ export const BUILTIN_VIEWS: Record<string, { icon: string; command: string; labe
 	search: { icon: 'search', command: 'workbench.showSearch', label: () => t('remote.tabs.search') },
 	scm: { icon: 'source-control', command: 'workbench.showScm', label: () => t('remote.tabs.scm') },
 	analysis: { icon: 'graph', command: 'workbench.showAnalysis', label: () => t('remote.page.analysis') },
+	symbolWindow: { icon: 'symbol-class', command: 'workbench.showSymbolWindow', label: () => t('remote.page.symbols') },
 	extensions: { icon: 'extensions', command: 'workbench.showExtensions', label: () => t('remote.page.extensions') },
 	sandbox: { icon: 'shield', command: 'workbench.showSandbox', label: () => t('sandbox.title') }
 };
@@ -328,7 +329,7 @@ function installObserver(): void {
 	};
 	watch('sidebar', { attributes: true, attributeFilter: ['hidden'] });
 	watch('panel', { attributes: true, attributeFilter: ['hidden', 'class'], subtree: true, childList: false });
-	watch('activitybar', { attributes: true, attributeFilter: ['class', 'title', 'src'], subtree: true, childList: true });
+	watch('activitybar', { attributes: true, attributeFilter: ['class', 'title', 'src', 'aria-label', 'data-icon-url', 'data-icon-mask'], subtree: true, childList: true });
 	watch('editorGroup', { attributes: true, attributeFilter: ['class'], subtree: true, childList: true });
 	watch('statusbar', { subtree: true, childList: true, characterData: true, attributes: true, attributeFilter: ['hidden'] });
 }

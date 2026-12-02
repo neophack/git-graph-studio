@@ -116,7 +116,7 @@ function scrollPageToTop(): void {
 export function syncTabs(bar: HTMLElement, onReselect: (page: PageId) => void, onTap: (page: PageId) => void = () => undefined): void {
 	const tabs = bottomTabs();
 	// Keyed on the containers' images too: a package image replaces the codicon once it loads.
-	const images = extensionContainers().map((container) => container.image ?? '').join(' ');
+	const images = extensionContainers().map((container) => `${container.image ?? ''}:${container.isMask ? '1' : '0'}`).join(' ');
 	const key = `${tabs.map((tab) => `${tab.id}|${tab.label}`).join(' ')}#${images}`;
 	if (bar.dataset.tabsKey !== key) {
 		bar.dataset.tabsKey = key;

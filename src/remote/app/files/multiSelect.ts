@@ -9,6 +9,7 @@ import { el, notify, confirmDialog, relativeTo } from '../../../platform/ui';
 import { deletePath, renamePath } from '../../../platform/ipc/fs';
 import { t, tf, trText } from '../../../platform/i18n';
 import { downloadManyTo, downloadTo } from '../../../features/explorer';
+import { copyTextWithFallback } from '../../widgets';
 
 export interface MultiSelectHooks {
 	/** Every visible row's path, in order — the select-all's set. */
@@ -146,12 +147,8 @@ export function createMultiSelect(hooks: MultiSelectHooks) {
 	async function copyAll(relative = false): Promise<void> {
 		const root = hooks.root();
 		const text = [...selected].map((path) => (relative ? relativeTo(root, path) : path)).join('\n');
-		try {
-			await navigator.clipboard.writeText(text);
-			notify('info', t('remote.files.pathCopied'));
-		} catch {
-			notify('error', t('remote.files.copyFailed'));
-		}
+		const done = await copyTextWithFallback(text);
+		notify(done ? 'info' : 'error', done ? t('remote.files.pathCopied') : t('remote.files.copyFailed'));
 	}
 
 	function cssEscape(value: string): string {
