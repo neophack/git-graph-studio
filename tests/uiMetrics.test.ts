@@ -27,13 +27,18 @@ describe('the UI metrics pass', () => {
 	it('keeps the overlay root out of the workbench flex column', () => {
 		// The root follows #statusbar in index.html. A normal-flow child here used to consume
 		// window height and leave a blank strip below the status bar; every overlay positions
-		// itself, so the root must never take a share of the body's flex layout.
+		// itself, so the root must never take a share of the body's flex layout. It stays
+		// absolute (not fixed) with z-index left at auto: a fixed root is its own stacking
+		// context at z-index 0 in WebKit/Blink and would trap .settings-overlay beneath the
+		// workbench layers drawn above it.
 		const css = readFileSync('src/workbench/shell.css', 'utf8')
 			.replace(/\/\*[\s\S]*?\*\//g, '');
 		const rule = /(?:^|\})\s*#overlays\s*\{([^}]*)\}/.exec(css)?.[1] ?? '';
-		expect(rule).toMatch(/\bposition:\s*fixed\b/);
-		expect(rule).toMatch(/\binset:\s*0\b/);
+		expect(rule).toMatch(/\bposition:\s*absolute\b/);
+		expect(rule).toMatch(/\btop:\s*0\b/);
+		expect(rule).toMatch(/\bleft:\s*0\b/);
 		expect(rule).toMatch(/\bwidth:\s*0\b/);
 		expect(rule).toMatch(/\bheight:\s*0\b/);
+		expect(rule).not.toMatch(/\bz-index\s*:/);
 	});
 });

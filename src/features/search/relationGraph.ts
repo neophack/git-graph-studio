@@ -194,6 +194,7 @@ interface GraphNode {
 	parentKey: string | null;
 	children: string[];
 	edgePath: string;
+	edgeLine: number;
 	edgeKind: string;
 	edgeCount: number;
 	edgeLines: number[];
@@ -280,6 +281,7 @@ function fromRelation(node: RelationNode, parentKey: string | null): GraphNode {
 		parentKey,
 		children: [],
 		edgePath: node.edgePath,
+		edgeLine: node.edgeLine,
 		edgeKind: node.edgeKind,
 		edgeCount: node.edgeCount,
 		edgeLines: node.edgeLines ?? [],
@@ -302,10 +304,16 @@ function expanderLabel(node: GraphNode): string {
 	return node.truncated && !node.expanded ? '⋯' : node.expanded ? '−' : '+';
 }
 
+function isReferenceEdge(node: GraphNode): boolean {
+	return node.parentKey !== null && Boolean(node.edgePath) && (node.edgeKind === 'call' || node.edgeKind === 'use');
+}
+
+
 function detailRows(node: GraphNode): DetailRow[] {
-	if (node.edgeLines.length < 2) return [];
-	const rows: DetailRow[] = node.edgeLines.map((line, index) => ({ label: `${index + 1}. line ${line + 1}`, line }));
-	if (node.edgeCount > node.edgeLines.length) rows.push({ label: `… +${node.edgeCount - node.edgeLines.length}`, line: null });
+	if (!isReferenceEdge(node)) return [];
+	const lines = node.edgeLines.length > 0 ? node.edgeLines : [node.edgeLine];
+	const rows: DetailRow[] = lines.map((line, index) => ({ label: `${index + 1}. line ${line + 1}`, line }));
+	if (node.edgeCount > lines.length) rows.push({ label: `… +${node.edgeCount - lines.length}`, line: null });
 	return rows;
 }
 
@@ -1538,7 +1546,7 @@ export class RelationGraphView {
 					kind: child.edgeKind,
 					access: child.access,
 					count: child.edgeCount,
-					hideCount: detailRows(child).length > 0
+					hideCount: child.edgeLines.length > 1
 				});
 			}
 		}
@@ -2040,7 +2048,10 @@ export class RelationGraphView {
 			el('span', 'rg-ol-line', [t('relations.outline.line')])
 		);
 		this.outlineList.textContent = '';
-		for (const node of this.visibleNodes()) this.outlineList.appendChild(this.outlineRow(node));
+		for (const node of this.visibleNodes()) {
+			this.outlineList.appendChild(this.outlineRow(node));
+			for (const siteRow of this.outlineSiteRows(node)) this.outlineList.appendChild(siteRow);
+		}
 	}
 
 	private branchSuffix(node: GraphNode): string {
@@ -2088,6 +2099,40 @@ export class RelationGraphView {
 			this.showCardMenu(event.clientX, event.clientY, node.key);
 		});
 		return row;
+	}
+
+	private outlineSiteRows(node: GraphNode): HTMLElement[] {
+		const details = detailRows(node);
+		if (details.length === 0) return [];
+		const depth = this.depthOf(node.key) + 1;
+		return details.map((detail) => {
+			const row = el('div', 'rg-ol-site');
+			row.dataset['id'] = node.key;
+			row.style.paddingLeft = `${4 + depth * 14}px`;
+			const twist = el('span', 'rg-ol-twistie');
+			const name = el('span', 'rg-ol-name', [
+				...(detail.line !== null ? [icon('references')] : []),
+				el('span', 'rg-ol-label', [detail.label])
+			]);
+			const count = el('span', 'rg-ol-count');
+			const file = el('span', 'rg-ol-file', [detail.line !== null ? baseName(node.edgePath) : '']);
+			const line = el('span', 'rg-ol-line', [detail.line !== null ? String(detail.line + 1) : '']);
+			row.append(twist, name, count, file, line);
+			if (detail.line !== null) {
+				const site = detail.line;
+				row.title = `${node.edgePath}:${site + 1}`;
+				row.addEventListener('click', (event) => {
+					event.stopPropagation();
+					this.selectKey(node.key);
+					this.showInDefinition(node, node.edgePath, site);
+				});
+				row.addEventListener('dblclick', (event) => {
+					event.stopPropagation();
+					this.onOpen?.(node.edgePath, site + 1);
+				});
+			}
+			return row;
+		});
 	}
 
 	private clearBoard(): void {
@@ -2417,7 +2462,8 @@ export class RelationGraphView {
 			if ((event.target as Element).closest('.rg-expander, .rg-detail-row')) return;
 			this.onCardClick(node.id);
 		});
-		g.addEventListener('dblclick', () => {
+		g.addEventListener('dblclick', (event) => {
+			if ((event.target as Element).closest('.rg-expander, .rg-detail-row')) return;
 			const live = this.nodes.get(nodeIdOf(g));
 			if (live) this.onOpen?.(live.path, live.line + 1);
 		});
@@ -2524,8 +2570,14 @@ export class RelationGraphView {
 				const id = node.id;
 				text.addEventListener('click', (event) => {
 					event.stopPropagation();
+					this.selectKey(id);
 					const live = this.nodes.get(id);
 					if (live) this.showInDefinition(live, live.edgePath, site);
+				});
+				text.addEventListener('dblclick', (event) => {
+					event.stopPropagation();
+					const live = this.nodes.get(id);
+					if (live) this.onOpen?.(live.edgePath, site + 1);
 				});
 			} else {
 				text.setAttribute('fill', palette.subText);

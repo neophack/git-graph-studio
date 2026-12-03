@@ -170,8 +170,11 @@ body.mac .window-controls { display: none; }
 body.no-folder #statusbar { background: var(--vscode-statusBar-noFolderBackground); }
 /* Every child overlay positions itself. The root sits after the status bar in body’s flex
  * column, so it must stay zero-sized and out of flow: a normal-flow child would otherwise
- * take window height and push the status bar up, leaving a blank strip beneath it. */
-#overlays { position: fixed; inset: 0; width: 0; height: 0; }
+ * take window height and push the status bar up, leaving a blank strip beneath it.
+ * Must stay position: absolute (not fixed) with z-index: auto so it does not create a
+ * root-level stacking context at z-index 0 in WebKit/Blink and trap .settings-overlay
+ * (z-index: 60) beneath workbench layers like .cm-minimap. */
+#overlays { position: absolute; top: 0; left: 0; width: 0; height: 0; }
 
 /* ---------- Activity bar ---------- */
 #activitybar {
@@ -1692,8 +1695,10 @@ button.ggs-symbol-hover-relations:hover { text-decoration: underline; color: var
 .cm-sticky-line { padding: 0 8px; cursor: pointer; }
 .cm-sticky-line:hover { background: var(--vscode-list-hoverBackground); }
 
+/* .cm-scroller (code) sits at z-index: 0; z-index: 1 keeps the minimap and its
+   .cm-minimap-canvas strictly one layer above the code. */
 .cm-minimap {
-	position: absolute; top: 0; right: 0; bottom: 0; width: 86px; z-index: 5;
+	position: absolute; top: 0; right: 0; bottom: 0; width: 86px; z-index: 1;
 	background: var(--vscode-editor-background); overflow: hidden; cursor: pointer;
 	border-left: 1px solid var(--vscode-minimap-background, transparent);
 }

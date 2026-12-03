@@ -151,8 +151,9 @@ describe('drawing the ring', () => {
 		// card grew to hold them.
 		expect([...cardOf('gamma').querySelectorAll('.rg-detail-row')].map((row) => row.textContent)).toEqual(['1. line 5', '2. line 6']);
 		expect(Number(cardOf('gamma').querySelector('rect')!.getAttribute('height'))).toBe(44 + 2 * 15);
-		// The single-site edges keep their clean cards.
-		expect(cardOf('beta').querySelector('.rg-detail-row')).toBeNull();
+		// Single-site call edges also display their call-site line.
+		expect([...cardOf('beta').querySelectorAll('.rg-detail-row')].map((row) => row.textContent)).toEqual(['1. line 5']);
+		expect(Number(cardOf('beta').querySelector('rect')!.getAttribute('height'))).toBe(44 + 15);
 		// The root carries the accent stroke.
 		expect(cardOf('alpha').querySelector('rect')?.getAttribute('stroke-width')).toBe('1.5');
 		view.dispose();
@@ -768,6 +769,9 @@ describe("the three views, history and rules", () => {
 		expect(rows[2]!.querySelector('.rg-ol-count')?.textContent).toBe('2');
 		expect(rows[1]!.querySelector('.rg-ol-file')?.textContent).toBe('b.c');
 		expect(rows[1]!.querySelector('.rg-ol-line')?.textContent).toBe('3');
+		const siteRows = [...view.element.querySelectorAll<HTMLElement>('.rg-ol-site .rg-ol-label')].map((el) => el.textContent);
+		expect(siteRows).toContain('1. line 5');
+		expect(siteRows).toContain('2. line 6');
 		// The second step is the horizontal board — its cards carry the same rings.
 		click(viewButton);
 		await flush();
@@ -799,6 +803,9 @@ describe("the three views, history and rules", () => {
 		const rows = [...view.element.querySelectorAll<HTMLElement>('.rg-ol-row')];
 		click(rows[1]!); // beta's row — the show, not the editor's open
 		expect(shows).toEqual([{ path: 'src/b.c', line: 2 }]);
+		const siteRows = [...view.element.querySelectorAll<HTMLElement>('.rg-ol-site')];
+		click(siteRows[2]!); // gamma's 2nd call site (line 6)
+		expect(shows[1]).toEqual({ path: 'src/main.c', line: 5 });
 		expect(opens).toEqual([]);
 		// gamma's twistie drills its ring right in the list: its beta is already drawn,
 		// so the list grows no second beta row — the fold shows as the extra arrow.

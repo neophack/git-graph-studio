@@ -266,7 +266,8 @@
 }
 
 .rg-ol-head,
-.rg-ol-row {
+.rg-ol-row,
+.rg-ol-site {
 	display: grid;
 	grid-template-columns: 18px minmax(110px, 1fr) 44px minmax(80px, 120px) 40px;
 	gap: 6px;
@@ -296,6 +297,20 @@
 }
 
 .rg-ol-row:hover { background: var(--vscode-list-hoverBackground); }
+
+.rg-ol-site {
+	height: 20px;
+	padding-right: 8px;
+	cursor: pointer;
+	border-radius: 3px;
+	color: var(--vscode-descriptionForeground);
+	font-size: 11px;
+}
+
+.rg-ol-site:hover {
+	background: var(--vscode-list-hoverBackground);
+	color: var(--vscode-sideBar-foreground);
+}
 
 .rg-ol-twistie {
 	width: 18px;
@@ -486,7 +501,8 @@
 .rg-page-workspace { flex: 1; min-height: 0; }
 .rg-tab-mode .rg-outline { padding: 4px 10px; }
 .rg-tab-mode .rg-ol-head,
-.rg-tab-mode .rg-ol-row {
+.rg-tab-mode .rg-ol-row,
+.rg-tab-mode .rg-ol-site {
 	grid-template-columns: 20px minmax(200px, 2fr) 56px minmax(140px, 1fr) 54px;
 }
 
