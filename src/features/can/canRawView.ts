@@ -29,12 +29,12 @@
 // analysis as its own tab (the caller owns that flow), "Convert" exports the log to the
 // other format. Neither blocks browsing — both run on the backend's blocking pool.
 
-import { type CanFindResult, type CanFrameFilter, type CanLogCount, canLogClose, canLogCount, canLogFind, canLogFrames, canLogOpen, type CanOpenResult } from '../../platform/ipc/can';
+import { type CanBitTiming, type CanExtBitTiming, type CanFindResult, type CanFrameCrc, type CanFrameFilter, type CanFrameFlags, type CanLogCount, canLogClose, canLogCount, canLogFind, canLogFrames, canLogOpen, type CanOpenResult } from '../../platform/ipc/can';
 import type { CanFrameLine } from '../../platform/ipc/can';
 export type { CanFrameLine };
 
 import { convertCanLog, idFilterRanges, idHex } from './canLogView';
-import { CanActionSheet, CanLayout, attachTouchScroll, canCoarsePointer, canMoreButton } from './canLayout';
+import { CanActionSheet, CanLayout, attachCanColumnResizers, attachTouchScroll, canCoarsePointer, canMoreButton } from './canLayout';
 import { attachPageKeys, attachWheel, type Disposable } from '../../scroll/input';
 import { ScrollModel } from '../../scroll/model';
 import { Scrollbar } from '../../scroll/scrollbar';
@@ -95,6 +95,70 @@ function selectOption(value: string, label: string): HTMLOptionElement {
 	const option = el('option', undefined, [label]) as HTMLOptionElement;
 	option.value = value;
 	return option;
+}
+
+function formatHex(value: number, minDigits: number): string {
+	return '0x' + (value >>> 0).toString(16).toUpperCase().padStart(minDigits, '0');
+}
+
+function formatBitrate(bps?: number): string {
+	if (bps === undefined) return '';
+	if (bps >= 1_000_000 && bps % 100_000 === 0) return `${(bps / 1_000_000).toFixed(bps % 1_000_000 === 0 ? 0 : 1)} Mbps`;
+	if (bps >= 1_000) return `${bps % 1_000 === 0 ? bps / 1_000 : (bps / 1_000).toFixed(1)} kbps`;
+	return `${bps} bps`;
+}
+
+function formatDurationNs(ns: number): string {
+	if (ns >= 1_000_000) return `${ns.toLocaleString()} ns (${(ns / 1_000_000).toFixed(3)} ms)`;
+	if (ns >= 1_000) return `${ns.toLocaleString()} ns (${(ns / 1_000).toFixed(3)} µs)`;
+	return `${ns.toLocaleString()} ns`;
+}
+
+function formatFlagsNode(flags: CanFrameFlags): HTMLElement {
+	const parts: (HTMLElement | string)[] = [el('span', 'can-raw-detail-hex', [formatHex(flags.raw, 6)])];
+	const labels: [boolean, string][] = [
+		[flags.fdf, 'FDF'],
+		[flags.brs, 'BRS'],
+		[flags.esi, 'ESI'],
+		[flags.burst, 'Burst'],
+		[flags.nerr, 'NERR'],
+		[flags.highVoltageWakeup, 'HVW'],
+		[flags.remote, 'RTR'],
+		[flags.txAck, 'TxAck'],
+		[flags.txReq, 'TxReq'],
+		[flags.srr, 'SRR'],
+		[flags.r0, 'R0'],
+		[flags.r1, 'R1'],
+		[flags.singleShotFailed, 'SingleShotFailed'],
+		[flags.singleShotDisturbed, 'SingleShotDisturbed']
+	];
+	for (const [on, label] of labels) {
+		if (on) parts.push(el('span', 'can-raw-flag-chip', [label]));
+	}
+	if (flags.internalFlags !== 0) {
+		parts.push(el('span', 'can-raw-flag-chip', [`Internal=0x${flags.internalFlags.toString(16).toUpperCase()}`]));
+	}
+	return el('span', 'can-raw-detail-flags', parts);
+}
+
+function formatCrcText(crc: CanFrameCrc): string {
+	const mode = crc.isoFormat
+		? `ISO CAN FD, StuffCount=${crc.stuffCount ?? 0}, Parity=${crc.stuffCountParity ? 1 : 0}`
+		: 'non-ISO / Classic';
+	return `${formatHex(crc.value, 4)} (${mode}) [raw ${formatHex(crc.raw, 8)}]`;
+}
+
+function formatBitTimingText(btr: CanBitTiming): string {
+	const rate = formatBitrate(btr.bitrateBps);
+	const prefix = rate ? `${rate} · ` : '';
+	return `${prefix}${btr.quartzMhz} MHz · Prescaler ${btr.prescaler} · BTL ${btr.btlCycles} · SP ${btr.samplingPointPct}% [raw ${formatHex(btr.raw, 8)}]`;
+}
+
+function formatExtBitTimingText(btr: CanExtBitTiming): string {
+	const rate = formatBitrate(btr.bitrateBps);
+	const prefix = rate ? `${rate} · ` : '';
+	const clk = btr.quartzMhz !== undefined ? `${btr.quartzMhz} MHz (code ${btr.quartzCode})` : `Quartz code ${btr.quartzCode}`;
+	return `${prefix}${clk} · Prescaler ${btr.prescaler} · TSEG1 ${btr.tseg1} · TSEG2 ${btr.tseg2} · BTL ${btr.btlCycles} · SP ${btr.samplingPointPct.toFixed(1)}% [raw ${formatHex(btr.raw, 8)}]`;
 }
 
 export interface CanRawViewOptions {
@@ -184,6 +248,14 @@ export class CanRawView {
 	/** Row cache, 0-based frame index → rendered row element. Frames are append-only, so a
 	 * cached row never goes stale; far-scrolled rows are dropped to bound the DOM. */
 	private cache = new Map<number, HTMLElement>();
+	private lineCache = new Map<number, CanFrameLine>();
+	private readonly detailPanel: HTMLElement;
+	private readonly nameToggle: HTMLLabelElement;
+	private readonly nameCheck: HTMLInputElement;
+	private readonly colResizers: { refresh(): void };
+	private hasNames = false;
+	private showNames = false;
+	private selectedIndex: number | null = null;
 	private fetching = new Set<number>();
 	/** One `can_log_frames` request in flight at a time. A fast drag (or a poll tick landing
 	 *  mid-drag) fires a refresh per scroll event; letting each issue its own fetch piles
@@ -308,20 +380,35 @@ export class CanRawView {
 			this.analyzeButton,
 			this.convertButton
 		]);
+		this.nameCheck = el('input', 'can-name-check') as HTMLInputElement;
+		this.nameCheck.type = 'checkbox';
+		this.nameCheck.checked = false;
+		this.nameCheck.addEventListener('change', () => {
+			this.showNames = this.nameCheck.checked;
+			this.syncNameColumn();
+		});
+		this.nameToggle = el('label', 'can-name-toggle', [this.nameCheck, t('can.raw.showName')]) as HTMLLabelElement;
+		this.nameToggle.title = t('can.raw.showName.title');
+		this.nameToggle.hidden = true;
 		this.filtersBar = el('div', 'can-bar can-bar-filters', [
 			this.idBox,
 			this.quickBar,
 			this.channelSelect,
 			this.dirSelect,
-			this.kindSelect
+			this.kindSelect,
+			this.nameToggle
 		]);
 		const toolbar = el('div', 'hex-toolbar can-toolbar', [this.mainBar, this.filtersBar]);
-		const heads = [t('can.raw.col.no'), t('can.raw.col.time'), t('can.raw.col.ch'), t('can.raw.col.id'), t('can.raw.col.dir'), t('can.raw.col.type'), t('can.raw.col.dlc'), t('can.raw.col.data')];
-		const headClasses = ['can-raw-no', 'can-raw-time', 'can-raw-ch', 'can-raw-id', 'can-raw-dir', 'can-raw-type-h', 'can-raw-dlc', ''];
+		const heads = [t('can.raw.col.no'), t('can.raw.col.time'), t('can.raw.col.ch'), t('can.raw.col.id'), t('can.raw.col.name'), t('can.raw.col.dir'), t('can.raw.col.type'), t('can.raw.col.dlc'), t('can.raw.col.data')];
+		const headClasses = ['can-raw-no', 'can-raw-time', 'can-raw-ch', 'can-raw-id', 'can-raw-name', 'can-raw-dir', 'can-raw-type-h', 'can-raw-dlc', ''];
 		const header = el('div', 'can-raw-head can-raw-grid', heads.map((head, i) => el('span', headClasses[i]!, [head])));
+		const headWrap = el('div', 'can-raw-head-wrap', [header]);
 		this.banner = el('div', 'can-error can-raw-banner');
 		this.banner.hidden = true;
 		this.scroller = el('div', 'can-raw-scroll');
+		this.scroller.addEventListener('scroll', () => {
+			header.style.transform = this.scroller.scrollLeft ? `translateX(${-this.scroller.scrollLeft}px)` : '';
+		});
 		this.rows = el('div', 'can-raw-rows');
 		this.scroller.appendChild(this.rows);
 		this.emptyHint = el('div', 'can-raw-empty', [t('can.raw.noMatch')]);
@@ -354,7 +441,21 @@ export class CanRawView {
 		]);
 		this.findBar.hidden = true;
 		viewport.appendChild(this.findBar);
-		this.root = el('div', 'can-view can-raw-view', [toolbar, this.progress, header, this.banner, viewport]);
+		this.detailPanel = el('div', 'can-raw-detail');
+		this.detailPanel.hidden = true;
+		this.root = el('div', 'can-view can-raw-view', [toolbar, this.progress, headWrap, this.banner, viewport, this.detailPanel]);
+		// Hide the Name column by default; users opt in via the Name checkbox when the log
+		// carries symbolic message names (BLF and nameless ASC traces keep the toggle hidden).
+		this.root.toggleAttribute('data-no-names', true);
+		this.colResizers = attachCanColumnResizers({
+			host: this.root,
+			header,
+			cssVar: '--can-raw-cols',
+			storageKey: 'canRaw.cols',
+			defaults: [64, 96, 20, 96, 140, 28, 96, 24, null],
+			minWidths: [36, 56, 20, 56, 60, 24, 52, 24, 80],
+			isColumnHidden: (index) => index === 4 && !this.nameColumnVisible
+		});
 		this.root.addEventListener('keydown', (event) => {
 			if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === 'f') {
 				event.preventDefault();
@@ -562,9 +663,26 @@ export class CanRawView {
 			this.scroll.setRowCount(rows);
 			this.layout();
 		}
+		if (count.hasNames) this.syncHasNames(true);
 		this.syncChannels(count.channels ?? []);
 		this.updateEmptyHint();
 		this.syncQuickChips();
+	}
+
+	private get nameColumnVisible(): boolean {
+		return this.hasNames && this.showNames;
+	}
+
+	private syncHasNames(hasNames: boolean): void {
+		if (hasNames === this.hasNames) return;
+		this.hasNames = hasNames;
+		this.syncNameColumn();
+	}
+
+	private syncNameColumn(): void {
+		this.nameToggle.hidden = !this.hasNames;
+		this.root.toggleAttribute('data-no-names', !this.nameColumnVisible);
+		this.colResizers.refresh();
 	}
 
 	/** The channel list follows the walk — channels join the select as their first frames
@@ -625,6 +743,8 @@ export class CanRawView {
 		this.fetchGen++;
 		this.cache.forEach((node) => node.remove());
 		this.cache.clear();
+		this.lineCache.clear();
+		this.clearSelection();
 		this.fetching.clear();
 		this.fetchInFlight = false;
 		this.refetch = false;
@@ -830,6 +950,7 @@ export class CanRawView {
 			if (index < first - OVERSCAN * 2 || index > last + OVERSCAN * 2) {
 				node.remove();
 				this.cache.delete(index);
+				this.lineCache.delete(index);
 			}
 		}
 		if (wanted.length === 0) return;
@@ -857,6 +978,7 @@ export class CanRawView {
 					// gets there, leaving the view blank at that spot until the whole log finishes.
 					for (let index = start; index < end; index++) this.fetching.delete(index);
 					lines.forEach((line, offset) => {
+						if (line.name) this.syncHasNames(true);
 						const index = start + offset;
 						// A fetch lands after the viewport moved on (a scaled drag covers
 						// millions of rows in one bound): a row outside the current window is
@@ -865,6 +987,7 @@ export class CanRawView {
 						if (this.cache.has(index)) return;
 						const row = this.renderRow(index, line);
 						this.cache.set(index, row);
+						this.lineCache.set(index, line);
 						this.place(row, index);
 					});
 				}
@@ -908,6 +1031,10 @@ export class CanRawView {
 		const dir = el('span', 'can-raw-dir' + (line.tx ? ' can-dir-tx' : ''), [line.tx ? 'Tx' : 'Rx']);
 		dir.title = line.tx ? t('can.raw.dir.tx') : t('can.raw.dir.rx');
 		const id = el('span', 'can-raw-id' + (line.error ? ' can-warn' : ''), [idHex(line.id, line.extended) + (line.extended && !line.error ? 'x' : '')]);
+		const nameCell = el('span', 'can-raw-name', [line.name ?? '']);
+		if (line.name) nameCell.title = line.name;
+		const dlcCell = el('span', 'can-raw-dlc', [String(dlcShown)]);
+		if (line.fd && line.dlc !== bytes) dlcCell.title = `DLC ${line.dlc} (${bytes} B)`;
 		const data = el('span', 'can-raw-data', [line.dataHex]);
 		const time = el('span', 'can-raw-time');
 		const cells = [
@@ -918,9 +1045,10 @@ export class CanRawView {
 			time,
 			el('span', 'can-raw-ch', [String(line.channel)]),
 			id,
+			nameCell,
 			dir,
 			typeBadge(line),
-			el('span', 'can-raw-dlc', [String(dlcShown)]),
+			dlcCell,
 			data
 		];
 		const row = el('div', 'can-raw-row can-raw-grid' + (line.error ? ' can-row-error' : ''), cells);
@@ -930,8 +1058,105 @@ export class CanRawView {
 		// The find's marks travel with the row: a hit tints, the current one outlines.
 		if (this.hitSet.has(index)) row.classList.add('can-raw-hit');
 		if (this.hits[this.hitIndex] === index) row.classList.add('can-raw-cur');
+		if (this.selectedIndex === index) row.classList.add('can-raw-selected');
 		row.dataset.frame = String(index);
+		row.addEventListener('click', () => this.toggleSelect(index, line));
 		return row;
+	}
+
+	/** Selects a frame row to open the CANoe detail inspector below the viewport (clicking
+	 *  the active row again dismisses it). */
+	private toggleSelect(index: number, line: CanFrameLine): void {
+		if (this.selectedIndex === index) {
+			this.clearSelection();
+			return;
+		}
+		if (this.selectedIndex !== null) {
+			this.cache.get(this.selectedIndex)?.classList.remove('can-raw-selected');
+		}
+		this.selectedIndex = index;
+		this.cache.get(index)?.classList.add('can-raw-selected');
+		this.renderDetail(line);
+		this.detailPanel.hidden = false;
+		this.layout();
+	}
+
+	private clearSelection(): void {
+		if (this.selectedIndex !== null) {
+			this.cache.get(this.selectedIndex)?.classList.remove('can-raw-selected');
+			this.selectedIndex = null;
+		}
+		if (!this.detailPanel.hidden) {
+			this.detailPanel.hidden = true;
+			this.detailPanel.replaceChildren();
+			this.layout();
+		}
+	}
+
+	private renderDetail(line: CanFrameLine): void {
+		const idText = idHex(line.id, line.extended) + (line.extended && !line.error ? 'x' : '');
+		const titleText = line.name ? `#${(line.index + 1).toLocaleString()} · ${idText} · ${line.name}` : `#${(line.index + 1).toLocaleString()} · ${idText}`;
+		const bytes = line.dataHex ? line.dataHex.split(' ').length : 0;
+		const metaText = `Ch ${line.channel} · ${line.tx ? 'Tx' : 'Rx'} · ${line.tS.toFixed(6)} s · DLC ${line.dlc} (${bytes} B)`;
+		const closeBtn = el('button', 'can-raw-detail-close', [icon('close')]) as HTMLButtonElement;
+		closeBtn.type = 'button';
+		closeBtn.title = t('can.raw.detail.close');
+		closeBtn.setAttribute('aria-label', t('can.raw.detail.close'));
+		closeBtn.addEventListener('click', () => this.clearSelection());
+		const head = el('div', 'can-raw-detail-head', [
+			el('span', 'can-raw-detail-title', [titleText]),
+			typeBadge(line),
+			el('span', 'can-raw-detail-meta', [metaText]),
+			closeBtn
+		]);
+
+		const gridItems: HTMLElement[] = [];
+		const addRow = (key: string, value: string | HTMLElement, extraClass = '') => {
+			gridItems.push(el('span', 'can-raw-detail-key', [key]));
+			gridItems.push(el('span', `can-raw-detail-val${extraClass ? ' ' + extraClass : ''}`, [value]));
+		};
+
+		let hasExtra = false;
+		if (line.durationNs !== undefined) {
+			hasExtra = true;
+			addRow(t('can.raw.detail.duration'), formatDurationNs(line.durationNs));
+		}
+		if (line.bitCount !== undefined) {
+			hasExtra = true;
+			addRow(t('can.raw.detail.bitCount'), `${line.bitCount.toLocaleString()} bits`);
+		}
+		if (line.flags !== undefined) {
+			hasExtra = true;
+			addRow(t('can.raw.detail.flags'), formatFlagsNode(line.flags));
+		}
+		if (line.crc !== undefined) {
+			hasExtra = true;
+			addRow(t('can.raw.detail.crc'), formatCrcText(line.crc));
+		}
+		if (line.btrArb !== undefined) {
+			hasExtra = true;
+			addRow(t('can.raw.detail.btrArb'), formatBitTimingText(line.btrArb));
+		}
+		if (line.btrData !== undefined) {
+			hasExtra = true;
+			addRow(t('can.raw.detail.btrData'), formatBitTimingText(line.btrData));
+		}
+		if (line.btrExtArb !== undefined) {
+			hasExtra = true;
+			addRow(t('can.raw.detail.btrExtArb'), formatExtBitTimingText(line.btrExtArb));
+		}
+		if (line.btrExtData !== undefined) {
+			hasExtra = true;
+			addRow(t('can.raw.detail.btrExtData'), formatExtBitTimingText(line.btrExtData));
+		}
+		if (line.dataHex) {
+			addRow(t('can.raw.detail.payload'), line.dataHex, 'can-raw-detail-payload');
+		}
+		if (!hasExtra) {
+			gridItems.push(el('span', 'can-raw-detail-empty', [t('can.raw.detail.noExtra')]));
+		}
+		const grid = el('div', 'can-raw-detail-grid', gridItems);
+		this.detailPanel.replaceChildren(head, grid);
 	}
 
 	dispose(): void {

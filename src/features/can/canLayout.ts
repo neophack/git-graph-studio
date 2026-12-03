@@ -19,6 +19,7 @@
 // chrome live in shell.css; this file owns the behaviour.
 
 import { el, icon } from '../../platform/ui/index';
+import { load as loadState, save as saveState } from '../../platform/state';
 import { t } from '../../platform/i18n';
 
 // The touch scroll and pointer-form-factor vocabulary moved to scroll/touch.ts (module
@@ -174,4 +175,126 @@ export function canMoreButton(onOpen: () => void): HTMLButtonElement {
 	button.setAttribute('aria-label', t('can.more'));
 	button.addEventListener('click', onOpen);
 	return button;
+}
+
+export interface CanColumnResizeSpec {
+	/** Element receiving the CSS custom property (e.g. view root or table container). */
+	host: HTMLElement;
+	/** Header row whose direct children are the column header cells. */
+	header: HTMLElement;
+	/** CSS custom property name, e.g. `--can-raw-cols`. */
+	cssVar: string;
+	/** Persistence key in `platform/state`, e.g. `canRaw.cols`. */
+	storageKey: string;
+	/** Default pixel width per column (`null` keeps `autoTrack` until explicitly resized). */
+	defaults: (number | null)[];
+	/** Minimum pixel width per column (or a single floor applied to all columns). */
+	minWidths?: number | number[];
+	/** CSS track used for `null` entries (defaults to `max-content`). */
+	autoTrack?: string;
+	/** Optional predicate marking columns currently hidden via `display: none` so their
+	 *  tracks are omitted from `cssVar` when applying custom widths. */
+	isColumnHidden?: (index: number) => boolean;
+}
+
+/** Attaches drag-to-resize handles to every column header cell in a CSS-grid CAN table.
+ *  Dragging updates `cssVar` on `host` live and persists the widths to `storageKey`;
+ *  double-clicking any handle resets that column (or clears the override when all match
+ *  defaults). */
+export function attachCanColumnResizers(spec: CanColumnResizeSpec): { refresh(): void } {
+	const cells = Array.from(spec.header.children) as HTMLElement[];
+	const count = spec.defaults.length;
+	if (cells.length !== count) return { refresh: () => undefined };
+	const autoTrack = spec.autoTrack ?? 'max-content';
+	const minAt = (index: number): number =>
+		Array.isArray(spec.minWidths) ? (spec.minWidths[index] ?? 24) : (spec.minWidths ?? 24);
+
+	const saved = loadState<(number | null)[] | null>(spec.storageKey, null);
+	let widths: (number | null)[] | null =
+		Array.isArray(saved) && saved.length === count && saved.every((v) => v === null || (typeof v === 'number' && Number.isFinite(v) && v > 0))
+			? [...saved]
+			: null;
+
+	const isDefault = (arr: (number | null)[]): boolean =>
+		arr.every((v, idx) => v === spec.defaults[idx]);
+
+	const apply = (): void => {
+		if (!widths || isDefault(widths)) {
+			spec.host.style.removeProperty(spec.cssVar);
+			return;
+		}
+		const tracks = widths
+			.filter((_, idx) => !spec.isColumnHidden?.(idx))
+			.map((w) => (w === null ? autoTrack : `${Math.round(w)}px`))
+			.join(' ');
+		spec.host.style.setProperty(spec.cssVar, tracks);
+	};
+
+	const persist = (): void => {
+		if (!widths || isDefault(widths)) {
+			widths = null;
+			spec.host.style.removeProperty(spec.cssVar);
+			saveState(spec.storageKey, null);
+		} else {
+			saveState(spec.storageKey, widths);
+		}
+	};
+
+	apply();
+
+	cells.forEach((cell, index) => {
+		cell.classList.add('can-col-resizable');
+		const handle = el('span', 'can-col-resizer');
+		handle.dataset.col = String(index);
+		handle.title = t('can.sash.title');
+		handle.addEventListener('click', (event) => event.stopPropagation());
+		handle.addEventListener('dblclick', (event) => {
+			event.preventDefault();
+			event.stopPropagation();
+			if (!widths) return;
+			widths[index] = spec.defaults[index] ?? null;
+			apply();
+			persist();
+		});
+		handle.addEventListener('mousedown', (event) => {
+			if (event.button !== 0) return;
+			event.preventDefault();
+			event.stopPropagation();
+			if (!widths) {
+				widths = spec.defaults.map((def, col) => {
+					if (def !== null) {
+						const measured = cells[col]!.getBoundingClientRect().width;
+						return measured > 0 ? Math.round(measured) : def;
+					}
+					if (col !== index) return null;
+					const measured = cells[col]!.getBoundingClientRect().width;
+					return measured > 0 ? Math.round(measured) : 180;
+				});
+			} else if (widths[index] === null) {
+				const measured = cell.getBoundingClientRect().width;
+				widths[index] = measured > 0 ? Math.round(measured) : (spec.defaults[index] ?? 180);
+			}
+			const originX = event.clientX;
+			const startWidth = widths[index] ?? Math.max(minAt(index), Math.round(cell.getBoundingClientRect().width) || 180);
+			const floor = minAt(index);
+			handle.classList.add('active');
+			document.body.classList.add('resizing');
+			const onMove = (moveEvent: MouseEvent): void => {
+				if (!widths) return;
+				widths[index] = Math.max(floor, Math.round(startWidth + (moveEvent.clientX - originX)));
+				apply();
+			};
+			const onUp = (): void => {
+				document.removeEventListener('mousemove', onMove);
+				document.removeEventListener('mouseup', onUp);
+				handle.classList.remove('active');
+				document.body.classList.remove('resizing');
+				persist();
+			};
+			document.addEventListener('mousemove', onMove);
+			document.addEventListener('mouseup', onUp);
+		});
+		cell.appendChild(handle);
+	});
+	return { refresh: apply };
 }

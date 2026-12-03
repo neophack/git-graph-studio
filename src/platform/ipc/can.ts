@@ -14,6 +14,7 @@ export interface CanProgress {
 export interface CanIdStats {
 	channel: number;
 	id: number;
+	name?: string;
 	extended: boolean;
 	fd: boolean;
 	count: number;
@@ -119,6 +120,58 @@ export interface CanOpenResult {
 	startTimestampS: number | null;
 }
 
+/** Decoded Vector CANoe 32-bit `Flags` field (CANFD ASC / BLF `CAN_FD_MESSAGE_64`). */
+export interface CanFrameFlags {
+	raw: number;
+	nerr: boolean;
+	highVoltageWakeup: boolean;
+	remote: boolean;
+	txAck: boolean;
+	txReq: boolean;
+	srr: boolean;
+	r0: boolean;
+	r1: boolean;
+	fdf: boolean;
+	brs: boolean;
+	esi: boolean;
+	burst: boolean;
+	singleShotFailed: boolean;
+	singleShotDisturbed: boolean;
+	internalFlags: number;
+}
+
+/** Decoded Vector CANoe 32-bit `CRC` field (checksum + ISO CAN FD stuff-count metadata). */
+export interface CanFrameCrc {
+	raw: number;
+	value: number;
+	isoFormat: boolean;
+	stuffCount?: number;
+	stuffCountParity?: boolean;
+}
+
+/** Decoded Vector CANoe 32-bit `BitTimingConfArb` / `BitTimingConfData` field. */
+export interface CanBitTiming {
+	raw: number;
+	quartzMhz: number;
+	prescaler: number;
+	btlCycles: number;
+	samplingPointPct: number;
+	bitrateBps?: number;
+}
+
+/** Decoded Vector CANoe 32-bit `BitTimingConfExtArb` / `BitTimingConfExtData` field. */
+export interface CanExtBitTiming {
+	raw: number;
+	quartzCode: number;
+	quartzMhz?: number;
+	prescaler: number;
+	tseg1: number;
+	tseg2: number;
+	btlCycles: number;
+	samplingPointPct: number;
+	bitrateBps?: number;
+}
+
 export interface CanFrameLine {
 	/** The frame's position in the whole log — the "No." column, whatever filter narrowed
 	 *  the view (the lines arrive in filtered order but number in log order). */
@@ -126,6 +179,7 @@ export interface CanFrameLine {
 	tS: number;
 	channel: number;
 	id: number;
+	name?: string;
 	extended: boolean;
 	fd: boolean;
 	brs: boolean;
@@ -135,6 +189,14 @@ export interface CanFrameLine {
 	tx: boolean;
 	dlc: number;
 	dataHex: string;
+	durationNs?: number;
+	bitCount?: number;
+	flags?: CanFrameFlags;
+	crc?: CanFrameCrc;
+	btrArb?: CanBitTiming;
+	btrData?: CanBitTiming;
+	btrExtArb?: CanExtBitTiming;
+	btrExtData?: CanExtBitTiming;
 }
 
 export interface CanLogCount {
@@ -148,6 +210,8 @@ export interface CanLogCount {
 	totalBytes?: number;
 	/** The channels the walk has named so far, ascending — the channel select's options. */
 	channels?: number[];
+	/** True when at least one parsed frame carries a CANoe symbolic message name. */
+	hasNames?: boolean;
 }
 
 /** One find's answer (`can_log_find`): the hit positions of the current row space (capped)

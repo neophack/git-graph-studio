@@ -1187,6 +1187,192 @@ describe('CAN log views', () => {
 		expect(Array.from(histogram!.querySelectorAll('text')).every((t) => t.getAttribute('x') !== '4')).toBe(true);
 		expect(tickTexts(histogram!).some((t) => t !== null && t.endsWith('ms'))).toBe(true);
 	});
+	it('renders symbolic message names and opens the CANoe frame detail inspector on row click', async () => {
+		const CANOE_LINES: CanFrameLine[] = [
+			{
+				index: 0,
+				tS: 0.001149,
+				channel: 2,
+				id: 0x21d,
+				name: 'RLA_WorkSts_20ms',
+				extended: false,
+				fd: true,
+				brs: true,
+				esi: false,
+				remote: false,
+				error: false,
+				tx: false,
+				dlc: 13,
+				dataHex: '00 00 00 00 00 00 FF FF',
+				durationNs: 220984,
+				bitCount: 371,
+				flags: {
+					raw: 0x303000,
+					nerr: false,
+					highVoltageWakeup: false,
+					remote: false,
+					txAck: false,
+					txReq: false,
+					srr: false,
+					r0: false,
+					r1: false,
+					fdf: true,
+					brs: true,
+					esi: false,
+					burst: false,
+					singleShotFailed: false,
+					singleShotDisturbed: false,
+					internalFlags: 3
+				},
+				crc: {
+					raw: 0x8016bda7,
+					value: 0x16bda7,
+					isoFormat: true,
+					stuffCount: 0,
+					stuffCountParity: false
+				},
+				btrArb: {
+					raw: 0x50a00150,
+					quartzMhz: 80,
+					prescaler: 1,
+					btlCycles: 160,
+					samplingPointPct: 80,
+					bitrateBps: 500_000
+				},
+				btrData: {
+					raw: 0x4b280150,
+					quartzMhz: 80,
+					prescaler: 1,
+					btlCycles: 40,
+					samplingPointPct: 75,
+					bitrateBps: 2_000_000
+				},
+				btrExtArb: {
+					raw: 0x20001f7e,
+					quartzCode: 2,
+					quartzMhz: 80,
+					prescaler: 1,
+					tseg1: 127,
+					tseg2: 32,
+					btlCycles: 160,
+					samplingPointPct: 80.0,
+					bitrateBps: 500_000
+				},
+				btrExtData: {
+					raw: 0x2000091c,
+					quartzCode: 2,
+					quartzMhz: 80,
+					prescaler: 1,
+					tseg1: 29,
+					tseg2: 10,
+					btlCycles: 40,
+					samplingPointPct: 75.0,
+					bitrateBps: 2_000_000
+				}
+			}
+		];
+		backend.on('can_log_open', () => ({ docId: 88, totalBytes: 512, startTimestampS: null }));
+		backend.on('can_log_count', () => ({ parsed: CANOE_LINES.length, done: true, error: null, channels: [2] }));
+		backend.on('can_log_frames', ({ start, end }) => CANOE_LINES.slice(start as number, end as number));
+		backend.on('can_log_close', () => undefined);
+
+		const view = new CanRawView('/tmp/canoe.asc');
+		document.body.append(view.root);
+		view.scroll.setViewport(400);
+		await waitForReady(() => view.root.querySelectorAll('.can-raw-rows .can-raw-row').length === 1);
+
+		// Name column is hidden by default even when names exist; checking the toggle reveals it.
+		expect(view.root.hasAttribute('data-no-names')).toBe(true);
+		const nameToggle = view.root.querySelector<HTMLLabelElement>('.can-name-toggle')!;
+		const nameCheck = view.root.querySelector<HTMLInputElement>('.can-name-check')!;
+		expect(nameToggle.hidden).toBe(false);
+		expect(nameCheck.checked).toBe(false);
+		nameCheck.checked = true;
+		nameCheck.dispatchEvent(new Event('change'));
+		expect(view.root.hasAttribute('data-no-names')).toBe(false);
+		expect(texts('.can-raw-rows .can-raw-row .can-raw-name')).toEqual(['RLA_WorkSts_20ms']);
+		nameCheck.checked = false;
+		nameCheck.dispatchEvent(new Event('change'));
+		expect(view.root.hasAttribute('data-no-names')).toBe(true);
+		const detail = view.root.querySelector<HTMLElement>('.can-raw-detail')!;
+		expect(detail.hidden).toBe(true);
+
+		const row = view.root.querySelector<HTMLElement>('.can-raw-rows .can-raw-row')!;
+		click(row);
+		expect(detail.hidden).toBe(false);
+		expect(row.classList.contains('can-raw-selected')).toBe(true);
+		const detailText = detail.textContent ?? '';
+		expect(detailText).toContain('RLA_WorkSts_20ms');
+		expect(detailText).toContain('220.984 µs');
+		expect(detailText).toContain('371 bits');
+		expect(detailText).toContain('0x303000');
+		expect(detailText).toContain('FDF');
+		expect(detailText).toContain('BRS');
+		expect(detailText).toContain('0x16BDA7');
+		expect(detailText).toContain('ISO CAN FD');
+		expect(detailText).toContain('500 kbps');
+		expect(detailText).toContain('2 Mbps');
+		expect(detailText).toContain('TSEG1 127');
+		expect(detailText).toContain('TSEG2 10');
+
+		// Clicking close dismisses the inspector and clears row selection.
+		click(detail.querySelector('.can-raw-detail-close')!);
+		expect(detail.hidden).toBe(true);
+		expect(row.classList.contains('can-raw-selected')).toBe(false);
+		view.dispose();
+	});
+	it('every column in the raw trace and statistics tables can be dragged to resize, persists, and double-click resets', async () => {
+		const dragCol = (handle: Element, fromX: number, toX: number): void => {
+			handle.dispatchEvent(new MouseEvent('mousedown', { button: 0, clientX: fromX, bubbles: true, cancelable: true }));
+			document.dispatchEvent(new MouseEvent('mousemove', { clientX: toX, bubbles: true }));
+			document.dispatchEvent(new MouseEvent('mouseup', { bubbles: true }));
+		};
+
+		try {
+			// A nameless log (e.g. BLF) hides both the Name column and its toggle, so resizing
+			// emits 8 grid tracks matching the 8 visible columns.
+			mockRawDoc();
+			const raw = new CanRawView('/tmp/resize.blf');
+			document.body.append(raw.root);
+			await waitForReady(() => raw.root.querySelectorAll('.can-raw-rows .can-raw-row').length > 0);
+			expect(raw.root.hasAttribute('data-no-names')).toBe(true);
+			expect(raw.root.querySelector<HTMLElement>('.can-name-toggle')!.hidden).toBe(true);
+			const rawHandles = raw.root.querySelectorAll('.can-raw-head .can-col-resizer');
+			expect(rawHandles.length).toBe(9);
+			// Widen the ID column (index 3, default 96px) by +44px -> 140px.
+			dragCol(rawHandles[3]!, 100, 144);
+			expect(raw.root.style.getPropertyValue('--can-raw-cols')).toBe('64px 96px 20px 140px 28px 96px 24px max-content');
+			expect(JSON.parse(localStorage.getItem('ggstudio.canRaw.cols')!)).toEqual([64, 96, 20, 140, 140, 28, 96, 24, null]);
+			// Resize the Data column (index 8, default max-content -> starts at 180px fallback in jsdom) by +40px -> 220px.
+			dragCol(rawHandles[8]!, 200, 240);
+			expect(raw.root.style.getPropertyValue('--can-raw-cols')).toBe('64px 96px 20px 140px 28px 96px 24px 220px');
+			// Double-clicking each resized handle resets it back to default and clears the override.
+			rawHandles[3]!.dispatchEvent(new MouseEvent('dblclick', { bubbles: true, cancelable: true }));
+			rawHandles[8]!.dispatchEvent(new MouseEvent('dblclick', { bubbles: true, cancelable: true }));
+			expect(raw.root.style.getPropertyValue('--can-raw-cols')).toBe('');
+			raw.dispose();
+
+			// Statistics Channels & Messages tables also have resizers on every column.
+			await openStats('C:\\logs\\resize.blf');
+			const chHandles = document.querySelectorAll(`${STATS_VIEW} .can-channels .can-col-resizer`);
+			const msgHandles = document.querySelectorAll(`${STATS_VIEW} .can-messages .can-col-resizer`);
+			expect(chHandles.length).toBe(9);
+			expect(msgHandles.length).toBe(9);
+			dragCol(chHandles[0]!, 100, 150);
+			const chHost = document.querySelector<HTMLElement>(`${STATS_VIEW} .can-section-channels .can-section-body`)!;
+			expect(chHost.style.getPropertyValue('--can-ch-cols')).toContain('146px');
+			dragCol(msgHandles[3]!, 100, 140);
+			const msgHost = document.querySelector<HTMLElement>(`${STATS_VIEW} .can-section-messages .can-section-body`)!;
+			expect(msgHost.style.getPropertyValue('--can-msg-cols')).toContain('104px');
+			// Double-click resets the resized column.
+			msgHandles[3]!.dispatchEvent(new MouseEvent('dblclick', { bubbles: true, cancelable: true }));
+			expect(msgHost.style.getPropertyValue('--can-msg-cols')).toBe('');
+		} finally {
+			localStorage.removeItem('ggstudio.canRaw.cols');
+			localStorage.removeItem('ggstudio.canStats.chCols');
+			localStorage.removeItem('ggstudio.canStats.msgCols');
+		}
+	});
 });
 
 describe('CAN responsive form (the phone / narrow layout, canLayout.ts)', () => {

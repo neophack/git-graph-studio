@@ -1823,17 +1823,21 @@ button.ggs-symbol-hover-relations:hover { text-decoration: underline; color: var
 .can-summary-cell { display: flex; flex-direction: column; gap: 2px; }
 .can-summary-label { font-size: 11px; text-transform: uppercase; letter-spacing: 0.04em; color: var(--vscode-descriptionForeground, #999); }
 .can-summary-value { font-size: 13px; font-weight: 600; }
-.can-table { border: 1px solid var(--vscode-panel-border, #2b2b2b); border-radius: 4px; overflow: hidden; }
+.can-table { border: 1px solid var(--vscode-panel-border, #2b2b2b); border-radius: 4px; overflow-x: auto; overflow-y: hidden; }
 .can-section-flush > .can-table { border: none; border-radius: 0; }
-.can-table-head, .can-table-row { display: grid; align-items: center; padding: 3px 10px; gap: 4px 10px; }
+.can-table-head, .can-table-row { display: grid; align-items: center; padding: 3px 10px; gap: 4px 10px; min-width: max-content; }
 .can-table-head { color: var(--vscode-descriptionForeground, #999); font-size: 11px; text-transform: uppercase; letter-spacing: 0.04em; border-bottom: 1px solid var(--vscode-panel-border, #2b2b2b); position: sticky; top: 0; background: var(--vscode-editor-background, #1e1e1e); z-index: 1; }
 .can-table-row:nth-child(even) { background: color-mix(in srgb, var(--vscode-editor-foreground, #ccc) 4%, transparent); }
 .can-table-row:not(:last-child) { border-bottom: 1px solid color-mix(in srgb, var(--vscode-panel-border, #2b2b2b) 50%, transparent); }
-.can-ch-grid { grid-template-columns: minmax(96px, auto) repeat(3, minmax(72px, 1fr)) minmax(84px, 1fr) minmax(84px, 1fr) minmax(184px, 2fr) minmax(84px, 1fr) minmax(84px, 1fr); }
+.can-ch-grid { grid-template-columns: var(--can-ch-cols, minmax(96px, auto) repeat(3, minmax(72px, 1fr)) minmax(84px, 1fr) minmax(84px, 1fr) minmax(184px, 2fr) minmax(84px, 1fr) minmax(84px, 1fr)); }
 /* A channel's rate pair - the arbitration and data bitrates whose load the row shows. */
 .can-rates { display: flex; gap: 4px; justify-content: flex-end; min-width: 0; }
 .can-rates select { min-width: 0; height: 22px; padding: 0 22px 0 6px; font-size: 12px; }
-.can-msg-grid { grid-template-columns: minmax(96px, 1.1fr) 36px 62px minmax(64px, 0.8fr) minmax(92px, 1fr) minmax(72px, 0.8fr) minmax(190px, 1.9fr) minmax(76px, 0.8fr) minmax(64px, 0.7fr); }
+.can-msg-grid { grid-template-columns: var(--can-msg-cols, minmax(96px, 1.1fr) 36px 62px minmax(64px, 0.8fr) minmax(92px, 1fr) minmax(72px, 0.8fr) minmax(190px, 1.9fr) minmax(76px, 0.8fr) minmax(64px, 0.7fr)); }
+.can-col-resizable { position: relative; min-width: 0; }
+.can-col-resizer { position: absolute; top: -4px; bottom: -4px; right: -8px; width: 9px; cursor: col-resize; z-index: 3; }
+.can-col-resizer::after { content: ''; position: absolute; top: 2px; bottom: 2px; left: 4px; width: 1px; background: transparent; transition: background 0.12s ease; }
+.can-col-resizer:hover::after, .can-col-resizer.active::after { width: 2px; left: 3px; background: var(--vscode-sash-hoverBorder, var(--vscode-focusBorder, #0078d4)); }
 .can-num { text-align: right; font-variant-numeric: tabular-nums; }
 .can-left { text-align: left; }
 .can-mono { font-family: var(--vscode-editor-font-family, Consolas, monospace); font-size: var(--vscode-editor-font-size, 13px); }
@@ -1915,22 +1919,43 @@ button.ggs-symbol-hover-relations:hover { text-decoration: underline; color: var
 .can-progress { flex: none; height: 2px; background: color-mix(in srgb, var(--vscode-editor-foreground, #ccc) 6%, transparent); }
 .can-progress i { display: block; height: 100%; width: 0%; background: var(--vscode-focusBorder, #0078d4); opacity: 0.85; transition: width 0.3s ease; }
 .can-progress-done { display: none; }
-.can-raw-head { color: var(--vscode-descriptionForeground, #999); font-size: 11px; text-transform: uppercase; letter-spacing: 0.04em; border-bottom: 1px solid var(--vscode-panel-border, #2b2b2b); padding: 4px 12px; box-sizing: border-box; }
-.can-raw-head span:not(:last-child), .can-raw-row > span:not(.can-raw-data) { white-space: nowrap; }
-/* The data column is `max-content` and the row `width: max-content` with `min-width: 100%`:
- * a frame's payload is never clipped or wrapped — the scroller grows a horizontal bar and
- * the fixed columns keep their alignment, since every width before Data is pixels. */
-.can-raw-grid { display: grid; align-items: center; gap: 4px 8px; grid-template-columns: 64px 96px 20px 96px 28px 96px 24px max-content; }
+.can-raw-head-wrap { flex: none; overflow: hidden; border-bottom: 1px solid var(--vscode-panel-border, #2b2b2b); }
+.can-raw-head { color: var(--vscode-descriptionForeground, #999); font-size: 11px; text-transform: uppercase; letter-spacing: 0.04em; padding: 4px 12px; box-sizing: border-box; width: max-content; min-width: 100%; }
+.can-raw-head > span:not(:last-child), .can-raw-row > span:not(.can-raw-data) { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.can-raw-head > span.can-col-resizable { overflow: visible; }
+/* The data column is `max-content` by default and every column width is user-resizable via
+ * `--can-raw-cols`; the row stays `width: max-content` with `min-width: 100%` so widened
+ * columns or long payloads scroll sideways cleanly while the header tracks scrollLeft. */
+.can-raw-grid { display: grid; align-items: center; gap: 4px 8px; grid-template-columns: var(--can-raw-cols, 64px 96px 20px 96px 140px 28px 96px 24px max-content); }
+.can-raw-view[data-no-names] .can-raw-name { display: none; }
+.can-raw-view[data-no-names] .can-raw-grid { grid-template-columns: var(--can-raw-cols, 64px 96px 20px 96px 28px 96px 24px max-content); }
 .can-raw-viewport { position: relative; flex: 1; min-height: 0; display: flex; flex-direction: column; }
 .can-raw-scroll { flex: 1; min-height: 0; overflow-x: auto; overflow-y: hidden; overflow-anchor: none; position: relative; font-family: var(--vscode-editor-font-family, Consolas, monospace); font-size: var(--vscode-editor-font-size, 13px); font-variant-numeric: tabular-nums; touch-action: pan-x; }
-.can-raw-row { position: absolute; left: 0; width: max-content; min-width: 100%; height: var(--can-raw-h, 20px); line-height: var(--can-raw-h, 20px); padding: 0 12px; box-sizing: border-box; }
+.can-raw-row { position: absolute; left: 0; width: max-content; min-width: 100%; height: var(--can-raw-h, 20px); line-height: var(--can-raw-h, 20px); padding: 0 12px; box-sizing: border-box; cursor: pointer; }
 .can-raw-row:nth-child(even) { background: color-mix(in srgb, var(--vscode-editor-foreground, #ccc) 3%, transparent); }
 .can-raw-row:hover { background: color-mix(in srgb, var(--vscode-focusBorder, #0078d4) 12%, transparent); }
+.can-raw-row.can-raw-selected { background: color-mix(in srgb, var(--vscode-list-activeSelectionBackground, #04395e) 55%, transparent); }
 .can-row-error { background: color-mix(in srgb, var(--vscode-errorForeground, #f48771) 8%, transparent); }
 .can-raw-no, .can-raw-ch, .can-raw-dlc { text-align: right; color: var(--vscode-descriptionForeground, #999); }
 .can-raw-time { color: var(--vscode-descriptionForeground, #999); }
 .can-raw-id { font-weight: 600; color: var(--vscode-charts-blue, #75beff); }
+.can-raw-name { color: var(--vscode-symbolIcon-structForeground, var(--vscode-foreground, #ccc)); overflow: hidden; text-overflow: ellipsis; }
 .can-raw-dir { color: var(--vscode-descriptionForeground, #999); }
+.can-raw-detail { flex: none; max-height: 220px; overflow: auto; border-top: 1px solid var(--vscode-panel-border, #2b2b2b); background: var(--vscode-sideBar-background, var(--vscode-editor-background, #1e1e1e)); padding: 8px 12px; font-size: 12px; display: flex; flex-direction: column; gap: 6px; }
+.can-raw-detail[hidden] { display: none; }
+.can-raw-detail-head { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.can-raw-detail-title { font-weight: 600; font-family: var(--vscode-editor-font-family, Consolas, monospace); }
+.can-raw-detail-meta { color: var(--vscode-descriptionForeground, #999); font-family: var(--vscode-editor-font-family, Consolas, monospace); font-size: 11px; }
+.can-raw-detail-close { margin-left: auto; background: transparent; border: none; color: var(--vscode-descriptionForeground, #999); cursor: pointer; padding: 2px 4px; border-radius: 3px; display: inline-flex; align-items: center; }
+.can-raw-detail-close:hover { background: var(--vscode-toolbar-hoverBackground, rgba(90, 93, 94, 0.31)); color: var(--vscode-foreground); }
+.can-raw-detail-grid { display: grid; grid-template-columns: max-content minmax(0, 1fr); gap: 3px 12px; align-items: baseline; }
+.can-raw-detail-key { color: var(--vscode-descriptionForeground, #999); font-size: 11px; white-space: nowrap; }
+.can-raw-detail-val { font-family: var(--vscode-editor-font-family, Consolas, monospace); font-size: 11.5px; word-break: break-word; }
+.can-raw-detail-flags { display: inline-flex; flex-wrap: wrap; align-items: center; gap: 4px; }
+.can-raw-detail-hex { font-weight: 600; margin-right: 2px; }
+.can-raw-flag-chip { display: inline-block; padding: 0 6px; border-radius: 8px; font-size: 10px; line-height: 16px; background: color-mix(in srgb, var(--vscode-focusBorder, #0078d4) 20%, transparent); color: var(--vscode-foreground); }
+.can-raw-detail-payload { color: var(--vscode-charts-blue, #75beff); user-select: text; }
+.can-raw-detail-empty { grid-column: 1 / -1; color: var(--vscode-descriptionForeground, #999); font-style: italic; }
 .can-dir-tx { color: var(--vscode-charts-green, #89d185); }
 .can-badge { display: inline-block; padding: 0 7px; border-radius: 9px; font-size: 10px; line-height: 16px; letter-spacing: 0.03em; }
 .can-badge-can { background: color-mix(in srgb, var(--vscode-descriptionForeground, #999) 12%, transparent); color: var(--vscode-descriptionForeground, #999); }
@@ -2047,7 +2072,11 @@ button.ggs-symbol-hover-relations:hover { text-decoration: underline; color: var
 /* The identifier box holds its own width — the quick chips and the selects share the
    row's rest; it shrinks first under pressure. */
 .can-bar-filters .can-filter { flex: 0 2 200px; min-width: 96px; }
-.can-bar-filters .can-channel, .can-bar-filters .can-dir, .can-bar-filters .can-type { flex: none; }
+.can-bar-filters .can-channel, .can-bar-filters .can-dir, .can-bar-filters .can-type, .can-bar-filters .can-name-toggle { flex: none; }
+.can-name-toggle { display: inline-flex; align-items: center; gap: 4px; font-size: 12px; color: var(--vscode-descriptionForeground, #999); cursor: pointer; user-select: none; white-space: nowrap; }
+.can-name-toggle[hidden] { display: none; }
+.can-name-toggle:hover { color: var(--vscode-foreground); }
+.can-name-check { margin: 0; cursor: pointer; accent-color: var(--vscode-focusBorder, #0078d4); }
 /* The ⋯ exists only on the narrow form; wide, every action is a visible button. */
 .can-bar-main .can-more { display: none; }
 
@@ -2115,7 +2144,8 @@ button.ggs-symbol-hover-relations:hover { text-decoration: underline; color: var
 .can-view[data-compact] .can-bar-main .can-start,
 .can-view[data-compact] .can-bar-filters .can-quick,
 .can-view[data-compact] .can-bar-filters .can-dir,
-.can-view[data-compact] .can-bar-filters .can-type { display: none; }
+.can-view[data-compact] .can-bar-filters .can-type,
+.can-view[data-compact] .can-bar-filters .can-name-toggle { display: none; }
 .can-view[data-compact] .can-bar-filters .can-filter,
 .can-view[data-compact] .can-bar-filters .can-channel {
 	height: 36px; box-sizing: border-box; min-width: 0;
@@ -2269,9 +2299,9 @@ button.ggs-symbol-hover-relations:hover { text-decoration: underline; color: var
 	background: linear-gradient(90deg, transparent, var(--m-bg, #1e1e1e));
 	pointer-events: none; z-index: 5;
 }
-.can-view[data-compact].can-raw-view .can-raw-no { display: none; }
+.can-view[data-compact].can-raw-view .can-raw-no, .can-view[data-compact].can-raw-view .can-raw-name, .can-view[data-compact] .can-col-resizer { display: none; }
 .can-view[data-compact].can-raw-view .can-badge-can { display: none; }
-.can-view[data-compact].can-raw-view .can-raw-head { padding: 6px 8px; }
+.can-view[data-compact].can-raw-view .can-raw-head { padding: 6px 8px; width: auto; }
 .can-view[data-compact].can-raw-view .can-raw-row:active { background: var(--m-pressed); }
 
 /* The find bar: the full width of the viewport, over its top. */

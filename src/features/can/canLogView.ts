@@ -17,7 +17,7 @@ import { save as saveDialog } from '@tauri-apps/plugin-dialog';
 import { writeText } from '@tauri-apps/plugin-clipboard-manager';
 
 import { cycleSeriesChart, formatAxisSeconds, histogramChart, multiLineChart, seriesStyle, stackedBars, CAN_CHART_VBW_COMPACT, type ChartSeries } from './canChart';
-import { CanActionSheet, CanLayout, type CanSheetItem } from './canLayout';
+import { CanActionSheet, CanLayout, attachCanColumnResizers, type CanSheetItem } from './canLayout';
 import { t, tf } from '../../platform/i18n';
 import { load as loadState, save as saveState } from '../../platform/state';
 import { basename, el, formatBytes, icon, notify, quickPick } from '../../platform/ui/index';
@@ -664,6 +664,14 @@ export class CanLogView {
 			return row;
 		});
 		this.channelsBody.replaceChildren(el('div', 'can-channels can-table', [head, ...rows]));
+		attachCanColumnResizers({
+			host: this.channelsBody,
+			header: head,
+			cssVar: '--can-ch-cols',
+			storageKey: 'canStats.chCols',
+			defaults: [96, 72, 72, 72, 84, 84, 184, 84, 84],
+			minWidths: 44
+		});
 	}
 
 	private ratesOf(channel: number): { arb: number; data: number } {
@@ -785,6 +793,14 @@ export class CanLogView {
 		}
 		table.appendChild(frag);
 		this.messagesBody.replaceChildren(table);
+		attachCanColumnResizers({
+			host: this.messagesBody,
+			header,
+			cssVar: '--can-msg-cols',
+			storageKey: 'canStats.msgCols',
+			defaults: [96, 36, 62, 64, 92, 72, 190, 76, 64],
+			minWidths: [56, 28, 44, 48, 60, 52, 96, 52, 48]
+		});
 	}
 
 	/* ---------- Periodic analysis ---------- */

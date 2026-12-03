@@ -21,6 +21,193 @@ use ggs_base::fsx::{read_line_bounded, LineRead};
 
 /* ---------- The frame ---------- */
 
+/// Decoded Vector CANoe 32-bit `Flags` field (CANFD ASC and BLF `CAN_FD_MESSAGE_64`).
+#[derive(Serialize, Clone, Copy, Debug, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct CanFrameFlags {
+    pub raw: u32,
+    /// Bit 2 (0x000004): single wire on low-speed CAN.
+    pub nerr: bool,
+    /// Bit 3 (0x000008): high-voltage wake-up.
+    pub high_voltage_wakeup: bool,
+    /// Bit 4 (0x000010): remote frame (Classic CAN).
+    pub remote: bool,
+    /// Bit 6 (0x000040): Tx acknowledge.
+    pub tx_ack: bool,
+    /// Bit 7 (0x000080): Tx request.
+    pub tx_req: bool,
+    /// Bit 9 (0x000200): Substitute Remote Request (SRR).
+    pub srr: bool,
+    /// Bit 10 (0x000400): reserved bit R0.
+    pub r0: bool,
+    /// Bit 11 (0x000800): reserved bit R1.
+    pub r1: bool,
+    /// Bit 12 (0x001000): FDF/EDL (1 = CAN FD, 0 = Classic CAN).
+    pub fdf: bool,
+    /// Bit 13 (0x002000): Bit Rate Switch (BRS).
+    pub brs: bool,
+    /// Bit 14 (0x004000): Error State Indicator (ESI).
+    pub esi: bool,
+    /// Bit 17 (0x020000): frame is part of a burst.
+    pub burst: bool,
+    /// Bit 18 (0x040000): single-shot mode — frame could not be transmitted.
+    pub single_shot_failed: bool,
+    /// Bit 19 (0x080000): single-shot failure reason (0 = arb lost, 1 = disturbed; valid when bit 18 = 1).
+    pub single_shot_disturbed: bool,
+    /// Bits 20..21: Vector CANoe internal flags.
+    pub internal_flags: u8,
+}
+
+impl CanFrameFlags {
+    pub fn decode(raw: u32) -> Self {
+        Self {
+            raw,
+            nerr: (raw & 0x0000_0004) != 0,
+            high_voltage_wakeup: (raw & 0x0000_0008) != 0,
+            remote: (raw & 0x0000_0010) != 0,
+            tx_ack: (raw & 0x0000_0040) != 0,
+            tx_req: (raw & 0x0000_0080) != 0,
+            srr: (raw & 0x0000_0200) != 0,
+            r0: (raw & 0x0000_0400) != 0,
+            r1: (raw & 0x0000_0800) != 0,
+            fdf: (raw & 0x0000_1000) != 0,
+            brs: (raw & 0x0000_2000) != 0,
+            esi: (raw & 0x0000_4000) != 0,
+            burst: (raw & 0x0002_0000) != 0,
+            single_shot_failed: (raw & 0x0004_0000) != 0,
+            single_shot_disturbed: (raw & 0x0008_0000) != 0,
+            internal_flags: ((raw >> 20) & 0x3) as u8,
+        }
+    }
+}
+
+/// Decoded Vector CANoe 32-bit `CRC` field (checksum + ISO CAN FD stuff-count metadata).
+#[derive(Serialize, Clone, Copy, Debug, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct CanFrameCrc {
+    pub raw: u32,
+    /// Bits 0..20: CRC checksum (15-bit Classic CAN, 17-bit FD <=16B, 21-bit FD >16B).
+    pub value: u32,
+    /// Bit 31: 1 = CAN FD ISO format (stuff count & parity valid).
+    pub iso_format: bool,
+    /// Bits 27..29: stuff count (present when `iso_format` is true).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub stuff_count: Option<u8>,
+    /// Bit 30: stuff count parity (present when `iso_format` is true).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub stuff_count_parity: Option<bool>,
+}
+
+impl CanFrameCrc {
+    pub fn decode(raw: u32) -> Self {
+        let iso_format = (raw & 0x8000_0000) != 0;
+        Self {
+            raw,
+            value: raw & 0x001F_FFFF,
+            iso_format,
+            stuff_count: iso_format.then_some(((raw >> 27) & 0x7) as u8),
+            stuff_count_parity: iso_format.then_some(((raw >> 30) & 0x1) != 0),
+        }
+    }
+}
+
+/// Decoded Vector CANoe 32-bit `BitTimingConfArb` / `BitTimingConfData` field.
+#[derive(Serialize, Clone, Copy, Debug, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct CanBitTiming {
+    pub raw: u32,
+    /// Bits 0..7: quartz clock frequency in MHz.
+    pub quartz_mhz: u8,
+    /// Bits 8..15: prescaler.
+    pub prescaler: u8,
+    /// Bits 16..23: BTL cycles (total time quanta per bit).
+    pub btl_cycles: u8,
+    /// Bits 24..31: sampling point percentage.
+    pub sampling_point_pct: u8,
+    /// Computed bitrate in bit/s (`quartz_mhz * 1_000_000 / (prescaler * btl_cycles)`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub bitrate_bps: Option<u32>,
+}
+
+impl CanBitTiming {
+    pub fn decode(raw: u32) -> Self {
+        let quartz_mhz = (raw & 0xFF) as u8;
+        let prescaler = ((raw >> 8) & 0xFF) as u8;
+        let btl_cycles = ((raw >> 16) & 0xFF) as u8;
+        let sampling_point_pct = ((raw >> 24) & 0xFF) as u8;
+        let denom = (prescaler as u64) * (btl_cycles as u64);
+        let bitrate_bps = if quartz_mhz > 0 && denom > 0 {
+            Some(((quartz_mhz as u64 * 1_000_000) / denom) as u32)
+        } else {
+            None
+        };
+        Self {
+            raw,
+            quartz_mhz,
+            prescaler,
+            btl_cycles,
+            sampling_point_pct,
+            bitrate_bps,
+        }
+    }
+}
+
+/// Decoded Vector CANoe 32-bit `BitTimingConfExtArb` / `BitTimingConfExtData` field.
+#[derive(Serialize, Clone, Copy, Debug, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct CanExtBitTiming {
+    pub raw: u32,
+    /// Bits 28..31 quartz frequency enum (0 = 16 MHz, 1 = 32 MHz, 2 = 80 MHz).
+    pub quartz_code: u8,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub quartz_mhz: Option<u8>,
+    /// Bits 16..27 + 1: prescaler.
+    pub prescaler: u16,
+    /// Bits 0..7 + 1: Time Segment 1.
+    pub tseg1: u16,
+    /// Bits 8..15 + 1: Time Segment 2.
+    pub tseg2: u16,
+    /// Total BTL cycles = 1 + TSEG1 + TSEG2.
+    pub btl_cycles: u16,
+    /// Sampling point percentage = (1 + TSEG1) / (1 + TSEG1 + TSEG2) * 100.
+    pub sampling_point_pct: f64,
+    /// Computed bitrate in bit/s (`quartz_mhz * 1_000_000 / (prescaler * btl_cycles)`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub bitrate_bps: Option<u32>,
+}
+
+impl CanExtBitTiming {
+    pub fn decode(raw: u32) -> Self {
+        let tseg1 = (raw & 0xFF) as u16 + 1;
+        let tseg2 = ((raw >> 8) & 0xFF) as u16 + 1;
+        let prescaler = ((raw >> 16) & 0x0FFF) as u16 + 1;
+        let quartz_code = ((raw >> 28) & 0xF) as u8;
+        let quartz_mhz = match quartz_code {
+            0 => Some(16),
+            1 => Some(32),
+            2 => Some(80),
+            _ => None,
+        };
+        let btl_cycles = 1 + tseg1 + tseg2;
+        let sampling_point_pct = ((1 + tseg1) as f64 / btl_cycles as f64) * 100.0;
+        let bitrate_bps = quartz_mhz.and_then(|mhz| {
+            let denom = (prescaler as u64) * (btl_cycles as u64);
+            (denom > 0).then_some(((mhz as u64 * 1_000_000) / denom) as u32)
+        });
+        Self {
+            raw,
+            quartz_code,
+            quartz_mhz,
+            prescaler,
+            tseg1,
+            tseg2,
+            btl_cycles,
+            sampling_point_pct,
+            bitrate_bps,
+        }
+    }
+}
+
 /// One CAN frame as either format can express it: the common ground of BLF and ASC, so a
 /// conversion is exactly a read into this and a write out of it.
 #[derive(Clone, Copy)]
@@ -45,6 +232,24 @@ pub struct RawFrame {
     pub len: u8,
     pub data: [u8; 64],
     pub tx: bool,
+    /// CANoe `MessageDuration` / BLF `frame_length` in nanoseconds (0 when absent).
+    pub duration_ns: u32,
+    /// CANoe `MessageLength` / `BitCount` in bits (0 when absent).
+    pub bit_count: u16,
+    /// CANoe 32-bit `Flags` word (0 when absent).
+    pub raw_flags: u32,
+    /// CANoe 32-bit `CRC` word (checksum + ISO/stuff-count bits).
+    pub crc: u32,
+    /// True when `crc` was explicitly parsed from the log.
+    pub has_crc: bool,
+    /// CANoe `BitTimingConfArb` (0 when absent).
+    pub btr_arb: u32,
+    /// CANoe `BitTimingConfData` (0 when absent).
+    pub btr_data: u32,
+    /// CANoe `BitTimingConfExtArb` (0 when absent).
+    pub btr_ext_arb: u32,
+    /// CANoe `BitTimingConfExtData` (0 when absent).
+    pub btr_ext_data: u32,
 }
 
 impl RawFrame {
@@ -74,6 +279,15 @@ impl RawFrame {
             len,
             data: [0; 64],
             tx,
+            duration_ns: 0,
+            bit_count: 0,
+            raw_flags: 0,
+            crc: 0,
+            has_crc: false,
+            btr_arb: 0,
+            btr_data: 0,
+            btr_ext_arb: 0,
+            btr_ext_data: 0,
         };
         frame.len = (len as usize).min(64) as u8;
         frame.data[..frame.len as usize].copy_from_slice(&data[..frame.len as usize]);
@@ -84,6 +298,11 @@ impl RawFrame {
 /// What a reader hands its consumer for every object it walks.
 pub trait FrameSink {
     fn frame(&mut self, frame: RawFrame);
+    /// Hands over a frame together with an optional CANoe symbolic message name.
+    /// Default delegates to `frame` so statistics/conversion sinks incur zero allocation.
+    fn frame_named(&mut self, frame: RawFrame, _name: Option<&str>) {
+        self.frame(frame);
+    }
     /// An object the parser recognised but this consumer does not model (BLF holds many —
     /// environment variables, most containers' padding tails — that are not CAN traffic).
     fn other(&mut self) {}
@@ -161,6 +380,8 @@ pub fn len2fd_dlc(len: u64) -> u8 {
 pub struct CanIdStats {
     pub channel: u16,
     pub id: u32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
     pub extended: bool,
     pub fd: bool,
     pub count: u64,
@@ -283,6 +504,7 @@ const MAX_TRACKED_IDS: usize = 200_000;
 const MAX_REPORTED_MESSAGES: usize = 2_000;
 
 struct IdAgg {
+    name: Option<String>,
     extended: bool,
     fd: bool,
     count: u64,
@@ -443,6 +665,7 @@ impl Aggregator {
             .map(|((channel, id, _), a)| CanIdStats {
                 channel,
                 id,
+                name: a.name,
                 extended: a.extended,
                 fd: a.fd,
                 count: a.count,
@@ -554,6 +777,7 @@ impl FrameSink for Aggregator {
             self.ids.insert(
                 key,
                 IdAgg {
+                    name: None,
                     extended: frame.extended,
                     fd: frame.fd,
                     count: 0,
@@ -569,6 +793,20 @@ impl FrameSink for Aggregator {
                 },
             );
             update_id(&frame, len, self.ids.get_mut(&key).unwrap());
+        }
+    }
+
+    fn frame_named(&mut self, frame: RawFrame, name: Option<&str>) {
+        self.frame(frame);
+        if let Some(name) = name {
+            if !frame.error {
+                let key = (frame.channel, frame.id, frame.extended);
+                if let Some(id_agg) = self.ids.get_mut(&key) {
+                    if id_agg.name.is_none() {
+                        id_agg.name = Some(name.to_string());
+                    }
+                }
+            }
         }
     }
 
@@ -1034,21 +1272,7 @@ fn walk_blf_objects(buf: &[u8], sink: &mut dyn FrameSink) -> usize {
                     ));
                 }
                 OBJ_CAN_ERROR | OBJ_CAN_ERROR_EXT if body + 2 <= end => {
-                    let mut frame = RawFrame {
-                        t_ns,
-                        channel: u16_at(buf, body),
-                        id: 0,
-                        extended: false,
-                        fd: false,
-                        brs: false,
-                        esi: false,
-                        remote: false,
-                        error: true,
-                        dlc: 0,
-                        len: 0,
-                        data: [0; 64],
-                        tx: false,
-                    };
+                    let mut frame = error_frame(t_ns, u16_at(buf, body));
                     if object_type == OBJ_CAN_ERROR_EXT && body + 20 <= end {
                         frame.dlc = buf[body + 10];
                         frame.id = u32_at(buf, body + 16) & 0x1fff_ffff;
@@ -1060,6 +1284,8 @@ fn walk_blf_objects(buf: &[u8], sink: &mut dyn FrameSink) -> usize {
                     let mflags = buf[body + 2];
                     let dlc = buf[body + 3];
                     let id = u32_at(buf, body + 4);
+                    let duration_ns = u32_at(buf, body + 8);
+                    let bit_count = buf[body + 12] as u16;
                     let fd_flags = buf[body + 13];
                     let valid_bytes = buf[body + 14] as usize;
                     let data = &buf[body + 20..end.min(body + 20 + valid_bytes)];
@@ -1080,6 +1306,8 @@ fn walk_blf_objects(buf: &[u8], sink: &mut dyn FrameSink) -> usize {
                     );
                     frame.brs = fd_flags & 0x02 != 0;
                     frame.esi = fd_flags & 0x04 != 0;
+                    frame.duration_ns = duration_ns;
+                    frame.bit_count = bit_count;
                     sink.frame(frame);
                 }
                 OBJ_CAN_FD_MESSAGE_64 if body + 40 <= end => {
@@ -1087,6 +1315,7 @@ fn walk_blf_objects(buf: &[u8], sink: &mut dyn FrameSink) -> usize {
                     let dlc = buf[body + 1];
                     let valid_bytes = buf[body + 2] as usize;
                     let id = u32_at(buf, body + 4);
+                    let duration_ns = u32_at(buf, body + 8);
                     // This object carries the FD flags as a word, not the short
                     // CAN_FD_MESSAGE's byte: bit 12 EDL, 13 BRS, 14 ESI, 4 remote (the
                     // convention python-can and vector-blf both read); the direction is
@@ -1094,17 +1323,26 @@ fn walk_blf_objects(buf: &[u8], sink: &mut dyn FrameSink) -> usize {
                     // the BRS bit a modern CANoe log prices every FD frame at the
                     // arbitration rate and the data bitrate never enters the load.
                     let fd_flags = u32_at(buf, body + 12);
+                    let btr_arb = u32_at(buf, body + 16);
+                    let btr_data = u32_at(buf, body + 20);
+                    let bit_count = u16_at(buf, body + 32);
+                    let crc = u32_at(buf, body + 36);
                     let data = &buf[body + 40..end.min(body + 40 + valid_bytes)];
                     let len = fd_dlc_bytes(dlc)
                         .min(valid_bytes as u64)
                         .min(data.len() as u64)
                         .min(64) as u8;
+                    let is_fd = if fd_flags != 0 {
+                        fd_flags & 0x1000 != 0
+                    } else {
+                        true
+                    };
                     let mut frame = RawFrame::data_frame(
                         t_ns,
                         channel,
                         id & 0x1fff_ffff,
                         id & 0x8000_0000 != 0 || fd_flags & 0x6000_0000 != 0,
-                        true,
+                        is_fd,
                         dlc,
                         len,
                         data,
@@ -1113,6 +1351,15 @@ fn walk_blf_objects(buf: &[u8], sink: &mut dyn FrameSink) -> usize {
                     frame.brs = fd_flags & 0x2000 != 0;
                     frame.esi = fd_flags & 0x4000 != 0;
                     frame.remote = fd_flags & 0x0010 != 0;
+                    frame.duration_ns = duration_ns;
+                    frame.bit_count = bit_count;
+                    frame.raw_flags = fd_flags;
+                    if crc != 0 || fd_flags != 0 {
+                        frame.crc = crc;
+                        frame.has_crc = true;
+                    }
+                    frame.btr_arb = btr_arb;
+                    frame.btr_data = btr_data;
                     sink.frame(frame);
                 }
                 _ => sink.other(),
@@ -1776,10 +2023,9 @@ fn walk_asc_line(line: &str, state: &mut AscState, sink: &mut dyn FrameSink) {
         let mut brs = false;
         let mut esi = false;
         // The line's remaining tokens on the stack, not a heap Vec per line: name + two
-        // flags + kind + dlc + count + the 64 possible data bytes always fit, and
-        // anything that spills past the cap is CANoe's trailing metadata, which no
-        // frame carries.
-        let mut slots: [&str; 80] = [""; 80];
+        // flags + kind + dlc + count + 64 data bytes + 8 CANoe trailing metadata fields
+        // = 78 tokens max, so 96 slots always hold the complete line without allocation.
+        let mut slots: [&str; 96] = [""; 96];
         let mut n = 0usize;
         // One byte of dispatch before the flag words' full compares (`eq_ignore_ascii_case`,
         // never `to_ascii_uppercase()`: no heap allocation per token on a 50-million-line
@@ -1805,8 +2051,10 @@ fn walk_asc_line(line: &str, state: &mut AscState, sink: &mut dyn FrameSink) {
         let mut rest = &slots[..n];
         // A symbolic message name sits between the id and the flags; it is whatever the
         // first non-flag slot holds when it does not parse as a number.
+        let mut symbolic_name: Option<&str> = None;
         if let (Some(first), true) = (rest.first(), rest.len() > 1) {
             if parse_num(first).is_none() {
+                symbolic_name = Some(first);
                 rest = &rest[1..];
                 extended = id > 0x7ff || extended;
             }
@@ -1881,7 +2129,9 @@ fn walk_asc_line(line: &str, state: &mut AscState, sink: &mut dyn FrameSink) {
             esi = rest[1] == "1";
         }
         // Exactly `count` data bytes, parsed straight into the fixed array (no per-line
-        // token Vec); anything past them is the trailing metadata CANoe appends.
+        // token Vec); everything after them is Vector CANoe's 8 trailing metadata fields:
+        // <MessageDuration> <MessageLength> <Flags> <CRC> <BitTimingConfArb>
+        // <BitTimingConfData> <BitTimingConfExtArb> <BitTimingConfExtData>.
         let mut bytes = [0u8; 64];
         let mut len = 0usize;
         if matched.is_some() {
@@ -1916,10 +2166,65 @@ fn walk_asc_line(line: &str, state: &mut AscState, sink: &mut dyn FrameSink) {
         );
         frame.brs = brs;
         frame.esi = esi;
-        sink.frame(frame);
+        if matched.is_some() {
+            let trailing = rest.get(flags + kind + 2 + count..).unwrap_or(&[]);
+            let parse_hex_u32 = |s: &str| u32::from_str_radix(s.trim_start_matches("0x"), 16).ok();
+            if let Some(tok) = trailing.first() {
+                if let Ok(dur) = tok.parse::<u32>() {
+                    frame.duration_ns = dur;
+                }
+            }
+            if let Some(tok) = trailing.get(1) {
+                if let Ok(bits) = tok.parse::<u16>() {
+                    frame.bit_count = bits;
+                }
+            }
+            if let Some(tok) = trailing.get(2) {
+                if let Some(raw_flags) = parse_hex_u32(tok) {
+                    frame.raw_flags = raw_flags;
+                    if raw_flags != 0 {
+                        // Bit 12 (FDF/EDL) distinguishes CAN FD frames from Classic CAN
+                        // frames logged on a CAN FD channel.
+                        frame.fd = (raw_flags & 0x1000) != 0;
+                        frame.brs |= (raw_flags & 0x2000) != 0;
+                        frame.esi |= (raw_flags & 0x4000) != 0;
+                        frame.remote |= (raw_flags & 0x0010) != 0;
+                    }
+                }
+            }
+            if let Some(tok) = trailing.get(3) {
+                if let Some(crc) = parse_hex_u32(tok) {
+                    if crc != 0 || frame.raw_flags != 0 {
+                        frame.crc = crc;
+                        frame.has_crc = true;
+                    }
+                }
+            }
+            if let Some(tok) = trailing.get(4) {
+                if let Some(v) = parse_hex_u32(tok) {
+                    frame.btr_arb = v;
+                }
+            }
+            if let Some(tok) = trailing.get(5) {
+                if let Some(v) = parse_hex_u32(tok) {
+                    frame.btr_data = v;
+                }
+            }
+            if let Some(tok) = trailing.get(6) {
+                if let Some(v) = parse_hex_u32(tok) {
+                    frame.btr_ext_arb = v;
+                }
+            }
+            if let Some(tok) = trailing.get(7) {
+                if let Some(v) = parse_hex_u32(tok) {
+                    frame.btr_ext_data = v;
+                }
+            }
+        }
+        sink.frame_named(frame, symbolic_name);
         return;
     }
-    // Classic CAN: `time channel id dir d|r dlc bytes…`, or an ErrorFrame line.
+    // Classic CAN: `time channel id dir d|r dlc bytes… [Length = ns BitCount = bits ...]`, or ErrorFrame.
     let channel: u16 = match second.parse() {
         Ok(c) => c,
         Err(_) => return,
@@ -1936,9 +2241,9 @@ fn walk_asc_line(line: &str, state: &mut AscState, sink: &mut dyn FrameSink) {
         Some(v) => v,
         None => return,
     };
-    // The line's remaining tokens on the stack, exactly as the FD branch above: a classic
-    // line is direction, kind, dlc and at most eight data bytes.
-    let mut slots: [&str; 16] = [""; 16];
+    // The line's remaining tokens on the stack: direction, kind, dlc, up to 8 data bytes,
+    // plus optional CANoe trailing `Length = <ns> BitCount = <bits> ID = <idnum>`.
+    let mut slots: [&str; 24] = [""; 24];
     let mut n = 0usize;
     for token in tokens {
         if n == slots.len() {
@@ -1973,15 +2278,15 @@ fn walk_asc_line(line: &str, state: &mut AscState, sink: &mut dyn FrameSink) {
         ),
         _ => (0, false, false),
     };
+    let len = if has_data { dlc.min(8) } else { 0 };
     let mut bytes = [0u8; 64];
     if has_data {
-        for (slot, token) in bytes.iter_mut().zip(remaining.iter().skip(3)) {
+        for (slot, token) in bytes.iter_mut().zip(remaining.iter().skip(3).take(len as usize)) {
             if let Some(v) = parse_byte(token) {
                 *slot = v;
             }
         }
     }
-    let len = if has_data { dlc.min(8) } else { 0 };
     let mut frame = RawFrame::data_frame(
         t_ns,
         channel,
@@ -1994,6 +2299,25 @@ fn walk_asc_line(line: &str, state: &mut AscState, sink: &mut dyn FrameSink) {
         dir.eq_ignore_ascii_case("Tx"),
     );
     frame.remote = remote;
+    let mut ti = 3 + if has_data { len as usize } else { 0 };
+    while ti + 2 < remaining.len() {
+        if remaining[ti + 1] == "=" {
+            if remaining[ti].eq_ignore_ascii_case("Length") {
+                if let Ok(v) = remaining[ti + 2].parse::<u32>() {
+                    frame.duration_ns = v;
+                }
+                ti += 3;
+                continue;
+            } else if remaining[ti].eq_ignore_ascii_case("BitCount") {
+                if let Ok(v) = remaining[ti + 2].parse::<u16>() {
+                    frame.bit_count = v;
+                }
+                ti += 3;
+                continue;
+            }
+        }
+        ti += 1;
+    }
     sink.frame(frame);
 }
 
@@ -2065,6 +2389,15 @@ fn error_frame(t_ns: u64, channel: u16) -> RawFrame {
         len: 0,
         data: [0; 64],
         tx: false,
+        duration_ns: 0,
+        bit_count: 0,
+        raw_flags: 0,
+        crc: 0,
+        has_crc: false,
+        btr_arb: 0,
+        btr_data: 0,
+        btr_ext_arb: 0,
+        btr_ext_data: 0,
     }
 }
 
@@ -2150,7 +2483,17 @@ impl<W: Write> AscWriter<W> {
             for byte in &frame.data[..frame.len as usize] {
                 line.push_str(&format!(" {byte:02X}"));
             }
-            line.push_str(" 0 0 0 0 0 0 0 0");
+            line.push_str(&format!(
+                " {} {} {:x} {:x} {:x} {:x} {:x} {:x}",
+                frame.duration_ns,
+                frame.bit_count,
+                frame.raw_flags,
+                frame.crc,
+                frame.btr_arb,
+                frame.btr_data,
+                frame.btr_ext_arb,
+                frame.btr_ext_data
+            ));
             let result = writeln!(self.out, "{line}");
             self.record(result);
             return;
@@ -2433,6 +2776,18 @@ struct FrameStore {
     /// Cumulative payload-arena offsets: frame i's bytes are `bytes[ends[i-1]..ends[i]]`.
     ends: Vec<u64>,
     bytes: Vec<u8>,
+    /// CANoe per-frame metadata columns (parallel to `t_ns`).
+    duration_ns: Vec<u32>,
+    bit_count: Vec<u16>,
+    raw_flags: Vec<u32>,
+    crc: Vec<u32>,
+    btr_arb: Vec<u32>,
+    btr_data: Vec<u32>,
+    btr_ext_arb: Vec<u32>,
+    btr_ext_data: Vec<u32>,
+    /// Interned symbolic message names: 0 = none, 1-based index into `names`.
+    name_ids: Vec<u32>,
+    names: Vec<String>,
     /// The channels named so far, ascending — the filter bar's channel list, which grows
     /// with the walk.
     channels: Vec<u16>,
@@ -2453,7 +2808,7 @@ struct FilteredIndex {
     applied: usize,
 }
 
-/// `meta`'s flag bits, MSB to LSB after the channel: extended, fd, brs, esi, remote, error, tx.
+/// `meta`'s flag bits, MSB to LSB after the channel: has_crc, tx, error, remote, esi, brs, fd, extended.
 const F_EXTENDED: u32 = 1 << 11;
 const F_FD: u32 = 1 << 12;
 const F_BRS: u32 = 1 << 13;
@@ -2461,9 +2816,10 @@ const F_ESI: u32 = 1 << 14;
 const F_REMOTE: u32 = 1 << 15;
 const F_ERROR: u32 = 1 << 16;
 const F_TX: u32 = 1 << 17;
+const F_HAS_CRC: u32 = 1 << 18;
 
 impl FrameStore {
-    fn push(&mut self, frame: &RawFrame) {
+    fn push(&mut self, frame: &RawFrame, name_id: u32) {
         let len = if frame.remote || frame.error {
             0
         } else {
@@ -2475,7 +2831,8 @@ impl FrameStore {
             | (F_ESI * frame.esi as u32)
             | (F_REMOTE * frame.remote as u32)
             | (F_ERROR * frame.error as u32)
-            | (F_TX * frame.tx as u32);
+            | (F_TX * frame.tx as u32)
+            | (F_HAS_CRC * frame.has_crc as u32);
         let channel = frame.channel.min(0xfff);
         self.t_ns.push(frame.t_ns);
         self.ids.push(frame.id);
@@ -2487,6 +2844,15 @@ impl FrameStore {
         );
         self.bytes.extend_from_slice(&frame.data[..len]);
         self.ends.push(self.bytes.len() as u64);
+        self.duration_ns.push(frame.duration_ns);
+        self.bit_count.push(frame.bit_count);
+        self.raw_flags.push(frame.raw_flags);
+        self.crc.push(frame.crc);
+        self.btr_arb.push(frame.btr_arb);
+        self.btr_data.push(frame.btr_data);
+        self.btr_ext_arb.push(frame.btr_ext_arb);
+        self.btr_ext_data.push(frame.btr_ext_data);
+        self.name_ids.push(name_id);
         if let Err(at) = self.channels.binary_search(&channel) {
             self.channels.insert(at, channel);
         }
@@ -2504,6 +2870,15 @@ impl FrameStore {
         self.meta.reserve(extra);
         self.ends.reserve(extra);
         self.bytes.reserve(extra * 32);
+        self.duration_ns.reserve(extra);
+        self.bit_count.reserve(extra);
+        self.raw_flags.reserve(extra);
+        self.crc.reserve(extra);
+        self.btr_arb.reserve(extra);
+        self.btr_data.reserve(extra);
+        self.btr_ext_arb.reserve(extra);
+        self.btr_ext_data.reserve(extra);
+        self.name_ids.reserve(extra);
     }
 
     /// One frame as the raw view's table row: the display fields only, with the payload
@@ -2523,11 +2898,25 @@ impl FrameStore {
             }
             data_hex.push_str(&format!("{byte:02X}"));
         }
+        let name_id = self.name_ids[index];
+        let name = if name_id > 0 {
+            self.names.get((name_id - 1) as usize).cloned()
+        } else {
+            None
+        };
+        let duration_ns = self.duration_ns[index];
+        let bit_count = self.bit_count[index];
+        let raw_flags = self.raw_flags[index];
+        let btr_arb = self.btr_arb[index];
+        let btr_data = self.btr_data[index];
+        let btr_ext_arb = self.btr_ext_arb[index];
+        let btr_ext_data = self.btr_ext_data[index];
         CanFrameLine {
             index: index as u64,
             t_s: self.t_ns[index] as f64 / 1e9,
             channel: (meta >> 19) as u16,
             id: self.ids[index],
+            name,
             extended: meta & F_EXTENDED != 0,
             fd: meta & F_FD != 0,
             brs: meta & F_BRS != 0,
@@ -2537,6 +2926,14 @@ impl FrameStore {
             tx: meta & F_TX != 0,
             dlc: ((meta >> 7) & 0xf) as u8,
             data_hex,
+            duration_ns: (duration_ns != 0).then_some(duration_ns),
+            bit_count: (bit_count != 0).then_some(bit_count),
+            flags: (raw_flags != 0).then(|| CanFrameFlags::decode(raw_flags)),
+            crc: (meta & F_HAS_CRC != 0).then(|| CanFrameCrc::decode(self.crc[index])),
+            btr_arb: (btr_arb != 0).then(|| CanBitTiming::decode(btr_arb)),
+            btr_data: (btr_data != 0).then(|| CanBitTiming::decode(btr_data)),
+            btr_ext_arb: (btr_ext_arb != 0).then(|| CanExtBitTiming::decode(btr_ext_arb)),
+            btr_ext_data: (btr_ext_data != 0).then(|| CanExtBitTiming::decode(btr_ext_data)),
         }
     }
 
@@ -2632,6 +3029,8 @@ pub struct CanFrameLine {
     pub t_s: f64,
     pub channel: u16,
     pub id: u32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
     pub extended: bool,
     pub fd: bool,
     pub brs: bool,
@@ -2641,6 +3040,22 @@ pub struct CanFrameLine {
     pub tx: bool,
     pub dlc: u8,
     pub data_hex: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub duration_ns: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub bit_count: Option<u16>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub flags: Option<CanFrameFlags>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub crc: Option<CanFrameCrc>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub btr_arb: Option<CanBitTiming>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub btr_data: Option<CanBitTiming>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub btr_ext_arb: Option<CanExtBitTiming>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub btr_ext_data: Option<CanExtBitTiming>,
 }
 
 /// A log opened for raw browsing: the whole walk's frames, filled in by a background task
@@ -2666,6 +3081,16 @@ impl CanLogDoc {
                 meta: Vec::new(),
                 ends: Vec::new(),
                 bytes: Vec::new(),
+                duration_ns: Vec::new(),
+                bit_count: Vec::new(),
+                raw_flags: Vec::new(),
+                crc: Vec::new(),
+                btr_arb: Vec::new(),
+                btr_data: Vec::new(),
+                btr_ext_arb: Vec::new(),
+                btr_ext_data: Vec::new(),
+                name_ids: Vec::new(),
+                names: Vec::new(),
                 channels: Vec::new(),
                 filter: None,
             }),
@@ -2713,18 +3138,47 @@ const RAW_SINK_BATCH: usize = 8192;
 /// scroll range live.
 struct VecSink {
     doc: Arc<CanLogDoc>,
-    staging: Vec<RawFrame>,
+    staging: Vec<(RawFrame, u32)>,
+    /// Interned symbolic names synced into `FrameStore.names` on flush (1-based ids).
+    name_map: HashMap<String, u32>,
+    pending_names: Vec<String>,
 }
 
 impl VecSink {
+    fn new(doc: Arc<CanLogDoc>) -> Self {
+        VecSink {
+            doc,
+            staging: Vec::with_capacity(RAW_SINK_BATCH),
+            name_map: HashMap::new(),
+            pending_names: Vec::new(),
+        }
+    }
+
+    fn intern_name(&mut self, name: Option<&str>) -> u32 {
+        let Some(name) = name else {
+            return 0;
+        };
+        if let Some(&id) = self.name_map.get(name) {
+            return id;
+        }
+        let id = (self.name_map.len() + 1) as u32;
+        let owned = name.to_string();
+        self.name_map.insert(owned.clone(), id);
+        self.pending_names.push(owned);
+        id
+    }
+
     fn flush(&mut self) {
         if self.staging.is_empty() {
             return;
         }
         let mut frames = self.doc.frames.lock().unwrap();
+        if !self.pending_names.is_empty() {
+            frames.names.append(&mut self.pending_names);
+        }
         frames.reserve(self.staging.len());
-        for frame in &self.staging {
-            frames.push(frame);
+        for (frame, name_id) in &self.staging {
+            frames.push(frame, *name_id);
         }
         let seen = frames.len();
         drop(frames);
@@ -2735,7 +3189,15 @@ impl VecSink {
 
 impl FrameSink for VecSink {
     fn frame(&mut self, frame: RawFrame) {
-        self.staging.push(frame);
+        self.staging.push((frame, 0));
+        if self.staging.len() >= RAW_SINK_BATCH {
+            self.flush();
+        }
+    }
+
+    fn frame_named(&mut self, frame: RawFrame, name: Option<&str>) {
+        let name_id = self.intern_name(name);
+        self.staging.push((frame, name_id));
         if self.staging.len() >= RAW_SINK_BATCH {
             self.flush();
         }
@@ -2770,6 +3232,8 @@ pub struct CanLogCount {
     pub total_bytes: u64,
     /// The channels the frames have named so far, ascending — the filter bar's channel list.
     pub channels: Vec<u16>,
+    /// True once at least one parsed frame carries a CANoe symbolic message name.
+    pub has_names: bool,
 }
 
 /// A find query normalised for the frame columns: the bytes to look for inside payloads
@@ -2971,10 +3435,7 @@ pub fn convert_log(
 /// The open command's walk: fills the raw-view document, flips `done`, records any
 /// failure — the walk itself owns no state beyond the document.
 pub fn open_into_doc(path: &Path, doc: &Arc<CanLogDoc>) {
-    let mut sink = VecSink {
-        doc: Arc::clone(doc),
-        staging: Vec::with_capacity(RAW_SINK_BATCH),
-    };
+    let mut sink = VecSink::new(Arc::clone(doc));
     let mut reporter = ProgressReporter::into_doc(doc.total_bytes, Arc::clone(doc));
     let result = walk_source(path, &mut sink, &mut reporter);
     // The last staged batch lands before `done` flips, so the final poll's count is
@@ -3000,6 +3461,7 @@ pub fn count_of(doc: &Arc<CanLogDoc>, filter: Option<&CanFrameFilter>) -> CanLog
         None => parsed,
     };
     let channels = frames.channels.clone();
+    let has_names = !frames.names.is_empty();
     drop(frames);
     CanLogCount {
         parsed,
@@ -3009,6 +3471,7 @@ pub fn count_of(doc: &Arc<CanLogDoc>, filter: Option<&CanFrameFilter>) -> CanLog
         bytes: doc.bytes.load(Ordering::Relaxed),
         total_bytes: doc.total_bytes,
         channels,
+        has_names,
     }
 }
 
@@ -4070,10 +4533,7 @@ base hex timestamps relative
     #[test]
     fn raw_doc_sink_collects_and_formats_lines() {
         let doc = Arc::new(CanLogDoc::new(0));
-        let mut sink = VecSink {
-            doc: Arc::clone(&doc),
-            staging: Vec::new(),
-        };
+        let mut sink = VecSink::new(Arc::clone(&doc));
         walk_asc(
 			"   0.010000 1  18FF0001x  Tx   d 3 AA BB CC\n   0.020000 1 ErrorFrame\n   0.030000 1  55  Rx   r 2\n",
 			&mut sink,
@@ -4100,10 +4560,7 @@ base hex timestamps relative
     /// a remote request and an error frame.
     fn filter_doc() -> Arc<CanLogDoc> {
         let doc = Arc::new(CanLogDoc::new(0));
-        let mut sink = VecSink {
-            doc: Arc::clone(&doc),
-            staging: Vec::new(),
-        };
+        let mut sink = VecSink::new(Arc::clone(&doc));
         walk_asc(
             "base hex timestamps relative\n\
 			   0.000000 1  100  Rx   d 1 AA\n\
@@ -4272,10 +4729,7 @@ base hex timestamps relative
     #[test]
     fn raw_filter_index_extends_with_the_walk_and_rebuilds_on_change() {
         let doc = Arc::new(CanLogDoc::new(0));
-        let mut sink = VecSink {
-            doc: Arc::clone(&doc),
-            staging: Vec::new(),
-        };
+        let mut sink = VecSink::new(Arc::clone(&doc));
         walk_asc(
             "base hex timestamps relative\n   0.000000 1  100  Rx   d 1 AA\n",
             &mut sink,
@@ -4397,10 +4851,7 @@ base hex timestamps relative
     #[test]
     fn find_caps_the_positions_but_counts_everything() {
         let doc = Arc::new(CanLogDoc::new(0));
-        let mut sink = VecSink {
-            doc: Arc::clone(&doc),
-            staging: Vec::new(),
-        };
+        let mut sink = VecSink::new(Arc::clone(&doc));
         // More 0x100 frames than the cap, so the jump list fills but the count does not stop.
         const FRAMES: u64 = MAX_FIND_POSITIONS as u64 * 2 + 5_000;
         for i in 0..FRAMES {
@@ -4434,10 +4885,7 @@ base hex timestamps relative
         // CANoe 12 writes the FD flags as bare `1`/`0` digits, not BRS/ESI words, and
         // appends duration/length/crc columns after the counted payload bytes.
         let doc = Arc::new(CanLogDoc::new(0));
-        let mut sink = VecSink {
-            doc: Arc::clone(&doc),
-            staging: Vec::new(),
-        };
+        let mut sink = VecSink::new(Arc::clone(&doc));
         walk_asc(
 			"base hex timestamps absolute\n   0.001211 CANFD 2 Rx 76 ESP_SysSts3_10ms 1 0 d 32 ee 0b 00 00 00 00 00 00 00 00 00 00 08 a8 92 00 1d e3 1f 16 1d 77 1e b2 00 00 10 0a 07 3f c0 00   213484  353   303000 a8046d7d\n   0.003599 CANFD 2 Rx 2d8 RMRA_Sts_20ms 1 0 8  8 72 00 00 00 00 00 00 00   106000  138   303000 b001a408\n   0.006639 CANFD 2 Rx 209 1 0 8  8 5d 0b 84 ff c2 00 00 00   104000  134\n",
 			&mut sink,
@@ -5153,10 +5601,7 @@ base hex timestamps relative
 			504.721985 CANFD 7 68F Rx 0 0 d 15 64 00 00 09 25 17 F5 16 D9 27 DA 13 78 06 DA 05 E2 0E 1E 01 00 00 00 00 00 00 00 00 00 00 00 00 00 01 00 00 00 00 00 00 00 E1 0E E1 0E 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 35 25 0F 5F\n\
 			515.059998 L27 21 Rx 8 85 FD 00 00 11 3F FF FF checksum = 00\n";
         let doc = Arc::new(CanLogDoc::new(0));
-        let mut sink = VecSink {
-            doc: Arc::clone(&doc),
-            staging: Vec::new(),
-        };
+        let mut sink = VecSink::new(Arc::clone(&doc));
         walk_asc(text, &mut sink);
         sink.flush();
         let store = doc.frames.lock().unwrap();
@@ -5192,5 +5637,126 @@ base hex timestamps relative
             .expect("0x68F on channel 7");
         assert_eq!(row.count, 1);
         assert_eq!(row.payload_bytes, 64);
+    }
+
+    #[test]
+    fn asc_decodes_full_canoe_trailing_fields_and_classic_on_fd_channel() {
+        let payload_64 = (0..64u8)
+            .map(|b| format!("{b:02x}"))
+            .collect::<Vec<_>>()
+            .join(" ");
+        let text = format!(
+            "\
+date Tue Dec 1 05:29:52.192 pm 2026
+base hex  timestamps absolute
+internal events logged
+// version 12.0.0
+   0.001149 CANFD   2 Rx        21d  RLA_WorkSts_20ms                 1 0 d 32 00 00 00 00 00 00 ff ff 00 00 00 00 ff ff 00 00 00 00 00 ff ff 00 00 00 00 ff ff 02 00 00 00 00   220984  371   303000 8016bda7 50a00150 4b280150 20001f7e 2000091c
+   0.036423 CANFD   1 Rx        47d                                   0 0 8  8 7d 00 41 01 00 00 00 00   237988  123   220000     6c10 50140850 4b280150 2007030e 2000091c
+   0.040000 CANFD   2 Rx        300  LongPayload_64B                  1 0 f 64 {payload_64}   350000  620   323000 f81fffff 50a00150 4b280150 20001f7e 2000091c
+   0.050000 1  100  Rx   d 8 11 22 33 44 55 66 77 88 Length = 239000 BitCount = 123 ID = 256
+"
+        );
+        let doc = Arc::new(CanLogDoc::new(0));
+        let mut sink = VecSink::new(Arc::clone(&doc));
+        walk_asc(&text, &mut sink);
+        sink.flush();
+        let store = doc.frames.lock().unwrap();
+        let lines: Vec<CanFrameLine> = (0..store.len()).map(|i| store.line(i)).collect();
+        assert_eq!(lines.len(), 4);
+
+        // 1. FD frame with symbolic name and all 8 CANoe trailing fields
+        let f0 = &lines[0];
+        assert_eq!(f0.channel, 2);
+        assert_eq!(f0.id, 0x21d);
+        assert_eq!(f0.name.as_deref(), Some("RLA_WorkSts_20ms"));
+        assert!(f0.fd && f0.brs && !f0.esi);
+        assert_eq!(f0.duration_ns, Some(220_984));
+        assert_eq!(f0.bit_count, Some(371));
+        let fl0 = f0.flags.expect("flags decoded");
+        assert_eq!(fl0.raw, 0x303000);
+        assert!(fl0.fdf && fl0.brs && !fl0.esi && !fl0.burst);
+        assert_eq!(fl0.internal_flags, 3);
+        let crc0 = f0.crc.expect("crc decoded");
+        assert_eq!(crc0.raw, 0x8016_bda7);
+        assert_eq!(crc0.value, 0x16_bda7);
+        assert!(crc0.iso_format);
+        assert_eq!(crc0.stuff_count, Some(0));
+        assert_eq!(crc0.stuff_count_parity, Some(false));
+        let arb0 = f0.btr_arb.expect("btr_arb decoded");
+        assert_eq!(
+            (arb0.quartz_mhz, arb0.prescaler, arb0.btl_cycles, arb0.sampling_point_pct, arb0.bitrate_bps),
+            (80, 1, 160, 80, Some(500_000))
+        );
+        let data0 = f0.btr_data.expect("btr_data decoded");
+        assert_eq!(
+            (data0.quartz_mhz, data0.prescaler, data0.btl_cycles, data0.sampling_point_pct, data0.bitrate_bps),
+            (80, 1, 40, 75, Some(2_000_000))
+        );
+        let ext_arb0 = f0.btr_ext_arb.expect("btr_ext_arb decoded");
+        assert_eq!(
+            (ext_arb0.quartz_mhz, ext_arb0.prescaler, ext_arb0.tseg1, ext_arb0.tseg2, ext_arb0.btl_cycles, ext_arb0.bitrate_bps),
+            (Some(80), 1, 127, 32, 160, Some(500_000))
+        );
+        assert!((ext_arb0.sampling_point_pct - 80.0).abs() < 1e-9);
+        let ext_data0 = f0.btr_ext_data.expect("btr_ext_data decoded");
+        assert_eq!(
+            (ext_data0.quartz_mhz, ext_data0.prescaler, ext_data0.tseg1, ext_data0.tseg2, ext_data0.btl_cycles, ext_data0.bitrate_bps),
+            (Some(80), 1, 29, 10, 40, Some(2_000_000))
+        );
+        assert!((ext_data0.sampling_point_pct - 75.0).abs() < 1e-9);
+
+        // 2. Classic CAN frame logged on a CAN FD channel (Flags = 220000 => FDF=0, Burst=1)
+        let f1 = &lines[1];
+        assert_eq!(f1.id, 0x47d);
+        assert_eq!(f1.name, None);
+        assert!(!f1.fd, "FDF=0 in CANoe Flags means Classic CAN frame");
+        assert!(!f1.brs);
+        assert_eq!(f1.duration_ns, Some(237_988));
+        assert_eq!(f1.bit_count, Some(123));
+        let fl1 = f1.flags.expect("flags decoded");
+        assert!(!fl1.fdf && fl1.burst);
+        assert_eq!(fl1.internal_flags, 2);
+        let crc1 = f1.crc.expect("crc decoded");
+        assert_eq!(crc1.value, 0x6c10);
+        assert!(!crc1.iso_format);
+        assert_eq!(crc1.stuff_count, None);
+        let arb1 = f1.btr_arb.expect("btr_arb decoded");
+        assert_eq!(
+            (arb1.quartz_mhz, arb1.prescaler, arb1.btl_cycles, arb1.sampling_point_pct, arb1.bitrate_bps),
+            (80, 8, 20, 80, Some(500_000))
+        );
+        let ext_arb1 = f1.btr_ext_arb.expect("btr_ext_arb decoded");
+        assert_eq!(
+            (ext_arb1.quartz_mhz, ext_arb1.prescaler, ext_arb1.tseg1, ext_arb1.tseg2, ext_arb1.btl_cycles, ext_arb1.bitrate_bps),
+            (Some(80), 8, 15, 4, 20, Some(500_000))
+        );
+
+        // 3. 64-byte CAN FD frame with symbolic name + all 8 trailing fields (never truncates)
+        let f2 = &lines[2];
+        assert_eq!(f2.name.as_deref(), Some("LongPayload_64B"));
+        assert_eq!(f2.data_hex.split(' ').count(), 64);
+        assert_eq!(f2.duration_ns, Some(350_000));
+        assert_eq!(f2.bit_count, Some(620));
+        assert!(f2.flags.unwrap().burst);
+        let crc2 = f2.crc.unwrap();
+        assert_eq!(crc2.value, 0x1f_ffff);
+        assert_eq!(crc2.stuff_count, Some(7));
+        assert_eq!(crc2.stuff_count_parity, Some(true));
+        assert_eq!(f2.btr_ext_data.unwrap().raw, 0x2000_091c);
+
+        // 4. Classic CAN trailing Length = ... BitCount = ...
+        let f3 = &lines[3];
+        assert!(!f3.fd);
+        assert_eq!(f3.duration_ns, Some(239_000));
+        assert_eq!(f3.bit_count, Some(123));
+
+        // Aggregator also captures symbolic names
+        drop(store);
+        let mut agg = Aggregator::new();
+        walk_asc(&text, &mut agg);
+        let stats = agg.finish("ASC", None);
+        let m = stats.messages.iter().find(|m| m.id == 0x21d).unwrap();
+        assert_eq!(m.name.as_deref(), Some("RLA_WorkSts_20ms"));
     }
 }
