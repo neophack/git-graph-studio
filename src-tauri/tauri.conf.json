@@ -81,7 +81,8 @@
           "its",
           "mf4",
           "mdf",
-          "a2l"
+          "a2l",
+          "plist"
         ],
         "name": "Git Graph Studio file",
         "description": "Opened with Git Graph Studio (CAN Trace Analyzer, ELF & Embedded Inspector, Hex Viewer, Editor Suite)",

@@ -261,6 +261,8 @@ export const PATH_GATED: Record<
 	csv_open: { args: ['path'] },
 	dbc_open: { args: ['path'] },
 	devtree_open: { args: ['path'] },
+	plist_open: { args: ['path'] },
+	plist_save: { args: ['path'] },
 	embedded_open: { args: ['path'] },
 	embedded_map_diff: { args: ['leftPath', 'rightPath'] },
 	embedded_firmware_diff: { args: ['leftPath', 'rightPath'] },

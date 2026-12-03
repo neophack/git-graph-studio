@@ -3,7 +3,7 @@
 // decorate rows without importing the editor module (plan §5.4 — the 6-file cycle's
 // `explorer → editor` and `scm → editor` icon edges).
 
-const CODE_EXTENSIONS = new Set(['ts', 'tsx', 'js', 'jsx', 'mjs', 'cjs', 'rs', 'py', 'go', 'java', 'c', 'cc', 'cpp', 'h', 'hpp', 'cs', 'rb', 'php', 'sh', 'bash', 'zsh', 'ps1', 'bat', 'cmd', 'html', 'htm', 'css', 'scss', 'less', 'vue', 'svelte', 'toml', 'yaml', 'yml', 'xml', 'sql', 'lua', 'kt', 'swift', 'dart', 'scala', 'clj', 'ex', 'exs', 'erl', 'hs', 'ml', 'r', 'jl', 'nim', 'zig', 'vb', 'pl', 'gradle', 'cmake', 'mk', 'dockerfile', 'tf', 'proto', 'graphql', 'wasm']);
+const CODE_EXTENSIONS = new Set(['ts', 'tsx', 'js', 'jsx', 'mjs', 'cjs', 'rs', 'py', 'go', 'java', 'c', 'cc', 'cpp', 'h', 'hpp', 'cs', 'rb', 'php', 'sh', 'bash', 'zsh', 'ps1', 'bat', 'cmd', 'html', 'htm', 'css', 'scss', 'less', 'vue', 'svelte', 'toml', 'yaml', 'yml', 'xml', 'plist', 'sql', 'lua', 'kt', 'swift', 'dart', 'scala', 'clj', 'ex', 'exs', 'erl', 'hs', 'ml', 'r', 'jl', 'nim', 'zig', 'vb', 'pl', 'gradle', 'cmake', 'mk', 'dockerfile', 'tf', 'proto', 'graphql', 'wasm']);
 const MEDIA_EXTENSIONS = new Set(['png', 'jpg', 'jpeg', 'gif', 'bmp', 'ico', 'svg', 'webp', 'avif', 'mp3', 'wav', 'ogg', 'mp4', 'webm', 'mov']);
 const ARCHIVE_EXTENSIONS = new Set(['zip', 'gz', 'tgz', 'bz2', 'xz', '7z', 'rar', 'tar', 'jar', 'vsix']);
 const BINARY_EXTENSIONS = new Set(['exe', 'dll', 'so', 'dylib', 'bin', 'o', 'a', 'lib', 'node', 'class', 'pyc', 'wasm', 'dmp', 'mdmp']);
@@ -18,7 +18,7 @@ const FILE_ICON_COLORS: Record<string, string> = {
 	erl: '#a074c4', hs: '#a074c4', ml: '#a074c4', r: '#3572a5', jl: '#a074c4', nim: '#ffe95c', zig: '#f69a50',
 	vb: '#519aba', pl: '#519aba', gradle: '#00b4ab', cmake: '#6d8086', mk: '#6d8086', makefile: '#6d8086',
 	sh: '#89e051', bash: '#89e051', zsh: '#89e051', ps1: '#4e9fdd', bat: '#c9c9c9', cmd: '#c9c9c9',
-	html: '#e37933', htm: '#e37933', vue: '#41b883', svelte: '#ff3e00', xml: '#e37933', graphql: '#e37933',
+	html: '#e37933', htm: '#e37933', vue: '#41b883', svelte: '#ff3e00', xml: '#e37933', plist: '#e37933', graphql: '#e37933',
 	toml: '#6d8086', yaml: '#a074c4', yml: '#a074c4', sql: '#f29e74', lua: '#519aba', proto: '#a074c4',
 	tf: '#519aba', wasm: '#a074c4', svg: '#a074c4', pdf: '#cc3e44', dockerfile: '#38b3f0',
 	png: '#a074c4', jpg: '#a074c4', jpeg: '#a074c4', gif: '#a074c4', bmp: '#a074c4', ico: '#a074c4',
@@ -70,6 +70,12 @@ export function isDevTreeFile(name: string): boolean {
 	const dot = name.lastIndexOf('.');
 	const ext = dot === -1 ? '' : name.slice(dot + 1).toLowerCase();
 	return ext === 'dts' || ext === 'dtsi' || ext === 'dtb';
+}
+
+/** Apple Property List (.plist) — XML or Binary (bplist00), opened in the Xcode-style Plist Editor (`plistView.ts`). */
+export function isPlistFile(name: string): boolean {
+	const dot = name.lastIndexOf('.');
+	return dot !== -1 && name.slice(dot + 1).toLowerCase() === 'plist';
 }
 
 /** Embedded engineering formats handled by Module 25 (`embeddedView.ts`):

@@ -9,7 +9,7 @@ import { scmBlame, scmDiff, scmOpenDiff, type DiffHunkData, type LineDiffData } 
 import { symbolLookup, symbolMemberLookup, symbolScopeLookup } from '../../platform/ipc/symbols';
 import { hasBookmark } from './bookmarks';
 import { samePath, contextUri, defaultCustomEditorForFile, menuSection, resourceContext } from '../extensions';
-import { loadAnalysisPages, loadCanViews, loadCallTree, loadDataViews, loadDbcView, loadDevTreeView, loadDumpViews, loadElfView, loadEmbeddedView, loadFileHistory, loadFolderCompare, loadHexCompare, loadDiffView, loadRelationPage, loadSymbolDbView, loadTextEditor } from '../../platform/lazy';
+import { loadAnalysisPages, loadCanViews, loadCallTree, loadDataViews, loadDbcView, loadDevTreeView, loadDumpViews, loadElfView, loadEmbeddedView, loadFileHistory, loadFolderCompare, loadHexCompare, loadDiffView, loadPlistView, loadRelationPage, loadSymbolDbView, loadTextEditor } from '../../platform/lazy';
 import { imageMime, mediaMime, renderMarkdown } from '../../platform/markdown';
 import type { BlameLine } from '../scm/types';
 import type { RelationRoot, WsSymbol } from '../search/types';
@@ -17,7 +17,7 @@ import type { RelationKind } from '../../platform/ipc/symbols';
 import { commands } from '../../platform/commands';
 import { t, trText } from '../../platform/i18n';
 import { basename, el, icon, joinPath, notify, relativeTo, type MenuEntry } from '../../platform/ui/index';
-import { fileIcon, isCanLog, isCsvData, isDbcFile, isDevTreeFile, isDumpFile, isElfImage, isEmbeddedFile, isEmbeddedTextFile } from '../../platform/fileIcons';
+import { fileIcon, isCanLog, isCsvData, isDbcFile, isDevTreeFile, isDumpFile, isElfImage, isEmbeddedFile, isEmbeddedTextFile, isPlistFile } from '../../platform/fileIcons';
 import { hook } from '../../platform/hooks';
 import type { DiffSide } from './types';
 import type { EditorCommandName } from './types';
@@ -167,7 +167,7 @@ export const openMethods: ThisType<EditorGroup> = {
 		// (e.g. Office Viewer for .docx/.xlsx/.pptx/.pdf/.md) claims the open unless the
 		// caller explicitly asked for the default editor, a specific line jump, or a
 		// specialized built-in engineering viewer.
-		if (!options.forceDefault && options.line === undefined && !options.inactive && !options.restore && this.onOpenCustomEditor && !isCanLog(name) && !isDumpFile(name) && !isDbcFile(name) && !isElfImage(name) && !isDevTreeFile(name) && !isEmbeddedFile(name)) {
+		if (!options.forceDefault && options.line === undefined && !options.inactive && !options.restore && this.onOpenCustomEditor && !isCanLog(name) && !isDumpFile(name) && !isDbcFile(name) && !isElfImage(name) && !isDevTreeFile(name) && !isEmbeddedFile(name) && !isPlistFile(name)) {
 			const custom = defaultCustomEditorForFile(path);
 			if (custom && (await this.onOpenCustomEditor(custom.viewType, path))) return;
 		}
@@ -339,6 +339,38 @@ export const openMethods: ThisType<EditorGroup> = {
 			editor.devtree = new DevTreeView(path, isBlob ? {} : { onEditText: () => void this.swapDevTreeToText(editor) });
 			editor.pane.appendChild(editor.devtree.root);
 			editor.onClose = () => editor.devtree?.dispose();
+			this.add(editor, show(), intent);
+			return;
+		}
+		// An Apple Property List (.plist — XML or binary bplist00) opens in the Xcode-style
+		// Plist Editor, with one-click swaps to Text or Hex; a jump to a specific line opens
+		// the text form directly.
+		if (isPlistFile(name)) {
+			if (options.line !== undefined) {
+				editor.languageName = 'XML';
+				await this.mountPlistTextForm(editor);
+				const showNow = show();
+				this.add(editor, showNow, intent);
+				if (!showNow) return;
+				this.revealIn(editor, options.line, options.column ?? 1);
+				if (this.navIndex >= 0 && this.navHistory[this.navIndex]!.input === editor.input) {
+					this.navHistory[this.navIndex] = { input: editor.input, line: options.line, column: options.column ?? 1 };
+				}
+				return;
+			}
+			editor.languageName = 'Property List';
+			const { PlistView } = await loadPlistView();
+			editor.plist = new PlistView(path, {
+				onDirtyChange: (dirty) => {
+					editor.dirty = dirty;
+					this.renderTabs();
+				},
+				onEditText: () => void this.swapPlistToText(editor),
+				onOpenHex: () => void this.openHex(path)
+			});
+			editor.pane.classList.add('plist');
+			editor.pane.appendChild(editor.plist.root);
+			editor.onClose = () => editor.plist?.dispose();
 			this.add(editor, show(), intent);
 			return;
 		}
@@ -2058,6 +2090,13 @@ export const openMethods: ThisType<EditorGroup> = {
 		// A fast-view tab has no editor at all — find still serves its read-only rope.
 		if (this.active?.fast) {
 			if (command === 'find') this.active.fast.openFind();
+			return;
+		}
+		// A Plist editor handles its own undo/redo stack and search input.
+		if (this.active?.plist) {
+			if (command === 'undo') this.active.plist.undo();
+			else if (command === 'redo') this.active.plist.redo();
+			else if (command === 'find') this.active.plist.openFind();
 			return;
 		}
 		const view = this.activeView;

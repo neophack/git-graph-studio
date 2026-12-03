@@ -39,6 +39,7 @@ pub mod cmd_ext;
 pub mod cmd_fs;
 pub mod cmd_fuzzy;
 pub mod cmd_media;
+pub mod cmd_plist;
 pub mod cmd_providers;
 pub mod cmd_sandbox;
 pub mod cmd_scm;
@@ -85,7 +86,7 @@ mod desktop {
     use crate::{
         app_update, can_commands, cmd_analysis, cmd_app, cmd_assoc, cmd_dbc, cmd_dts, cmd_elf,
         cmd_embedded,
-        cmd_ext, cmd_fs, cmd_fuzzy, cmd_media, cmd_providers, cmd_sandbox, cmd_scm, cmd_search,
+        cmd_ext, cmd_fs, cmd_fuzzy, cmd_media, cmd_plist, cmd_providers, cmd_sandbox, cmd_scm, cmd_search,
         cmd_symbols,
         csv_commands, dump_commands, ext_child, ext_gallery, ext_process, mcp, measure, pty,
         remote_debug, remote_host, viewer_commands,
@@ -671,6 +672,10 @@ mod desktop {
                 cmd_elf::elf_symbols,
                 cmd_elf::elf_close,
                 cmd_dts::devtree_open,
+                cmd_plist::plist_open,
+                cmd_plist::plist_save,
+                cmd_plist::plist_parse_xml,
+                cmd_plist::plist_to_xml,
                 cmd_embedded::embedded_open,
                 cmd_embedded::embedded_map_diff,
                 cmd_embedded::embedded_firmware_diff,

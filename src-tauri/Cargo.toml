@@ -281,6 +281,8 @@ ggs-ext = { workspace = true }
 ggs-providers = { workspace = true }
 # OS Sandbox configuration, command/PATH allowlists & Global Sandbox (module 24).
 ggs-sandbox = { workspace = true }
+# Apple Property List (.plist) parser & serializer for XML and binary plists (module 26).
+plist = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 portable-pty = { workspace = true }

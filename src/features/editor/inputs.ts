@@ -9,6 +9,7 @@ import type { CsvView } from '../data/types';
 import type { DbcView } from '../dbc/types';
 import type { ElfView } from '../elf/types';
 import type { DevTreeView } from '../devtree/types';
+import type { PlistView } from '../plist/types';
 import type { EmbeddedView } from '../embedded/types';
 import type { EditableDocView } from './docEditView';
 import type { TextDiffView } from './diffView';
@@ -138,6 +139,8 @@ export interface Editor {
 	elf?: ElfView;
 	/** A device tree (.dts / .dtsi / .dtb) — the node tree over the parsed document. */
 	devtree?: DevTreeView;
+	/** An Apple Property List (.plist) — Xcode-style tree & XML source editor. */
+	plist?: PlistView;
 	/** An embedded engineering file (.map/.hex/.srec/.uf2/.svd/.config/.itb/.mf4/.a2l/.pcap). */
 	embedded?: EmbeddedView;
 	/** A Windows memory dump (.dmp / .mdmp) — the tab the file opens in: the carve scan's

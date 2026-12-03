@@ -441,6 +441,21 @@
       "tests": [
         "tests/embeddedView.test.ts"
       ]
+    },
+    {
+      "id": 26,
+      "name": "Plist Editor",
+      "mission": "Xcode-style Apple Property List (.plist) visual tree & XML source editor supporting XML and Binary (bplist00) formats",
+      "ts": [
+        "src/features/plist/",
+        "src/platform/ipc/plist.ts"
+      ],
+      "rust": [
+        "src-tauri/src/cmd_plist.rs"
+      ],
+      "tests": [
+        "tests/plistEditor.test.ts"
+      ]
     }
   ]
 }

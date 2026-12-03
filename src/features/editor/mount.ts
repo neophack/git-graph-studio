@@ -5,7 +5,7 @@
 import { type FileContents, type FileProbe, fileProbe } from '../../platform/ipc/fs';
 import { symbolLookup, symbolMemberLookup, symbolScopeLookup } from '../../platform/ipc/symbols';
 import { declaredLanguageName } from '../extensions';
-import { loadDataViews, loadCanViews, loadDbcView, loadDevTreeView, loadEmbeddedView, loadEditorExtensions, loadFastView, loadHexView, loadImageView, loadMediaView, loadMergeEditor } from '../../platform/lazy';
+import { loadDataViews, loadCanViews, loadDbcView, loadDevTreeView, loadEmbeddedView, loadEditorExtensions, loadFastView, loadHexView, loadImageView, loadMediaView, loadMergeEditor, loadPlistView } from '../../platform/lazy';
 import { t } from '../../platform/i18n';
 import { settings } from '../../platform/settings';
 import { basename, el, icon, notify, showContextMenu, toPosix } from '../../platform/ui/index';
@@ -339,6 +339,52 @@ export const mountMethods: ThisType<import('./group').EditorGroup> = {
 		this.emitActive();
 	},
 
+	async swapPlistToText(editor: Editor): Promise<void> {
+		if (editor.input.kind !== 'file' || !editor.plist) return;
+		if (editor.dirty) {
+			await this.save(editor);
+			if (editor.dirty) return;
+		}
+		editor.plist.dispose();
+		editor.plist = undefined;
+		editor.onClose = undefined;
+		editor.pane.classList.remove('plist');
+		editor.pane.replaceChildren();
+		await this.mountPlistTextForm(editor);
+		this.emitActive();
+	},
+
+	async mountPlistTextForm(editor: Editor): Promise<void> {
+		const back = () => el('button', 'button secondary can-text', [icon('list-tree'), ` ${t('plist.text.back')}`]) as HTMLButtonElement;
+		await this.mountStructuredTextForm(editor, back, () => void this.swapTextToPlist(editor), 'plist');
+	},
+
+	async swapTextToPlist(editor: Editor): Promise<void> {
+		if (editor.input.kind !== 'file') return;
+		if (editor.dirty) {
+			await this.save(editor);
+			if (!editor.dirty) await this.swapTextToPlist(editor);
+			return;
+		}
+		const { PlistView } = await loadPlistView();
+		if (!this.open.includes(editor) || editor.plist) return;
+		await this.teardownForStructuredSwap(editor);
+		editor.languageName = 'Property List';
+		editor.pane.classList.add('plist');
+		const path = editor.input.path;
+		editor.plist = new PlistView(path, {
+			onDirtyChange: (dirty) => {
+				editor.dirty = dirty;
+				this.renderTabs();
+			},
+			onEditText: () => void this.swapPlistToText(editor),
+			onOpenHex: () => void this.openHex(path)
+		});
+		editor.pane.appendChild(editor.plist.root);
+		editor.onClose = () => editor.plist?.dispose();
+		this.emitActive();
+	},
+
 	async swapEmbeddedToText(editor: Editor): Promise<void> {
 		if (editor.input.kind !== 'file' || !editor.embedded) return;
 		editor.embedded.dispose();
@@ -378,7 +424,7 @@ export const mountMethods: ThisType<import('./group').EditorGroup> = {
 		if (editor.input.kind !== 'file') return;
 		const path = editor.input.path;
 		const back = backButton();
-		back.title = t(paneClass === 'dbc-database' ? 'dbc.text.backTitle' : 'dt.text.backTitle');
+		back.title = t(paneClass === 'dbc-database' ? 'dbc.text.backTitle' : paneClass === 'plist' ? 'plist.text.backTitle' : 'dt.text.backTitle');
 		back.addEventListener('click', onBack);
 		const pathChip = el('span', 'can-path', [path]);
 		pathChip.title = path;

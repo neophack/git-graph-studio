@@ -59,6 +59,9 @@ export const loadElfView = once(() => import('../features/elf/elfView'));
  *  device tree that opens. */
 export const loadDevTreeView = once(() => import('../features/devtree/devTreeView'));
 
+/** The Apple Property List (.plist) editor (module 26) - loaded with the first .plist that opens. */
+export const loadPlistView = once(() => import('../features/plist/plistView'));
+
 /** The Embedded Formats inspector (module 25) - .map/.hex/.srec/.uf2/.svd/.config/.itb/.mf4/.a2l/.pcap. */
 export const loadEmbeddedView = once(() => import('../features/embedded/embeddedView'));
 

@@ -86,6 +86,16 @@ export const dirtyMethods: ThisType<EditorGroup> = {
 			this.renderTabs();
 			return;
 		}
+		// A plist editor writes its typed tree back in XML or Binary (bplist00) format.
+		if (editor.plist && editor.input.kind === 'file') {
+			if (!(await editor.plist.save())) return;
+			editor.dirty = editor.plist.isDirty;
+			this.renderTabs();
+			this.flashSavedTab(editor);
+			invalidateWorkspaceFileCache(editor.input.path);
+			this.onFileSaved?.(editor.input.path);
+			return;
+		}
 		// An editable diff writes its modified pane back to the working file the diff was
 		// opened against (the same file, encoding and line endings it was read with). A file
 		// that moved under the tab — saved in its own editor tab, edited elsewhere — is
@@ -525,6 +535,10 @@ export const dirtyMethods: ThisType<EditorGroup> = {
 			await editor.media.reload();
 			return;
 		}
+		if (editor.plist) {
+			await editor.plist.reload();
+			return;
+		}
 		// A fast-view tab re-opens its file when the disk really moved (the view's own size
 		// gate) — the reader's place is the scroll model's top and the re-open keeps it, so
 		// the fresh rows land where the reader was instead of at the file head.
@@ -690,8 +704,9 @@ export const dirtyMethods: ThisType<EditorGroup> = {
 			for (const entry of this.navHistory) {
 				if (entry.input === previousInput) entry.input = editor.input;
 			}
-			// The hex view caches its own path copy for the byte-patch save.
+			// The hex and plist views cache their own path copy for saves.
 			editor.hex?.setPath(updated);
+			editor.plist?.setPath(updated);
 			// Timers are keyed by the editor id: pending backup / auto-save / preview
 			// refreshes move to the new id so they can still be found and cleared.
 			for (const timers of [this.backupTimers, this.autoSaveTimers, this.previewTimers]) {

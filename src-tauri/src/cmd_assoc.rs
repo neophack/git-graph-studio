@@ -61,6 +61,7 @@ const CATALOG: &[(&str, &str, bool)] = &[
     ("mf4", "application/x-asam-mdf", true),
     ("mdf", "application/x-asam-mdf", true),
     ("a2l", "text/x-asap2", true),
+    ("plist", "application/x-plist", true),
     ("pcap", "application/vnd.tcpdump.pcap", false),
     ("pcapng", "application/x-pcapng", false),
     ("cap", "application/vnd.tcpdump.pcap", false),
@@ -1178,7 +1179,7 @@ mod tests {
             [
                 "blf", "asc", "dbc", "bin", "hex", "dmp", "mdmp", "elf", "axf", "map", "dts",
                 "dtsi", "dtb", "ihex", "srec", "s19", "s28", "s37", "mot", "uf2", "svd", "config",
-                "kconfig", "defconfig", "itb", "its", "mf4", "mdf", "a2l",
+                "kconfig", "defconfig", "itb", "its", "mf4", "mdf", "a2l", "plist",
             ]
         );
         assert!(catalog.iter().any(|e| e.ext == "json" && !e.recommended));

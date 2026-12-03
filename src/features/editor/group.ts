@@ -254,6 +254,12 @@ export class EditorGroup {
 
 	declare swapTextToDevTree: (editor: Editor) => Promise<void> ;
 
+	declare swapPlistToText: (editor: Editor) => Promise<void> ;
+
+	declare mountPlistTextForm: (editor: Editor) => Promise<void> ;
+
+	declare swapTextToPlist: (editor: Editor) => Promise<void> ;
+
 	declare swapEmbeddedToText: (editor: Editor) => Promise<void> ;
 
 	declare mountEmbeddedTextForm: (editor: Editor) => Promise<void> ;
