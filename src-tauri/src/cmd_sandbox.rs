@@ -301,6 +301,18 @@ pub fn emit_sandbox_status(app: &tauri::AppHandle) {
 /// background restart threads instead of racing `stop()`/`start()` on the same backend.
 static RESTART_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
+/// Extensions currently mid-restart (stopped by an earlier `restart_sandboxed_backends`
+/// whose background `start()` has not yet settled). Including this set ensures a rapid
+/// second config edit that cancels the first generation still restarts extensions that
+/// were already stopped (`pid == 0`) instead of leaving them permanently dead.
+static PENDING_RESTART_EXTS: std::sync::OnceLock<
+    std::sync::Mutex<std::collections::HashSet<String>>,
+> = std::sync::OnceLock::new();
+
+fn pending_restart_exts() -> &'static std::sync::Mutex<std::collections::HashSet<String>> {
+    PENDING_RESTART_EXTS.get_or_init(|| std::sync::Mutex::new(std::collections::HashSet::new()))
+}
+
 /// Restart all currently running non-exempt extension backends so they immediately pick
 /// up updated OS sandbox allowlists (new workspace folder, command/PATH dirs, or
 /// network/mode config changes).
@@ -308,16 +320,27 @@ pub fn restart_sandboxed_backends(app: &tauri::AppHandle) {
     let gen = RESTART_GEN.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
     let host = crate::ext_process::host();
     crate::ext_process::attach_app(app);
-    let running: Vec<String> = host
+    let mut to_restart: std::collections::HashSet<String> = host
         .status()
         .into_iter()
         .filter(|info| info.pid != 0 && !is_sandbox_exempt_ext(&info.extension_id))
         .map(|info| info.extension_id)
         .collect();
-    for ext_id in running {
+    {
+        let mut pending = pending_restart_exts()
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        to_restart.extend(pending.iter().cloned());
+        pending.extend(to_restart.iter().cloned());
+    }
+    for ext_id in to_restart {
         let _ = crate::ext_child::ext_child_stop_for(ext_id.clone());
         let _ = host.stop(&ext_id);
         let Ok(dir) = crate::cmd_ext::extensions_dir(app) else {
+            pending_restart_exts()
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .remove(&ext_id);
             continue;
         };
         let app_clone = app.clone();
@@ -333,6 +356,10 @@ pub fn restart_sandboxed_backends(app: &tauri::AppHandle) {
             if RESTART_GEN.load(std::sync::atomic::Ordering::SeqCst) != gen {
                 return;
             }
+            pending_restart_exts()
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .remove(&ext_id);
             let _ = tauri::Emitter::emit(
                 &app_clone,
                 crate::cmd_providers::BACKEND_RESTARTED_EVENT,

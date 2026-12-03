@@ -120,11 +120,18 @@ impl LaunchState {
 /// The third cell holds the installs in flight, so the first-paint drain and the status
 /// query's re-arm never install the same root's watch twice.
 #[derive(Default)]
-pub struct Watchers(
-    Mutex<Vec<FolderWatcher>>,
-    Mutex<Vec<crate::watcher::WatcherStatus>>,
-    Mutex<std::collections::HashSet<String>>,
-);
+struct WatchersInner {
+    live: Vec<FolderWatcher>,
+    refused: Vec<crate::watcher::WatcherStatus>,
+    in_flight: std::collections::HashSet<String>,
+    /// Monotonically incremented on every `clear()` (folder switch/close) so an
+    /// asynchronous watcher install that raced the switch cannot land a stale watch
+    /// or refusal after `clear()` has already run.
+    generation: u64,
+}
+
+#[derive(Default)]
+pub struct Watchers(Mutex<WatchersInner>);
 
 impl Watchers {
     /// End every watch (a folder close, or the window before a new folder installs its
@@ -132,14 +139,16 @@ impl Watchers {
     /// old folder emitting `studio://fs-changed`). The refusals go with them: they name
     /// the closed folder's roots.
     pub fn clear(&self) {
-        self.0
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .clear();
-        self.1
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .clear();
+        let dropped = {
+            let mut inner = self
+                .0
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            inner.generation = inner.generation.wrapping_add(1);
+            inner.refused.clear();
+            std::mem::take(&mut inner.live)
+        };
+        drop(dropped);
     }
 
     /// Claim the install of one root: false when an install of the same root is already
@@ -147,18 +156,30 @@ impl Watchers {
     /// query's re-arm) skips instead of installing a duplicate watch — two live watches
     /// would emit every batch twice, and every refresh twice after that.
     pub fn begin_install(&self, root: &str) -> bool {
-        self.2
+        self.begin_install_gen(root).is_some()
+    }
+
+    /// Claim the install of one root and capture the current `Watchers` generation.
+    /// Returns `None` if an install for `root` is already in flight.
+    pub fn begin_install_gen(&self, root: &str) -> Option<u64> {
+        let mut inner = self
+            .0
             .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .insert(root.to_owned())
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if inner.in_flight.insert(root.to_owned()) {
+            Some(inner.generation)
+        } else {
+            None
+        }
     }
 
     /// Release the claim (the install thread has landed its watch, recorded its refusal,
     /// or dropped it as a switched-away root's). The next starter may begin.
     pub fn end_install(&self, root: &str) {
-        self.2
+        self.0
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .in_flight
             .remove(root);
     }
 
@@ -166,44 +187,72 @@ impl Watchers {
     /// workspace reopened after the OS once refused the watch) is superseded by it.
     pub fn push(&self, watcher: FolderWatcher) {
         let root = watcher.status().root;
-        self.0
+        let mut inner = self
+            .0
             .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .push(watcher);
-        self.1
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        inner.live.push(watcher);
+        inner.refused.retain(|status| status.root != root);
+    }
+
+    /// Atomically install `watcher` only if no `clear()` has occurred since `generation`.
+    /// Returns `true` if installed; if stale, drops `watcher` outside the lock and returns
+    /// `false`.
+    pub fn push_if_generation(&self, watcher: FolderWatcher, generation: u64) -> bool {
+        let root = watcher.status().root;
+        let mut inner = self
+            .0
             .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .retain(|status| status.root != root);
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if inner.generation != generation {
+            drop(inner);
+            drop(watcher);
+            return false;
+        }
+        inner.live.push(watcher);
+        inner.refused.retain(|status| status.root != root);
+        true
     }
 
     /// Record one refused install (the OS answered the watch request with an error). A
     /// second record for the same root replaces the first — only the latest cause shows.
     pub fn record_refusal(&self, status: crate::watcher::WatcherStatus) {
-        let mut refused = self
-            .1
+        let mut inner = self
+            .0
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        refused.retain(|entry| entry.root != status.root);
-        refused.push(status);
+        inner.refused.retain(|entry| entry.root != status.root);
+        inner.refused.push(status);
+    }
+
+    /// Atomically record a refused install only if no `clear()` has occurred since
+    /// `generation`.
+    pub fn record_refusal_if_generation(
+        &self,
+        status: crate::watcher::WatcherStatus,
+        generation: u64,
+    ) -> bool {
+        let mut inner = self
+            .0
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if inner.generation != generation {
+            return false;
+        }
+        inner.refused.retain(|entry| entry.root != status.root);
+        inner.refused.push(status);
+        true
     }
 
     /// Every watch's live status: the installed watchers' cells, then the refused
     /// installs. The status query folds this over the open roots.
     pub fn status(&self) -> Vec<crate::watcher::WatcherStatus> {
-        let mut all: Vec<_> = self
+        let inner = self
             .0
             .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .iter()
-            .map(|watcher| watcher.status())
-            .collect();
-        all.extend(
-            self.1
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner())
-                .iter()
-                .cloned(),
-        );
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut all: Vec<_> = inner.live.iter().map(|watcher| watcher.status()).collect();
+        all.extend(inner.refused.iter().cloned());
         all
     }
 }
@@ -340,6 +389,27 @@ mod watchers_tests {
         // The thread's end releases the claim, whichever way it landed.
         watchers.end_install("C:\\repo");
         assert!(watchers.begin_install("C:\\repo"));
+    }
+
+    #[test]
+    fn a_clear_invalidates_an_in_flight_watcher_install() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().display().to_string();
+        let watchers = Watchers::default();
+        let gen = watchers.begin_install_gen(&root).unwrap();
+        // Folder switch runs `clear()` while the background thread is creating the watch.
+        watchers.clear();
+        let watcher = FolderWatcher::new(&root, |_| {}, |_| {}).unwrap();
+        assert!(
+            !watchers.push_if_generation(watcher, gen),
+            "stale watcher must be rejected after clear()"
+        );
+        assert!(
+            !watchers.record_refusal_if_generation(refusal(&root, "stale"), gen),
+            "stale refusal must be rejected after clear()"
+        );
+        assert!(watchers.status().is_empty());
+        watchers.end_install(&root);
     }
 }
 

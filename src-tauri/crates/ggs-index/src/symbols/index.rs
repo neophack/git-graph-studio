@@ -176,15 +176,27 @@ impl SymbolIndex {
             .insert(root.to_owned(), Instant::now());
     }
 
-    /// Install a finished store and mark the root ready.
-    fn install(&self, root: &str, store: SymbolStore) {
+    /// Install a finished store and mark the root ready only if `generation` is still
+    /// current. Checking under the `stores` lock prevents a build that raced a folder
+    /// switch (`cancel()` + `clear()`) from re-inserting a stale store.
+    fn install_if_current(
+        &self,
+        root: &str,
+        store: SymbolStore,
+        generation: u64,
+    ) -> Option<IndexStatus> {
         let stats = store.stats();
-        self.stores
-            .lock()
-            .unwrap()
-            .insert(root.to_owned(), Arc::new(RwLock::new(store)));
-        self.note(root, ready_status(&stats));
+        let status = ready_status(&stats);
+        let mut stores = self.stores.lock().unwrap();
+        if self.generation.load(Ordering::SeqCst) != generation {
+            drop(stores);
+            drop(store);
+            return None;
+        }
+        stores.insert(root.to_owned(), Arc::new(RwLock::new(store)));
+        self.note(root, status.clone());
         self.touch(root);
+        Some(status)
     }
 
     /// Drop a root's index (the folder closed).
@@ -848,6 +860,16 @@ impl SymbolIndex {
                 return Err(error);
             }
         };
+        if !is_current() {
+            if let Some(channel) = &channel {
+                let _ = channel.lock().unwrap().send(SymbolIndexEvent::Done {
+                    files: 0,
+                    symbols: 0,
+                    cancelled: true,
+                });
+            }
+            return Err("cancelled".to_owned());
+        }
         let stats = store.stats();
         // A log line, so stderr: the `--mcp` headless mode owns stdout for protocol
         // JSON only, and one stray line there can fail the client's parser.
@@ -859,7 +881,16 @@ impl SymbolIndex {
             threads
         );
         let _ = store.save(&self.home);
-        self.install(root, store);
+        let Some(status) = self.install_if_current(root, store, generation) else {
+            if let Some(channel) = &channel {
+                let _ = channel.lock().unwrap().send(SymbolIndexEvent::Done {
+                    files: 0,
+                    symbols: 0,
+                    cancelled: true,
+                });
+            }
+            return Err("cancelled".to_owned());
+        };
         if let Some(channel) = &channel {
             let _ = channel.lock().unwrap().send(SymbolIndexEvent::Done {
                 files: stats.files,
@@ -870,7 +901,7 @@ impl SymbolIndex {
         if let Some(sink) = sink {
             emit_status(sink);
         }
-        Ok(self.status(root))
+        Ok(status)
     }
 
     /// Apply a watcher batch to the root's index on a background thread, persisting only
@@ -902,23 +933,39 @@ impl SymbolIndex {
         let Some(store) = self.resident(root) else {
             return false;
         };
-        let changed = {
+        let moved_stats = {
             let guard = store.read().unwrap();
             let fingerprints = guard.fingerprints();
             drop(guard);
             let drifted = SymbolStore::drift_of(root, &fingerprints, paths);
-            let mut store = store.write().unwrap();
-            let moved = store.apply_drifted(paths, &drifted);
-            if moved {
-                let stats = store.stats();
-                self.note(root, ready_status(&stats));
+            let mut guard = store.write().unwrap();
+            if guard.apply_drifted(paths, &drifted) {
+                Some(guard.stats())
+            } else {
+                None
             }
-            moved
         };
-        if changed {
+        let Some(stats) = moved_stats else {
+            return false;
+        };
+        // Only publish status and schedule disk persistence if this exact store instance
+        // is still resident (not dropped by a concurrent `clear()`/`remove()`/`release_idle()`).
+        let still_resident = {
+            let stores = self.stores.lock().unwrap();
+            if stores
+                .get(root)
+                .is_some_and(|current| Arc::ptr_eq(current, &store))
+            {
+                self.note(root, ready_status(&stats));
+                true
+            } else {
+                false
+            }
+        };
+        if still_resident {
             self.drain_volume_saves(root);
         }
-        changed
+        still_resident
     }
 
     /// Persist the root's volumes with the store lock released. Each pass snapshots

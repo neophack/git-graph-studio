@@ -389,9 +389,9 @@ pub(crate) fn start_root_services(app: &tauri::AppHandle, root: &str) {
     use tauri::{Emitter, Manager};
     // One install per root at a time: the drain beside the re-arm (or two racing
     // queries) must not leave two live watches emitting every batch twice.
-    if !app.state::<crate::state::Watchers>().begin_install(root) {
+    let Some(install_gen) = app.state::<crate::state::Watchers>().begin_install_gen(root) else {
         return;
-    }
+    };
     let symbol_index = app
         .state::<std::sync::Arc<ggs_index::symbols::index::SymbolIndex>>()
         .inner()
@@ -414,47 +414,68 @@ pub(crate) fn start_root_services(app: &tauri::AppHandle, root: &str) {
     let index = symbol_index;
     let analysis = analysis_index;
     let watch_root = root.to_owned();
-    std::thread::spawn(move || {
-        // The status bar's dot rides every transition: the install's answer (running or
-        // refused) is its flip away from starting, a degrade pushes its own.
-        let emit_status = |app: &tauri::AppHandle| {
-            let _ = app.emit(
-                WATCHER_STATUS_EVENT,
-                watcher_reports(&FolderSwitch::from_app(app)),
-            );
-        };
-        match start_watcher(&app, &file_list, &symbols, &index, &analysis, &watch_root) {
-            Ok(watch) => {
-                // Only the watcher of a root that is still open survives a rapid reopen;
-                // installing it drops the previous root's watchers (their handles close).
-                let switch = FolderSwitch::from_app(&app);
-                if switch.roots.list().contains(&watch_root) {
-                    switch.watchers.push(watch);
-                    emit_status(&app);
-                }
-            }
-            Err(error) => {
-                eprintln!("[watcher] {error}");
-                // A refusal for a root that was switched away while the install was in
-                // flight records nothing: it would name a folder nobody has open.
-                let switch = FolderSwitch::from_app(&app);
-                if switch.roots.list().contains(&watch_root) {
-                    switch
-                        .watchers
-                        .record_refusal(crate::watcher::WatcherStatus {
-                            root: watch_root.clone(),
-                            running: false,
-                            error: Some(error),
-                        });
-                    emit_status(&app);
-                }
-            }
+    struct InstallGuard {
+        app: tauri::AppHandle,
+        root: String,
+    }
+    impl Drop for InstallGuard {
+        fn drop(&mut self) {
+            self.app
+                .state::<crate::state::Watchers>()
+                .end_install(&self.root);
         }
-        // The claim rides the thread's whole body and releases whichever way it landed,
-        // so the next starter (a reopen, the status query's re-arm) may begin.
-        app.state::<crate::state::Watchers>()
-            .end_install(&watch_root);
-    });
+    }
+    let fallback_app = app.clone();
+    let spawned = std::thread::Builder::new()
+        .name("watcher-install".to_owned())
+        .spawn(move || {
+            // RAII guard ensures the in-flight claim is released even if watcher setup panics.
+            let _guard = InstallGuard {
+                app: app.clone(),
+                root: watch_root.clone(),
+            };
+            // The status bar's dot rides every transition: the install's answer (running or
+            // refused) is its flip away from starting, a degrade pushes its own.
+            let emit_status = |app: &tauri::AppHandle| {
+                let _ = app.emit(
+                    WATCHER_STATUS_EVENT,
+                    watcher_reports(&FolderSwitch::from_app(app)),
+                );
+            };
+            match start_watcher(&app, &file_list, &symbols, &index, &analysis, &watch_root) {
+                Ok(watch) => {
+                    // Only the watcher of a root that is still open AND whose generation was
+                    // not cleared by a concurrent folder switch survives a rapid reopen.
+                    let switch = FolderSwitch::from_app(&app);
+                    if switch.roots.list().contains(&watch_root)
+                        && switch.watchers.push_if_generation(watch, install_gen)
+                    {
+                        emit_status(&app);
+                    }
+                }
+                Err(error) => {
+                    eprintln!("[watcher] {error}");
+                    // A refusal for a root that was switched away while the install was in
+                    // flight records nothing: it would name a folder nobody has open.
+                    let switch = FolderSwitch::from_app(&app);
+                    if switch.roots.list().contains(&watch_root)
+                        && switch.watchers.record_refusal_if_generation(
+                            crate::watcher::WatcherStatus {
+                                root: watch_root.clone(),
+                                running: false,
+                                error: Some(error),
+                            },
+                            install_gen,
+                        )
+                    {
+                        emit_status(&app);
+                    }
+                }
+            }
+        });
+    if spawned.is_err() {
+        fallback_app.state::<crate::state::Watchers>().end_install(root);
+    }
 }
 
 /// The shell's first frame with the newly opened folder has painted: start the background

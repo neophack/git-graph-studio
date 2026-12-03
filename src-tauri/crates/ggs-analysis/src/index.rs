@@ -168,14 +168,26 @@ impl AnalysisIndex {
         self.analyses.lock().unwrap().get(root).cloned()
     }
 
-    fn install(&self, root: &str, data: AnalysisData) {
+    /// Install a finished analysis only if `generation` is still current. Checking the
+    /// generation under the `analyses` lock prevents a build that raced a folder switch
+    /// (`cancel()` + `clear()`) from re-inserting stale data into a cleared map.
+    fn install_if_current(
+        &self,
+        root: &str,
+        data: AnalysisData,
+        generation: u64,
+    ) -> Option<AnalysisStatus> {
         let stats = ready_status(&data);
-        self.analyses
-            .lock()
-            .unwrap()
-            .insert(root.to_owned(), Arc::new(Mutex::new(data)));
-        self.note(root, stats);
+        let mut analyses = self.analyses.lock().unwrap();
+        if self.generation.load(Ordering::SeqCst) != generation {
+            drop(analyses);
+            drop(data);
+            return None;
+        }
+        analyses.insert(root.to_owned(), Arc::new(Mutex::new(data)));
+        self.note(root, stats.clone());
         self.touch(root);
+        Some(stats)
     }
 
     /// Mark a root's analysis as used now: `release_idle` measures from here.
@@ -362,8 +374,17 @@ impl AnalysisIndex {
                 return Err("cancelled".to_owned());
             }
         };
-        let stats = ready_status(&data);
-        self.install(root, data);
+        let Some(stats) = self.install_if_current(root, data, generation) else {
+            if let Some(channel) = &channel {
+                let _ = channel.lock().unwrap().send(AnalysisIndexEvent::Done {
+                    files: 0,
+                    symbols: 0,
+                    calls: 0,
+                    cancelled: true,
+                });
+            }
+            return Err("cancelled".to_owned());
+        };
         if let Some(channel) = &channel {
             let _ = channel.lock().unwrap().send(AnalysisIndexEvent::Done {
                 files: stats.files,
@@ -406,10 +427,23 @@ impl AnalysisIndex {
         let Some(data) = self.data(root) else {
             return false;
         };
-        let mut data = data.lock().unwrap();
-        data.apply_changes(paths);
-        self.note(root, ready_status(&data));
-        true
+        let status = {
+            let mut guard = data.lock().unwrap();
+            guard.apply_changes(paths);
+            ready_status(&guard)
+        };
+        // Only publish the updated status if this exact analysis instance is still
+        // resident (not removed by a concurrent `clear()`/`remove()`/`release_idle()`).
+        let analyses = self.analyses.lock().unwrap();
+        if analyses
+            .get(root)
+            .is_some_and(|current| Arc::ptr_eq(current, &data))
+        {
+            self.note(root, status);
+            true
+        } else {
+            false
+        }
     }
 
     /// The analysis of a root, when one is resident (counts as a use).

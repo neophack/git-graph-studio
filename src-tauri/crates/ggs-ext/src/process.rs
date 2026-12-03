@@ -25,9 +25,9 @@ use std::collections::{HashMap, HashSet};
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStderr, ChildStdin, ChildStdout, Command, Stdio};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc;
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::Duration;
 
 use serde::Serialize;
@@ -128,6 +128,61 @@ struct StandbyNode {
     stderr: ChildStderr,
 }
 
+impl StandbyNode {
+    fn terminate(mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+/// Handshake completion barrier for one backend process: concurrent `start()` or `call()`
+/// callers wait outside `self.procs` until `initialize` settles instead of observing a
+/// half-initialized handle or sending RPCs before `initialize` completes.
+#[derive(Clone, Debug)]
+enum HandshakeState {
+    Pending,
+    Ready(ProcessInfo),
+    Failed(String),
+}
+
+struct HandshakeGate {
+    state: Mutex<HandshakeState>,
+    cv: Condvar,
+}
+
+impl HandshakeGate {
+    fn pending() -> Arc<Self> {
+        Arc::new(Self {
+            state: Mutex::new(HandshakeState::Pending),
+            cv: Condvar::new(),
+        })
+    }
+
+    fn resolve(&self, outcome: Result<ProcessInfo, String>) {
+        let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        if matches!(*state, HandshakeState::Pending) {
+            *state = match outcome {
+                Ok(info) => HandshakeState::Ready(info),
+                Err(err) => HandshakeState::Failed(err),
+            };
+            self.cv.notify_all();
+        }
+    }
+
+    fn wait(&self) -> Result<ProcessInfo, String> {
+        let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        loop {
+            match &*state {
+                HandshakeState::Pending => {
+                    state = self.cv.wait(state).unwrap_or_else(|p| p.into_inner());
+                }
+                HandshakeState::Ready(info) => return Ok(info.clone()),
+                HandshakeState::Failed(err) => return Err(err.clone()),
+            }
+        }
+    }
+}
+
 #[derive(Default, Clone)]
 pub struct ExtHost {
     /// Shared with the reader threads, which forget a handle when its process dies. An `Arc`
@@ -153,6 +208,9 @@ pub struct ExtHost {
     /// Extension directories whose native binary exec bits have already been checked this
     /// session so repeated starts skip redundant filesystem walks.
     repaired_dirs: Arc<Mutex<HashSet<PathBuf>>>,
+    /// Set by `stop_all()` so background prewarm/preload threads immediately reap any
+    /// freshly spawned standby processes instead of leaking them after shutdown.
+    shutting_down: Arc<AtomicBool>,
 }
 
 /// The spawn-time environment sources: every backend start asks each registered source
@@ -215,7 +273,7 @@ impl ExtHost {
     /// default, or real-Node when `GGS_REAL_NODE=1`) in the background so subsequent
     /// `start()` calls skip OS process spawn, prelude, and vscode-shim bootstrap.
     pub fn prewarm_standby(&self, target: usize) {
-        if target == 0 {
+        if target == 0 || self.shutting_down.load(Ordering::SeqCst) {
             return;
         }
         let current = self.standby.lock().unwrap_or_else(|p| p.into_inner()).len();
@@ -224,6 +282,7 @@ impl ExtHost {
         }
         let needed = target - current;
         let pool = Arc::clone(&self.standby);
+        let shutting_down = Arc::clone(&self.shutting_down);
         let hooks_snapshot = self.hooks.lock().unwrap_or_else(|p| p.into_inner()).clone();
         let resources = hooks_snapshot.as_ref().and_then(|h| h.node_host_resources.clone());
         if crate::prefer_real_node() {
@@ -237,11 +296,19 @@ impl ExtHost {
                 .name("ggs-node-prewarm".to_owned())
                 .spawn(move || {
                     for _ in 0..needed {
-                        if pool.lock().unwrap_or_else(|p| p.into_inner()).len() >= target {
+                        if shutting_down.load(Ordering::SeqCst)
+                            || pool.lock().unwrap_or_else(|p| p.into_inner()).len() >= target
+                        {
                             break;
                         }
                         if let Some(node_proc) = spawn_standby_node(&node, &script, resources.as_ref()) {
-                            pool.lock().unwrap_or_else(|p| p.into_inner()).push(node_proc);
+                            let mut guard = pool.lock().unwrap_or_else(|p| p.into_inner());
+                            if shutting_down.load(Ordering::SeqCst) || guard.len() >= target {
+                                drop(guard);
+                                node_proc.terminate();
+                                break;
+                            }
+                            guard.push(node_proc);
                         }
                     }
                 })
@@ -255,11 +322,19 @@ impl ExtHost {
             .name("ggs-node-prewarm".to_owned())
             .spawn(move || {
                 for _ in 0..needed {
-                    if pool.lock().unwrap_or_else(|p| p.into_inner()).len() >= target {
+                    if shutting_down.load(Ordering::SeqCst)
+                        || pool.lock().unwrap_or_else(|p| p.into_inner()).len() >= target
+                    {
                         break;
                     }
                     if let Some(proc_ggs) = spawn_standby_ggs_node(&sidecar, resources.as_ref()) {
-                        pool.lock().unwrap_or_else(|p| p.into_inner()).push(proc_ggs);
+                        let mut guard = pool.lock().unwrap_or_else(|p| p.into_inner());
+                        if shutting_down.load(Ordering::SeqCst) || guard.len() >= target {
+                            drop(guard);
+                            proc_ggs.terminate();
+                            break;
+                        }
+                        guard.push(proc_ggs);
                     }
                 }
             })
@@ -269,6 +344,9 @@ impl ExtHost {
     /// Speculatively preload installed `node` extensions in the background at app launch so
     /// prelude, vscode-shim, and entry bytecode deserialization finish off the critical path.
     pub fn prewarm_installed_nodes(&self, exts_dir: &Path) {
+        if self.shutting_down.load(Ordering::SeqCst) {
+            return;
+        }
         let hooks_snapshot = self.hooks.lock().unwrap_or_else(|p| p.into_inner()).clone();
         let use_real_node = crate::prefer_real_node();
         let real_pair = if use_real_node {
@@ -294,6 +372,7 @@ impl ExtHost {
         let preloaded = Arc::clone(&self.preloaded);
         let procs = Arc::clone(&self.procs);
         let repaired_dirs = Arc::clone(&self.repaired_dirs);
+        let shutting_down = Arc::clone(&self.shutting_down);
         let resources = hooks_snapshot.and_then(|h| h.node_host_resources.clone());
         std::thread::Builder::new()
             .name("ggs-node-preload".to_owned())
@@ -303,6 +382,9 @@ impl ExtHost {
                 };
                 let platform = crate::store::host_platform_key();
                 for ext in installed {
+                    if shutting_down.load(Ordering::SeqCst) {
+                        break;
+                    }
                     let Some(backend) = ext
                         .capabilities
                         .as_ref()
@@ -349,10 +431,13 @@ impl ExtHost {
                         None
                     };
                     if let Some(proc_node) = spawned {
-                        preloaded
-                            .lock()
-                            .unwrap_or_else(|p| p.into_inner())
-                            .insert(ext.id, proc_node);
+                        let mut guard = preloaded.lock().unwrap_or_else(|p| p.into_inner());
+                        if shutting_down.load(Ordering::SeqCst) || guard.contains_key(&ext.id) {
+                            drop(guard);
+                            proc_node.terminate();
+                        } else {
+                            guard.insert(ext.id, proc_node);
+                        }
                     }
                 }
             })
@@ -399,6 +484,8 @@ struct ProcHandle {
     sandboxed: bool,
     /// Human-readable program path for the Sandbox process list.
     program: String,
+    /// Completion barrier for the `initialize` handshake.
+    handshake: Arc<HandshakeGate>,
 }
 
 /// A backend's remembered state between runs (see `ProcessHostState::history`).
@@ -498,12 +585,15 @@ impl ExtHost {
 
     fn start_inner(&self, exts_dir: &Path, ext_id: &str) -> Result<ProcessInfo, String> {
         // Fast-path idempotency check without holding `procs` across disk I/O or spawn so
-        // concurrent starts of independent extensions run fully in parallel.
-        {
+        // concurrent starts of independent extensions run fully in parallel. If another
+        // thread is still completing `initialize`, wait on its handshake barrier outside
+        // `self.procs` rather than returning an uninitialized handle.
+        let existing_gate = {
             let procs = self.procs.lock().unwrap();
-            if let Some(handle) = procs.get(ext_id) {
-                return Ok(handle.info(ext_id, self.history.lock().unwrap().get(ext_id)));
-            }
+            procs.get(ext_id).map(|handle| Arc::clone(&handle.handshake))
+        };
+        if let Some(gate) = existing_gate {
+            return gate.wait();
         }
         let ext_dir = crate::store::installed_dir(exts_dir, ext_id)?;
         // Repair native CLI exec bits at most once per extension directory per session.
@@ -701,14 +791,18 @@ impl ExtHost {
         let reader_hooks = self.hooks.lock().unwrap_or_else(|p| p.into_inner()).clone();
         let mut procs = self.procs.lock().unwrap();
         if let Some(existing) = procs.get(ext_id) {
-            // Another thread started this same extension while we were spawning; reap ours.
+            // Another thread started this same extension while we were spawning; reap ours
+            // and wait for the winning thread's handshake to settle.
+            let existing_gate = Arc::clone(&existing.handshake);
+            drop(procs);
             let mut extra = child;
             let _ = extra.kill();
             let _ = extra.wait();
-            return Ok(existing.info(ext_id, self.history.lock().unwrap().get(ext_id)));
+            return existing_gate.wait();
         }
 
         let spawned_pid = child.id();
+        let handshake_gate = HandshakeGate::pending();
         let reader = ReaderState {
             pending: Arc::clone(&pending),
             log: Arc::clone(&log),
@@ -735,6 +829,7 @@ impl ExtHost {
             log: Arc::clone(&log),
             sandboxed,
             program: program_label,
+            handshake: Arc::clone(&handshake_gate),
         };
         procs.insert(ext_id.to_owned(), handle);
         ext_routing::reset(ext_id);
@@ -764,6 +859,7 @@ impl ExtHost {
         let handshake_line = proto::request(HANDSHAKE_REQUEST_ID, "initialize", init_params);
         if let Err(e) = write_line(&procs, ext_id, &handshake_line) {
             let _ = drop_handle(&mut procs, ext_id);
+            handshake_gate.resolve(Err(e.clone()));
             return Err(e);
         }
         drop(procs);
@@ -775,6 +871,7 @@ impl ExtHost {
         let handshake_result = match rx.recv_timeout(handshake_timeout) {
             Ok(Ok(value)) => value,
             Ok(Err(message)) => {
+                let err = format!("{ext_id} failed its initialize handshake: {message}");
                 let mut procs = self.procs.lock().unwrap_or_else(|p| p.into_inner());
                 if procs
                     .get(ext_id)
@@ -782,11 +879,14 @@ impl ExtHost {
                 {
                     let _ = drop_handle(&mut procs, ext_id);
                 }
-                return Err(format!(
-                    "{ext_id} failed its initialize handshake: {message}"
-                ));
+                handshake_gate.resolve(Err(err.clone()));
+                return Err(err);
             }
             Err(_) => {
+                let err = format!(
+                    "{ext_id} did not answer initialize within {} s",
+                    handshake_timeout.as_secs()
+                );
                 let mut procs = self.procs.lock().unwrap_or_else(|p| p.into_inner());
                 if procs
                     .get(ext_id)
@@ -794,10 +894,8 @@ impl ExtHost {
                 {
                     let _ = drop_handle(&mut procs, ext_id);
                 }
-                return Err(format!(
-                    "{ext_id} did not answer initialize within {} s",
-                    handshake_timeout.as_secs()
-                ));
+                handshake_gate.resolve(Err(err.clone()));
+                return Err(err);
             }
         };
         // `initialize` answers a command list — the surface the Extensions view reports.
@@ -818,14 +916,14 @@ impl ExtHost {
             // `self.procs`.
             let mut procs = self.procs.lock().unwrap_or_else(|p| p.into_inner());
             let Some(handle) = procs.get_mut(ext_id) else {
-                return Err(format!(
-                    "{ext_id} backend was stopped during its initialize handshake"
-                ));
+                let err = format!("{ext_id} backend was stopped during its initialize handshake");
+                handshake_gate.resolve(Err(err.clone()));
+                return Err(err);
             };
             if handle.child.id() != spawned_pid {
-                return Err(format!(
-                    "{ext_id} backend was replaced during its initialize handshake"
-                ));
+                let err = format!("{ext_id} backend was replaced during its initialize handshake");
+                handshake_gate.resolve(Err(err.clone()));
+                return Err(err);
             }
             handle.commands = commands.clone();
             // The backend is up: this start succeeded, and no error stands.
@@ -836,6 +934,7 @@ impl ExtHost {
             let snapshot = entry.clone();
             handle.info(ext_id, Some(&snapshot))
         };
+        handshake_gate.resolve(Ok(info.clone()));
         Ok(info)
     }
 
@@ -885,8 +984,19 @@ impl ExtHost {
         method: &str,
         params: Value,
     ) -> Result<Value, String> {
-        if !self.procs.lock().unwrap().contains_key(ext_id) {
-            self.start(exts_dir, ext_id)?;
+        let gate = {
+            let procs = self.procs.lock().unwrap();
+            procs.get(ext_id).map(|h| Arc::clone(&h.handshake))
+        };
+        match gate {
+            None => {
+                self.start(exts_dir, ext_id)?;
+            }
+            Some(gate) => {
+                // Wait for any in-flight `initialize` handshake to finish before writing
+                // requests onto the backend's stdin.
+                gate.wait()?;
+            }
         }
         let (tx, rx) = mpsc::channel();
         {
@@ -920,6 +1030,7 @@ impl ExtHost {
     /// Kill every running backend — what app exit calls, so no backend outlives its window
     /// (each app instance owns only its own; another window's backends are not ours to stop).
     pub fn stop_all(&self) {
+        self.shutting_down.store(true, Ordering::SeqCst);
         let mut procs = self.procs.lock().unwrap();
         let ids: Vec<String> = procs.keys().cloned().collect();
         for id in &ids {
@@ -929,15 +1040,13 @@ impl ExtHost {
         }
         drop(procs);
         let mut pool = self.standby.lock().unwrap_or_else(|p| p.into_inner());
-        for mut warm in pool.drain(..) {
-            let _ = warm.child.kill();
-            let _ = warm.child.wait();
+        for warm in pool.drain(..) {
+            warm.terminate();
         }
         drop(pool);
         let mut preloaded = self.preloaded.lock().unwrap_or_else(|p| p.into_inner());
-        for (_, mut warm) in preloaded.drain() {
-            let _ = warm.child.kill();
-            let _ = warm.child.wait();
+        for (_, warm) in preloaded.drain() {
+            warm.terminate();
         }
     }
 
@@ -1247,6 +1356,7 @@ impl ReaderState {
                 .wait()
                 .map(|status| exit_reason(&status))
                 .unwrap_or_else(|_| "the backend exited".to_owned());
+            handle.handshake.resolve(Err(reason.clone()));
             push_log(&handle.log, reason.clone());
             if let Some(history) = self.history.lock().unwrap().get_mut(&self.ext_id) {
                 history.last_error = Some(reason);
@@ -1314,6 +1424,9 @@ fn drop_handle(procs: &mut HashMap<String, ProcHandle>, ext_id: &str) -> Result<
     let Some(mut handle) = procs.remove(ext_id) else {
         return Err(format!("{ext_id} has no running backend"));
     };
+    handle
+        .handshake
+        .resolve(Err("the backend was stopped".to_owned()));
     // Best-effort goodbye; the kill below is the real guarantee.
     if let Some(mut stdin) = handle.stdin.lock().unwrap().take() {
         let goodbye = proto::notification("shutdown", Value::Null);
@@ -1987,6 +2100,7 @@ mod tests {
             log: Arc::new(Mutex::new(Vec::new())),
             sandboxed: false,
             program: String::new(),
+            handshake: HandshakeGate::pending(),
         };
 
         // The concurrent call allocates while the handshake is still outstanding —
@@ -2048,6 +2162,7 @@ mod tests {
                 log: Arc::new(Mutex::new(Vec::new())),
                 sandboxed: false,
                 program: String::new(),
+                handshake: HandshakeGate::pending(),
             },
         );
 
@@ -2162,5 +2277,30 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let _ = host.start(tmp.path(), "acme.missing");
         assert!(saw_event.load(AtomicOrdering::SeqCst));
+    }
+
+    /// Regression test: concurrent callers waiting on an in-flight `initialize` handshake
+    /// block on `HandshakeGate` outside `self.procs` and observe the final settled result.
+    #[test]
+    fn handshake_gate_blocks_waiters_until_settled() {
+        let gate = HandshakeGate::pending();
+        let waiter_gate = Arc::clone(&gate);
+        let waiter = std::thread::spawn(move || waiter_gate.wait());
+        std::thread::sleep(Duration::from_millis(20));
+        let settled = ProcessInfo {
+            extension_id: "acme.demo".to_owned(),
+            pid: 42,
+            commands: vec!["acme.run".to_owned()],
+            protocol_version: proto::PROTOCOL_VERSION.to_owned(),
+            start_count: 1,
+            last_error: None,
+            sandboxed: false,
+            program: "demo".to_owned(),
+        };
+        gate.resolve(Ok(settled.clone()));
+        let got = waiter.join().unwrap().unwrap();
+        assert_eq!(got.pid, 42);
+        assert_eq!(got.commands, vec!["acme.run".to_owned()]);
+        assert_eq!(got.start_count, 1);
     }
 }

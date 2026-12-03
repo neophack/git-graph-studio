@@ -234,6 +234,14 @@ fn config_cache() -> &'static Mutex<HashMap<PathBuf, CachedConfigEntry>> {
     CACHE.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
+/// Serializes read-modify-write and write operations on `config.json` so concurrent
+/// updates (e.g. `ensure_sandbox_allowed_path` racing `write_sandbox_plugin_config`)
+/// never lose each other's changes or poison the in-memory cache with stale reads.
+fn config_io_lock() -> &'static Mutex<()> {
+    static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+    LOCK.get_or_init(|| Mutex::new(()))
+}
+
 fn file_stamp(path: &Path) -> Option<(std::time::SystemTime, u64)> {
     let meta = std::fs::metadata(path).ok()?;
     let modified = meta.modified().ok()?;
@@ -266,21 +274,24 @@ pub fn read_sandbox_plugin_config(ggs_home: &Path) -> SandboxPluginConfig {
     } else {
         SandboxPluginConfig::default()
     };
-    config_cache()
-        .lock()
-        .unwrap_or_else(|p| p.into_inner())
-        .insert(
-            path,
-            CachedConfigEntry {
-                stamp,
-                config: cfg.clone(),
-            },
-        );
+    // Re-check disk stamp before populating the cache so a slow read that raced a
+    // concurrent write never overwrites the newer cached config.
+    if file_stamp(&path) == stamp {
+        config_cache()
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .insert(
+                path,
+                CachedConfigEntry {
+                    stamp,
+                    config: cfg.clone(),
+                },
+            );
+    }
     cfg
 }
 
-/// Persist `<ggs_home>/sandbox/config.json` atomically and refresh the in-memory cache.
-pub fn write_sandbox_plugin_config(
+fn write_sandbox_plugin_config_locked(
     ggs_home: &Path,
     cfg: &SandboxPluginConfig,
 ) -> Result<(), String> {
@@ -305,6 +316,15 @@ pub fn write_sandbox_plugin_config(
             },
         );
     Ok(())
+}
+
+/// Persist `<ggs_home>/sandbox/config.json` atomically and refresh the in-memory cache.
+pub fn write_sandbox_plugin_config(
+    ggs_home: &Path,
+    cfg: &SandboxPluginConfig,
+) -> Result<(), String> {
+    let _io = config_io_lock().lock().unwrap_or_else(|p| p.into_inner());
+    write_sandbox_plugin_config_locked(ggs_home, cfg)
 }
 
 /// Currently open local workspace roots tracked in-memory for the sandbox (kept strictly
@@ -387,12 +407,13 @@ pub fn ensure_sandbox_allowed_path(ggs_home: &Path, path: &str) -> Result<bool, 
     if trimmed.is_empty() {
         return Ok(false);
     }
+    let _io = config_io_lock().lock().unwrap_or_else(|p| p.into_inner());
     let mut cfg = read_sandbox_plugin_config(ggs_home);
     if cfg.allowed_paths.iter().any(|existing| existing == trimmed) {
         return Ok(false);
     }
     cfg.allowed_paths.push(trimmed.to_owned());
-    write_sandbox_plugin_config(ggs_home, &cfg)?;
+    write_sandbox_plugin_config_locked(ggs_home, &cfg)?;
     Ok(true)
 }
 
@@ -1224,5 +1245,31 @@ mod tests {
         // Legitimate nested non-existent path inside allowed still passes.
         let ok_nested = allowed.join("new_sub").join(".").join("file.txt");
         assert!(check_global_sandbox_path(&ggs_home, &ok_nested, true).is_ok());
+    }
+
+    #[test]
+    fn concurrent_ensure_sandbox_allowed_path_preserves_all_entries() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ggs_home = tmp.path().join("ggs_home");
+        std::fs::create_dir_all(&ggs_home).unwrap();
+        let paths: Vec<String> = (0..8)
+            .map(|i| tmp.path().join(format!("dir_{i}")).to_string_lossy().into_owned())
+            .collect();
+        std::thread::scope(|scope| {
+            for p in &paths {
+                let home = ggs_home.as_path();
+                scope.spawn(move || {
+                    ensure_sandbox_allowed_path(home, p).unwrap();
+                });
+            }
+        });
+        let cfg = read_sandbox_plugin_config(&ggs_home);
+        for p in &paths {
+            assert!(
+                cfg.allowed_paths.contains(p),
+                "missing concurrently added path {p} in {:?}",
+                cfg.allowed_paths
+            );
+        }
     }
 }

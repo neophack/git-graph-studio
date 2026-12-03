@@ -58,7 +58,7 @@ pub struct ChildProcessInfo {
 
 struct ChildEntry {
     child: Arc<Mutex<Child>>,
-    stdin: Mutex<Option<ChildStdin>>,
+    stdin: Arc<Mutex<Option<ChildStdin>>>,
     ext_id: String,
     pid: u32,
     program: String,
@@ -215,7 +215,7 @@ pub fn spawn_child_tracked(
         handle,
         ChildEntry {
             child: Arc::clone(&child),
-            stdin: Mutex::new(stdin),
+            stdin: Arc::new(Mutex::new(stdin)),
             ext_id: ext_id.to_owned(),
             pid,
             program: display_program.to_owned(),
@@ -225,14 +225,14 @@ pub fn spawn_child_tracked(
         },
     );
     let on_event = Arc::new(on_event);
-    if let Some(stdout) = stdout {
+    let stdout_pump = stdout.map(|stdout| {
         let on_event = Arc::clone(&on_event);
-        std::thread::spawn(move || pump_stream(stdout, handle, "stdout", &on_event));
-    }
-    if let Some(stderr) = stderr {
+        std::thread::spawn(move || pump_stream(stdout, handle, "stdout", &on_event))
+    });
+    let stderr_pump = stderr.map(|stderr| {
         let on_event = Arc::clone(&on_event);
-        std::thread::spawn(move || pump_stream(stderr, handle, "stderr", &on_event));
-    }
+        std::thread::spawn(move || pump_stream(stderr, handle, "stderr", &on_event))
+    });
     {
         let on_event = Arc::clone(&on_event);
         std::thread::spawn(move || {
@@ -250,6 +250,14 @@ pub fn spawn_child_tracked(
                 std::thread::sleep(std::time::Duration::from_millis(30));
             };
             let _ = registry().lock().unwrap().remove(&handle);
+            // Wait for stdout/stderr pumps to finish draining buffered pipe bytes before
+            // emitting `exit` so callers (e.g. `execFile`) never lose trailing output.
+            if let Some(pump) = stdout_pump {
+                let _ = pump.join();
+            }
+            if let Some(pump) = stderr_pump {
+                let _ = pump.join();
+            }
             on_event(json!({ "handle": handle, "event": "exit", "code": code }));
         });
     }
@@ -262,16 +270,19 @@ pub fn child_write(handle: u64, data: &str) -> Result<(), String> {
     let bytes = base64::engine::general_purpose::STANDARD
         .decode(data)
         .map_err(|e| format!("decode stdin payload: {e}"))?;
-    let mut registry = registry().lock().unwrap();
-    let entry = registry
-        .get_mut(&handle)
-        .ok_or_else(|| "no such child process".to_owned())?;
-    let mut stdin_guard = entry.stdin.lock().unwrap();
+    // Release the global registry lock before performing blocking pipe I/O so a child
+    // with a full stdin buffer cannot stall spawn/kill/exit handling for other children.
+    let stdin_arc = {
+        let registry = registry().lock().unwrap();
+        registry
+            .get(&handle)
+            .map(|entry| Arc::clone(&entry.stdin))
+            .ok_or_else(|| "no such child process".to_owned())?
+    };
+    let mut stdin_guard = stdin_arc.lock().unwrap();
     let stdin = stdin_guard
         .as_mut()
         .ok_or_else(|| "the child's stdin is closed".to_owned())?;
-    // Bound statement-by-statement: a tail expression's temporaries would outlive the
-    // locals they borrow (and `let`-and-return trips clippy).
     let written = stdin.write_all(&bytes);
     let flushed = written.and_then(|_| stdin.flush());
     flushed.map_err(|e| e.to_string())
@@ -279,9 +290,12 @@ pub fn child_write(handle: u64, data: &str) -> Result<(), String> {
 
 /// Close a child's stdin (Node's `stdin.end()`).
 pub fn child_end_stdin(handle: u64) -> Result<(), String> {
-    let mut registry = registry().lock().unwrap();
-    if let Some(entry) = registry.get_mut(&handle) {
-        *entry.stdin.lock().unwrap() = None;
+    let stdin_arc = {
+        let registry = registry().lock().unwrap();
+        registry.get(&handle).map(|entry| Arc::clone(&entry.stdin))
+    };
+    if let Some(stdin_arc) = stdin_arc {
+        *stdin_arc.lock().unwrap() = None;
     }
     Ok(())
 }
@@ -344,6 +358,75 @@ pub fn stop_all() {
     for handle in handles {
         if let Some(entry) = registry.lock().unwrap().remove(&handle) {
             let _ = entry.child.lock().unwrap().kill();
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Regression test: `exit` must never arrive before `stdout`/`stderr` pump threads
+    /// have drained and emitted all buffered bytes from a short-lived child process.
+    #[test]
+    fn exit_event_always_arrives_after_stdout_is_drained() {
+        let spec = if cfg!(windows) {
+            ChildSpawnSpec {
+                file: "cmd.exe".to_owned(),
+                args: vec!["/c".to_owned(), "echo hello-race-check".to_owned()],
+                cwd: None,
+                env: None,
+                shell: false,
+            }
+        } else {
+            ChildSpawnSpec {
+                file: "/bin/sh".to_owned(),
+                args: vec!["-c".to_owned(), "printf 'hello-race-check\\n'".to_owned()],
+                cwd: None,
+                env: None,
+                shell: false,
+            }
+        };
+
+        for _ in 0..8 {
+            let events: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+            let stdout_buf: Arc<Mutex<Vec<u8>>> = Arc::new(Mutex::new(Vec::new()));
+            let (done_tx, done_rx) = std::sync::mpsc::channel();
+            let ev = Arc::clone(&events);
+            let out = Arc::clone(&stdout_buf);
+            spawn_child(
+                &spec,
+                "test.ext",
+                Box::new(move |msg| {
+                    let kind = msg
+                        .get("event")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default()
+                        .to_owned();
+                    ev.lock().unwrap().push(kind.clone());
+                    if kind == "stdout" {
+                        if let Some(b64) = msg.get("data").and_then(Value::as_str) {
+                            if let Ok(bytes) = base64::engine::general_purpose::STANDARD.decode(b64)
+                            {
+                                out.lock().unwrap().extend_from_slice(&bytes);
+                            }
+                        }
+                    } else if kind == "exit" {
+                        let _ = done_tx.send(());
+                    }
+                }),
+            )
+            .unwrap();
+            done_rx
+                .recv_timeout(std::time::Duration::from_secs(5))
+                .expect("child should emit exit");
+            let order = events.lock().unwrap();
+            assert_eq!(order.last().map(String::as_str), Some("exit"));
+            let text = String::from_utf8_lossy(&stdout_buf.lock().unwrap()).into_owned();
+            assert!(
+                text.contains("hello-race-check"),
+                "stdout missing before exit: {text:?}, events={order:?}"
+            );
         }
     }
 }
