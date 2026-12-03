@@ -5,7 +5,7 @@
 import { type FileContents, type FileProbe, fileProbe } from '../../platform/ipc/fs';
 import { symbolLookup, symbolMemberLookup, symbolScopeLookup } from '../../platform/ipc/symbols';
 import { declaredLanguageName } from '../extensions';
-import { loadDataViews, loadCanViews, loadDbcView, loadDevTreeView, loadEditorExtensions, loadFastView, loadHexView, loadImageView, loadMediaView, loadMergeEditor } from '../../platform/lazy';
+import { loadDataViews, loadCanViews, loadDbcView, loadDevTreeView, loadEmbeddedView, loadEditorExtensions, loadFastView, loadHexView, loadImageView, loadMediaView, loadMergeEditor } from '../../platform/lazy';
 import { t } from '../../platform/i18n';
 import { settings } from '../../platform/settings';
 import { basename, el, icon, notify, showContextMenu, toPosix } from '../../platform/ui/index';
@@ -336,6 +336,38 @@ export const mountMethods: ThisType<import('./group').EditorGroup> = {
 		editor.devtree = new DevTreeView(editor.input.path, { onEditText: () => void this.swapDevTreeToText(editor) });
 		editor.pane.appendChild(editor.devtree.root);
 		editor.onClose = () => editor.devtree?.dispose();
+		this.emitActive();
+	},
+
+	async swapEmbeddedToText(editor: Editor): Promise<void> {
+		if (editor.input.kind !== 'file' || !editor.embedded) return;
+		editor.embedded.dispose();
+		editor.embedded = undefined;
+		editor.onClose = undefined;
+		editor.pane.replaceChildren();
+		await this.mountEmbeddedTextForm(editor);
+		this.emitActive();
+	},
+
+	async mountEmbeddedTextForm(editor: Editor): Promise<void> {
+		const back = () => el('button', 'button secondary can-text', [icon('circuit-board'), ' Inspector']) as HTMLButtonElement;
+		await this.mountStructuredTextForm(editor, back, () => void this.swapTextToEmbedded(editor), 'embedded');
+	},
+
+	async swapTextToEmbedded(editor: Editor): Promise<void> {
+		if (editor.input.kind !== 'file') return;
+		if (editor.dirty) {
+			await this.save(editor);
+			if (!editor.dirty) await this.swapTextToEmbedded(editor);
+			return;
+		}
+		const { EmbeddedView } = await loadEmbeddedView();
+		if (!this.open.includes(editor) || editor.embedded) return;
+		await this.teardownForStructuredSwap(editor);
+		editor.pane.classList.add('embedded');
+		editor.embedded = new EmbeddedView(editor.input.path, { onEditText: () => void this.swapEmbeddedToText(editor) });
+		editor.pane.appendChild(editor.embedded.root);
+		editor.onClose = () => editor.embedded?.dispose();
 		this.emitActive();
 	},
 

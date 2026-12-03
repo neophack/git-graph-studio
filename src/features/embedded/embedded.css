@@ -1,0 +1,250 @@
+.emb-view {
+	display: flex;
+	flex-direction: column;
+	height: 100%;
+	min-height: 0;
+}
+
+.emb-body {
+	flex: 1;
+	overflow: auto;
+	padding: 12px 16px 24px;
+	display: flex;
+	flex-direction: column;
+	gap: 12px;
+}
+
+.emb-kpis {
+	display: flex;
+	flex-wrap: wrap;
+	gap: 8px;
+}
+
+.emb-kpi {
+	background: var(--vscode-sideBar-background, rgba(128, 128, 128, 0.08));
+	border: 1px solid var(--vscode-panel-border, rgba(128, 128, 128, 0.2));
+	border-radius: 6px;
+	padding: 6px 10px;
+	min-width: 120px;
+}
+
+.emb-kpi-label {
+	font-size: 11px;
+	opacity: 0.72;
+}
+
+.emb-kpi-val {
+	font-size: 13px;
+	font-weight: 600;
+	font-family: var(--vscode-editor-font-family, monospace);
+	margin-top: 2px;
+}
+
+.emb-tabs {
+	display: flex;
+	gap: 6px;
+	border-bottom: 1px solid var(--vscode-panel-border, rgba(128, 128, 128, 0.2));
+	padding-bottom: 6px;
+}
+
+.emb-tab {
+	background: transparent;
+	border: 1px solid transparent;
+	color: inherit;
+	padding: 4px 10px;
+	border-radius: 4px;
+	cursor: pointer;
+	font-size: 12px;
+}
+
+.emb-tab.active {
+	background: var(--vscode-button-background, #0e639c);
+	color: var(--vscode-button-foreground, #fff);
+}
+
+.emb-bars {
+	display: flex;
+	flex-direction: column;
+	gap: 6px;
+}
+
+.emb-bar-row {
+	display: grid;
+	grid-template-columns: 110px 1fr 190px;
+	align-items: center;
+	gap: 10px;
+	font-size: 12px;
+}
+
+.emb-bar-name {
+	font-family: var(--vscode-editor-font-family, monospace);
+	font-weight: 600;
+	overflow: hidden;
+	text-overflow: ellipsis;
+}
+
+.emb-bar-track {
+	height: 8px;
+	border-radius: 4px;
+	background: rgba(128, 128, 128, 0.18);
+	overflow: hidden;
+}
+
+.emb-bar-fill {
+	height: 100%;
+	background: var(--vscode-progressBar-background, #0e70c0);
+}
+
+.emb-bar-meta {
+	font-family: var(--vscode-editor-font-family, monospace);
+	font-size: 11px;
+	opacity: 0.85;
+	text-align: right;
+}
+
+.emb-table-wrap {
+	overflow-x: auto;
+	border: 1px solid var(--vscode-panel-border, rgba(128, 128, 128, 0.2));
+	border-radius: 6px;
+}
+
+.emb-table {
+	width: 100%;
+	border-collapse: collapse;
+	font-size: 12px;
+	font-family: var(--vscode-editor-font-family, monospace);
+}
+
+.emb-table th,
+.emb-table td {
+	text-align: left;
+	padding: 5px 8px;
+	border-bottom: 1px solid rgba(128, 128, 128, 0.14);
+	white-space: nowrap;
+}
+
+.emb-table th {
+	background: var(--vscode-sideBar-background, rgba(128, 128, 128, 0.08));
+	font-weight: 600;
+	position: sticky;
+	top: 0;
+}
+
+.emb-cap {
+	padding: 6px 10px;
+	font-size: 11px;
+	opacity: 0.72;
+}
+
+.emb-badge {
+	display: inline-block;
+	padding: 1px 6px;
+	border-radius: 3px;
+	font-size: 11px;
+	background: rgba(128, 128, 128, 0.2);
+}
+
+.emb-badge-y {
+	background: rgba(46, 160, 67, 0.22);
+	color: #3fb950;
+}
+
+.emb-badge-m {
+	background: rgba(210, 153, 34, 0.22);
+	color: #d29922;
+}
+
+.emb-badge-n {
+	background: rgba(139, 148, 158, 0.18);
+	opacity: 0.75;
+}
+
+.emb-svd-split {
+	display: grid;
+	grid-template-columns: 220px 1fr;
+	gap: 12px;
+	min-height: 360px;
+}
+
+.emb-svd-list {
+	display: flex;
+	flex-direction: column;
+	gap: 2px;
+	max-height: 600px;
+	overflow-y: auto;
+	border: 1px solid var(--vscode-panel-border, rgba(128, 128, 128, 0.2));
+	border-radius: 6px;
+	padding: 4px;
+}
+
+.emb-svd-item {
+	display: flex;
+	justify-content: space-between;
+	background: transparent;
+	border: none;
+	color: inherit;
+	padding: 4px 6px;
+	border-radius: 4px;
+	cursor: pointer;
+	font-size: 12px;
+	font-family: var(--vscode-editor-font-family, monospace);
+}
+
+.emb-svd-item.active {
+	background: var(--vscode-list-activeSelectionBackground, rgba(14, 99, 156, 0.35));
+}
+
+.emb-svd-paddr {
+	opacity: 0.7;
+	font-size: 11px;
+}
+
+.emb-svd-detail {
+	display: flex;
+	flex-direction: column;
+	gap: 10px;
+	min-width: 0;
+}
+
+.emb-svd-header {
+	font-size: 12px;
+	font-weight: 600;
+}
+
+.emb-svd-decoder {
+	display: flex;
+	flex-direction: column;
+	gap: 6px;
+}
+
+.emb-svd-decoder-bar {
+	display: flex;
+	align-items: center;
+	gap: 10px;
+	font-size: 12px;
+}
+
+.emb-svd-val {
+	max-width: 180px;
+	font-family: var(--vscode-editor-font-family, monospace);
+}
+
+.emb-link {
+	background: transparent;
+	border: none;
+	color: var(--vscode-textLink-foreground, #3794ff);
+	cursor: pointer;
+	padding: 0;
+	font: inherit;
+	text-decoration: underline;
+}
+
+.emb-link.active {
+	font-weight: 700;
+}
+
+.emb-spark {
+	color: var(--vscode-charts-blue, #3794ff);
+	display: inline-flex;
+	align-items: center;
+}

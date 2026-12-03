@@ -2145,6 +2145,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "ggs-embedded"
+version = "0.0.0"
+dependencies = [
+ "flate2",
+ "ggs-dts",
+ "serde",
+ "serde_json",
+ "tempfile",
+]
+
+[[package]]
 name = "ggs-ext"
 version = "0.0.0"
 dependencies = [
@@ -2232,6 +2243,7 @@ dependencies = [
  "ggs-dmp",
  "ggs-dts",
  "ggs-elf",
+ "ggs-embedded",
  "ggs-fs",
  "ggs-git",
  "ggs-index",
@@ -2406,6 +2418,7 @@ dependencies = [
  "ggs-dmp",
  "ggs-dts",
  "ggs-elf",
+ "ggs-embedded",
  "ggs-ext",
  "ggs-fs",
  "ggs-git",

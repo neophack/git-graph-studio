@@ -9,6 +9,7 @@ import type { CsvView } from '../data/types';
 import type { DbcView } from '../dbc/types';
 import type { ElfView } from '../elf/types';
 import type { DevTreeView } from '../devtree/types';
+import type { EmbeddedView } from '../embedded/types';
 import type { EditableDocView } from './docEditView';
 import type { TextDiffView } from './diffView';
 import type { FileHistoryView } from '../scm/types';
@@ -137,6 +138,8 @@ export interface Editor {
 	elf?: ElfView;
 	/** A device tree (.dts / .dtsi / .dtb) — the node tree over the parsed document. */
 	devtree?: DevTreeView;
+	/** An embedded engineering file (.map/.hex/.srec/.uf2/.svd/.config/.itb/.mf4/.a2l/.pcap). */
+	embedded?: EmbeddedView;
 	/** A Windows memory dump (.dmp / .mdmp) — the tab the file opens in: the carve scan's
 	 * results, the module list, previews and extraction (module 21). */
 	dump?: import('../dump/types').DumpView;

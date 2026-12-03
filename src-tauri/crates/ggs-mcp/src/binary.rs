@@ -896,6 +896,349 @@ impl McpServer {
         }
         Ok(out)
     }
+
+    /// Inspect any embedded engineering file supported by `ggs-embedded`:
+    /// `.map`, `.hex`/`.srec`/`.mot`/`.uf2`, `.svd`, `.config`/`defconfig`/`Kconfig`,
+    /// `.itb`/`.its`, `.mf4`/`.mdf`, `.a2l`, `.pcap`/`.pcapng`.
+    pub(crate) fn tool_embedded_inspect(&self, args: &Value) -> Result<String, (i64, String)> {
+        let rel = Self::arg_str(args, "path")?.replace('\\', "/");
+        let abs = match self.resolve_repo_path(&rel) {
+            Ok(p) => p,
+            Err(msg) => return Ok(msg),
+        };
+        let query = args
+            .get("query")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_lowercase);
+        let limit = args
+            .get("limit")
+            .and_then(Value::as_u64)
+            .unwrap_or(25)
+            .clamp(1, 200) as usize;
+        let reg_val = args
+            .get("registerValue")
+            .and_then(Value::as_str)
+            .and_then(|s| {
+                let t = s.trim();
+                if let Some(h) = t.strip_prefix("0x").or_else(|| t.strip_prefix("0X")) {
+                    u64::from_str_radix(h, 16).ok()
+                } else {
+                    t.parse::<u64>().ok()
+                }
+            });
+
+        let doc = ggs_embedded::open_embedded(&abs).map_err(|e| (-32000, e))?;
+        let mut out = String::new();
+        match doc {
+            ggs_embedded::EmbeddedDocument::Map(m) => {
+                out.push_str(&format!(
+                    "Linker Map ({}) — ROM: {} B, RAM: {} B, Regions: {}, Sections: {}, Objects: {}, Discarded: {} ({} B)",
+                    m.toolchain, m.total_rom, m.total_ram, m.regions.len(), m.sections.len(),
+                    m.objects.len(), m.discarded_count, m.discarded_bytes
+                ));
+                if !m.regions.is_empty() {
+                    out.push_str("\nRegions:");
+                    for r in m.regions.iter().take(limit) {
+                        out.push_str(&format!(
+                            "\n  {} @ 0x{:08X} len={} used={}",
+                            r.name, r.origin, r.length, r.used
+                        ));
+                    }
+                }
+                out.push_str("\nTop Objects:");
+                for o in m
+                    .objects
+                    .iter()
+                    .filter(|o| query.as_deref().is_none_or(|q| o.object.to_lowercase().contains(q)))
+                    .take(limit)
+                {
+                    out.push_str(&format!(
+                        "\n  {} total={} (code={} ro={} data={} bss={})",
+                        o.object, o.total, o.code, o.rodata, o.data, o.bss
+                    ));
+                }
+            }
+            ggs_embedded::EmbeddedDocument::Firmware(f) => {
+                out.push_str(&format!(
+                    "Firmware {} ({}) — payload={} B, records={}, segments={}, checksumErrors={}",
+                    f.format.to_uppercase(),
+                    f.variant,
+                    f.payload_bytes,
+                    f.record_count,
+                    f.segments.len(),
+                    f.checksum_errors
+                ));
+                if let Some(ep) = f.entry_point {
+                    out.push_str(&format!(", entry=0x{ep:08X}"));
+                }
+                if let Some(ref fam) = f.family_id {
+                    out.push_str(&format!(", family={fam}"));
+                }
+                for s in f.segments.iter().take(limit) {
+                    out.push_str(&format!(
+                        "\n  0x{:08X} +{} B (CRC32=0x{:08X}) {}",
+                        s.address, s.size, s.crc32, s.preview_hex
+                    ));
+                }
+            }
+            ggs_embedded::EmbeddedDocument::Svd(s) => {
+                out.push_str(&format!(
+                    "CMSIS-SVD {} (v{}, schema {}) — {} peripherals, {} registers, {} fields",
+                    s.device_name, s.version, s.schema_version, s.peripheral_count, s.register_count, s.field_count
+                ));
+                let mut shown = 0usize;
+                for p in &s.peripherals {
+                    let p_match = query
+                        .as_deref()
+                        .is_none_or(|q| p.name.to_lowercase().contains(q));
+                    for r in &p.registers {
+                        if !p_match
+                            && !query
+                                .as_deref()
+                                .is_some_and(|q| r.name.to_lowercase().contains(q))
+                        {
+                            continue;
+                        }
+                        if shown >= limit {
+                            break;
+                        }
+                        shown += 1;
+                        out.push_str(&format!(
+                            "\n  {}.{} @ 0x{:08X} ({}b, {}, reset=0x{:X})",
+                            p.name, r.name, r.absolute_address, r.size, r.access, r.reset_value
+                        ));
+                        if let Some(val) = reg_val {
+                            for df in ggs_embedded::svd::decode_register_value(r, val) {
+                                let en = df
+                                    .enum_name
+                                    .as_deref()
+                                    .map(|e| format!(" ({e})"))
+                                    .unwrap_or_default();
+                                out.push_str(&format!(
+                                    "\n    {} {}: {}{}",
+                                    df.name, df.bit_range, df.hex_value, en
+                                ));
+                            }
+                        }
+                    }
+                }
+            }
+            ggs_embedded::EmbeddedDocument::Kconfig(k) => {
+                out.push_str(&format!(
+                    "Kconfig ({}) — {} entries (y={}, m={}, n={}, val={})",
+                    k.format, k.total_entries, k.enabled_y, k.enabled_m, k.disabled_n, k.value_entries
+                ));
+                for e in k
+                    .entries
+                    .iter()
+                    .filter(|e| query.as_deref().is_none_or(|q| e.symbol.to_lowercase().contains(q)))
+                    .take(limit)
+                {
+                    out.push_str(&format!("\n  {}={} [{}]", e.symbol, e.value, e.section));
+                }
+            }
+            ggs_embedded::EmbeddedDocument::Fit(f) => {
+                out.push_str(&format!(
+                    "U-Boot FIT ({}) — {} images, {} configs, default={}",
+                    f.source_kind,
+                    f.images.len(),
+                    f.configurations.len(),
+                    f.default_config.as_deref().unwrap_or("-")
+                ));
+                for img in f.images.iter().take(limit) {
+                    out.push_str(&format!(
+                        "\n  image {}: type={} arch={} os={} comp={} load={} entry={}",
+                        img.name,
+                        img.image_type,
+                        img.arch,
+                        img.os,
+                        img.compression,
+                        img.load_address
+                            .map(|a| format!("0x{a:X}"))
+                            .unwrap_or_else(|| "-".to_owned()),
+                        img.entry_address
+                            .map(|a| format!("0x{a:X}"))
+                            .unwrap_or_else(|| "-".to_owned()),
+                    ));
+                }
+            }
+            ggs_embedded::EmbeddedDocument::Mdf(m) => {
+                out.push_str(&format!(
+                    "ASAM {} (v{}) — {} groups, {} channels",
+                    m.format.to_uppercase(),
+                    m.version,
+                    m.group_count,
+                    m.channel_count
+                ));
+                let mut shown = 0usize;
+                for g in &m.groups {
+                    for ch in &g.channels {
+                        if query
+                            .as_deref()
+                            .is_some_and(|q| !ch.name.to_lowercase().contains(q))
+                        {
+                            continue;
+                        }
+                        if shown >= limit {
+                            break;
+                        }
+                        shown += 1;
+                        out.push_str(&format!(
+                            "\n  [G{}] {} ({}, {}) samples={} min={:?} max={:?} avg={:?}",
+                            g.index, ch.name, ch.data_type, ch.unit, ch.sample_count, ch.min, ch.max, ch.avg
+                        ));
+                    }
+                }
+            }
+            ggs_embedded::EmbeddedDocument::A2l(a) => {
+                out.push_str(&format!(
+                    "ASAP2 v{} ({}/{}) — {} measurements, {} characteristics, {} axis_pts, {} compu_methods",
+                    a.asap2_version,
+                    a.project_name,
+                    a.module_name,
+                    a.measurement_count,
+                    a.characteristic_count,
+                    a.axis_pts_count,
+                    a.compu_method_count
+                ));
+                for m in a
+                    .measurements
+                    .iter()
+                    .filter(|m| query.as_deref().is_none_or(|q| m.name.to_lowercase().contains(q)))
+                    .take(limit)
+                {
+                    out.push_str(&format!(
+                        "\n  MEAS {} ({}) @ {} [{}..{}]",
+                        m.name,
+                        m.data_type,
+                        m.ecu_address
+                            .map(|x| format!("0x{x:08X}"))
+                            .unwrap_or_else(|| "-".to_owned()),
+                        m.lower_limit,
+                        m.upper_limit
+                    ));
+                }
+            }
+            ggs_embedded::EmbeddedDocument::Pcap(p) => {
+                out.push_str(&format!(
+                    "{} v{} ({}) — {} packets, {} B, duration={:.3}s",
+                    p.format.to_uppercase(),
+                    p.version,
+                    p.link_type,
+                    p.total_packets,
+                    p.total_captured_bytes,
+                    p.duration_secs
+                ));
+                out.push_str("\nProtocols:");
+                for pr in p.protocols.iter().take(12) {
+                    out.push_str(&format!("\n  {}: {} pkts ({} B)", pr.protocol, pr.packets, pr.bytes));
+                }
+                out.push_str("\nPackets:");
+                for pkt in p
+                    .packets
+                    .iter()
+                    .filter(|pkt| {
+                        query.as_deref().is_none_or(|q| {
+                            pkt.protocol.to_lowercase().contains(q)
+                                || pkt.src.to_lowercase().contains(q)
+                                || pkt.dst.to_lowercase().contains(q)
+                                || pkt.info.to_lowercase().contains(q)
+                        })
+                    })
+                    .take(limit)
+                {
+                    out.push_str(&format!(
+                        "\n  #{} {:.6}s {} {} -> {} ({} B) {}",
+                        pkt.index, pkt.timestamp_secs, pkt.protocol, pkt.src, pkt.dst, pkt.captured_len, pkt.info
+                    ));
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    /// Compare two `.map` files, two firmware images (`.hex`/`.srec`/`.uf2`), or two
+    /// Kconfig `.config`/`defconfig` files.
+    pub(crate) fn tool_embedded_diff(&self, args: &Value) -> Result<String, (i64, String)> {
+        let before_rel = Self::arg_str(args, "beforePath")?.replace('\\', "/");
+        let after_rel = Self::arg_str(args, "afterPath")?.replace('\\', "/");
+        let before = match self.resolve_repo_path(&before_rel) {
+            Ok(p) => p,
+            Err(msg) => return Ok(msg),
+        };
+        let after = match self.resolve_repo_path(&after_rel) {
+            Ok(p) => p,
+            Err(msg) => return Ok(msg),
+        };
+        let limit = args
+            .get("limit")
+            .and_then(Value::as_u64)
+            .unwrap_or(25)
+            .clamp(1, 100) as usize;
+        let name = before
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        let lb = std::fs::read(&before).map_err(|e| (-32000, format!("{}: {e}", before.display())))?;
+        let rb = std::fs::read(&after).map_err(|e| (-32000, format!("{}: {e}", after.display())))?;
+
+        if name.ends_with(".map") {
+            let l = ggs_embedded::map::parse_map(&String::from_utf8_lossy(&lb), lb.len() as u64)
+                .map_err(|e| (-32000, e))?;
+            let r = ggs_embedded::map::parse_map(&String::from_utf8_lossy(&rb), rb.len() as u64)
+                .map_err(|e| (-32000, e))?;
+            let d = ggs_embedded::map::diff_maps(&l, &r);
+            let mut out = format!(
+                "Map Diff — ROM: {} -> {} ({:+} B), RAM: {} -> {} ({:+} B)",
+                d.left_rom, d.right_rom, d.rom_delta, d.left_ram, d.right_ram, d.ram_delta
+            );
+            for o in d.object_deltas.iter().take(limit) {
+                out.push_str(&format!("\n  obj {}: {} -> {} ({:+} B)", o.name, o.left, o.right, o.delta));
+            }
+            return Ok(out);
+        }
+        if name.ends_with(".hex")
+            || name.ends_with(".ihex")
+            || name.ends_with(".srec")
+            || name.ends_with(".s19")
+            || name.ends_with(".s28")
+            || name.ends_with(".s37")
+            || name.ends_with(".mot")
+            || name.ends_with(".uf2")
+        {
+            let d = ggs_embedded::firmware::diff_firmware(&lb, &rb).map_err(|e| (-32000, e))?;
+            let mut out = format!(
+                "Firmware Diff ({} vs {}) — payload {:+} B, modified={} B, added={} B, removed={} B",
+                d.left_format, d.right_format, d.payload_delta, d.changed_bytes, d.added_bytes, d.removed_bytes
+            );
+            for r in d.regions.iter().take(limit) {
+                out.push_str(&format!("\n  {} @ 0x{:08X} ({} B)", r.kind, r.address, r.size));
+            }
+            return Ok(out);
+        }
+        let l = ggs_embedded::kconfig::parse_kconfig(&String::from_utf8_lossy(&lb), lb.len() as u64)
+            .map_err(|e| (-32000, e))?;
+        let r = ggs_embedded::kconfig::parse_kconfig(&String::from_utf8_lossy(&rb), rb.len() as u64)
+            .map_err(|e| (-32000, e))?;
+        let d = ggs_embedded::kconfig::diff_kconfig(&l, &r);
+        let mut out = format!(
+            "Kconfig Diff — enabled={}, disabled={}, changed={}, added={}, removed={}",
+            d.enabled, d.disabled, d.changed, d.added, d.removed
+        );
+        for item in d.items.iter().take(limit) {
+            out.push_str(&format!(
+                "\n  [{}] {}: {} -> {}",
+                item.kind,
+                item.symbol,
+                item.left_value.as_deref().unwrap_or("-"),
+                item.right_value.as_deref().unwrap_or("-")
+            ));
+        }
+        Ok(out)
+    }
 }
 
 fn parse_can_id(s: &str) -> Option<u32> {

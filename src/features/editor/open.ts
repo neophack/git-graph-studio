@@ -9,7 +9,7 @@ import { scmBlame, scmDiff, scmOpenDiff, type DiffHunkData, type LineDiffData } 
 import { symbolLookup, symbolMemberLookup, symbolScopeLookup } from '../../platform/ipc/symbols';
 import { hasBookmark } from './bookmarks';
 import { samePath, contextUri, defaultCustomEditorForFile, menuSection, resourceContext } from '../extensions';
-import { loadAnalysisPages, loadCanViews, loadCallTree, loadDataViews, loadDbcView, loadDevTreeView, loadDumpViews, loadElfView, loadFileHistory, loadFolderCompare, loadHexCompare, loadDiffView, loadRelationPage, loadSymbolDbView, loadTextEditor } from '../../platform/lazy';
+import { loadAnalysisPages, loadCanViews, loadCallTree, loadDataViews, loadDbcView, loadDevTreeView, loadDumpViews, loadElfView, loadEmbeddedView, loadFileHistory, loadFolderCompare, loadHexCompare, loadDiffView, loadRelationPage, loadSymbolDbView, loadTextEditor } from '../../platform/lazy';
 import { imageMime, mediaMime, renderMarkdown } from '../../platform/markdown';
 import type { BlameLine } from '../scm/types';
 import type { RelationRoot, WsSymbol } from '../search/types';
@@ -17,7 +17,7 @@ import type { RelationKind } from '../../platform/ipc/symbols';
 import { commands } from '../../platform/commands';
 import { t, trText } from '../../platform/i18n';
 import { basename, el, icon, joinPath, notify, relativeTo, type MenuEntry } from '../../platform/ui/index';
-import { fileIcon, isCanLog, isCsvData, isDbcFile, isDevTreeFile, isDumpFile, isElfImage } from '../../platform/fileIcons';
+import { fileIcon, isCanLog, isCsvData, isDbcFile, isDevTreeFile, isDumpFile, isElfImage, isEmbeddedFile, isEmbeddedTextFile } from '../../platform/fileIcons';
 import { hook } from '../../platform/hooks';
 import type { DiffSide } from './types';
 import type { EditorCommandName } from './types';
@@ -167,7 +167,7 @@ export const openMethods: ThisType<EditorGroup> = {
 		// (e.g. Office Viewer for .docx/.xlsx/.pptx/.pdf/.md) claims the open unless the
 		// caller explicitly asked for the default editor, a specific line jump, or a
 		// specialized built-in engineering viewer.
-		if (!options.forceDefault && options.line === undefined && !options.inactive && !options.restore && this.onOpenCustomEditor && !isCanLog(name) && !isDumpFile(name) && !isDbcFile(name) && !isElfImage(name) && !isDevTreeFile(name)) {
+		if (!options.forceDefault && options.line === undefined && !options.inactive && !options.restore && this.onOpenCustomEditor && !isCanLog(name) && !isDumpFile(name) && !isDbcFile(name) && !isElfImage(name) && !isDevTreeFile(name) && !isEmbeddedFile(name)) {
 			const custom = defaultCustomEditorForFile(path);
 			if (custom && (await this.onOpenCustomEditor(custom.viewType, path))) return;
 		}
@@ -339,6 +339,27 @@ export const openMethods: ThisType<EditorGroup> = {
 			editor.devtree = new DevTreeView(path, isBlob ? {} : { onEditText: () => void this.swapDevTreeToText(editor) });
 			editor.pane.appendChild(editor.devtree.root);
 			editor.onClose = () => editor.devtree?.dispose();
+			this.add(editor, show(), intent);
+			return;
+		}
+		// Embedded engineering formats (.map, .hex/.srec/.uf2, .svd, .config/defconfig/Kconfig,
+		// .itb/.its, .mf4/.mdf, .a2l, .pcap/.pcapng) open in the structured EmbeddedView.
+		if (isEmbeddedFile(name)) {
+			const hasText = isEmbeddedTextFile(name);
+			if (options.line !== undefined && hasText) {
+				editor.languageName = 'Plain Text';
+				await this.mountEmbeddedTextForm(editor);
+				const showNow = show();
+				this.add(editor, showNow, intent);
+				if (!showNow) return;
+				this.revealIn(editor, options.line, options.column ?? 1);
+				return;
+			}
+			editor.languageName = 'Embedded';
+			const { EmbeddedView } = await loadEmbeddedView();
+			editor.embedded = new EmbeddedView(path, hasText ? { onEditText: () => void this.swapEmbeddedToText(editor) } : {});
+			editor.pane.appendChild(editor.embedded.root);
+			editor.onClose = () => editor.embedded?.dispose();
 			this.add(editor, show(), intent);
 			return;
 		}

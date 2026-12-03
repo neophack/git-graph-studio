@@ -20,6 +20,7 @@ ggs-can.workspace = true
 ggs-dbc.workspace = true
 ggs-elf.workspace = true
 ggs-dts.workspace = true
+ggs-embedded.workspace = true
 ggs-dmp.workspace = true
 ggs-csv.workspace = true
 serde.workspace = true

@@ -1,0 +1,20 @@
+[package]
+name = "ggs-embedded"
+version = "0.0.0"
+description = "Embedded development file format engines: linker maps (.map), firmware images (.hex/.srec/.uf2), CMSIS-SVD (.svd), Kconfig (.config), U-Boot FIT (.itb/.its), ASAM MDF (.mf4/.mdf), ASAP2 (.a2l), and packet captures (.pcap/.pcapng)"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+flate2.workspace = true
+ggs-dts.workspace = true
+serde.workspace = true
+
+[dev-dependencies]
+serde_json.workspace = true
+tempfile.workspace = true

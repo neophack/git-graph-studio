@@ -33,6 +33,7 @@ pub mod cmd_app;
 pub mod cmd_assoc;
 pub mod cmd_dbc;
 pub mod cmd_dts;
+pub mod cmd_embedded;
 pub mod cmd_elf;
 pub mod cmd_ext;
 pub mod cmd_fs;
@@ -83,6 +84,7 @@ mod desktop {
     use crate::window::{apply_webkit_compat, boot_started, revalidate_assets, stamp};
     use crate::{
         app_update, can_commands, cmd_analysis, cmd_app, cmd_assoc, cmd_dbc, cmd_dts, cmd_elf,
+        cmd_embedded,
         cmd_ext, cmd_fs, cmd_fuzzy, cmd_media, cmd_providers, cmd_sandbox, cmd_scm, cmd_search,
         cmd_symbols,
         csv_commands, dump_commands, ext_child, ext_gallery, ext_process, mcp, measure, pty,
@@ -669,6 +671,10 @@ mod desktop {
                 cmd_elf::elf_symbols,
                 cmd_elf::elf_close,
                 cmd_dts::devtree_open,
+                cmd_embedded::embedded_open,
+                cmd_embedded::embedded_map_diff,
+                cmd_embedded::embedded_firmware_diff,
+                cmd_embedded::embedded_kconfig_diff,
                 dump_commands::dump_open,
                 dump_commands::dump_scan,
                 dump_commands::dump_preview,

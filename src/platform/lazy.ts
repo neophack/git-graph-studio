@@ -59,6 +59,9 @@ export const loadElfView = once(() => import('../features/elf/elfView'));
  *  device tree that opens. */
 export const loadDevTreeView = once(() => import('../features/devtree/devTreeView'));
 
+/** The Embedded Formats inspector (module 25) - .map/.hex/.srec/.uf2/.svd/.config/.itb/.mf4/.a2l/.pcap. */
+export const loadEmbeddedView = once(() => import('../features/embedded/embeddedView'));
+
 /** The Memory Dump Viewer (module 21), loaded with the first .dmp / .mdmp that opens. */
 export const loadDumpViews = once(() => import('../features/dump/dumpView'));
 

@@ -72,6 +72,52 @@ export function isDevTreeFile(name: string): boolean {
 	return ext === 'dts' || ext === 'dtsi' || ext === 'dtb';
 }
 
+/** Embedded engineering formats handled by Module 25 (`embeddedView.ts`):
+ *  linker maps (.map), firmware images (.hex/.ihex/.srec/.s19/.s28/.s37/.mot/.uf2),
+ *  CMSIS-SVD (.svd), Kconfig (.config/defconfig/Kconfig), U-Boot FIT (.itb/.its),
+ *  ASAM MDF (.mf4/.mdf), ASAP2 (.a2l), and packet captures (.pcap/.pcapng). */
+export function isEmbeddedFile(name: string): boolean {
+	const lower = name.toLowerCase();
+	if (lower === '.config' || lower === 'defconfig' || lower === 'kconfig' || lower.startsWith('kconfig.') || lower.endsWith('_defconfig')) {
+		return true;
+	}
+	const dot = lower.lastIndexOf('.');
+	if (dot === -1) return false;
+	const ext = lower.slice(dot + 1);
+	return (
+		ext === 'map' ||
+		ext === 'hex' ||
+		ext === 'ihex' ||
+		ext === 'srec' ||
+		ext === 's19' ||
+		ext === 's28' ||
+		ext === 's37' ||
+		ext === 'mot' ||
+		ext === 'uf2' ||
+		ext === 'svd' ||
+		ext === 'itb' ||
+		ext === 'its' ||
+		ext === 'mf4' ||
+		ext === 'mdf' ||
+		ext === 'a2l' ||
+		ext === 'pcap' ||
+		ext === 'pcapng'
+	);
+}
+
+/** Whether an embedded format has a meaningful raw text form for the Text toggle button. */
+export function isEmbeddedTextFile(name: string): boolean {
+	const lower = name.toLowerCase();
+	return !(
+		lower.endsWith('.uf2') ||
+		lower.endsWith('.itb') ||
+		lower.endsWith('.mf4') ||
+		lower.endsWith('.mdf') ||
+		lower.endsWith('.pcap') ||
+		lower.endsWith('.pcapng')
+	);
+}
+
 /** A Windows memory dump (.dmp / .mdmp), which opens in the dump viewer (`dumpView.ts`). */
 export function isDumpFile(name: string): boolean {
 	const dot = name.lastIndexOf('.');

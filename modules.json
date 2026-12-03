@@ -425,6 +425,22 @@
         "src-tauri/src/cmd_sandbox.rs"
       ],
       "tests": []
+    },
+    {
+      "id": 25,
+      "name": "Embedded Formats",
+      "mission": "Multi-version embedded file inspectors and diffs: linker maps (.map), firmware images (.hex/.srec/.uf2), CMSIS-SVD (.svd), Kconfig (.config/defconfig), U-Boot FIT (.itb/.its), ASAM MDF (.mf4/.mdf), ASAP2 (.a2l), and PCAP/PCAPNG",
+      "ts": [
+        "src/features/embedded/",
+        "src/platform/ipc/embedded.ts"
+      ],
+      "rust": [
+        "src-tauri/crates/ggs-embedded/",
+        "src-tauri/src/cmd_embedded.rs"
+      ],
+      "tests": [
+        "tests/embeddedView.test.ts"
+      ]
     }
   ]
 }

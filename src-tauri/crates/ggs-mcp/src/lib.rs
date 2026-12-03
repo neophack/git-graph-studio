@@ -349,6 +349,8 @@ impl McpServer {
             "elf_inspect" => self.tool_elf_inspect(&args),
             "elf_diff" => self.tool_elf_diff(&args),
             "dts_inspect" => self.tool_dts_inspect(&args),
+            "embedded_inspect" => self.tool_embedded_inspect(&args),
+            "embedded_diff" => self.tool_embedded_diff(&args),
             "dmp_summary" => self.tool_dmp_summary(&args),
             "csv_profile" => self.tool_csv_profile(&args),
             "ui_open_location" => self.tool_ui_open_location(&args),
@@ -2651,6 +2653,25 @@ fn tool_catalogue() -> Value {
             }, "required": ["path"] }
         },
         {
+            "name": "embedded_inspect",
+            "description": "Inspect .map/.hex/.srec/.uf2/.svd/.config/.itb/.mf4/.a2l/.pcap.",
+            "inputSchema": { "type": "object", "properties": {
+                "path": { "type": "string" },
+                "query": { "type": "string" },
+                "registerValue": { "type": "string" },
+                "limit": { "type": "number" }
+            }, "required": ["path"] }
+        },
+        {
+            "name": "embedded_diff",
+            "description": "Diff .map, firmware, or .config.",
+            "inputSchema": { "type": "object", "properties": {
+                "beforePath": { "type": "string" },
+                "afterPath": { "type": "string" },
+                "limit": { "type": "number" }
+            }, "required": ["beforePath", "afterPath"] }
+        },
+        {
             "name": "dmp_summary",
             "description": "Inspect Windows minidump (`.dmp`/`.mdmp`): OS/PID/threads, modules & VA resolution.",
             "inputSchema": { "type": "object", "properties": {
@@ -2788,7 +2809,7 @@ radius; `compile_context` for C/C++ `#ifdef`/macros; `git_blame_symbol` for hist
 - REFACTOR: `symbol_rename(dryRun=true)` → `dryRun=false`.\n\
 - AFTER editing: `index_refresh` → `git_diff_impact`, `analysis_dead_code`, `analysis_security`.\n\
 - BINARY: `can_log_summary`/`dbc_lookup`/`can_signal_query`, `elf_inspect`/`elf_diff`, \
-`dts_inspect`, `dmp_summary`, `csv_profile`. UI: `ui_open_location`/`ui_show_relation_graph`/`ui_open_diff`.";
+`dts_inspect`, `embedded_inspect`/`embedded_diff`, `dmp_summary`, `csv_profile`. UI: `ui_open_location`/`ui_show_relation_graph`/`ui_open_diff`.";
 
 /// The `--mcp` entry: read lines from stdin, answer on stdout, log to stderr. Returns the
 /// process exit code (0 once stdin ends).
@@ -3036,6 +3057,8 @@ mod tests {
                 "elf_inspect",
                 "elf_diff",
                 "dts_inspect",
+                "embedded_inspect",
+                "embedded_diff",
                 "dmp_summary",
                 "csv_profile",
                 "ui_open_location",

@@ -254,6 +254,12 @@ export class EditorGroup {
 
 	declare swapTextToDevTree: (editor: Editor) => Promise<void> ;
 
+	declare swapEmbeddedToText: (editor: Editor) => Promise<void> ;
+
+	declare mountEmbeddedTextForm: (editor: Editor) => Promise<void> ;
+
+	declare swapTextToEmbedded: (editor: Editor) => Promise<void> ;
+
 	declare mountStructuredTextForm: (editor: Editor, backButton: () => HTMLButtonElement, onBack: () => void, paneClass: string) => Promise<void> ;
 
 	declare teardownForStructuredSwap: (editor: Editor) => Promise<void> ;
