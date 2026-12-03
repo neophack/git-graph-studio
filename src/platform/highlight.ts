@@ -188,3 +188,339 @@ export function wordAt(text: string, at: number): string | null {
 	while (to < text.length - 1 && /[A-Za-z0-9_]/.test(text[to + 1]!)) to++;
 	return text.slice(from, to + 1);
 }
+
+const HASH_COMMENT_EXTS = new Set([
+	'py', 'pyi', 'pyw', 'sh', 'bash', 'zsh', 'fish', 'yml', 'yaml', 'toml',
+	'rb', 'pl', 'pm', 'r', 'cmake', 'mk', 'mak', 'makefile', 'dockerfile',
+	'ps1', 'psm1', 'psd1', 'conf', 'cfg', 'env', 'awk', 'tcl', 'nix',
+	'kconfig', 'defconfig'
+]);
+const DASH_COMMENT_EXTS = new Set(['sql', 'lua', 'hs', 'elm', 'ada', 'vhd', 'vhdl']);
+const SEMI_COMMENT_EXTS = new Set(['asm', 's', 'lisp', 'clj', 'scm', 'el', 'ini']);
+const HTML_COMMENT_EXTS = new Set(['html', 'htm', 'xml', 'svg', 'xhtml', 'vue', 'svelte']);
+const JS_TS_EXTS = new Set(['js', 'jsx', 'ts', 'tsx', 'mjs', 'cjs']);
+const CPP_EXTS = new Set(['cpp', 'hpp', 'cc', 'hh', 'cxx', 'hxx', 'ipp']);
+
+/** Whether `offset` (0-based character index) inside `text` sits within a comment or
+ *  string/character literal for files with extension `ext`. Used to prevent symbol
+ *  click/hover resolution (Definition, References, Context, Relation Graph) from firing
+ *  on words inside comments or string literals. */
+export function isCommentOrStringAt(text: string, offset: number, ext: string): boolean {
+	if (offset < 0 || offset >= text.length) return false;
+	const lower = ext.toLowerCase();
+	const isPython = lower === 'py' || lower === 'pyi' || lower === 'pyw';
+	const isHash = HASH_COMMENT_EXTS.has(lower);
+	const isDash = DASH_COMMENT_EXTS.has(lower);
+	const isSemi = SEMI_COMMENT_EXTS.has(lower);
+	const isHtml = HTML_COMMENT_EXTS.has(lower);
+	const isCLike = !isHash && !isDash && !isSemi && !isHtml;
+	const isRust = lower === 'rs';
+	const isJsTs = JS_TS_EXTS.has(lower);
+	const isGo = lower === 'go';
+	const isCpp = CPP_EXTS.has(lower);
+	const isCSharp = lower === 'cs';
+	const isLua = lower === 'lua';
+	const nestedBlock = isRust || lower === 'swift' || lower === 'kt' || lower === 'kts';
+	const hasBlockComment = isCLike || lower === 'sql';
+
+	// States:
+	// 0 = code, 1 = line comment, 2 = block comment, 3 = html comment, 4 = lua block comment,
+	// 5 = double string, 6 = single string, 7 = js/ts template string, 8 = go raw backtick,
+	// 9 = python """, 10 = python ''', 11 = rust raw string, 12 = cpp raw string, 13 = c# @"..."
+	let state = 0;
+	let blockDepth = 0;
+	let rawHashes = 0;
+	let cppRawDelim = '';
+	const templateBraces: number[] = [];
+
+	let i = 0;
+	while (i <= offset) {
+		const ch = text[i]!;
+		if (state === 0) {
+			if (i === offset) return false;
+			// Line / block comments
+			if (isCLike && ch === '/' && text[i + 1] === '/') {
+				state = 1;
+				i += 2;
+				continue;
+			}
+			if (hasBlockComment && ch === '/' && text[i + 1] === '*') {
+				state = 2;
+				blockDepth = 1;
+				i += 2;
+				continue;
+			}
+			if (isHash && ch === '#') {
+				state = 1;
+				i += 1;
+				continue;
+			}
+			if (isDash && ch === '-' && text[i + 1] === '-') {
+				if (isLua && text[i + 2] === '[' && text[i + 3] === '[') {
+					state = 4;
+					i += 4;
+				} else {
+					state = 1;
+					i += 2;
+				}
+				continue;
+			}
+			if (isSemi && ch === ';') {
+				state = 1;
+				i += 1;
+				continue;
+			}
+			if (isHtml && ch === '<' && text.startsWith('<!--', i)) {
+				state = 3;
+				i += 4;
+				continue;
+			}
+			// JS/TS template interpolation braces
+			if (templateBraces.length > 0) {
+				if (ch === '{') {
+					templateBraces[templateBraces.length - 1]!++;
+					i += 1;
+					continue;
+				}
+				if (ch === '}') {
+					const top = templateBraces[templateBraces.length - 1]!;
+					if (top === 0) {
+						templateBraces.pop();
+						state = 7;
+					} else {
+						templateBraces[templateBraces.length - 1] = top - 1;
+					}
+					i += 1;
+					continue;
+				}
+			}
+			// Rust raw strings: r"...", r#"..."#, br#"..."#, cr#"..."#
+			if (isRust && (ch === 'r' || ((ch === 'b' || ch === 'c') && text[i + 1] === 'r'))) {
+				const prev = i > 0 ? text[i - 1]! : '';
+				if (!isWordChar(prev)) {
+					let j = ch === 'r' ? i + 1 : i + 2;
+					let hashes = 0;
+					while (text[j] === '#') {
+						hashes++;
+						j++;
+					}
+					if (text[j] === '"') {
+						state = 11;
+						rawHashes = hashes;
+						i = j + 1;
+						continue;
+					}
+				}
+			}
+			// C++ raw strings: R"delim(...)delim"
+			if (isCpp && ch === 'R' && text[i + 1] === '"') {
+				const prev = i > 0 ? text[i - 1]! : '';
+				if (!isWordChar(prev) || prev === 'L' || prev === 'u' || prev === 'U' || prev === '8') {
+					const openParen = text.indexOf('(', i + 2);
+					if (openParen !== -1 && openParen - (i + 2) <= 16) {
+						const delim = text.slice(i + 2, openParen);
+						if (!/[\s()\\]/.test(delim)) {
+							state = 12;
+							cppRawDelim = delim;
+							i = openParen + 1;
+							continue;
+						}
+					}
+				}
+			}
+			// C# verbatim strings: @"..."
+			if (isCSharp && ch === '@' && text[i + 1] === '"') {
+				state = 13;
+				i += 2;
+				continue;
+			}
+			// Python triple-quoted strings
+			if (isPython && ch === '"' && text[i + 1] === '"' && text[i + 2] === '"') {
+				state = 9;
+				i += 3;
+				continue;
+			}
+			if (isPython && ch === '\'' && text[i + 1] === '\'' && text[i + 2] === '\'') {
+				state = 10;
+				i += 3;
+				continue;
+			}
+			// Double-quoted strings
+			if (ch === '"') {
+				state = 5;
+				i += 1;
+				continue;
+			}
+			// Single-quoted strings / char literals (skip Rust lifetimes like `'a`, `'static`)
+			if (ch === '\'') {
+				if (isRust) {
+					const next = text[i + 1];
+					if (next === '\\') {
+						let end = i + 2;
+						while (end < text.length && end < i + 16 && text[end] !== '\'' && text[end] !== '\n') {
+							if (text[end] === '\\') end++;
+							end++;
+						}
+						if (text[end] === '\'') {
+							state = 6;
+							i += 1;
+							continue;
+						}
+					} else if (next !== undefined && next !== '\n' && text[i + 2] === '\'') {
+						state = 6;
+						i += 1;
+						continue;
+					}
+					i += 1;
+					continue;
+				}
+				state = 6;
+				i += 1;
+				continue;
+			}
+			// Backtick strings (JS/TS template literals, Go raw strings)
+			if (ch === '`') {
+				if (isJsTs) {
+					state = 7;
+					i += 1;
+					continue;
+				}
+				if (isGo) {
+					state = 8;
+					i += 1;
+					continue;
+				}
+			}
+			i += 1;
+			continue;
+		}
+
+		// Currently inside a comment or string state: if we reached `offset`, it is non-code!
+		if (i === offset) return true;
+
+		if (state === 1) {
+			if (ch === '\n') state = 0;
+			i += 1;
+		} else if (state === 2) {
+			if (nestedBlock && ch === '/' && text[i + 1] === '*') {
+				blockDepth++;
+				i += 2;
+			} else if (ch === '*' && text[i + 1] === '/') {
+				blockDepth--;
+				if (blockDepth <= 0) state = 0;
+				i += 2;
+			} else {
+				i += 1;
+			}
+		} else if (state === 3) {
+			if (ch === '-' && text.startsWith('-->', i)) {
+				state = 0;
+				i += 3;
+			} else {
+				i += 1;
+			}
+		} else if (state === 4) {
+			if (ch === ']' && text[i + 1] === ']') {
+				state = 0;
+				i += 2;
+			} else {
+				i += 1;
+			}
+		} else if (state === 5) {
+			if (ch === '\\') {
+				if (text[i + 1] === '\r' && text[i + 2] === '\n') i += 3;
+				else i += 2;
+			} else if (ch === '"' || ch === '\n') {
+				state = 0;
+				i += 1;
+			} else {
+				i += 1;
+			}
+		} else if (state === 6) {
+			if (ch === '\\') {
+				if (text[i + 1] === '\r' && text[i + 2] === '\n') i += 3;
+				else i += 2;
+			} else if (ch === '\'' || ch === '\n') {
+				state = 0;
+				i += 1;
+			} else {
+				i += 1;
+			}
+		} else if (state === 7) {
+			if (ch === '\\') {
+				i += 2;
+			} else if (ch === '$' && text[i + 1] === '{') {
+				templateBraces.push(0);
+				state = 0;
+				i += 2;
+			} else if (ch === '`') {
+				state = 0;
+				i += 1;
+			} else {
+				i += 1;
+			}
+		} else if (state === 8) {
+			if (ch === '`') state = 0;
+			i += 1;
+		} else if (state === 9) {
+			if (ch === '\\') {
+				i += 2;
+			} else if (ch === '"' && text[i + 1] === '"' && text[i + 2] === '"') {
+				state = 0;
+				i += 3;
+			} else {
+				i += 1;
+			}
+		} else if (state === 10) {
+			if (ch === '\\') {
+				i += 2;
+			} else if (ch === '\'' && text[i + 1] === '\'' && text[i + 2] === '\'') {
+				state = 0;
+				i += 3;
+			} else {
+				i += 1;
+			}
+		} else if (state === 11) {
+			if (ch === '"') {
+				let ok = true;
+				for (let k = 0; k < rawHashes; k++) {
+					if (text[i + 1 + k] !== '#') { ok = false; break; }
+				}
+				if (ok) {
+					state = 0;
+					i += 1 + rawHashes;
+					continue;
+				}
+			}
+			i += 1;
+		} else if (state === 12) {
+			const endToken = `)${cppRawDelim}"`;
+			if (ch === ')' && text.startsWith(endToken, i)) {
+				state = 0;
+				i += endToken.length;
+			} else {
+				i += 1;
+			}
+		} else if (state === 13) {
+			if (ch === '"') {
+				if (text[i + 1] === '"') {
+					i += 2;
+				} else {
+					state = 0;
+					i += 1;
+				}
+			} else {
+				i += 1;
+			}
+		}
+	}
+	return state !== 0;
+}
+
+/** Convert a 0-based `(line0, col0)` pair into a character offset within `lines.join('\n')`. */
+export function offsetInLines(lines: readonly string[], line0: number, col0: number): number {
+	let offset = 0;
+	const limit = Math.min(Math.max(0, line0), lines.length - 1);
+	for (let i = 0; i < limit; i++) offset += (lines[i]?.length ?? 0) + 1;
+	return offset + Math.max(0, col0);
+}

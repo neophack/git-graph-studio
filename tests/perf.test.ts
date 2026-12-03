@@ -119,8 +119,16 @@ describe('view performance over large result sets', () => {
 		const rendered = view.container.querySelectorAll('.search-rows .search-match').length;
 		console.log(`[perf] SearchView 50,000 rows as plain DOM: ${ms.toFixed(1)} ms to build the tree, ${rendered} rows in the DOM`);
 		expect(view.container.querySelector('.search-summary')!.textContent).toBe('50000 results in 200 files');
-		// Plain DOM, no windowing: the whole tree is in the DOM.
-		expect(rendered).toBe(50000);
+		// Each file group renders its first 200 matches initially (200 * 200 = 40,000 rows) and
+		// gates the remainder behind a per-file "Show more matches…" button.
+		expect(rendered).toBe(40000);
+		const moreButtons = view.container.querySelectorAll<HTMLButtonElement>('.search-rows .search-more-matches');
+		expect(moreButtons.length).toBe(200);
+		// Clicking a file's "Show more matches…" button expands its remaining 50 rows in place.
+		const firstGroup = view.container.querySelector('.search-file-group')!;
+		moreButtons[0]!.click();
+		expect(firstGroup.querySelectorAll('.search-match').length).toBe(250);
+		expect(firstGroup.querySelector('.search-more-matches')).toBeNull();
 		// jsdom builds DOM an order of magnitude slower than a browser (a real browser paints
 		// this tree in a few hundred ms), and the suite's workers share the machine: the budget
 		// guards against a quadratic regression, not a slow run.

@@ -717,28 +717,28 @@ pub fn fs_upload_offset(
 
 #[cfg(test)]
 mod paging_tests {
-    use super::list_dir_page;
+    use super::read_dir_sorted_page;
 
-    #[tokio::test]
-    async fn pages_the_same_order_list_dir_spells() {
+    #[test]
+    fn pages_the_same_order_list_dir_spells() {
         let dir = tempfile::tempdir().unwrap();
         for i in 0..7 {
             std::fs::write(dir.path().join(format!("f{i}.txt")), b"x").unwrap();
         }
         std::fs::create_dir(dir.path().join("zed")).unwrap();
         let path = dir.path().display().to_string();
-        let page = list_dir_page(path.clone(), 0, 3, None).await.unwrap();
+        let page = read_dir_sorted_page(&path, 0, 3, false).unwrap();
         assert_eq!(page.total, 8);
         assert_eq!(page.entries.len(), 3);
         // The folder leads: zed, then f0….
         assert_eq!(page.entries[0].name, "zed");
         assert_eq!(page.entries[1].name, "f0.txt");
-        let next = list_dir_page(path.clone(), 3, 3, None).await.unwrap();
+        let next = read_dir_sorted_page(&path, 3, 3, false).unwrap();
         assert_eq!(next.entries[0].name, "f2.txt"); // page 1 was zed, f0, f1
-        let tail = list_dir_page(path.clone(), 6, 3, None).await.unwrap();
+        let tail = read_dir_sorted_page(&path, 6, 3, false).unwrap();
         assert_eq!(tail.entries.len(), 2);
         // Past the end: empty, not an error.
-        let past = list_dir_page(path, 99, 3, None).await.unwrap();
+        let past = read_dir_sorted_page(&path, 99, 3, false).unwrap();
         assert!(past.entries.is_empty());
     }
 }

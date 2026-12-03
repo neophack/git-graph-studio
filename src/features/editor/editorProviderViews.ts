@@ -14,6 +14,7 @@
 
 import { hoverTooltip, ViewPlugin, EditorView, keymap, type TooltipView } from '@codemirror/view';
 import { Facet, type Extension } from '@codemirror/state';
+import { extOf, isCommentOrStringAt } from '../../platform/highlight';
 import { t } from '../../platform/i18n';
 import { settings } from '../../platform/settings';
 import { joinPath, relativeTo } from '../../platform/ui/index';
@@ -655,6 +656,8 @@ export function symbolHoverExtension(source: MacroHoverSource): Extension[] {
 			if (!settings.symbolHover) return null;
 			const range = wordRangeAt(view, pos);
 			if (!range) return null;
+			const currentPath = view.state.facet(pathSlot);
+			if (isCommentOrStringAt(view.state.doc.toString(), range.from, extOf(currentPath))) return null;
 			const name = view.state.sliceDoc(range.from, range.to);
 			const macroEntries = await macroHoverEntries(source, name);
 			if (macroEntries.length > 0) {
@@ -665,7 +668,6 @@ export function symbolHoverExtension(source: MacroHoverSource): Extension[] {
 				};
 			}
 			const hoverLine = view.state.doc.lineAt(range.from);
-			const currentPath = view.state.facet(pathSlot);
 			// The member answer first when the word follows a member operator: the
 			// receiver's own type chain disambiguates it, and neither a same-named global
 			// nor a same-named local may outrank the real member.

@@ -12,7 +12,7 @@ import { readFile } from '../../platform/ipc/fs';
 import { symbolLookup, symbolScopeLookup } from '../../platform/ipc/symbols';
 
 import { t } from '../../platform/i18n';
-import { highlightLine, extOf, wordAt } from '../../platform/highlight';
+import { highlightLine, extOf, isCommentOrStringAt, offsetInLines, wordAt } from '../../platform/highlight';
 import { actionButton, el, icon, showContextMenu, type MenuEntry } from '../../platform/ui/index';
 
 /** What the workbench resolved the symbol under the cursor to. */
@@ -246,6 +246,8 @@ export class ContextView {
 		const line0 = Number(row.dataset['line']);
 		const word = wordAt(this.wholeLines[line0] ?? '', at);
 		if (word === null) return;
+		const ext = this.current ? extOf(this.current.path) : '';
+		if (isCommentOrStringAt(this.wholeLines.join('\n'), offsetInLines(this.wholeLines, line0, at), ext)) return;
 		void this.revealWord(word, line0);
 	};
 

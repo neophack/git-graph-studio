@@ -10,6 +10,33 @@ use std::fs;
 use std::path::Path;
 
 fn main() {
+    // `--icons-only` (used by `cargo clippy` / `cargo test --workspace`) stages 0-byte
+    // placeholder sidecars under `../target/studio/bundled/binaries/`. Letting
+    // `tauri_build::build()` copy those placeholders into `target/studio/cargo/<profile>/`
+    // overwrites the real Cargo-built `ggs-node` / `ggs-bash` / `ggs-config` binaries (or
+    // races their linking), breaking integration tests that spawn the sidecars. Skip
+    // `externalBin` copying while any staged sidecar is a 0-byte placeholder; real builds
+    // replace them with non-empty binaries and trigger a rerun via `rerun-if-changed`.
+    let target_triple = std::env::var("TARGET").unwrap_or_default();
+    let is_windows = std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows");
+    let exe_suffix = if is_windows { ".exe" } else { "" };
+    let sidecars: &[&str] = if is_windows {
+        &["ggs-node", "ggs-bash", "ggs-config"]
+    } else {
+        &["ggs-node", "ggs-config"]
+    };
+    let mut has_placeholder_sidecar = false;
+    for name in sidecars {
+        let staged = format!("../target/studio/bundled/binaries/{name}-{target_triple}{exe_suffix}");
+        println!("cargo:rerun-if-changed={staged}");
+        if fs::metadata(&staged).map(|m| m.len() == 0).unwrap_or(false) {
+            has_placeholder_sidecar = true;
+        }
+    }
+    if has_placeholder_sidecar && std::env::var_os("TAURI_CONFIG").is_none() {
+        std::env::set_var("TAURI_CONFIG", r#"{"bundle":{"externalBin":[]}}"#);
+    }
+
     tauri_build::build();
     // The dialog plugin's message dialogs import `TaskDialogIndirect` from
     // common-controls v6 — an export the System32 v5 comctl32.dll lacks, so a

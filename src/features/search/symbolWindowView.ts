@@ -545,6 +545,14 @@ export class SymbolWindowView {
 		this.feedGraph();
 	}
 
+	/** Clear the Relation Window (e.g. when the cursor lands inside a string literal or
+	 *  comment) without falling back to the enclosing function. */
+	clearLiveRoot(): void {
+		if (this.graph.isPinned() || this.graphCollapsed) return;
+		this.liveRootActive = true;
+		this.graph.setRoot(null);
+	}
+
 	/** Root the graph on the covering symbol. */
 	private feedGraph(): void {
 		if (this.graph.isPinned() || this.graphCollapsed) return;

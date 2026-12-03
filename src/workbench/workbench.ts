@@ -42,6 +42,7 @@ import { ExtensionTreeView } from '../features/extensions';
 import { extFileDataUrl } from '../platform/extAssets';
 import { imageMime, mediaMime } from '../platform/markdown';
 import { isCanLog, isDumpFile, isElfImage } from '../platform/fileIcons';
+import { isCommentOrStringAt } from '../platform/highlight';
 
 import type { MenuDefinition } from './titlebar';
 
@@ -1011,13 +1012,13 @@ export class Workbench {
 		const line = view.state.doc.line(Math.min(Math.max(1, editor.line), view.state.doc.lines));
 		const at = Math.min(Math.max(line.from, line.from + editor.column - 1), line.to);
 		const word = view.state.wordAt(at);
-		if (!word) {
+		const ext = editor.path ? (editor.path.split('.').pop() ?? '') : '';
+		if (!word || isCommentOrStringAt(docTextCached(view.state.doc), word.from, ext)) {
 			this.panel.context.show(null);
 			return;
 		}
 		const name = view.state.sliceDoc(word.from, word.to);
 		const line0 = Math.max(0, editor.line - 1);
-		const ext = editor.path ? (editor.path.split('.').pop() ?? '') : '';
 		if (editor.path && ext) {
 			try {
 				const locals = await this.cachedScopeLookup(view.state.doc, name, line0, ext);
@@ -1098,13 +1099,13 @@ export class Workbench {
 		const line = view.state.doc.line(Math.min(Math.max(1, editor.line), view.state.doc.lines));
 		const at = Math.min(Math.max(line.from, line.from + editor.column - 1), line.to);
 		const word = view.state.wordAt(at);
-		if (!word) {
+		const ext = editor.path ? (editor.path.split('.').pop() ?? '') : '';
+		if (!word || isCommentOrStringAt(docTextCached(view.state.doc), word.from, ext)) {
 			clears();
 			return;
 		}
 		const name = view.state.sliceDoc(word.from, word.to);
 		const line0 = Math.max(0, editor.line - 1);
-		const ext = editor.path ? (editor.path.split('.').pop() ?? '') : '';
 		if (page !== 'references' && editor.path && ext) {
 			try {
 				const locals = await this.cachedScopeLookup(view.state.doc, name, line0, ext);
@@ -1163,6 +1164,11 @@ export class Workbench {
 			this.symbolWindow.setLiveRoot(null);
 			return;
 		}
+		const ext = editor.path.split('.').pop() ?? '';
+		if (isCommentOrStringAt(docTextCached(view.state.doc), word.from, ext)) {
+			this.symbolWindow.clearLiveRoot();
+			return;
+		}
 		const name = view.state.sliceDoc(word.from, word.to);
 		if (!name || /^\d/.test(name) || RELATION_KEYWORDS.has(name)) {
 			this.symbolWindow.setLiveRoot(null);
@@ -1172,7 +1178,6 @@ export class Workbench {
 		const col0 = Math.max(0, word.from - line.from);
 		const before = line.text.slice(0, col0).trimEnd();
 		const isMember = before.endsWith('.') || before.endsWith('->') || before.endsWith('::');
-		const ext = editor.path.split('.').pop() ?? '';
 		const relPath = relativeTo(this.repoPath, editor.path).replaceAll('\\', '/');
 		if (ext && isMember) {
 			try {

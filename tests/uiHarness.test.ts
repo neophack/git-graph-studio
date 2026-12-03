@@ -11,7 +11,7 @@ import { effectiveKeybinding } from '../src/platform/keybindings';
 import { settings } from '../src/platform/settings';
 import { loadEditorExtensions, loadSnippetRegistry, loadTextEditor } from '../src/platform/lazy';
 import { backend } from './tauriMock';
-import { click, flush, key, notificationButton, notifications, texts, type } from './helpers';
+import { click, flush, key, notificationButton, notifications, texts, type, until } from './helpers';
 
 const REPO = 'C:\\repo';
 const NOTES = `${REPO}\\notes.txt`;
@@ -56,6 +56,7 @@ beforeEach(async () => {
 		['open_folder', ({ path }) => ({ root: path, isRepo: true })],
 		['boot_stage', () => null],
 		['list_dir', () => [{ name: 'notes.txt', path: NOTES, isDir: false, size: 12 }]],
+		['list_dir_page', () => ({ entries: [{ name: 'notes.txt', path: NOTES, isDir: false, size: 12 }], total: 1, offset: 0, limit: 500 })],
 		['list_files', () => ['notes.txt']],
 		['read_file', () => ({ contents: 'one two one\n', binary: false, size: 12 })],
 		['write_file', () => null],
@@ -88,8 +89,9 @@ beforeEach(async () => {
 
 describe('the UI harness flows', () => {
 	it('opens a file from the Explorer, edits, saves with Ctrl+S, and closes with the middle click', async () => {
+		await until(() => !!document.querySelector('.tree .row'));
 		click(document.querySelector('.tree .row')!); // the Explorer's notes.txt row
-		await flush(12);
+		await until(() => texts('.tab .label').includes('notes.txt'));
 		expect(texts('.tab .label')).toContain('notes.txt');
 		const notesTab = () => Array.from(document.querySelectorAll('.tab')).find((t) => t.textContent!.includes('notes.txt'))!;
 		const view = workbench.editors.activeView!;

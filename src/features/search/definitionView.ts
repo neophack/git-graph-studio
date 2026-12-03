@@ -24,7 +24,7 @@ import {
 import type { WsSymbol } from '../../platform/ipc/search';
 
 import { onLocaleChange, t, tf, type LocaleKey } from '../../platform/i18n';
-import { highlightLine, extOf, wordAt } from '../../platform/highlight';
+import { highlightLine, extOf, isCommentOrStringAt, offsetInLines, wordAt } from '../../platform/highlight';
 import { KIND_ICONS } from './contextView';
 import { actionButton, el, icon, showContextMenu, type MenuEntry } from '../../platform/ui/index';
 
@@ -542,6 +542,8 @@ export class DefinitionView {
 		const line0 = Number(row.dataset['line']);
 		const word = wordAt(this.fileLines[line0] ?? '', at);
 		if (word === null) return;
+		const ext = this.subject ? extOf(this.subject.path) : '';
+		if (isCommentOrStringAt(this.fileLines.join('\n'), offsetInLines(this.fileLines, line0, at), ext)) return;
 		void this.revealWord(word, line0);
 	};
 

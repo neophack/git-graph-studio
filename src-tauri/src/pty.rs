@@ -1634,7 +1634,7 @@ mod tests {
 
     #[test]
     fn windows_powershell_expands_unexpanded_systemroot_in_path() {
-        let expected = std::path::Path::new("/fake-win/custom/ps/powershell.exe");
+        let expected = std::path::Path::new("/fake-win/custom/ps").join("powershell.exe");
         let path_dirs = vec!["%SystemRoot%/custom/ps".to_owned()];
         let spec = super::resolve_windows_powershell_with(
             "/fake-win",
@@ -1651,10 +1651,17 @@ mod tests {
 
     #[test]
     fn windows_powershell_falls_back_to_pwsh_then_cmd() {
-        let pwsh = std::path::Path::new("/pf/PowerShell/7/pwsh.exe");
+        let pwsh = std::path::Path::new("/pf")
+            .join("PowerShell")
+            .join("7")
+            .join("pwsh.exe");
+        let cmd = std::path::Path::new("/fake-win")
+            .join("System32")
+            .join("cmd.exe");
+        let cmd_str = cmd.to_string_lossy().into_owned();
         let spec = super::resolve_windows_powershell_with(
             "/fake-win",
-            Some("/fake-win/System32/cmd.exe"),
+            Some(&cmd_str),
             &["/pf".to_owned()],
             None,
             &[],
@@ -1665,16 +1672,15 @@ mod tests {
         assert_eq!(spec.name, "powershell");
 
         // Neither powershell.exe nor pwsh.exe exists -> falls back to cmd.exe with no -NoLogo.
-        let cmd = std::path::Path::new("/fake-win/System32/cmd.exe");
         let spec = super::resolve_windows_powershell_with(
             "/fake-win",
-            Some("/fake-win/System32/cmd.exe"),
+            Some(&cmd_str),
             &["/pf".to_owned()],
             None,
             &[],
             |p| p == cmd,
         );
-        assert_eq!(spec.program, cmd.to_string_lossy());
+        assert_eq!(spec.program, cmd_str);
         assert!(spec.default_args.is_empty());
         assert_eq!(spec.name, "cmd");
     }

@@ -148,7 +148,8 @@ if (iconsOnly) {
 	for (const name of process.platform === 'win32'
 		? ['ggs-node', 'ggs-bash', 'ggs-config']
 		: ['ggs-node', 'ggs-config']) {
-		writeFileSync(sidecarPath(name), '');
+		const target = sidecarPath(name);
+		if (!existsSync(target)) writeFileSync(target, '');
 	}
 } else {
 	const nodeRuntimeBin = sidecarBinary('ggs-node', 'ggs-node');
