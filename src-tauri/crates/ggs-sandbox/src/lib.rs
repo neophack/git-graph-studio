@@ -1051,6 +1051,11 @@ pub fn wrap_with_sandbox_plugin(
 mod tests {
     use super::*;
 
+    // `CURRENT_WORKSPACE_ROOTS` is process-wide and cargo runs tests on parallel
+    // threads; every test whose confinement checks read or write it takes this lock,
+    // or one test's roots answer another test's `check_global_sandbox_path`.
+    static ROOTS_LOCK: Mutex<()> = Mutex::new(());
+
     #[test]
     fn detects_installed_sandbox_plugin_by_canonical_name() {
         let tmp = tempfile::tempdir().unwrap();
@@ -1069,6 +1074,7 @@ mod tests {
 
     #[test]
     fn global_sandbox_confines_paths_to_allowed_and_readable_dirs() {
+        let _roots = ROOTS_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let tmp = tempfile::tempdir().unwrap();
         let ggs_home = tmp.path().join("ggs_home");
         let rw_dir = tmp.path().join("allowed_rw");
@@ -1113,6 +1119,7 @@ mod tests {
 
     #[test]
     fn manual_per_folder_sandbox_requires_opt_in_when_global_sandbox_is_off() {
+        let _roots = ROOTS_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let tmp = tempfile::tempdir().unwrap();
         let ggs_home = tmp.path().join("ggs_home");
         let folder_a = tmp.path().join("project_a");
@@ -1186,6 +1193,8 @@ mod tests {
 
     #[test]
     fn global_sandbox_blocks_dotdot_traversal_in_nonexistent_subpaths() {
+        // Its "must be denied" verdicts assume the process-wide roots hold nothing.
+        let _roots = ROOTS_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let tmp = tempfile::tempdir().unwrap();
         let ggs_home = tmp.path().join("ggs_home");
         let allowed = tmp.path().join("allowed");
