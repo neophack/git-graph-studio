@@ -58,15 +58,22 @@ Open via `Ctrl+Shift+A` (Module 17) to run five streamed analysis views in the e
 
 ### Embedded, Automotive & Binary Inspectors
 
-Git Graph Studio ships pure-Rust parsers and interactive viewers for systems, firmware, and automotive engineering artifacts:
+Git Graph Studio ships pure-Rust parsers and interactive viewers for systems, firmware, and automotive engineering files (most registered as default GGS file associations):
 
 | Inspector | Supported Formats | Capabilities |
 | --- | --- | --- |
 | **CAN Trace & DBC** | `.blf`, `.asc`, `.dbc` | CANoe-style trace browsing, bus load & error frame stats, periodic jitter analysis, DBC node/message/signal bit-layout browser, and physical signal decoding (`VAL_` enums, scale/offset). |
-| **Embedded Formats** | `.map`, `.hex`/`.ihex`, `.srec`/`.s19`/`.s28`/`.s37`/`.mot`, `.uf2`, `.svd`, `.config`/`defconfig`/`Kconfig`, `.itb`/`.its`, `.mf4`/`.mdf`, `.a2l`, `.pcap`/`.pcapng` | Multi-version parsers & semantic diffs across GNU ld / LLVM LLD / `armlink` / IAR linker maps, firmware images, CMSIS-SVD register/bitfield decoding, Kconfig, U-Boot FIT, ASAM MDF 3/4, ASAP2, and PCAP (SOME/IP, DoIP, gPTP, SocketCAN). |
-| **ELF Inspector** | `.elf`, `.o`, `.so`, `.axf` | ELF32/64 summary, ROM/RAM footprint, segments, sections, dynamic libraries, symbol table, and binary size regression diffing. |
-| **Device Tree** | `.dts`, `.dtsi`, `.dtb` | Unified source and compiled blob node tree, labels, `compatible` strings, and properties. |
-| **Memory Dump Viewer** | `.dmp`, `.mdmp` | Windows minidump stream/module/memory-map inspection, VA-to-module resolution, streamed embedded-file carving by magic signature (with inline image/hex preview), and disk-layout PE module reconstruction. |
+| **ELF Inspector** | `.elf`, `.axf`, `.o`, `.so` | ELF32/64 KPI summary, stacked ROM/RAM footprint bar, collapsible program headers, filterable/sortable sections, dynamic libraries, virtualized symbol table, and binary size diffing. |
+| **Linker Map** | `.map` | Multi-toolchain parser & diff engine (GNU ld, LLVM LLD, `armlink`, IAR ILINK): memory region usage bars, object/archive breakdown, sections, symbols, and discarded sections. |
+| **Firmware Images** | `.hex`, `.ihex`, `.srec`, `.s19`, `.s28`, `.s37`, `.mot`, `.uf2` | Intel HEX (I8/I16/I32), Motorola S-Record (S0–S9), and Microsoft UF2 metadata, contiguous segments, checksum/CRC32 verification, hex preview, and firmware diffing. |
+| **CMSIS-SVD** | `.svd` | ARM CMSIS-SVD (1.0–1.3) peripheral and register tree, address/reset/access metadata, bitfield layout, and live hex register value decoder. |
+| **Kconfig** | `.config`, `defconfig`, `Kconfig`, `.kconfig` | Symbol state badges (`y` / `m` / `n`), section filtering, dependency/select tracking, and semantic Kconfig diffing. |
+| **U-Boot FIT** | `.itb`, `.its` | Flattened Image Tree inspection (via `ggs-dts`): embedded images, load/entry addresses, compression, hashes, signatures, and boot configurations. |
+| **Device Tree** | `.dts`, `.dtsi`, `.dtb` | Unified source and compiled blob node tree, reserved memory regions, labels, `compatible` strings, and properties. |
+| **ASAM MDF** | `.mf4`, `.mdf` | ASAM MDF 3.x / 4.x channel groups, min/max/avg statistics, and inline SVG channel sparklines. |
+| **ASAM ASAP2** | `.a2l` | ASAP2 (1.5–1.7) ECU calibration viewer for measurements, characteristics, axis points, and `COMPU_METHOD` conversions. |
+| **Packet Capture** | `.pcap`, `.pcapng`, `.cap` | Classic PCAP and PCAPNG protocol distribution bars and packet dissection (including SOME/IP, DoIP, gPTP, and SocketCAN). |
+| **Memory Dump Viewer** | `.dmp`, `.mdmp` | Windows minidump stream/module/memory-map inspection, VA-to-module resolution, streamed embedded-file carving with inline preview, and PE module reconstruction. |
 | **Data Table** | `.csv`, `.tsv` | High-speed virtualized table browsing, column profiling (min/max/avg), sorting, and multi-column signal plotting. |
 
 ### Extension Platform & AI Providers

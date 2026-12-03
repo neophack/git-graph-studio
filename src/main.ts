@@ -5,6 +5,7 @@
 
 import '@vscode/codicons/dist/codicon.css';
 import './workbench/shell.css';
+import './platform/ui/inspector.css';
 import { bootReady, bootStage, webviewBeat } from './platform/ipc/app';
 import { installGlobalContextMenu } from './platform/ui/globalContextMenu';
 import { installVSCodeSelectDropdown } from './platform/ui/selectDropdown';

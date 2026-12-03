@@ -1,37 +1,68 @@
-// The ELF image a `.elf` / `.axf` opens in: the backend parsed the file once
-// (`elf_open` — header, segments, sections, the rough ROM/RAM split), this view shows
-// the summary card and switches the body between the section table and the symbol
-// table (`elf_symbols` windows the kept functions and objects — largest first, with a
-// case-insensitive filter the backend applies). A binary has no text form; the hex
-// viewer is one tab away for anyone who wants raw bytes.
+// The ELF Inspector (`.elf` / `.axf`): flat, modern embedded-engineering layout with
+// KPI summary cards, a stacked ROM/RAM footprint bar, collapsible Program Headers,
+// filterable & sortable Section Headers with proportional size bars, and a virtual-
+// scrolled Symbol Table (`elf_symbols` windows the kept functions and objects — largest
+// first, with a case-insensitive filter applied in Rust).
 
-import { type ElfOpenResult, type ElfSymbolLine, elfClose, elfOpen, elfSymbols } from '../../platform/ipc/elf';
+import './elf.css';
+import {
+	type ElfOpenResult,
+	type ElfSection,
+	type ElfSymbolLine,
+	elfClose,
+	elfOpen,
+	elfSymbols,
+} from '../../platform/ipc/elf';
 import { attachWheel, type Disposable } from '../../scroll/input';
 import { ScrollModel } from '../../scroll/model';
 import { Scrollbar } from '../../scroll/scrollbar';
 import { basename, el, icon } from '../../platform/ui/index';
 import { t, tf } from '../../platform/i18n';
 
-/** Fixed row height keeps the scroll math allocation-free. */
-const ROW_HEIGHT = 22;
+/** Fixed row height for the virtualized symbol list. */
+const ROW_HEIGHT = 26;
 /** Rows kept rendered above and below the viewport. */
 const OVERSCAN = 12;
 /** Rows per backend fetch, bounded so one response stays small. */
 const MAX_WINDOW = 500;
 
+type SectionFilter = 'all' | 'alloc' | 'rom' | 'ram' | 'exec';
+type SectionSortKey = 'index' | 'name' | 'kind' | 'addr' | 'offset' | 'size';
+
 const hexAddr = (v: number): string => (v === 0 ? '—' : `0x${v.toString(16)}`);
-const hexSize = (v: number): string => (v >= 1024 * 1024 ? `${(v / 1024 / 1024).toFixed(1)} MB` : v >= 1024 ? `${(v / 1024).toFixed(1)} KB` : `${v} B`);
+const fmtSize = (v: number): string =>
+	v >= 1024 * 1024
+		? `${(v / 1024 / 1024).toFixed(2)} MB`
+		: v >= 1024
+			? `${(v / 1024).toFixed(1)} KB`
+			: `${v} B`;
+
+function copyText(text: string, target: HTMLElement): void {
+	if (!text || text === '—') return;
+	if (typeof navigator !== 'undefined' && navigator.clipboard?.writeText) {
+		void navigator.clipboard.writeText(text).catch(() => undefined);
+	}
+	const prev = target.title;
+	target.title = t('elf.copied');
+	window.setTimeout(() => {
+		target.title = prev;
+	}, 900);
+}
 
 export class ElfView {
 	readonly root: HTMLElement;
+	private readonly archPill: HTMLElement;
 	private readonly liveText: HTMLElement;
 	private readonly sectionsChip: HTMLButtonElement;
 	private readonly symbolsChip: HTMLButtonElement;
 	private readonly search: HTMLInputElement;
+	private readonly searchClear: HTMLButtonElement;
 	private readonly summary: HTMLElement;
+	private readonly overviewScroll: HTMLElement;
 	private readonly segmentsPane: HTMLElement;
 	private readonly sectionsPane: HTMLElement;
 	private readonly symbolsPane: HTMLElement;
+	private readonly symCountBadge: HTMLElement;
 	/** The symbols' viewport position over the filtered rows (scroll/model.ts). */
 	readonly scroll: ScrollModel;
 	private readonly symRows: HTMLElement;
@@ -43,7 +74,11 @@ export class ElfView {
 	private failed = false;
 	private mode: 'sections' | 'symbols' = 'sections';
 	private filter = '';
+	private sectionFilter: SectionFilter = 'all';
+	private sectionSort: { key: SectionSortKey; desc: boolean } = { key: 'index', desc: false };
+	private segmentsCollapsed = false;
 	private rowCount = 0;
+	private topSymbolSize = 0;
 	private fetchGen = 0;
 	private windowFirst = 0;
 	private windowLast = Infinity;
@@ -54,60 +89,89 @@ export class ElfView {
 	private disposed = false;
 
 	constructor(private path: string) {
+		this.archPill = el('span', 'elf-arch-pill');
 		const pathChip = el('span', 'can-path', [this.path]);
 		pathChip.title = this.path;
-		this.liveText = el('span', 'can-live-text', [t('elf.live.opening')]);
-		const live = el('span', 'can-live can-live-parsing', [el('span', 'can-live-dot'), this.liveText]);
-		this.sectionsChip = el('button', 'button secondary elf-mode-chip', [icon('list-flat'), ` ${t('elf.sections')}`]) as HTMLButtonElement;
+
+		this.sectionsChip = el('button', 'elf-mode-chip can-chip-on', [icon('list-flat'), t('elf.sections')]) as HTMLButtonElement;
+		this.sectionsChip.type = 'button';
 		this.sectionsChip.title = t('elf.sections.title');
-		this.symbolsChip = el('button', 'button secondary elf-mode-chip', [icon('symbol-function'), ` ${t('elf.symbols')}`]) as HTMLButtonElement;
+		this.sectionsChip.setAttribute('aria-pressed', 'true');
+
+		this.symbolsChip = el('button', 'elf-mode-chip', [icon('symbol-function'), t('elf.symbols')]) as HTMLButtonElement;
+		this.symbolsChip.type = 'button';
 		this.symbolsChip.title = t('elf.symbols.title');
+		this.symbolsChip.setAttribute('aria-pressed', 'false');
+
 		this.sectionsChip.addEventListener('click', () => this.setMode('sections'));
 		this.symbolsChip.addEventListener('click', () => this.setMode('symbols'));
-		this.search = el('input', 'dbc-search elf-search') as HTMLInputElement;
+		const tabs = el('div', 'elf-tabs', [this.sectionsChip, this.symbolsChip]);
+
+		this.liveText = el('span', 'can-live-text', [t('elf.live.opening')]);
+		const live = el('span', 'can-live can-live-parsing', [el('span', 'can-live-dot'), this.liveText]);
+
+		this.search = el('input', 'elf-search') as HTMLInputElement;
 		this.search.type = 'text';
-		this.search.placeholder = t('elf.search');
+		this.search.placeholder = t('elf.search.sections');
 		this.search.setAttribute('aria-label', t('elf.search'));
-		this.search.addEventListener('input', () => {
-			this.filter = this.search.value.trim();
-			this.refetchWindow(0);
+		this.searchClear = el('button', 'elf-search-clear', [icon('close')]) as HTMLButtonElement;
+		this.searchClear.type = 'button';
+		this.searchClear.hidden = true;
+		this.searchClear.addEventListener('click', () => {
+			this.search.value = '';
+			this.onSearchInput();
+			this.search.focus();
 		});
-		const toolbar = el('div', 'hex-toolbar can-toolbar', [pathChip, this.sectionsChip, this.symbolsChip, live, this.search]);
+		this.search.addEventListener('input', () => this.onSearchInput());
+		const searchWrap = el('div', 'elf-search-wrap', [icon('search'), this.search, this.searchClear]);
+
+		const toolbar = el('div', 'elf-toolbar', [this.archPill, pathChip, tabs, live, searchWrap]);
+
 		this.summary = el('div', 'elf-summary');
-		this.segmentsPane = el('div', 'elf-segments');
-		// The section table.
-		const secHead = el('div', 'elf-t-head elf-sec-head', [
-			el('span', 'elf-hcell elf-a-name', [t('elf.col.name')]),
-			el('span', 'elf-hcell elf-a-kind', [t('elf.col.kind')]),
-			el('span', 'elf-hcell elf-a-addr', [t('elf.col.addr')]),
-			el('span', 'elf-hcell elf-a-size', [t('elf.col.size')]),
-			el('span', 'elf-hcell elf-a-flags', [t('elf.col.flags')])
+		this.segmentsPane = el('div', 'elf-segments elf-card');
+		this.sectionsPane = el('div', 'elf-table elf-sections elf-card');
+		this.overviewScroll = el('div', 'elf-overview-scroll', [this.segmentsPane, this.sectionsPane]);
+
+		// The symbol table: a subheader + sticky head over a virtual-scroll viewport.
+		this.symCountBadge = el('span', 'elf-count-badge', ['0']);
+		const symSubhead = el('div', 'elf-sym-subhead', [
+			el('div', 'elf-sym-subhead-left', [el('span', 'elf-card-title', [t('elf.symbols')]), this.symCountBadge]),
+			el('span', 'elf-mono', [t('elf.symbols.sortedBySize')]),
 		]);
-		const secBody = el('div', 'elf-t-body');
-		this.sectionsPane = el('div', 'elf-table elf-sections', [secHead, secBody]);
-		// The symbol table: a sticky head over a virtual-scroll viewport.
 		this.symHead = el('div', 'elf-t-head elf-sym-head', [
 			el('span', 'elf-hcell elf-b-name', [t('elf.col.name')]),
 			el('span', 'elf-hcell elf-b-addr', [t('elf.col.addr')]),
-			el('span', 'elf-hcell elf-b-size', [t('elf.col.size')]),
+			el('span', 'elf-hcell elf-b-size elf-num', [t('elf.col.size')]),
 			el('span', 'elf-hcell elf-b-kind', [t('elf.col.kind')]),
-			el('span', 'elf-hcell elf-b-bind', [t('elf.col.bind')])
+			el('span', 'elf-hcell elf-b-bind', [t('elf.col.bind')]),
 		]);
 		this.symRows = el('div', 'elf-sym-rows');
 		const scroller = el('div', 'elf-sym-scroll', [this.symRows]);
 		const emptyHint = el('div', 'dbc-capped elf-sym-empty', [t('elf.symbols.empty')]);
 		emptyHint.hidden = true;
 		const viewport = el('div', 'elf-sym-viewport', [scroller, emptyHint]);
-		this.symbolsPane = el('div', 'elf-table elf-symbols', [this.symHead, viewport]);
+		this.symbolsPane = el('div', 'elf-table elf-symbols', [symSubhead, this.symHead, viewport]);
+
 		this.scroll = new ScrollModel(ROW_HEIGHT);
 		this.scroll.onChange(() => this.refresh());
 		this.scrollbar = new Scrollbar(viewport, this.scroll);
 		this.wheel = attachWheel(scroller, this.scroll);
 		this.sizer = typeof ResizeObserver === 'undefined' ? null : new ResizeObserver(() => this.layout());
 		this.sizer?.observe(scroller);
-		this.root = el('div', 'can-view elf-view', [toolbar, this.summary, this.segmentsPane, this.sectionsPane, this.symbolsPane]);
+
+		this.root = el('div', 'can-view elf-view', [toolbar, this.summary, this.overviewScroll, this.symbolsPane]);
 		this.symbolsPane.hidden = true;
 		void this.load();
+	}
+
+	private onSearchInput(): void {
+		this.filter = this.search.value.trim();
+		this.searchClear.hidden = this.filter.length === 0;
+		if (this.mode === 'symbols') {
+			this.refetchWindow(0);
+		} else {
+			this.renderSections();
+		}
 	}
 
 	private async load(): Promise<void> {
@@ -123,6 +187,7 @@ export class ElfView {
 			return;
 		}
 		this.doc = doc;
+		this.archPill.textContent = `ELF${doc.classBits} · ${doc.fileType}`;
 		this.liveText.parentElement?.classList.remove('can-live-parsing');
 		this.setLive(tf('elf.live.done', doc.sections.length.toLocaleString(), doc.symbolsTotal.toLocaleString()));
 		this.renderSummary();
@@ -139,32 +204,115 @@ export class ElfView {
 		this.failed = true;
 		this.liveText.parentElement?.classList.remove('can-live-parsing');
 		this.setLive(t('elf.live.failed'));
+		this.overviewScroll.hidden = true;
+		this.symbolsPane.hidden = true;
 		this.summary.replaceChildren(el('div', 'can-error dbc-banner', [text]));
 	}
 
-	/** The summary card: the header's facts and the footprint sums. */
+	/** Flat KPI summary grid + stacked ROM/RAM footprint bar + dynamic libraries. */
 	private renderSummary(): void {
 		const doc = this.doc;
 		if (!doc) return;
-		const row = (label: string, value: string) =>
-			el('div', 'elf-sum-row', [el('span', 'elf-sum-label', [label]), el('span', 'elf-sum-value', [value])]);
-		const left = el('div', 'elf-sum-col', [
-			row(t('elf.sum.class'), `${doc.classBits}-bit ${doc.littleEndian ? 'LE' : 'BE'}`),
-			row(t('elf.sum.type'), doc.fileType),
-			row(t('elf.sum.machine'), doc.machineName),
-			row(t('elf.sum.entry'), hexAddr(doc.entry))
+
+		const kpi = (label: string, value: string, extraClass = '', copyable = false, tooltip?: string) => {
+			const valEl = el('span', `elf-sum-value${copyable ? ' elf-copyable' : ''}`, [value]);
+			if (tooltip) valEl.title = tooltip;
+			if (copyable && value !== '—') {
+				valEl.title = tooltip ? `${tooltip} · ${t('elf.copyHint')}` : t('elf.copyHint');
+				valEl.addEventListener('click', () => copyText(value, valEl));
+			}
+			return el('div', `elf-sum-row elf-kpi${extraClass ? ` ${extraClass}` : ''}`, [
+				el('span', 'elf-sum-label', [label]),
+				valEl,
+			]);
+		};
+
+		const grid = el('div', 'elf-kpi-grid', [
+			kpi(t('elf.sum.machine'), doc.machineName),
+			kpi(t('elf.sum.class'), `${doc.classBits}-bit ${doc.littleEndian ? 'LE' : 'BE'}`),
+			kpi(t('elf.sum.type'), doc.fileType),
+			kpi(t('elf.sum.entry'), hexAddr(doc.entry), '', true),
+			kpi(t('elf.sum.rom'), fmtSize(doc.romBytes), 'elf-kpi-rom', false, `${doc.romBytes.toLocaleString()} bytes`),
+			kpi(t('elf.sum.ram'), fmtSize(doc.ramBytes), 'elf-kpi-ram', false, `${doc.ramBytes.toLocaleString()} bytes`),
+			kpi(t('elf.sum.symbols'), doc.symbolsTotal.toLocaleString()),
+			kpi(t('elf.sum.file'), fmtSize(doc.totalBytes), '', false, `${doc.totalBytes.toLocaleString()} bytes`),
 		]);
-		const right = el('div', 'elf-sum-col', [
-			row(t('elf.sum.rom'), hexSize(doc.romBytes)),
-			row(t('elf.sum.ram'), hexSize(doc.ramBytes)),
-			row(t('elf.sum.symbols'), doc.symbolsTotal.toLocaleString()),
-			row(t('elf.sum.file'), hexSize(doc.totalBytes))
-		]);
-		const parts: HTMLElement[] = [left, right];
+
+		const parts: HTMLElement[] = [grid];
+
+		const footprint = this.buildFootprintBar(doc);
+		if (footprint) parts.push(footprint);
+
 		if (doc.needed.length > 0) {
-			parts.push(el('div', 'elf-sum-needed', [el('span', 'elf-sum-label', [t('elf.sum.needed')]), el('span', 'elf-sum-value', [doc.needed.join(', ')])]));
+			const chips = doc.needed.map((lib) => el('span', 'elf-needed-chip', [lib]));
+			parts.push(
+				el('div', 'elf-sum-needed', [
+					el('span', 'elf-sum-label', [t('elf.sum.needed')]),
+					el('div', 'elf-needed-list', chips),
+				])
+			);
 		}
 		this.summary.replaceChildren(...parts);
+	}
+
+	private buildFootprintBar(doc: ElfOpenResult): HTMLElement | null {
+		let execBytes = 0;
+		let roBytes = 0;
+		let dataBytes = 0;
+		let bssBytes = 0;
+		for (const s of doc.sections) {
+			if (!s.alloc || s.size === 0) continue;
+			if (!s.write) {
+				if (s.exec) execBytes += s.size;
+				else roBytes += s.size;
+			} else {
+				if (s.kind === 'NOBITS') bssBytes += s.size;
+				else dataBytes += s.size;
+			}
+		}
+		const total = execBytes + roBytes + dataBytes + bssBytes;
+		if (total === 0) return null;
+
+		const buckets = [
+			{ name: 'Code (.text)', bytes: execBytes, cls: 'elf-fp-text' },
+			{ name: 'RO Data', bytes: roBytes, cls: 'elf-fp-ro' },
+			{ name: 'RW Data', bytes: dataBytes, cls: 'elf-fp-data' },
+			{ name: 'BSS (Zero-init)', bytes: bssBytes, cls: 'elf-fp-bss' },
+		].filter((b) => b.bytes > 0);
+
+		const bar = el(
+			'div',
+			'elf-footprint-bar',
+			buckets.map((b) => {
+				const seg = el('div', `elf-fp-seg ${b.cls}`);
+				const pct = (b.bytes / total) * 100;
+				seg.style.width = `${pct.toFixed(2)}%`;
+				seg.title = `${b.name}: ${fmtSize(b.bytes)} (${pct.toFixed(1)}%)`;
+				return seg;
+			})
+		);
+
+		const legend = el(
+			'div',
+			'elf-footprint-legend',
+			buckets.map((b) => {
+				const pct = ((b.bytes / total) * 100).toFixed(1);
+				return el('span', 'elf-fp-item', [
+					el('span', `elf-fp-dot ${b.cls}`),
+					el('span', 'elf-fp-name', [b.name]),
+					`${fmtSize(b.bytes)} (${pct}%)`,
+				]);
+			})
+		);
+
+		return el('div', 'elf-footprint', [
+			el('div', 'elf-footprint-head', [
+				el('span', 'elf-footprint-title', [t('elf.footprint.title')]),
+				el('span', 'elf-footprint-total', [`${fmtSize(total)} (${total.toLocaleString()} B)`]),
+			]),
+			bar,
+			legend,
+		]);
 	}
 
 	private renderSegments(): void {
@@ -173,46 +321,201 @@ export class ElfView {
 			this.segmentsPane.hidden = true;
 			return;
 		}
+		this.segmentsPane.hidden = this.mode !== 'sections';
+		this.segmentsPane.classList.toggle('collapsed', this.segmentsCollapsed);
+
+		const toggleBtn = el('button', 'elf-card-toggle', [
+			icon(this.segmentsCollapsed ? 'chevron-right' : 'chevron-down'),
+			t('elf.segments'),
+		]) as HTMLButtonElement;
+		toggleBtn.type = 'button';
+		toggleBtn.addEventListener('click', () => {
+			this.segmentsCollapsed = !this.segmentsCollapsed;
+			this.segmentsPane.classList.toggle('collapsed', this.segmentsCollapsed);
+			const ic = toggleBtn.querySelector('.codicon');
+			if (ic) ic.className = `codicon codicon-${this.segmentsCollapsed ? 'chevron-right' : 'chevron-down'}`;
+		});
+		const cardHead = el('div', 'elf-card-head', [
+			toggleBtn,
+			el('span', 'elf-count-badge', [String(doc.segments.length)]),
+		]);
+
+		const maxMem = Math.max(1, ...doc.segments.map((s) => s.memBytes));
 		const head = el('div', 'elf-t-head elf-seg-head', [
 			el('span', 'elf-hcell elf-c-kind', [t('elf.seg.kind')]),
 			el('span', 'elf-hcell elf-c-flags', [t('elf.col.flags')]),
 			el('span', 'elf-hcell elf-c-offset', [t('elf.seg.offset')]),
 			el('span', 'elf-hcell elf-c-vaddr', [t('elf.seg.vaddr')]),
-			el('span', 'elf-hcell elf-c-file', [t('elf.seg.file')]),
-			el('span', 'elf-hcell elf-c-mem', [t('elf.seg.mem')])
+			el('span', 'elf-hcell elf-c-file elf-num', [t('elf.seg.file')]),
+			el('span', 'elf-hcell elf-c-mem elf-num', [t('elf.seg.mem')]),
 		]);
-		const rows = doc.segments.map((s) =>
-			el('div', 'elf-t-row elf-seg-row', [
-				el('span', 'elf-cell elf-c-kind', [s.kind]),
-				el('span', 'elf-cell elf-c-flags', [s.flags || '—']),
-				el('span', 'elf-cell elf-c-offset', [hexAddr(s.offset)]),
-				el('span', 'elf-cell elf-c-vaddr', [hexAddr(s.vaddr)]),
-				el('span', 'elf-cell elf-c-file', [hexSize(s.fileBytes)]),
-				el('span', 'elf-cell elf-c-mem', [hexSize(s.memBytes)])
-			])
-		);
-		this.segmentsPane.replaceChildren(el('div', 'elf-pane-title', [t('elf.segments')]), head, ...rows);
+
+		const rows = doc.segments.map((s) => {
+			const flagBadges = s.flags
+				? Array.from(s.flags).map((ch) => el('span', `elf-badge elf-badge-flag elf-flag-${ch.toLowerCase()}`, [ch]))
+				: ['—'];
+			const memPct = Math.min(100, (s.memBytes / maxMem) * 100);
+			const memCell = el('span', `elf-cell elf-mono elf-num elf-size-cell${s.flags.includes('W') ? ' elf-size-ram' : ''}`, [
+				fmtSize(s.memBytes),
+			]);
+			memCell.style.setProperty('--elf-pct', `${memPct.toFixed(1)}%`);
+			memCell.title = `${s.memBytes.toLocaleString()} bytes`;
+
+			const vaddrCell = el('span', 'elf-cell elf-mono elf-c-vaddr elf-copyable', [hexAddr(s.vaddr)]);
+			if (s.vaddr !== 0) {
+				vaddrCell.title = t('elf.copyHint');
+				vaddrCell.addEventListener('click', () => copyText(hexAddr(s.vaddr), vaddrCell));
+			}
+
+			return el('div', 'elf-t-row elf-seg-row', [
+				el('span', 'elf-cell elf-c-kind', [el('span', 'elf-badge', [s.kind])]),
+				el('span', 'elf-cell elf-c-flags elf-flag-group', flagBadges),
+				el('span', 'elf-cell elf-mono elf-c-offset', [hexAddr(s.offset)]),
+				vaddrCell,
+				el('span', 'elf-cell elf-mono elf-num elf-c-file', [fmtSize(s.fileBytes)]),
+				memCell,
+			]);
+		});
+
+		const body = el('div', 'elf-seg-body elf-t-body', [head, ...rows]);
+		this.segmentsPane.replaceChildren(cardHead, body);
 	}
 
 	private renderSections(): void {
 		const doc = this.doc;
 		if (!doc) return;
-		const secBody = this.sectionsPane.querySelector('.elf-t-body') as HTMLElement;
 		if (doc.sections.length === 0) {
-			this.sectionsPane.replaceChildren(el('div', 'dbc-capped', [t('elf.sections.empty')]));
+			this.sectionsPane.replaceChildren(el('div', 'dbc-capped elf-empty-row', [t('elf.sections.empty')]));
 			return;
 		}
-		const rows = doc.sections.map((s) => {
-			const flags = (s.alloc ? 'A' : '') + (s.write ? 'W' : '') + (s.exec ? 'X' : '');
-			return el('div', 'elf-t-row elf-sec-row', [
-				el('span', 'elf-cell elf-a-name', [s.name || '—']),
-				el('span', 'elf-cell elf-a-kind', [s.kind]),
-				el('span', 'elf-cell elf-a-addr', [hexAddr(s.addr)]),
-				el('span', 'elf-cell elf-a-size', [hexSize(s.size)]),
-				el('span', 'elf-cell elf-a-flags', [flags || '—'])
-			]);
+
+		const q = this.mode === 'sections' ? this.filter.toLowerCase() : '';
+		const filtered = doc.sections
+			.map((sec, index) => ({ sec, index }))
+			.filter(({ sec }) => {
+				if (this.sectionFilter === 'alloc' && !sec.alloc) return false;
+				if (this.sectionFilter === 'rom' && (!sec.alloc || sec.write)) return false;
+				if (this.sectionFilter === 'ram' && (!sec.alloc || !sec.write)) return false;
+				if (this.sectionFilter === 'exec' && !sec.exec) return false;
+				if (q && !sec.name.toLowerCase().includes(q) && !sec.kind.toLowerCase().includes(q)) return false;
+				return true;
+			});
+
+		const { key, desc } = this.sectionSort;
+		const dir = desc ? -1 : 1;
+		filtered.sort((a, b) => {
+			if (key === 'index') return (a.index - b.index) * dir;
+			if (key === 'name') return a.sec.name.localeCompare(b.sec.name) * dir;
+			if (key === 'kind') return a.sec.kind.localeCompare(b.sec.kind) * dir;
+			if (key === 'addr') return (a.sec.addr - b.sec.addr) * dir;
+			if (key === 'offset') return (a.sec.offset - b.sec.offset) * dir;
+			return (a.sec.size - b.sec.size) * dir;
 		});
-		secBody.replaceChildren(...rows);
+
+		const filterSpecs: { id: SectionFilter; label: string }[] = [
+			{ id: 'all', label: t('elf.filter.all') },
+			{ id: 'alloc', label: t('elf.filter.alloc') },
+			{ id: 'rom', label: t('elf.filter.rom') },
+			{ id: 'ram', label: t('elf.filter.ram') },
+			{ id: 'exec', label: t('elf.filter.exec') },
+		];
+		const filterPills = el(
+			'div',
+			'elf-filter-pills',
+			filterSpecs.map((f) => {
+				const btn = el('button', `elf-pill${this.sectionFilter === f.id ? ' active' : ''}`, [f.label]) as HTMLButtonElement;
+				btn.type = 'button';
+				btn.addEventListener('click', () => {
+					this.sectionFilter = f.id;
+					this.renderSections();
+				});
+				return btn;
+			})
+		);
+
+		const countText =
+			filtered.length === doc.sections.length
+				? String(doc.sections.length)
+				: `${filtered.length} / ${doc.sections.length}`;
+		const cardHead = el('div', 'elf-card-head', [
+			el('span', 'elf-card-title', [t('elf.sections')]),
+			el('span', 'elf-count-badge', [countText]),
+			filterPills,
+		]);
+
+		const sortHeader = (label: string, sortKey: SectionSortKey, extraCls = '') => {
+			const isSorted = this.sectionSort.key === sortKey;
+			const arrow = isSorted ? (this.sectionSort.desc ? ' ↓' : ' ↑') : '';
+			const btn = el('button', `elf-hcell elf-sortable${isSorted ? ' sorted' : ''}${extraCls ? ` ${extraCls}` : ''}`, [
+				`${label}${arrow}`,
+			]) as HTMLButtonElement;
+			btn.type = 'button';
+			btn.addEventListener('click', () => {
+				if (this.sectionSort.key === sortKey) {
+					this.sectionSort.desc = !this.sectionSort.desc;
+				} else {
+					this.sectionSort = { key: sortKey, desc: sortKey === 'size' };
+				}
+				this.renderSections();
+			});
+			return btn;
+		};
+
+		const secHead = el('div', 'elf-t-head elf-sec-head', [
+			sortHeader(t('elf.col.name'), 'name', 'elf-a-name-h'),
+			sortHeader(t('elf.col.kind'), 'kind', 'elf-a-kind'),
+			sortHeader(t('elf.col.addr'), 'addr', 'elf-a-addr'),
+			sortHeader(t('elf.col.offset'), 'offset', 'elf-a-offset'),
+			sortHeader(t('elf.col.size'), 'size', 'elf-a-size elf-num'),
+			el('span', 'elf-hcell elf-a-flags', [t('elf.col.flags')]),
+		]);
+
+		const maxSize = Math.max(1, ...doc.sections.map((s) => s.size));
+		const rows: HTMLElement[] =
+			filtered.length === 0
+				? [el('div', 'elf-empty-row', [t('elf.sections.noMatch')])]
+				: filtered.map(({ sec }) => this.renderSectionRow(sec, maxSize));
+
+		const secBody = el('div', 'elf-t-body', rows);
+		this.sectionsPane.replaceChildren(cardHead, secHead, secBody);
+	}
+
+	private renderSectionRow(s: ElfSection, maxSize: number): HTMLElement {
+		let dotCls = '';
+		if (s.alloc) {
+			if (s.write) dotCls = s.kind === 'NOBITS' ? ' sec-bss' : ' sec-rw';
+			else dotCls = s.exec ? ' sec-exec' : ' sec-ro';
+		}
+
+		const nameEl = el('span', `elf-cell elf-a-name${dotCls}`, [s.name || '—']);
+		nameEl.title = s.name || '—';
+
+		const kindCls = s.kind === 'NOBITS' ? ' elf-kind-nobits' : s.kind === 'PROGBITS' ? ' elf-kind-progbits' : '';
+		const kindEl = el('span', 'elf-cell elf-a-kind', [el('span', `elf-badge${kindCls}`, [s.kind])]);
+
+		const addrStr = hexAddr(s.addr);
+		const addrEl = el('span', `elf-cell elf-mono elf-a-addr${s.addr !== 0 ? ' elf-copyable' : ''}`, [addrStr]);
+		if (s.addr !== 0) {
+			addrEl.title = t('elf.copyHint');
+			addrEl.addEventListener('click', () => copyText(addrStr, addrEl));
+		}
+
+		const offEl = el('span', 'elf-cell elf-mono elf-a-offset', [hexAddr(s.offset)]);
+
+		const pct = Math.min(100, (s.size / maxSize) * 100);
+		const sizeEl = el('span', `elf-cell elf-mono elf-num elf-a-size elf-size-cell${s.write && s.alloc ? ' elf-size-ram' : ''}`, [
+			fmtSize(s.size),
+		]);
+		sizeEl.style.setProperty('--elf-pct', `${pct.toFixed(1)}%`);
+		sizeEl.title = `${s.size.toLocaleString()} bytes`;
+
+		const flags: HTMLElement[] = [];
+		if (s.alloc) flags.push(el('span', 'elf-badge elf-badge-flag elf-flag-a', ['A']));
+		if (s.write) flags.push(el('span', 'elf-badge elf-badge-flag elf-flag-w', ['W']));
+		if (s.exec) flags.push(el('span', 'elf-badge elf-badge-flag elf-flag-x', ['X']));
+		const flagsEl = el('span', 'elf-cell elf-a-flags elf-flag-group', flags.length > 0 ? flags : ['—']);
+
+		return el('div', 'elf-t-row elf-sec-row', [nameEl, kindEl, addrEl, offEl, sizeEl, flagsEl]);
 	}
 
 	/* ---------- modes ---------- */
@@ -221,12 +524,17 @@ export class ElfView {
 		if (this.mode === mode) return;
 		this.mode = mode;
 		this.syncChips();
-		this.segmentsPane.hidden = mode !== 'sections';
-		this.sectionsPane.hidden = mode !== 'sections';
-		this.symbolsPane.hidden = mode !== 'symbols';
+		const inSections = mode === 'sections';
+		this.overviewScroll.hidden = !inSections;
+		this.segmentsPane.hidden = !inSections || !this.doc || this.doc.segments.length === 0;
+		this.sectionsPane.hidden = !inSections;
+		this.symbolsPane.hidden = inSections;
+		this.search.placeholder = inSections ? t('elf.search.sections') : t('elf.search');
 		if (mode === 'symbols') {
 			this.refetchWindow(0);
 			this.layout();
+		} else {
+			this.renderSections();
 		}
 	}
 
@@ -254,6 +562,7 @@ export class ElfView {
 		this.fetchInFlight = false;
 		this.refetch = false;
 		this.rowCount = 0;
+		this.topSymbolSize = 0;
 		this.scroll.setRowCount(0);
 		this.scroll.setTop(top);
 		this.refresh();
@@ -265,8 +574,6 @@ export class ElfView {
 		for (const [index, node] of this.cache) node.style.top = `${this.scroll.rowTop(index)}px`;
 		let { first, last } = this.scroll.visibleRange(OVERSCAN);
 		if (last < first && this.rowCount === 0) {
-			// The model holds no rows yet — the first answer names the total. Ask for the
-			// viewport's worth anyway (a zero-height layout still gets one window).
 			first = 0;
 			last = Math.max(OVERSCAN, Math.ceil(this.scroll.visibleLines) + OVERSCAN) - 1;
 		}
@@ -298,9 +605,13 @@ export class ElfView {
 				if (gen !== this.fetchGen) return;
 				this.fetchInFlight = false;
 				if (!this.disposed && this.doc?.docId === docId) {
+					if (start === 0 && answer.lines.length > 0 && this.topSymbolSize === 0) {
+						this.topSymbolSize = Math.max(1, answer.lines[0]!.size);
+					}
 					if (answer.total !== this.rowCount) {
 						this.rowCount = answer.total;
 						this.scroll.setRowCount(answer.total);
+						this.symCountBadge.textContent = answer.total.toLocaleString();
 					}
 					for (let index = start; index < end; index++) this.fetching.delete(index);
 					answer.lines.forEach((line, offset) => {
@@ -342,12 +653,35 @@ export class ElfView {
 	}
 
 	private renderSymbolRow(index: number, line: ElfSymbolLine): HTMLElement {
+		const nameStr = line.name || '—';
+		const nameEl = el('span', 'elf-cell elf-b-name elf-copyable', [nameStr]);
+		nameEl.title = `${nameStr} · ${t('elf.copyHint')}`;
+		nameEl.addEventListener('click', () => copyText(nameStr, nameEl));
+
+		const addrStr = hexAddr(line.value);
+		const addrEl = el('span', `elf-cell elf-mono elf-b-addr${line.value !== 0 ? ' elf-copyable' : ''}`, [addrStr]);
+		if (line.value !== 0) {
+			addrEl.title = t('elf.copyHint');
+			addrEl.addEventListener('click', () => copyText(addrStr, addrEl));
+		}
+
+		const denom = this.topSymbolSize > 0 ? this.topSymbolSize : Math.max(1, line.size);
+		const pct = Math.min(100, (line.size / denom) * 100);
+		const sizeEl = el('span', `elf-cell elf-mono elf-num elf-b-size elf-size-cell${line.kind === 'object' ? ' elf-size-ram' : ''}`, [
+			fmtSize(line.size),
+		]);
+		sizeEl.style.setProperty('--elf-pct', `${pct.toFixed(1)}%`);
+		sizeEl.title = `${line.size.toLocaleString()} bytes`;
+
+		const kindCls = line.kind === 'func' ? ' elf-kind-func' : line.kind === 'object' ? ' elf-kind-object' : '';
+		const bindCls = line.bind === 'global' ? ' elf-bind-global' : line.bind === 'weak' ? ' elf-bind-weak' : '';
+
 		const row = el('div', 'elf-t-row elf-sym-row', [
-			el('span', 'elf-cell elf-b-name', [line.name || '—']),
-			el('span', 'elf-cell elf-b-addr', [hexAddr(line.value)]),
-			el('span', 'elf-cell elf-b-size', [hexSize(line.size)]),
-			el('span', 'elf-cell elf-b-kind', [line.kind]),
-			el('span', 'elf-cell elf-b-bind', [line.bind])
+			nameEl,
+			addrEl,
+			sizeEl,
+			el('span', 'elf-cell elf-b-kind', [el('span', `elf-badge${kindCls}`, [line.kind])]),
+			el('span', 'elf-cell elf-b-bind', [el('span', `elf-badge${bindCls}`, [line.bind])]),
 		]);
 		row.dataset.row = String(index);
 		return row;

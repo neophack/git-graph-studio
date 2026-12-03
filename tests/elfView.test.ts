@@ -161,6 +161,38 @@ describe('the ELF Inspector', () => {
 		expect(view.root.querySelector('.dbc-banner')!.textContent).toContain('not an ELF image');
 		view.dispose();
 	});
+
+	it('renders the stacked memory footprint bar and filters/sorts sections', async () => {
+		mockDoc();
+		const view = new ElfView('C:\\fw\\app.elf');
+		document.getElementById('editorGroup')!.appendChild(view.root);
+		await waitForReady(() => view.root.querySelectorAll('.elf-sec-row').length === 4);
+
+		// Footprint bar shows Code (.text), RO Data, RW Data, BSS
+		expect(view.root.querySelectorAll('.elf-fp-seg').length).toBe(4);
+
+		// Filter to RAM sections (.data, .bss)
+		const ramPill = Array.from(view.root.querySelectorAll('.elf-pill')).find((el) => el.textContent === 'RAM')!;
+		click(ramPill);
+		expect(texts('.elf-sec-row .elf-a-name')).toEqual(['.data', '.bss']);
+
+		// Filter back to All and search by name
+		const allPill = Array.from(view.root.querySelectorAll('.elf-pill')).find((el) => el.textContent === 'All')!;
+		click(allPill);
+		const search = view.root.querySelector('.elf-search') as HTMLInputElement;
+		search.value = 'rodata';
+		search.dispatchEvent(new Event('input', { bubbles: true }));
+		expect(texts('.elf-sec-row .elf-a-name')).toEqual(['.rodata']);
+
+		// Clear search and sort by Size descending
+		search.value = '';
+		search.dispatchEvent(new Event('input', { bubbles: true }));
+		const sizeHead = view.root.querySelector('.elf-sec-head .elf-a-size')!;
+		click(sizeHead);
+		expect(texts('.elf-sec-row .elf-a-name')).toEqual(['.text', '.bss', '.rodata', '.data']);
+
+		view.dispose();
+	});
 });
 
 function click(element: Element): void {

@@ -3640,13 +3640,13 @@ body.zen .tabs-container {
    The three structured viewers reuse the CAN toolbar's classes (hex-toolbar, can-path,
    can-live, can-chip-on); the classes below are their bodies. */
 
-.dbc-view, .elf-view, .dt-view {
+.dbc-view, .dt-view {
 	display: flex;
 	flex-direction: column;
 	min-height: 0;
 	height: 100%;
 }
-.dbc-search, .elf-search {
+.dbc-search {
 	width: 200px;
 	margin-left: auto;
 	background: var(--input-bg, var(--dropdown-bg));
@@ -3656,7 +3656,7 @@ body.zen .tabs-container {
 	padding: 2px 8px;
 	font-size: 12px;
 }
-.dbc-search:focus, .elf-search:focus { outline: 1px solid var(--focusBorder); }
+.dbc-search:focus { outline: 1px solid var(--focusBorder); }
 
 /* the DBC body: the frame list beside the detail pane */
 .dbc-body {
@@ -3666,7 +3666,7 @@ body.zen .tabs-container {
 	flex: 1;
 }
 .dbc-list { display: flex; flex-direction: column; min-height: 0; border-right: 1px solid var(--border); }
-.dbc-list-head, .dbc-sig-head, .elf-t-head {
+.dbc-list-head, .dbc-sig-head {
 	display: grid;
 	gap: 0 10px;
 	padding: 3px 10px;
@@ -3755,43 +3755,7 @@ body.zen .tabs-container {
 }
 .dbc-decode-error { color: var(--errorForeground); font-size: 12px; margin-top: 8px; }
 
-/* the ELF body */
-.elf-summary {
-	display: flex;
-	gap: 30px;
-	flex-wrap: wrap;
-	padding: 10px 14px;
-	border-bottom: 1px solid var(--border);
-	font-size: 12px;
-}
-.elf-sum-col { display: flex; flex-direction: column; gap: 2px; min-width: 220px; }
-.elf-sum-row { display: flex; gap: 10px; }
-.elf-sum-label { color: var(--descriptionFg); min-width: 150px; }
-.elf-sum-value { font-family: var(--monaco-monospace-font-family, monospace); }
-.elf-sum-needed { display: flex; gap: 10px; flex-basis: 100%; }
-.elf-pane-title { font-size: 11px; color: var(--descriptionFg); padding: 6px 10px 2px; }
-.elf-t-head.elf-seg-head { grid-template-columns: 110px 60px 110px 130px minmax(80px, 1fr) minmax(80px, 1fr); }
-.elf-t-head.elf-sec-head { grid-template-columns: minmax(140px, 1.6fr) 100px 130px minmax(80px, 1fr) 60px; }
-.elf-t-head.elf-sym-head { grid-template-columns: minmax(180px, 2fr) 130px minmax(80px, 1fr) 70px 70px; }
-.elf-t-row {
-	display: grid;
-	gap: 0 10px;
-	padding: 2px 10px;
-	font-size: 12px;
-	border-bottom: 1px solid var(--border);
-}
-.elf-sec-row { grid-template-columns: minmax(140px, 1.6fr) 100px 130px minmax(80px, 1fr) 60px; }
-.elf-seg-row { grid-template-columns: 110px 60px 110px 130px minmax(80px, 1fr) minmax(80px, 1fr); }
-.elf-sym-row { grid-template-columns: minmax(180px, 2fr) 130px minmax(80px, 1fr) 70px 70px; }
-.elf-cell { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.elf-cell:not(.elf-a-name):not(.elf-b-name) { font-family: var(--monaco-monospace-font-family, monospace); font-size: 12px; }
-.elf-sym-viewport { position: relative; flex: 1; min-height: 0; }
-.elf-symbols { display: flex; flex-direction: column; min-height: 0; flex: 1; }
-.elf-symbols .elf-t-head { position: sticky; top: 0; background: var(--editor-background); z-index: 1; }
-.elf-sym-scroll { position: absolute; inset: 0; overflow: hidden; }
-.elf-sym-rows { position: relative; }
-.elf-sym-row { position: absolute; left: 0; right: 0; height: 22px; }
-.elf-sym-empty { position: absolute; inset: auto 0; }
+/* ELF Inspector styles live in src/features/elf/elf.css */
 
 /* the device tree body */
 .dt-scroll { overflow: auto; min-height: 0; flex: 1; padding: 6px 8px 20px; font-size: 12px; }

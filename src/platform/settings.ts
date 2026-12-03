@@ -156,11 +156,17 @@ export const DEFAULT_SETTINGS: AppSettings = {
 	minimap: true, stickyScroll: false, bracketColors: true,
 	mouseWheelScrollSensitivity: 1, fastScrollSensitivity: 4,
 	fontSize: 14, tabSize: 4, wordWrap: false, snippetSuggestions: true, pathCompletion: true, symbolHover: false,
-	// dmp/mdmp joined the default 2026-11-18 and dbc joined 2026-11-26 (the owner's
-	// direction: dmp and dbc files should open with ggs by default) — formats which
-	// usually have no other handler; an install that predates this keeps its stored list
-	// and picks them up through the row's reset button.
-	fileAssociations: ['blf', 'asc', 'dbc', 'bin', 'hex', 'dmp', 'mdmp'],
+	// dmp/mdmp joined the default 2026-11-18, dbc joined 2026-11-26, and the embedded
+	// formats (elf/axf/map/dts*/dtb/srec/uf2/svd/fit/mdf/a2l/pcap*) joined 2026-12-03 —
+	// formats which usually have no other handler; an install that predates this keeps
+	// its stored list and picks them up through the row's reset button.
+	fileAssociations: [
+		'blf', 'asc', 'dbc', 'bin', 'hex', 'dmp', 'mdmp',
+		'elf', 'axf', 'map', 'dts', 'dtsi', 'dtb',
+		'ihex', 'srec', 's19', 's28', 's37', 'mot', 'uf2',
+		'svd', 'config', 'kconfig', 'defconfig',
+		'itb', 'its', 'mf4', 'mdf', 'a2l',
+	],
 	explorerContextMenu: true,
 	linuxDmabuf: 'auto',
 	terminalShell: 'gitBash',

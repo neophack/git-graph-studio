@@ -1,202 +1,430 @@
+/* Embedded Formats Inspector (Module 25) — Apple HIG + Google Material 3 + Meta UI
+ * Crisp tonal surfaces, hairline borders, tabular numerals, and 2D Container Queries
+ * adapting cleanly to every pane width AND height. */
+
 .emb-view {
 	display: flex;
 	flex-direction: column;
 	height: 100%;
 	min-height: 0;
+	font-size: 12px;
+}
+
+.emb-kind-pill {
+	flex: none;
+	display: inline-flex;
+	align-items: center;
+	height: 20px;
+	padding: 0 7px;
+	border-radius: 4px;
+	font-size: 10.5px;
+	font-weight: 600;
+	letter-spacing: 0.05em;
+	font-family: var(--ins-mono, var(--vscode-editor-font-family, monospace));
+	background: color-mix(in srgb, var(--ins-blue, #3794ff) 16%, transparent);
+	color: var(--ins-link, #3794ff);
+	border: 1px solid color-mix(in srgb, var(--ins-blue, #3794ff) 34%, transparent);
+}
+
+.emb-kind-pill:empty {
+	display: none;
 }
 
 .emb-body {
 	flex: 1;
+	min-height: 0;
 	overflow: auto;
-	padding: 12px 16px 24px;
+	padding: 12px 16px 18px;
 	display: flex;
 	flex-direction: column;
 	gap: 12px;
 }
 
+/* ---------- KPI Telemetry Grid ---------- */
 .emb-kpis {
-	display: flex;
-	flex-wrap: wrap;
+	display: grid;
+	grid-template-columns: repeat(auto-fit, minmax(165px, 1fr));
 	gap: 8px;
+	flex-shrink: 0;
 }
 
 .emb-kpi {
-	background: var(--vscode-sideBar-background, rgba(128, 128, 128, 0.08));
-	border: 1px solid var(--vscode-panel-border, rgba(128, 128, 128, 0.2));
-	border-radius: 6px;
-	padding: 6px 10px;
-	min-width: 120px;
+	display: flex;
+	flex-direction: column;
+	gap: 3px;
+	min-width: 0;
+	padding: 8px 11px;
+	border-radius: var(--ins-radius-md, 8px);
+	background: var(--ins-surface-1, rgba(128, 128, 128, 0.06));
+	border: 1px solid var(--ins-border, rgba(128, 128, 128, 0.2));
+	transition: border-color 120ms var(--ins-ease, ease);
 }
 
+.emb-kpi-blue { border-left: 2.5px solid var(--ins-blue, #3794ff); }
+.emb-kpi-amber { border-left: 2.5px solid var(--ins-amber, #d29922); }
+.emb-kpi-green { border-left: 2.5px solid var(--ins-green, #3fb950); }
+.emb-kpi-red { border-left: 2.5px solid var(--ins-red, #f85149); }
+.emb-kpi-purple { border-left: 2.5px solid var(--ins-purple, #b180d7); }
+
 .emb-kpi-label {
-	font-size: 11px;
-	opacity: 0.72;
+	font-size: 10.5px;
+	font-weight: 500;
+	text-transform: uppercase;
+	letter-spacing: 0.04em;
+	color: var(--ins-fg-muted, #999);
+	line-height: 1.3;
+	white-space: normal;
+	overflow-wrap: anywhere;
 }
 
 .emb-kpi-val {
 	font-size: 13px;
 	font-weight: 600;
-	font-family: var(--vscode-editor-font-family, monospace);
-	margin-top: 2px;
+	font-family: var(--ins-mono, var(--vscode-editor-font-family, monospace));
+	font-variant-numeric: tabular-nums;
+	line-height: 1.35;
+	white-space: normal;
+	overflow-wrap: anywhere;
 }
 
+/* ---------- Segmented Pill Tabs (Apple / Meta style) ---------- */
 .emb-tabs {
-	display: flex;
-	gap: 6px;
-	border-bottom: 1px solid var(--vscode-panel-border, rgba(128, 128, 128, 0.2));
-	padding-bottom: 6px;
+	display: inline-flex;
+	flex-wrap: wrap;
+	align-items: center;
+	align-self: flex-start;
+	gap: 2px;
+	padding: 3px;
+	border-radius: var(--ins-radius-md, 8px);
+	background: var(--ins-surface-2, rgba(128, 128, 128, 0.1));
+	border: 1px solid var(--ins-border-subtle, rgba(128, 128, 128, 0.18));
+	flex-shrink: 0;
 }
 
 .emb-tab {
 	background: transparent;
 	border: 1px solid transparent;
-	color: inherit;
-	padding: 4px 10px;
-	border-radius: 4px;
+	color: var(--ins-fg-muted, #999);
+	padding: 4px 11px;
+	border-radius: 6px;
 	cursor: pointer;
 	font-size: 12px;
+	font-weight: 500;
+	font-variant-numeric: tabular-nums;
+	transition: background-color 110ms var(--ins-ease, ease), color 110ms var(--ins-ease, ease);
+}
+
+.emb-tab:hover {
+	color: var(--ins-fg, #e0e0e0);
+	background: color-mix(in srgb, var(--ins-fg, #ccc) 6%, transparent);
 }
 
 .emb-tab.active {
 	background: var(--vscode-button-background, #0e639c);
-	color: var(--vscode-button-foreground, #fff);
+	color: var(--vscode-button-foreground, #ffffff);
+}
+
+/* ---------- Section Card & Multi-Column Regions / Protocol Bars ---------- */
+.emb-regions-box,
+.emb-section-card {
+	display: flex;
+	flex-direction: column;
+	flex-shrink: 0;
+	border-radius: var(--ins-radius-md, 8px);
+	border: 1px solid var(--ins-border, rgba(128, 128, 128, 0.2));
+	background: var(--ins-bg, #1e1e1e);
+	overflow: hidden;
+}
+
+.emb-section-head {
+	display: flex;
+	align-items: center;
+	gap: 8px;
+	min-height: 30px;
+	padding: 4px 12px;
+	background: var(--ins-surface-1, rgba(128, 128, 128, 0.06));
+	border-bottom: 1px solid var(--ins-border-subtle, rgba(128, 128, 128, 0.18));
+}
+
+.emb-section-title {
+	font-size: 11px;
+	font-weight: 600;
+	text-transform: uppercase;
+	letter-spacing: 0.04em;
+	color: var(--ins-fg-muted, #999);
+}
+
+.emb-count-badge {
+	display: inline-flex;
+	align-items: center;
+	justify-content: center;
+	min-width: 18px;
+	height: 16px;
+	padding: 0 6px;
+	border-radius: var(--ins-radius-pill, 999px);
+	font-size: 10.5px;
+	font-family: var(--ins-mono, monospace);
+	font-variant-numeric: tabular-nums;
+	background: var(--ins-surface-2, rgba(128, 128, 128, 0.14));
+	color: var(--ins-fg-muted, #999);
+}
+
+.emb-section-card > .emb-table-wrap {
+	border: none;
+	border-radius: 0;
+	max-height: 280px;
+	overflow: auto;
 }
 
 .emb-bars {
 	display: flex;
 	flex-direction: column;
 	gap: 6px;
+	flex-shrink: 0;
 }
 
-.emb-bar-row {
+.emb-bars-grid {
 	display: grid;
-	grid-template-columns: 110px 1fr 190px;
-	align-items: center;
-	gap: 10px;
-	font-size: 12px;
+	grid-template-columns: repeat(auto-fit, minmax(260px, 1fr));
+	gap: 9px 14px;
+	max-height: min(32vh, 220px);
+	overflow-y: auto;
+	padding: 10px 12px;
+}
+
+.emb-bar-card {
+	display: flex;
+	flex-direction: column;
+	gap: 5px;
+	min-width: 0;
+	padding: 7px 9px;
+	border-radius: 6px;
+	background: color-mix(in srgb, var(--ins-fg, #ccc) 3%, transparent);
+	border: 1px solid var(--ins-border-subtle, rgba(128, 128, 128, 0.14));
+}
+
+.emb-bar-head {
+	display: flex;
+	flex-wrap: wrap;
+	align-items: baseline;
+	justify-content: space-between;
+	gap: 2px 8px;
+	font-size: 11.5px;
+	line-height: 1.35;
+	min-width: 0;
+}
+
+.emb-bar-head .emb-bar-name {
+	white-space: normal;
+	overflow-wrap: anywhere;
+	min-width: 0;
+}
+
+.emb-bar-head .emb-bar-meta {
+	flex-shrink: 0;
+	white-space: nowrap;
+	margin-left: auto;
 }
 
 .emb-bar-name {
-	font-family: var(--vscode-editor-font-family, monospace);
+	font-family: var(--ins-mono, monospace);
 	font-weight: 600;
-	overflow: hidden;
-	text-overflow: ellipsis;
 }
 
 .emb-bar-track {
-	height: 8px;
-	border-radius: 4px;
-	background: rgba(128, 128, 128, 0.18);
+	height: 6px;
+	border-radius: var(--ins-radius-pill, 999px);
+	background: color-mix(in srgb, var(--ins-fg, #ccc) 13%, transparent);
 	overflow: hidden;
 }
 
 .emb-bar-fill {
 	height: 100%;
-	background: var(--vscode-progressBar-background, #0e70c0);
+	border-radius: var(--ins-radius-pill, 999px);
+	background: var(--ins-blue, var(--vscode-progressBar-background, #0e70c0));
+	transition: width 180ms var(--ins-ease, ease);
+}
+
+.emb-bar-fill-warn {
+	background: var(--ins-amber, #d29922);
+}
+
+.emb-bar-fill-high {
+	background: var(--ins-red, #f85149);
 }
 
 .emb-bar-meta {
-	font-family: var(--vscode-editor-font-family, monospace);
+	font-family: var(--ins-mono, monospace);
 	font-size: 11px;
-	opacity: 0.85;
+	font-variant-numeric: tabular-nums;
+	color: var(--ins-fg-muted, #999);
 	text-align: right;
 }
 
+/* ---------- Data Tables ---------- */
 .emb-table-wrap {
+	flex-shrink: 0;
 	overflow-x: auto;
-	border: 1px solid var(--vscode-panel-border, rgba(128, 128, 128, 0.2));
-	border-radius: 6px;
+	border: 1px solid var(--ins-border, rgba(128, 128, 128, 0.2));
+	border-radius: var(--ins-radius-md, 8px);
+	background: var(--ins-bg, #1e1e1e);
+}
+
+.emb-table-fill {
+	flex: 1 1 220px;
+	min-height: 200px;
+	overflow: auto;
 }
 
 .emb-table {
 	width: 100%;
 	border-collapse: collapse;
 	font-size: 12px;
-	font-family: var(--vscode-editor-font-family, monospace);
+	font-family: var(--ins-mono, monospace);
+	font-variant-numeric: tabular-nums;
 }
 
 .emb-table th,
 .emb-table td {
 	text-align: left;
-	padding: 5px 8px;
-	border-bottom: 1px solid rgba(128, 128, 128, 0.14);
+	padding: 6px 10px;
+	border-bottom: 1px solid var(--ins-border-subtle, rgba(128, 128, 128, 0.14));
 	white-space: nowrap;
 }
 
 .emb-table th {
-	background: var(--vscode-sideBar-background, rgba(128, 128, 128, 0.08));
+	background: var(--ins-surface-1, #252526);
+	color: var(--ins-fg-muted, #999);
+	font-family: var(--vscode-font-family, inherit);
+	font-size: 10.5px;
 	font-weight: 600;
+	text-transform: uppercase;
+	letter-spacing: 0.04em;
 	position: sticky;
 	top: 0;
+	z-index: 2;
+	border-bottom: 1px solid var(--ins-border, rgba(128, 128, 128, 0.22));
+}
+
+.emb-table tbody tr:nth-child(even) {
+	background: color-mix(in srgb, var(--ins-fg, #ccc) 2%, transparent);
+}
+
+.emb-table tbody tr:hover {
+	background: var(--ins-surface-hover, rgba(128, 128, 128, 0.1));
+}
+
+.emb-table tbody tr:last-child td {
+	border-bottom: none;
+}
+
+.emb-empty-tr:hover {
+	background: transparent !important;
+}
+
+.emb-empty-td {
+	text-align: center !important;
+	padding: 20px 12px !important;
+	color: var(--ins-fg-muted, #999);
+	font-family: var(--vscode-font-family, inherit);
+	font-style: italic;
 }
 
 .emb-cap {
-	padding: 6px 10px;
+	padding: 6px 12px;
 	font-size: 11px;
-	opacity: 0.72;
+	color: var(--ins-fg-muted, #999);
+	background: var(--ins-surface-1, transparent);
+	border-top: 1px solid var(--ins-border-subtle, rgba(128, 128, 128, 0.16));
 }
 
+/* ---------- Semantic Badges ---------- */
 .emb-badge {
-	display: inline-block;
-	padding: 1px 6px;
-	border-radius: 3px;
-	font-size: 11px;
-	background: rgba(128, 128, 128, 0.2);
+	display: inline-flex;
+	align-items: center;
+	padding: 1px 7px;
+	border-radius: var(--ins-radius-pill, 999px);
+	font-size: 10.5px;
+	font-weight: 600;
+	background: color-mix(in srgb, var(--ins-fg, #ccc) 11%, transparent);
+	color: var(--ins-fg, #ccc);
 }
 
 .emb-badge-y {
-	background: rgba(46, 160, 67, 0.22);
-	color: #3fb950;
+	background: color-mix(in srgb, var(--ins-green, #3fb950) 18%, transparent);
+	color: var(--ins-green, #3fb950);
 }
 
 .emb-badge-m {
-	background: rgba(210, 153, 34, 0.22);
-	color: #d29922;
+	background: color-mix(in srgb, var(--ins-amber, #d29922) 20%, transparent);
+	color: var(--ins-amber, #d29922);
 }
 
 .emb-badge-n {
-	background: rgba(139, 148, 158, 0.18);
-	opacity: 0.75;
+	background: color-mix(in srgb, var(--ins-fg-muted, #8b949e) 14%, transparent);
+	color: var(--ins-fg-muted, #8b949e);
 }
 
+/* ---------- CMSIS-SVD Master-Detail Split ---------- */
 .emb-svd-split {
 	display: grid;
-	grid-template-columns: 220px 1fr;
+	grid-template-columns: 232px minmax(0, 1fr);
 	gap: 12px;
-	min-height: 360px;
+	flex: 1 1 280px;
+	min-height: 260px;
 }
 
 .emb-svd-list {
 	display: flex;
 	flex-direction: column;
 	gap: 2px;
-	max-height: 600px;
+	min-height: 0;
+	max-height: 100%;
 	overflow-y: auto;
-	border: 1px solid var(--vscode-panel-border, rgba(128, 128, 128, 0.2));
-	border-radius: 6px;
-	padding: 4px;
+	background: var(--ins-surface-1, rgba(128, 128, 128, 0.04));
+	border: 1px solid var(--ins-border, rgba(128, 128, 128, 0.2));
+	border-radius: var(--ins-radius-md, 8px);
+	padding: 5px;
 }
 
 .emb-svd-item {
 	display: flex;
+	flex-wrap: wrap;
 	justify-content: space-between;
+	align-items: baseline;
+	gap: 2px 8px;
 	background: transparent;
 	border: none;
 	color: inherit;
-	padding: 4px 6px;
-	border-radius: 4px;
+	padding: 5px 8px;
+	border-radius: 5px;
 	cursor: pointer;
 	font-size: 12px;
-	font-family: var(--vscode-editor-font-family, monospace);
+	text-align: left;
+	font-family: var(--ins-mono, monospace);
+	transition: background-color 90ms var(--ins-ease, ease);
+}
+
+.emb-svd-item:hover {
+	background: var(--ins-surface-hover, rgba(128, 128, 128, 0.1));
 }
 
 .emb-svd-item.active {
-	background: var(--vscode-list-activeSelectionBackground, rgba(14, 99, 156, 0.35));
+	background: var(--ins-surface-active, rgba(14, 99, 156, 0.26));
+	box-shadow: inset 2px 0 0 var(--ins-accent, #0078d4);
+}
+
+.emb-svd-pname {
+	white-space: normal;
+	overflow-wrap: anywhere;
+	font-weight: 500;
 }
 
 .emb-svd-paddr {
-	opacity: 0.7;
+	color: var(--ins-fg-muted, #999);
 	font-size: 11px;
+	flex-shrink: 0;
+	margin-left: auto;
 }
 
 .emb-svd-detail {
@@ -204,47 +432,182 @@
 	flex-direction: column;
 	gap: 10px;
 	min-width: 0;
+	min-height: 0;
+	overflow: auto;
 }
 
 .emb-svd-header {
-	font-size: 12px;
+	font-size: 12.5px;
 	font-weight: 600;
+	padding: 6px 10px;
+	border-radius: 6px;
+	background: var(--ins-surface-1, rgba(128, 128, 128, 0.06));
+	border: 1px solid var(--ins-border-subtle, rgba(128, 128, 128, 0.18));
+	flex-shrink: 0;
+}
+
+.emb-svd-reg-table {
+	max-height: 280px;
+	overflow: auto;
 }
 
 .emb-svd-decoder {
 	display: flex;
 	flex-direction: column;
-	gap: 6px;
+	gap: 8px;
+	padding: 10px 12px;
+	border-radius: var(--ins-radius-md, 8px);
+	background: var(--ins-surface-1, rgba(128, 128, 128, 0.05));
+	border: 1px solid var(--ins-border, rgba(128, 128, 128, 0.2));
+	flex-shrink: 0;
 }
 
 .emb-svd-decoder-bar {
 	display: flex;
 	align-items: center;
-	gap: 10px;
+	flex-wrap: wrap;
+	gap: 8px 10px;
 	font-size: 12px;
 }
 
 .emb-svd-val {
-	max-width: 180px;
-	font-family: var(--vscode-editor-font-family, monospace);
+	max-width: 190px;
+	font-family: var(--ins-mono, monospace);
 }
 
 .emb-link {
 	background: transparent;
 	border: none;
-	color: var(--vscode-textLink-foreground, #3794ff);
+	color: var(--ins-link, #3794ff);
 	cursor: pointer;
 	padding: 0;
 	font: inherit;
+	text-decoration: none;
+}
+
+.emb-link:hover {
 	text-decoration: underline;
 }
 
 .emb-link.active {
 	font-weight: 700;
+	text-decoration: underline;
 }
 
 .emb-spark {
-	color: var(--vscode-charts-blue, #3794ff);
+	color: var(--ins-blue, #3794ff);
 	display: inline-flex;
 	align-items: center;
+}
+
+/* ==========================================================================
+ * 2D Container Queries for All 8 Embedded Views (Width + Height)
+ * ========================================================================== */
+
+/* --- Width <= 720px: Narrow split panes --- */
+@container inspector (max-width: 720px) {
+	.emb-body {
+		padding: 10px 12px 14px;
+		gap: 10px;
+	}
+
+	.emb-kpis {
+		grid-template-columns: repeat(auto-fit, minmax(125px, 1fr));
+		gap: 6px;
+	}
+
+	.emb-bars-grid {
+		grid-template-columns: repeat(auto-fit, minmax(190px, 1fr));
+		gap: 6px 10px;
+		padding: 8px 10px;
+	}
+
+	/* SVD master-detail stacks vertically cleanly */
+	.emb-svd-split {
+		grid-template-columns: 1fr;
+		grid-template-rows: minmax(120px, 170px) minmax(0, 1fr);
+	}
+}
+
+/* --- Width <= 480px: Ultra-narrow panes --- */
+@container inspector (max-width: 480px) {
+	.emb-bars-grid {
+		grid-template-columns: 1fr;
+	}
+
+	.emb-tabs {
+		width: 100%;
+	}
+
+	.emb-tab {
+		flex: 1 1 auto;
+		text-align: center;
+		padding: 4px 8px;
+		font-size: 11.5px;
+	}
+}
+
+/* --- Height <= 540px: Compact-height windows --- */
+@container inspector (max-height: 540px) {
+	.emb-body {
+		padding: 8px 12px 12px;
+		gap: 8px;
+	}
+
+	.emb-kpi {
+		padding: 5px 9px;
+		gap: 1px;
+	}
+
+	.emb-kpi-val {
+		font-size: 12px;
+	}
+
+	.emb-bars-grid {
+		max-height: min(26vh, 142px);
+		padding: 7px 10px;
+		gap: 6px 10px;
+	}
+
+	.emb-bar-card {
+		padding: 4px 7px;
+		gap: 3px;
+	}
+
+	.emb-table-fill {
+		min-height: 150px;
+	}
+
+	.emb-svd-reg-table {
+		max-height: 170px;
+	}
+}
+
+/* --- Height <= 400px: Ultra-short panes (e.g. horizontal split) --- */
+@container inspector (max-height: 400px) {
+	.emb-kpis {
+		display: flex;
+		flex-wrap: wrap;
+		gap: 5px;
+	}
+
+	.emb-kpi {
+		flex-direction: row;
+		align-items: baseline;
+		gap: 6px;
+		padding: 3px 8px;
+	}
+
+	.emb-bars-grid {
+		max-height: 96px;
+	}
+
+	.emb-table-fill {
+		min-height: 120px;
+	}
+
+	.emb-table th,
+	.emb-table td {
+		padding: 4px 8px;
+	}
 }

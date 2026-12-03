@@ -10,6 +10,7 @@
 // (WorkbenchMounts) as the five form factors arrive.
 import '@vscode/codicons/dist/codicon.css';
 import '../../workbench/shell.css';
+import '../../platform/ui/inspector.css';
 
 import { bootStage } from '../../platform/ipc/app';
 import { commands } from '../../platform/commands';

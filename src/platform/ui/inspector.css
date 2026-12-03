@@ -1,0 +1,570 @@
+/* ==========================================================================
+ * Unified Inspector Design System (Apple HIG + Google Material 3 + Meta UI)
+ * Applies to all 13 structured engineering & data inspectors:
+ *   CAN Trace (.blf/.asc), DBC (.dbc), ELF (.elf/.axf/.o/.so),
+ *   Linker Map (.map), Firmware (.hex/.srec/.mot/.uf2), CMSIS-SVD (.svd),
+ *   Kconfig (.config/Kconfig), U-Boot FIT (.itb/.its), Device Tree (.dts/.dtb),
+ *   ASAM MDF (.mf4/.mdf), ASAM ASAP2 (.a2l), Packet Capture (.pcap/.pcapng),
+ *   Memory Dump (.dmp/.mdmp), Data Table (.csv/.tsv).
+ *
+ * Principles:
+ *   1. Crisp tonal surface hierarchy + 1px hairlines (VS Code theme-native, Dark/Light/HC).
+ *   2. Tabular numerals, clean typographic scale, high-density scannable telemetry.
+ *   3. True 2D responsiveness via CSS Container Queries (both width AND height) so
+ *      split panes, narrow columns, and short windows never clip, truncate, or hide data.
+ * ========================================================================== */
+
+:root {
+	--ins-bg: var(--vscode-editor-background, #1e1e1e);
+	--ins-fg: var(--vscode-editor-foreground, #cccccc);
+	--ins-fg-muted: var(--vscode-descriptionForeground, #999999);
+	--ins-surface-1: var(--vscode-sideBar-background, color-mix(in srgb, var(--ins-fg) 3%, var(--ins-bg)));
+	--ins-surface-2: color-mix(in srgb, var(--ins-fg) 5.5%, var(--ins-bg));
+	--ins-surface-hover: var(--vscode-list-hoverBackground, color-mix(in srgb, var(--ins-fg) 8%, transparent));
+	--ins-surface-active: color-mix(in srgb, var(--vscode-focusBorder, #0078d4) 16%, transparent);
+	--ins-border: var(--vscode-panel-border, color-mix(in srgb, var(--ins-fg) 16%, transparent));
+	--ins-border-subtle: color-mix(in srgb, var(--ins-border) 56%, transparent);
+	--ins-accent: var(--vscode-focusBorder, #0078d4);
+	--ins-link: var(--vscode-textLink-foreground, #3794ff);
+	--ins-blue: var(--vscode-charts-blue, #3794ff);
+	--ins-green: var(--vscode-charts-green, #3fb950);
+	--ins-amber: var(--vscode-charts-orange, #d29922);
+	--ins-red: var(--vscode-errorForeground, #f85149);
+	--ins-purple: var(--vscode-charts-purple, #b180d7);
+	--ins-mono: var(--vscode-editor-font-family, ui-monospace, SFMono-Regular, Menlo, Consolas, monospace);
+	--ins-radius-sm: 4px;
+	--ins-radius-md: 8px;
+	--ins-radius-lg: 10px;
+	--ins-radius-pill: 999px;
+	--ins-ease: cubic-bezier(0.2, 0, 0, 1);
+}
+
+/* Enable 2D container queries (width + height) on every inspector viewport */
+:is(.emb-view, .elf-view, .dbc-view, .dt-view, .dump-view, .csv-view, .can-log-view, .can-raw-view) {
+	container-type: size;
+	container-name: inspector;
+	background: var(--ins-bg);
+	color: var(--ins-fg);
+}
+
+/* ---------- Shared Unified Toolbar Polish (Apple/Meta/Material 3) ---------- */
+:is(.emb-view, .dbc-view, .dt-view, .dump-view, .csv-view) > .hex-toolbar.can-toolbar {
+	display: flex;
+	align-items: center;
+	gap: 8px;
+	min-height: 40px;
+	padding: 6px 14px;
+	flex: none;
+	background: var(--ins-surface-1);
+	border-bottom: 1px solid var(--ins-border);
+}
+
+:is(.emb-view, .dbc-view, .dt-view, .dump-view, .csv-view) > .hex-toolbar.can-toolbar .can-path {
+	font-family: var(--ins-mono);
+	font-size: 11.5px;
+	color: var(--ins-fg-muted);
+	flex: 1 1 140px;
+	min-width: 0;
+}
+
+:is(.emb-view, .dbc-view, .dt-view, .dump-view, .csv-view) > .hex-toolbar.can-toolbar .can-live {
+	flex: 0 1 auto;
+	padding: 2px 9px;
+	border-radius: var(--ins-radius-pill);
+	background: var(--ins-surface-2);
+	border: 1px solid var(--ins-border-subtle);
+	font-size: 11px;
+	font-variant-numeric: tabular-nums;
+	color: var(--ins-fg-muted);
+	white-space: normal;
+	overflow: visible;
+}
+
+:is(.emb-view, .dbc-view, .dt-view) .dbc-search {
+	flex: 0 1 240px;
+	width: auto;
+	min-width: 130px;
+	height: 26px;
+	margin-left: 0;
+	padding: 0 10px;
+	border-radius: 6px;
+	border: 1px solid var(--vscode-input-border, var(--ins-border));
+	background: var(--vscode-input-background, var(--ins-surface-2));
+	color: var(--vscode-input-foreground, var(--ins-fg));
+	font-size: 12px;
+	transition: border-color 120ms var(--ins-ease), background-color 120ms var(--ins-ease);
+}
+
+:is(.emb-view, .dbc-view, .dt-view) .dbc-search:focus {
+	outline: none;
+	border-color: var(--ins-accent);
+}
+
+:is(.emb-view, .dbc-view, .dt-view, .dump-view, .csv-view) > .hex-toolbar .button.can-text {
+	height: 26px;
+	padding: 0 10px;
+	border-radius: 6px;
+	font-size: 12px;
+	font-weight: 500;
+}
+
+/* ---------- DBC Viewer (.dbc) Elevation & 2D Responsiveness ---------- */
+.dbc-body {
+	display: grid;
+	grid-template-columns: minmax(270px, 38%) minmax(0, 1fr);
+	min-height: 0;
+	flex: 1;
+}
+
+.dbc-list {
+	background: color-mix(in srgb, var(--ins-surface-1) 55%, var(--ins-bg));
+	border-right: 1px solid var(--ins-border);
+	overflow-x: auto;
+}
+
+.dbc-list-head {
+	background: var(--ins-surface-1);
+	border-bottom: 1px solid var(--ins-border);
+	padding: 6px 12px;
+	font-size: 10.5px;
+	font-weight: 600;
+	text-transform: uppercase;
+	letter-spacing: 0.04em;
+	color: var(--ins-fg-muted);
+}
+
+.dbc-row {
+	padding: 5px 12px;
+	font-size: 12px;
+	border-bottom: 1px solid var(--ins-border-subtle);
+	align-items: start;
+	transition: background-color 90ms var(--ins-ease);
+}
+
+.dbc-row:hover {
+	background: var(--ins-surface-hover);
+}
+
+.dbc-row-on {
+	background: var(--ins-surface-active);
+	color: var(--ins-fg);
+	box-shadow: inset 2px 0 0 var(--ins-accent);
+}
+
+.dbc-row .dbc-cell,
+.dbc-sig-row .dbc-cell,
+.dbc-decode-row .dbc-cell {
+	white-space: normal;
+	overflow: visible;
+	text-overflow: clip;
+	overflow-wrap: anywhere;
+	line-height: 1.35;
+}
+
+.dbc-detail {
+	padding: 14px 18px 22px;
+	display: flex;
+	flex-direction: column;
+	gap: 12px;
+}
+
+.dbc-detail-title {
+	padding-bottom: 10px;
+	border-bottom: 1px solid var(--ins-border-subtle);
+	margin-bottom: 0;
+}
+
+.dbc-title-name {
+	font-size: 16px;
+	font-weight: 600;
+	letter-spacing: -0.015em;
+}
+
+.dbc-signals {
+	border: 1px solid var(--ins-border);
+	border-radius: var(--ins-radius-md);
+	overflow-x: auto;
+	overflow-y: visible;
+	margin-bottom: 0;
+	background: var(--ins-bg);
+}
+
+.dbc-sig-head,
+.dbc-sig-row {
+	min-width: 620px;
+}
+
+.dbc-sig-head {
+	background: var(--ins-surface-1);
+	padding: 6px 12px;
+	font-size: 10.5px;
+	font-weight: 600;
+	text-transform: uppercase;
+	letter-spacing: 0.04em;
+	border-bottom: 1px solid var(--ins-border);
+}
+
+.dbc-sig-row {
+	padding: 5px 12px;
+	border-bottom: 1px solid var(--ins-border-subtle);
+	font-variant-numeric: tabular-nums;
+	align-items: start;
+	transition: background-color 80ms var(--ins-ease);
+}
+
+.dbc-sig-row:nth-child(even) {
+	background: color-mix(in srgb, var(--ins-fg) 2%, transparent);
+}
+
+.dbc-sig-row:hover {
+	background: var(--ins-surface-hover);
+}
+
+.dbc-sig-row:last-child {
+	border-bottom: none;
+}
+
+.dbc-decode {
+	border: 1px solid var(--ins-border);
+	border-radius: var(--ins-radius-md);
+	padding: 12px 14px;
+	background: var(--ins-surface-1);
+}
+
+.dbc-decode-title {
+	font-size: 11px;
+	font-weight: 600;
+	text-transform: uppercase;
+	letter-spacing: 0.04em;
+	color: var(--ins-fg-muted);
+	margin-bottom: 8px;
+}
+
+.dbc-decode-id,
+.dbc-decode-data {
+	height: 26px;
+	border-radius: 6px;
+	border: 1px solid var(--vscode-input-border, var(--ins-border));
+	background: var(--vscode-input-background, var(--ins-bg));
+	padding: 0 8px;
+}
+
+.dbc-decode-id:focus,
+.dbc-decode-data:focus {
+	outline: none;
+	border-color: var(--ins-accent);
+}
+
+.dbc-decode-row {
+	padding: 4px 8px;
+	border-radius: var(--ins-radius-sm);
+	font-variant-numeric: tabular-nums;
+}
+
+.dbc-decode-row:nth-child(even) {
+	background: color-mix(in srgb, var(--ins-fg) 3.5%, transparent);
+}
+
+/* ---------- Device Tree Viewer (.dts/.dtsi/.dtb) Elevation ---------- */
+.dt-scroll {
+	padding: 12px 16px 24px;
+	font-size: 12.5px;
+}
+
+.dt-reserve {
+	padding: 8px 12px;
+	margin-bottom: 10px;
+	border-radius: var(--ins-radius-md);
+	background: var(--ins-surface-1);
+	border: 1px solid var(--ins-border);
+	align-items: center;
+	gap: 6px 10px;
+}
+
+.dt-reserve-label {
+	font-size: 10.5px;
+	text-transform: uppercase;
+	letter-spacing: 0.04em;
+	color: var(--ins-fg-muted);
+}
+
+.dt-reserve-pair {
+	padding: 1px 7px;
+	border-radius: var(--ins-radius-sm);
+	background: var(--ins-surface-2);
+	border: 1px solid var(--ins-border-subtle);
+	font-size: 11.5px;
+	color: var(--ins-fg);
+}
+
+.dt-node-row {
+	padding: 2px 6px;
+	border-radius: var(--ins-radius-sm);
+	transition: background-color 80ms var(--ins-ease);
+}
+
+.dt-node-row:hover {
+	background: var(--ins-surface-hover);
+}
+
+.dt-children {
+	border-left: 1px solid var(--ins-border-subtle);
+}
+
+.dt-prop {
+	padding: 2px 6px;
+	border-radius: var(--ins-radius-sm);
+	align-items: baseline;
+	flex-wrap: wrap;
+}
+
+.dt-prop:hover {
+	background: color-mix(in srgb, var(--ins-fg) 3.5%, transparent);
+}
+
+.dt-prop-name {
+	font-family: var(--ins-mono);
+	font-size: 12px;
+	flex: none;
+}
+
+.dt-prop-value {
+	white-space: normal;
+	overflow: visible;
+	text-overflow: clip;
+	overflow-wrap: anywhere;
+	line-height: 1.4;
+}
+
+/* ---------- Memory Dump Viewer (.dmp/.mdmp) Elevation ---------- */
+.dump-overview {
+	padding: 6px 14px;
+	gap: 4px 12px;
+	background: color-mix(in srgb, var(--ins-surface-1) 60%, var(--ins-bg));
+	border-bottom: 1px solid var(--ins-border);
+}
+
+.dump-filter-row,
+.dump-extract-row {
+	padding: 6px 14px;
+	gap: 6px 8px;
+	background: var(--ins-bg);
+	border-bottom: 1px solid var(--ins-border-subtle);
+}
+
+.dump-query,
+.dump-min,
+.dump-out {
+	height: 24px;
+	border-radius: 5px;
+	padding: 0 8px;
+}
+
+.dump-head,
+.dump-row {
+	min-width: 680px;
+}
+
+.dump-head {
+	height: 28px;
+	background: var(--ins-surface-1);
+	border-bottom: 1px solid var(--ins-border);
+	font-size: 10.5px;
+	font-weight: 600;
+}
+
+.dump-row {
+	height: 24px;
+	line-height: 24px;
+	transition: background-color 80ms var(--ins-ease);
+}
+
+.dump-preview-pane {
+	background: color-mix(in srgb, var(--ins-surface-1) 45%, var(--ins-bg));
+	border-left: 1px solid var(--ins-border);
+}
+
+.dump-preview-head {
+	padding: 8px 12px;
+	background: var(--ins-surface-1);
+	border-bottom: 1px solid var(--ins-border);
+}
+
+/* ---------- CAN Trace (.blf/.asc) & Data Table (.csv/.tsv) Polish ---------- */
+.can-log-view:not([data-compact]) .can-section {
+	border-radius: var(--ins-radius-md);
+	border-color: var(--ins-border);
+}
+
+.can-log-view:not([data-compact]) .can-section-head {
+	padding: 6px 12px;
+	background: var(--ins-surface-1);
+	font-size: 10.5px;
+	font-weight: 600;
+}
+
+.can-log-view:not([data-compact]) .can-summary {
+	border-radius: var(--ins-radius-md);
+	background: var(--ins-surface-1);
+	border-color: var(--ins-border);
+	padding: 8px 12px;
+}
+
+.can-log-view:not([data-compact]) .can-table {
+	overflow-x: auto;
+}
+
+.csv-view .csv-head-wrap {
+	background: var(--ins-surface-1);
+	border-bottom: 1px solid var(--ins-border);
+	font-weight: 600;
+}
+
+.csv-view .csv-plot-bar {
+	padding: 6px 10px;
+	border-radius: var(--ins-radius-md);
+	background: var(--ins-surface-1);
+	border: 1px solid var(--ins-border);
+}
+
+/* ==========================================================================
+ * 2D Container Query Breakpoints (Width + Height)
+ * Adapts seamlessly inside split panes, narrow panels, and short windows.
+ * ========================================================================== */
+
+/* --- Width <= 820px: Medium-narrow split panes --- */
+@container inspector (max-width: 820px) {
+	:is(.emb-view, .dbc-view, .dt-view, .dump-view, .csv-view) > .hex-toolbar.can-toolbar {
+		flex-wrap: wrap;
+		padding: 6px 10px;
+		gap: 6px;
+	}
+
+	:is(.emb-view, .dbc-view, .dt-view, .dump-view, .csv-view) > .hex-toolbar.can-toolbar .can-path {
+		flex: 1 1 180px;
+	}
+
+	:is(.emb-view, .dbc-view, .dt-view) .dbc-search {
+		flex: 1 1 180px;
+	}
+
+	/* CAN Dashboard stacks top left/right panes cleanly on narrow widths */
+	.can-log-view:not([data-compact]) .can-dash-top {
+		flex-direction: column;
+	}
+
+	.can-log-view:not([data-compact]) .can-dash-top > .can-sash.vertical {
+		display: none;
+	}
+
+	/* Dump Viewer stacks list over preview */
+	.dump-body {
+		grid-template-columns: 1fr;
+		grid-template-rows: minmax(0, 1fr) minmax(160px, 38%);
+	}
+
+	.dump-preview-pane {
+		border-left: none;
+		border-top: 1px solid var(--ins-border);
+	}
+}
+
+/* --- Width <= 700px: Narrow panes (master-detail stacks vertically) --- */
+@container inspector (max-width: 700px) {
+	.dbc-body {
+		grid-template-columns: 1fr;
+		grid-template-rows: minmax(150px, 36%) minmax(0, 1fr);
+	}
+
+	.dbc-list {
+		border-right: none;
+		border-bottom: 1px solid var(--ins-border);
+	}
+
+	.dbc-detail {
+		padding: 10px 12px 16px;
+	}
+
+	.dt-props {
+		padding-left: 20px;
+	}
+}
+
+/* --- Width <= 500px: Ultra-narrow panes --- */
+@container inspector (max-width: 500px) {
+	:is(.emb-view, .dbc-view, .dt-view, .dump-view, .csv-view) > .hex-toolbar.can-toolbar .can-live {
+		max-width: 100%;
+		white-space: normal;
+		overflow-wrap: anywhere;
+	}
+
+	.dbc-list-head,
+	.dbc-row {
+		min-width: 340px;
+	}
+
+	.dump-filter-row,
+	.dump-extract-row {
+		padding: 4px 10px;
+	}
+
+	.dump-query,
+	.dump-out {
+		min-width: 120px;
+		flex: 1 1 140px;
+	}
+}
+
+/* --- Height <= 520px: Compact-height windows / horizontal splits --- */
+@container inspector (max-height: 520px) {
+	:is(.emb-view, .dbc-view, .dt-view, .dump-view, .csv-view) > .hex-toolbar.can-toolbar {
+		min-height: 34px;
+		padding: 4px 10px;
+		gap: 6px;
+	}
+
+	.dbc-detail {
+		padding: 8px 12px 12px;
+		gap: 8px;
+	}
+
+	.dbc-decode {
+		padding: 8px 10px;
+	}
+
+	.dump-overview,
+	.dump-filter-row,
+	.dump-extract-row {
+		padding: 3px 10px;
+	}
+
+	.csv-view .csv-y-chips {
+		max-height: 46px;
+	}
+
+	.csv-view .csv-plot-pane {
+		padding: 6px 10px 8px;
+	}
+
+	.can-log-view:not([data-compact]) .can-pane {
+		padding: 6px 8px;
+		gap: 6px;
+	}
+
+	.can-log-view:not([data-compact]) .can-summary {
+		padding: 5px 10px;
+		gap: 4px 16px;
+	}
+}
+
+/* --- Height <= 380px: Ultra-short panes --- */
+@container inspector (max-height: 380px) {
+	.dump-overview {
+		padding: 2px 10px;
+		font-size: 10.5px;
+	}
+
+	.dbc-body {
+		grid-template-rows: minmax(110px, 34%) minmax(0, 1fr);
+	}
+}

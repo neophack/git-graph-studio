@@ -100,4 +100,54 @@ describe('Embedded Formats (Module 25)', () => {
 		expect(view.root.textContent).toContain('Enabled');
 		view.dispose();
 	});
+
+	it('renders Map regions in a multi-column grid and displays the Discarded tab table', async () => {
+		const regions = Array.from({ length: 24 }, (_, i) => ({
+			name: `REGION_${i}`,
+			origin: 0x08000000 + i * 0x10000,
+			length: 0x10000,
+			used: 0x4000,
+			attributes: 'rx',
+		}));
+		vi.mocked(invoke).mockResolvedValueOnce({
+			kind: 'map',
+			doc: {
+				format: 'map',
+				toolchain: 'GNU ld',
+				fileBytes: 8192,
+				totalRom: 65536,
+				totalRam: 16384,
+				totalOther: 0,
+				regions,
+				sections: [],
+				objects: [],
+				symbols: [],
+				discardedCount: 2,
+				discardedBytes: 512,
+				discarded: [
+					{ section: '.text.unused_fn', size: 256, object: 'foo.o' },
+					{ section: '.rodata.dead_str', size: 256, object: 'bar.o' },
+				],
+				warnings: [],
+			},
+		});
+
+		const view = new EmbeddedView('/tmp/firmware.map');
+		await new Promise((r) => setTimeout(r, 0));
+
+		const grid = view.root.querySelector('.emb-bars-grid');
+		expect(grid).not.toBeNull();
+		expect(grid!.querySelectorAll('.emb-bar-card')).toHaveLength(24);
+
+		const tabs = Array.from(view.root.querySelectorAll<HTMLButtonElement>('.emb-tab'));
+		const discardedTab = tabs.find((t) => t.textContent?.includes('Discarded (2)'));
+		expect(discardedTab).toBeDefined();
+		discardedTab!.click();
+
+		const tableWrap = view.root.querySelector('.emb-table-wrap.emb-table-fill');
+		expect(tableWrap).not.toBeNull();
+		expect(tableWrap!.textContent).toContain('.text.unused_fn');
+		expect(tableWrap!.textContent).toContain('.rodata.dead_str');
+		view.dispose();
+	});
 });

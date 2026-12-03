@@ -33,7 +33,13 @@ beforeEach(() => {
 
 describe('the file associations setting', () => {
 	it('defaults to the recommended formats', () => {
-		expect(DEFAULT_SETTINGS.fileAssociations).toEqual(['blf', 'asc', 'dbc', 'bin', 'hex', 'dmp', 'mdmp']);
+		expect(DEFAULT_SETTINGS.fileAssociations).toEqual([
+			'blf', 'asc', 'dbc', 'bin', 'hex', 'dmp', 'mdmp',
+			'elf', 'axf', 'map', 'dts', 'dtsi', 'dtb',
+			'ihex', 'srec', 's19', 's28', 's37', 'mot', 'uf2',
+			'svd', 'config', 'kconfig', 'defconfig',
+			'itb', 'its', 'mf4', 'mdf', 'a2l',
+		]);
 		expect(isSettingModified('fileAssociations')).toBe(false);
 	});
 

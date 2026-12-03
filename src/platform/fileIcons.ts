@@ -78,7 +78,16 @@ export function isDevTreeFile(name: string): boolean {
  *  ASAM MDF (.mf4/.mdf), ASAP2 (.a2l), and packet captures (.pcap/.pcapng). */
 export function isEmbeddedFile(name: string): boolean {
 	const lower = name.toLowerCase();
-	if (lower === '.config' || lower === 'defconfig' || lower === 'kconfig' || lower.startsWith('kconfig.') || lower.endsWith('_defconfig')) {
+	if (
+		lower === '.config' ||
+		lower.endsWith('.config') ||
+		lower === 'defconfig' ||
+		lower.endsWith('.defconfig') ||
+		lower === 'kconfig' ||
+		lower.startsWith('kconfig.') ||
+		lower.endsWith('.kconfig') ||
+		lower.endsWith('_defconfig')
+	) {
 		return true;
 	}
 	const dot = lower.lastIndexOf('.');
@@ -101,7 +110,8 @@ export function isEmbeddedFile(name: string): boolean {
 		ext === 'mdf' ||
 		ext === 'a2l' ||
 		ext === 'pcap' ||
-		ext === 'pcapng'
+		ext === 'pcapng' ||
+		ext === 'cap'
 	);
 }
 
@@ -114,7 +124,8 @@ export function isEmbeddedTextFile(name: string): boolean {
 		lower.endsWith('.mf4') ||
 		lower.endsWith('.mdf') ||
 		lower.endsWith('.pcap') ||
-		lower.endsWith('.pcapng')
+		lower.endsWith('.pcapng') ||
+		lower.endsWith('.cap')
 	);
 }
 

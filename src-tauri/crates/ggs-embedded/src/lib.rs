@@ -75,7 +75,9 @@ pub fn open_embedded(path: &Path) -> Result<EmbeddedDocument, String> {
     if name == ".config"
         || name == "kconfig"
         || name.starts_with("kconfig.")
+        || name.ends_with(".kconfig")
         || name.ends_with("_defconfig")
+        || name.ends_with(".defconfig")
         || name == "defconfig"
         || name.ends_with(".config")
     {

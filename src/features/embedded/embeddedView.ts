@@ -1,12 +1,12 @@
 // Unified interactive inspector for Module 25 (Embedded Formats):
-// - Linker Map (.map): regions with usage bars, sections, objects/libs, symbols, discarded.
+// - Linker Map (.map): multi-column regions with usage bars, sections, objects/libs, symbols, discarded.
 // - Firmware Image (.hex/.srec/.mot/.uf2): metadata, contiguous segments, CRC32 & hex preview.
 // - CMSIS-SVD (.svd): peripheral/register tree, bitfields, and live hex value decoder.
 // - Kconfig (.config/defconfig/Kconfig): state badges, section filter, depends/selects.
 // - U-Boot FIT (.itb/.its): images, load/entry addresses, hashes/signatures, configurations.
 // - ASAM MDF (.mf4/.mdf): channel groups, min/max/avg stats, inline SVG sparklines.
 // - ASAM ASAP2 (.a2l): measurements, characteristics, axis_pts, compu_methods.
-// - Packet Capture (.pcap/.pcapng): protocol distribution bars + packet table.
+// - Packet Capture (.pcap/.pcapng): multi-column protocol distribution bars + packet table.
 
 import './embedded.css';
 import {
@@ -29,6 +29,9 @@ export interface EmbeddedViewOptions {
 	onEditText?: () => void;
 }
 
+type KpiTone = 'default' | 'blue' | 'amber' | 'green' | 'red' | 'purple';
+type KpiItem = [label: string, val: string, tone?: KpiTone];
+
 const MAX_ROWS = 400;
 
 function fmtBytes(n: number): string {
@@ -44,6 +47,7 @@ function fmtHex(n?: number, width = 8): string {
 
 export class EmbeddedView {
 	readonly root: HTMLElement;
+	private readonly kindPill: HTMLElement;
 	private readonly liveText: HTMLElement;
 	private readonly search: HTMLInputElement;
 	private readonly body: HTMLElement;
@@ -55,6 +59,7 @@ export class EmbeddedView {
 	private disposed = false;
 
 	constructor(private readonly path: string, options: EmbeddedViewOptions = {}) {
+		this.kindPill = el('span', 'emb-kind-pill');
 		const pathChip = el('span', 'can-path', [this.path]);
 		pathChip.title = this.path;
 		this.liveText = el('span', 'can-live-text', ['Parsing…']);
@@ -65,7 +70,7 @@ export class EmbeddedView {
 		this.search.setAttribute('aria-label', 'Filter');
 		this.search.addEventListener('input', () => this.render());
 
-		const toolbar = el('div', 'hex-toolbar can-toolbar', [pathChip, live, this.search]);
+		const toolbar = el('div', 'hex-toolbar can-toolbar', [this.kindPill, pathChip, live, this.search]);
 		if (options.onEditText) {
 			const textBtn = el('button', 'button secondary can-text', [icon('edit'), ' Text']) as HTMLButtonElement;
 			textBtn.title = 'Open raw text form';
@@ -90,9 +95,32 @@ export class EmbeddedView {
 		}
 		if (this.disposed) return;
 		this.result = res;
+		this.root.dataset.kind = res.kind;
+		this.kindPill.textContent = this.kindLabelFor(res);
 		this.liveText.parentElement?.classList.remove('can-live-parsing');
 		this.liveText.textContent = this.badgeFor(res);
 		this.render();
+	}
+
+	private kindLabelFor(res: EmbeddedOpenResult): string {
+		switch (res.kind) {
+			case 'map':
+				return 'MAP';
+			case 'firmware':
+				return res.doc.variant.toUpperCase();
+			case 'svd':
+				return 'SVD';
+			case 'kconfig':
+				return 'KCONFIG';
+			case 'fit':
+				return 'FIT';
+			case 'mdf':
+				return res.doc.format.toUpperCase();
+			case 'a2l':
+				return 'A2L';
+			case 'pcap':
+				return res.doc.format.toUpperCase();
+		}
 	}
 
 	private badgeFor(res: EmbeddedOpenResult): string {
@@ -147,13 +175,16 @@ export class EmbeddedView {
 		}
 	}
 
-	private kpiStrip(items: [string, string][]): HTMLElement {
+	private kpiStrip(items: KpiItem[]): HTMLElement {
 		return el(
 			'div',
 			'emb-kpis',
-			items.map(([label, val]) =>
-				el('div', 'emb-kpi', [el('div', 'emb-kpi-label', [label]), el('div', 'emb-kpi-val', [val])])
-			)
+			items.map(([label, val, tone]) => {
+				const cls = tone && tone !== 'default' ? `emb-kpi emb-kpi-${tone}` : 'emb-kpi';
+				const valEl = el('div', 'emb-kpi-val', [val]);
+				valEl.title = val;
+				return el('div', cls, [el('div', 'emb-kpi-label', [label]), valEl]);
+			})
 		);
 	}
 
@@ -174,48 +205,78 @@ export class EmbeddedView {
 		);
 	}
 
-	private table(headers: string[], rows: (string | HTMLElement)[][]): HTMLElement {
+	private table(headers: string[], rows: (string | HTMLElement)[][], fill = false): HTMLElement {
 		const thead = el('thead', '', [el('tr', '', headers.map((h) => el('th', '', [h])))]);
 		const tbody = el(
 			'tbody',
 			'',
-			rows.slice(0, MAX_ROWS).map((cells) =>
-				el('tr', '', cells.map((c) => el('td', '', [c])))
-			)
+			rows.length > 0
+				? rows.slice(0, MAX_ROWS).map((cells) => el('tr', '', cells.map((c) => el('td', '', [c]))))
+				: [
+						el('tr', 'emb-empty-tr', [
+							(() => {
+								const td = el('td', 'emb-empty-td', ['No matching entries']) as HTMLTableCellElement;
+								td.colSpan = Math.max(1, headers.length);
+								return td;
+							})(),
+						]),
+					]
 		);
-		const wrap = el('div', 'emb-table-wrap', [el('table', 'emb-table', [thead, tbody])]);
+		const wrap = el('div', fill ? 'emb-table-wrap emb-table-fill' : 'emb-table-wrap', [
+			el('table', 'emb-table', [thead, tbody]),
+		]);
 		if (rows.length > MAX_ROWS) {
 			wrap.appendChild(el('div', 'emb-cap', [`Showing first ${MAX_ROWS} of ${rows.length.toLocaleString()} rows`]));
 		}
 		return wrap;
 	}
 
+	private sectionCard(title: string, count: number, content: HTMLElement): HTMLElement {
+		return el('div', 'emb-section-card', [
+			el('div', 'emb-section-head', [
+				el('span', 'emb-section-title', [title]),
+				el('span', 'emb-count-badge', [String(count)]),
+			]),
+			content,
+		]);
+	}
+
 	private renderMap(doc: MapDocument, q: string): void {
 		const nodes: HTMLElement[] = [
 			this.kpiStrip([
 				['Toolchain', doc.toolchain],
-				['ROM (Code+RO+Data)', fmtBytes(doc.totalRom)],
-				['RAM (Data+BSS)', fmtBytes(doc.totalRam)],
+				['ROM (Code+RO+Data)', fmtBytes(doc.totalRom), 'blue'],
+				['RAM (Data+BSS)', fmtBytes(doc.totalRam), 'amber'],
 				['Objects / Libs', String(doc.objects.length)],
-				['Discarded', `${doc.discardedCount} (${fmtBytes(doc.discardedBytes)})`],
+				['Discarded', `${doc.discardedCount} (${fmtBytes(doc.discardedBytes)})`, doc.discardedCount > 0 ? 'purple' : 'default'],
 			]),
 		];
 		if (doc.regions.length > 0) {
+			const cards = doc.regions.map((r) => {
+				const pct = r.length > 0 ? Math.min(100, (r.used / r.length) * 100) : 0;
+				const toneClass = pct >= 90 ? ' emb-bar-fill-high' : pct >= 75 ? ' emb-bar-fill-warn' : '';
+				const fill = el('div', `emb-bar-fill${toneClass}`);
+				fill.style.width = `${pct.toFixed(1)}%`;
+				const metaText = `${fmtBytes(r.used)} / ${fmtBytes(r.length)} (${pct.toFixed(1)}%)`;
+				const nameEl = el('span', 'emb-bar-name', [r.name]);
+				nameEl.title = r.name;
+				const metaEl = el('span', 'emb-bar-meta', [metaText]);
+				metaEl.title = metaText;
+				const card = el('div', 'emb-bar-card', [
+					el('div', 'emb-bar-head', [nameEl, metaEl]),
+					el('div', 'emb-bar-track', [fill]),
+				]);
+				card.title = `${r.name}: ${metaText}`;
+				return card;
+			});
 			nodes.push(
-				el(
-					'div',
-					'emb-bars',
-					doc.regions.map((r) => {
-						const pct = r.length > 0 ? Math.min(100, (r.used / r.length) * 100) : 0;
-						const fill = el('div', 'emb-bar-fill');
-						fill.style.width = `${pct.toFixed(1)}%`;
-						return el('div', 'emb-bar-row', [
-							el('span', 'emb-bar-name', [r.name]),
-							el('div', 'emb-bar-track', [fill]),
-							el('span', 'emb-bar-meta', [`${fmtBytes(r.used)} / ${fmtBytes(r.length)} (${pct.toFixed(1)}%)`]),
-						]);
-					})
-				)
+				el('div', 'emb-regions-box', [
+					el('div', 'emb-section-head', [
+						el('span', 'emb-section-title', ['Memory Regions']),
+						el('span', 'emb-count-badge', [String(doc.regions.length)]),
+					]),
+					el('div', 'emb-bars emb-bars-grid', cards),
+				])
 			);
 		}
 		nodes.push(
@@ -230,41 +291,41 @@ export class EmbeddedView {
 			const rows = doc.objects
 				.filter((o) => !q || o.object.toLowerCase().includes(q) || (o.archive ?? '').toLowerCase().includes(q))
 				.map((o) => [o.object, o.archive ?? '—', fmtBytes(o.code), fmtBytes(o.rodata), fmtBytes(o.data), fmtBytes(o.bss), fmtBytes(o.total)]);
-			nodes.push(this.table(['Object', 'Archive', 'Code', 'RO Data', 'Data', 'BSS', 'Total'], rows));
+			nodes.push(this.table(['Object', 'Archive', 'Code', 'RO Data', 'Data', 'BSS', 'Total'], rows, true));
 		} else if (this.activeTab === 1) {
 			const rows = doc.sections
 				.filter((s) => !q || s.name.toLowerCase().includes(q) || (s.region ?? '').toLowerCase().includes(q))
 				.map((s) => [s.name, s.kind, s.region ?? '—', fmtHex(s.vma), fmtHex(s.lma), fmtBytes(s.size)]);
-			nodes.push(this.table(['Section', 'Kind', 'Region', 'VMA', 'LMA', 'Size'], rows));
+			nodes.push(this.table(['Section', 'Kind', 'Region', 'VMA', 'LMA', 'Size'], rows, true));
 		} else if (this.activeTab === 2) {
 			const rows = doc.symbols
 				.filter((s) => !q || s.name.toLowerCase().includes(q) || s.object.toLowerCase().includes(q))
 				.map((s) => [s.name, fmtHex(s.address), fmtBytes(s.size), s.section, s.object]);
-			nodes.push(this.table(['Symbol', 'Address', 'Size', 'Section', 'Object'], rows));
+			nodes.push(this.table(['Symbol', 'Address', 'Size', 'Section', 'Object'], rows, true));
 		} else {
 			const rows = doc.discarded
 				.filter((d) => !q || d.section.toLowerCase().includes(q) || d.object.toLowerCase().includes(q))
 				.map((d) => [d.section, fmtBytes(d.size), d.object]);
-			nodes.push(this.table(['Discarded Section', 'Size', 'Object'], rows));
+			nodes.push(this.table(['Discarded Section', 'Size', 'Object'], rows, true));
 		}
 		this.body.replaceChildren(...nodes);
 	}
 
 	private renderFirmware(doc: FirmwareDocument, q: string): void {
-		const kpis: [string, string][] = [
-			['Format', doc.variant],
+		const kpis: KpiItem[] = [
+			['Format', doc.variant, 'blue'],
 			['Payload', fmtBytes(doc.payloadBytes)],
 			['Address Range', doc.minAddress !== undefined ? `${fmtHex(doc.minAddress)} – ${fmtHex(doc.maxAddress)}` : '—'],
 			['Entry Point', fmtHex(doc.entryPoint)],
-			['Checksums', doc.checksumErrors === 0 ? 'All valid' : `${doc.checksumErrors} errors`],
+			['Checksums', doc.checksumErrors === 0 ? 'All valid' : `${doc.checksumErrors} errors`, doc.checksumErrors === 0 ? 'green' : 'red'],
 		];
-		if (doc.familyId) kpis.push(['UF2 Family', doc.familyId]);
+		if (doc.familyId) kpis.push(['UF2 Family', doc.familyId, 'purple']);
 		const rows = doc.segments
 			.filter((s) => !q || fmtHex(s.address).toLowerCase().includes(q) || s.previewHex.toLowerCase().includes(q))
 			.map((s, i) => [String(i + 1), fmtHex(s.address), fmtBytes(s.size), fmtHex(s.crc32), s.previewHex]);
 		this.body.replaceChildren(
 			this.kpiStrip(kpis),
-			this.table(['#', 'Start Address', 'Size', 'CRC32', 'First 32 Bytes'], rows)
+			this.table(['#', 'Start Address', 'Size', 'CRC32', 'First 32 Bytes'], rows, true)
 		);
 	}
 
@@ -314,7 +375,9 @@ export class EmbeddedView {
 				});
 				return [btn, fmtHex(r.absoluteAddress), `+${fmtHex(r.addressOffset, 4)}`, `${r.size}b`, r.access, fmtHex(r.resetValue), r.description];
 			});
-			detail.appendChild(this.table(['Register', 'Address', 'Offset', 'Width', 'Access', 'Reset', 'Description'], regRows));
+			const regTable = this.table(['Register', 'Address', 'Offset', 'Width', 'Access', 'Reset', 'Description'], regRows);
+			regTable.classList.add('emb-svd-reg-table');
+			detail.appendChild(regTable);
 			if (curR) {
 				detail.appendChild(this.renderSvdDecoder(curR));
 			}
@@ -322,7 +385,7 @@ export class EmbeddedView {
 
 		this.body.replaceChildren(
 			this.kpiStrip([
-				['Device', `${doc.deviceName} (v${doc.version || '—'})`],
+				['Device', `${doc.deviceName} (v${doc.version || '—'})`, 'blue'],
 				['CPU', doc.cpu ? `${doc.cpu.name} ${doc.cpu.revision} (${doc.cpu.endian})` : '—'],
 				['Peripherals', String(doc.peripheralCount)],
 				['Registers', String(doc.registerCount)],
@@ -362,7 +425,7 @@ export class EmbeddedView {
 		input.addEventListener('input', update);
 		update();
 		return el('div', 'emb-svd-decoder', [
-			el('div', 'emb-svd-decoder-bar', [el('strong', '', [`Bitfield Decoder — ${reg.name}:`]), input]),
+			el('div', 'emb-svd-decoder-bar', [el('strong', '', [`Bitfield Decoder — ${reg.name}`]), input]),
 			outHost,
 		]);
 	}
@@ -387,11 +450,11 @@ export class EmbeddedView {
 			this.kpiStrip([
 				['Format', doc.format],
 				['Total', String(doc.totalEntries)],
-				['Enabled (y)', String(doc.enabledY)],
-				['Module (m)', String(doc.enabledM)],
+				['Enabled (y)', String(doc.enabledY), 'green'],
+				['Module (m)', String(doc.enabledM), 'amber'],
 				['Disabled (n)', String(doc.disabledN)],
 			]),
-			this.table(['Symbol', 'State', 'Value', 'Section', 'Line'], rows)
+			this.table(['Symbol', 'State', 'Value', 'Section', 'Line'], rows, true)
 		);
 	}
 
@@ -419,14 +482,22 @@ export class EmbeddedView {
 			]);
 		this.body.replaceChildren(
 			this.kpiStrip([
-				['Kind', doc.sourceKind.toUpperCase()],
+				['Kind', doc.sourceKind.toUpperCase(), 'blue'],
 				['Description', doc.description || '—'],
-				['Default Config', doc.defaultConfig ?? '—'],
+				['Default Config', doc.defaultConfig ?? '—', 'green'],
 				['Images', String(doc.images.length)],
 				['Configs', String(doc.configurations.length)],
 			]),
-			this.table(['Image', 'Type', 'Arch / OS', 'Compression', 'Load', 'Entry', 'Size', 'Hashes'], imgRows),
-			this.table(['Configuration', 'Kernel', 'FDT', 'Ramdisk', 'Signatures'], cfgRows)
+			this.sectionCard(
+				'Images',
+				imgRows.length,
+				this.table(['Image', 'Type', 'Arch / OS', 'Compression', 'Load', 'Entry', 'Size', 'Hashes'], imgRows)
+			),
+			this.sectionCard(
+				'Boot Configurations',
+				cfgRows.length,
+				this.table(['Configuration', 'Kernel', 'FDT', 'Ramdisk', 'Signatures'], cfgRows)
+			)
 		);
 	}
 
@@ -450,13 +521,13 @@ export class EmbeddedView {
 		}
 		this.body.replaceChildren(
 			this.kpiStrip([
-				['Format', `${doc.format.toUpperCase()} v${doc.version}`],
+				['Format', `${doc.format.toUpperCase()} v${doc.version}`, 'blue'],
 				['Program', doc.programId || '—'],
 				['Groups', String(doc.groupCount)],
 				['Channels', String(doc.channelCount)],
 				['Size', fmtBytes(doc.fileBytes)],
 			]),
-			this.table(['Group', 'Channel', 'Type', 'Unit', 'Samples', 'Min', 'Max', 'Avg', 'Preview'], rows)
+			this.table(['Group', 'Channel', 'Type', 'Unit', 'Samples', 'Min', 'Max', 'Avg', 'Preview'], rows, true)
 		);
 	}
 
@@ -465,28 +536,28 @@ export class EmbeddedView {
 		const min = Math.min(...pts);
 		const max = Math.max(...pts);
 		const span = max - min || 1;
-		const w = 80;
+		const w = 84;
 		const h = 18;
-		const d = pts
-			.map((v, i) => {
-				const x = ((i / (pts.length - 1)) * w).toFixed(1);
-				const y = (h - 2 - ((v - min) / span) * (h - 4)).toFixed(1);
-				return `${i === 0 ? 'M' : 'L'}${x},${y}`;
-			})
-			.join(' ');
+		const coords = pts.map((v, i) => {
+			const x = ((i / (pts.length - 1)) * w).toFixed(1);
+			const y = (h - 2 - ((v - min) / span) * (h - 4)).toFixed(1);
+			return [x, y] as const;
+		});
+		const line = coords.map(([x, y], i) => `${i === 0 ? 'M' : 'L'}${x},${y}`).join(' ');
+		const area = `${line} L${w},${h} L0,${h} Z`;
 		const box = el('span', 'emb-spark');
-		box.innerHTML = `<svg width="${w}" height="${h}" viewBox="0 0 ${w} ${h}"><path d="${d}" fill="none" stroke="currentColor" stroke-width="1.3"/></svg>`;
+		box.innerHTML = `<svg width="${w}" height="${h}" viewBox="0 0 ${w} ${h}"><path d="${area}" fill="currentColor" fill-opacity="0.14"/><path d="${line}" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linejoin="round" stroke-linecap="round"/></svg>`;
 		return box;
 	}
 
 	private renderA2l(doc: A2lDocument, q: string): void {
 		const nodes: HTMLElement[] = [
 			this.kpiStrip([
-				['ASAP2', `v${doc.asap2Version}`],
+				['ASAP2', `v${doc.asap2Version}`, 'blue'],
 				['Project / Module', `${doc.projectName || '—'} / ${doc.moduleName || '—'}`],
 				['Measurements', String(doc.measurementCount)],
-				['Characteristics', String(doc.characteristicCount)],
-				['Compu Methods', String(doc.compuMethodCount)],
+				['Characteristics', String(doc.characteristicCount), 'amber'],
+				['Compu Methods', String(doc.compuMethodCount), 'purple'],
 			]),
 			this.tabBar([
 				`Measurements (${doc.measurementCount})`,
@@ -499,41 +570,52 @@ export class EmbeddedView {
 			const rows = doc.measurements
 				.filter((m) => !q || m.name.toLowerCase().includes(q) || (m.symbolLink ?? '').toLowerCase().includes(q))
 				.map((m) => [m.name, m.dataType, fmtHex(m.ecuAddress), m.physUnit ?? '—', `${m.lowerLimit}..${m.upperLimit}`, m.conversion, m.symbolLink ?? '—']);
-			nodes.push(this.table(['Name', 'Type', 'ECU Addr', 'Unit', 'Range', 'Conversion', 'Symbol Link'], rows));
+			nodes.push(this.table(['Name', 'Type', 'ECU Addr', 'Unit', 'Range', 'Conversion', 'Symbol Link'], rows, true));
 		} else if (this.activeTab === 1) {
 			const rows = doc.characteristics
 				.filter((c) => !q || c.name.toLowerCase().includes(q) || (c.symbolLink ?? '').toLowerCase().includes(q))
 				.map((c) => [c.name, c.kind, fmtHex(c.address), c.deposit, `${c.lowerLimit}..${c.upperLimit}`, c.conversion, c.symbolLink ?? '—']);
-			nodes.push(this.table(['Name', 'Kind', 'Address', 'Deposit', 'Range', 'Conversion', 'Symbol Link'], rows));
+			nodes.push(this.table(['Name', 'Kind', 'Address', 'Deposit', 'Range', 'Conversion', 'Symbol Link'], rows, true));
 		} else if (this.activeTab === 2) {
 			const rows = doc.axisPts
 				.filter((a) => !q || a.name.toLowerCase().includes(q))
 				.map((a) => [a.name, fmtHex(a.address), a.inputQuantity, String(a.maxAxisPoints), `${a.lowerLimit}..${a.upperLimit}`]);
-			nodes.push(this.table(['Name', 'Address', 'Input Qty', 'Max Pts', 'Range'], rows));
+			nodes.push(this.table(['Name', 'Address', 'Input Qty', 'Max Pts', 'Range'], rows, true));
 		} else {
 			const rows = doc.compuMethods
 				.filter((c) => !q || c.name.toLowerCase().includes(q))
 				.map((c) => [c.name, c.conversionType, c.unit || '—', c.format, c.coeffs.join(', ') || '—']);
-			nodes.push(this.table(['Name', 'Type', 'Unit', 'Format', 'Coefficients'], rows));
+			nodes.push(this.table(['Name', 'Type', 'Unit', 'Format', 'Coefficients'], rows, true));
 		}
 		this.body.replaceChildren(...nodes);
 	}
 
 	private renderPcap(doc: PcapDocument, q: string): void {
-		const protoBars = el(
-			'div',
-			'emb-bars',
-			doc.protocols.slice(0, 8).map((p) => {
-				const pct = doc.totalPackets > 0 ? (p.packets / doc.totalPackets) * 100 : 0;
-				const fill = el('div', 'emb-bar-fill');
-				fill.style.width = `${pct.toFixed(1)}%`;
-				return el('div', 'emb-bar-row', [
+		const protoCards = doc.protocols.slice(0, 12).map((p) => {
+			const pct = doc.totalPackets > 0 ? (p.packets / doc.totalPackets) * 100 : 0;
+			const fill = el('div', 'emb-bar-fill');
+			fill.style.width = `${pct.toFixed(1)}%`;
+			const metaText = `${p.packets.toLocaleString()} pkts (${pct.toFixed(1)}%) · ${fmtBytes(p.bytes)}`;
+			const card = el('div', 'emb-bar-card', [
+				el('div', 'emb-bar-head', [
 					el('span', 'emb-bar-name', [p.protocol]),
-					el('div', 'emb-bar-track', [fill]),
-					el('span', 'emb-bar-meta', [`${p.packets.toLocaleString()} pkts (${pct.toFixed(1)}%) · ${fmtBytes(p.bytes)}`]),
-				]);
-			})
-		);
+					el('span', 'emb-bar-meta', [metaText]),
+				]),
+				el('div', 'emb-bar-track', [fill]),
+			]);
+			card.title = `${p.protocol}: ${metaText}`;
+			return card;
+		});
+		const protoBox =
+			protoCards.length > 0
+				? el('div', 'emb-regions-box', [
+						el('div', 'emb-section-head', [
+							el('span', 'emb-section-title', ['Protocol Distribution']),
+							el('span', 'emb-count-badge', [String(doc.protocols.length)]),
+						]),
+						el('div', 'emb-bars emb-bars-grid', protoCards),
+					])
+				: null;
 		const rows = doc.packets
 			.filter(
 				(p) =>
@@ -552,17 +634,18 @@ export class EmbeddedView {
 				String(p.capturedLen),
 				p.info,
 			]);
-		this.body.replaceChildren(
+		const children: HTMLElement[] = [
 			this.kpiStrip([
-				['Capture', `${doc.format.toUpperCase()} ${doc.version}`],
+				['Capture', `${doc.format.toUpperCase()} ${doc.version}`, 'blue'],
 				['Link Type', doc.linkType],
-				['Packets', doc.totalPackets.toLocaleString()],
+				['Packets', doc.totalPackets.toLocaleString(), 'green'],
 				['Captured', fmtBytes(doc.totalCapturedBytes)],
 				['Duration', `${doc.durationSecs.toFixed(3)} s`],
 			]),
-			protoBars,
-			this.table(['#', 'Time', 'Protocol', 'Source', 'Destination', 'Len', 'Info'], rows)
-		);
+		];
+		if (protoBox) children.push(protoBox);
+		children.push(this.table(['#', 'Time', 'Protocol', 'Source', 'Destination', 'Len', 'Info'], rows, true));
+		this.body.replaceChildren(...children);
 	}
 
 	dispose(): void {

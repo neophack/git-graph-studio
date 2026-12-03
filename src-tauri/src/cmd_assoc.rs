@@ -39,6 +39,31 @@ const CATALOG: &[(&str, &str, bool)] = &[
     ("hex", "application/x-hex", true),
     ("dmp", "application/x-minidump", true),
     ("mdmp", "application/x-minidump", true),
+    ("elf", "application/x-elf", true),
+    ("axf", "application/x-elf", true),
+    ("map", "text/plain", true),
+    ("dts", "text/x-dts", true),
+    ("dtsi", "text/x-dts", true),
+    ("dtb", "application/x-dtb", true),
+    ("ihex", "application/x-hex", true),
+    ("srec", "application/x-srec", true),
+    ("s19", "application/x-srec", true),
+    ("s28", "application/x-srec", true),
+    ("s37", "application/x-srec", true),
+    ("mot", "application/x-srec", true),
+    ("uf2", "application/x-uf2", true),
+    ("svd", "application/xml", true),
+    ("config", "text/plain", true),
+    ("kconfig", "text/plain", true),
+    ("defconfig", "text/plain", true),
+    ("itb", "application/x-uboot-fit", true),
+    ("its", "text/x-dts", true),
+    ("mf4", "application/x-asam-mdf", true),
+    ("mdf", "application/x-asam-mdf", true),
+    ("a2l", "text/x-asap2", true),
+    ("pcap", "application/vnd.tcpdump.pcap", false),
+    ("pcapng", "application/x-pcapng", false),
+    ("cap", "application/vnd.tcpdump.pcap", false),
     ("log", "text/plain", false),
     ("md", "text/markdown", false),
     ("json", "application/json", false),
@@ -1148,7 +1173,14 @@ mod tests {
             .filter(|e| e.recommended)
             .map(|e| e.ext.as_str())
             .collect();
-        assert_eq!(recommended, ["blf", "asc", "dbc", "bin", "hex", "dmp", "mdmp"]);
+        assert_eq!(
+            recommended,
+            [
+                "blf", "asc", "dbc", "bin", "hex", "dmp", "mdmp", "elf", "axf", "map", "dts",
+                "dtsi", "dtb", "ihex", "srec", "s19", "s28", "s37", "mot", "uf2", "svd", "config",
+                "kconfig", "defconfig", "itb", "its", "mf4", "mdf", "a2l",
+            ]
+        );
         assert!(catalog.iter().any(|e| e.ext == "json" && !e.recommended));
     }
 

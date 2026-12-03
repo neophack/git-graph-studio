@@ -48,6 +48,28 @@
 				<string>hex</string>
 				<string>dmp</string>
 				<string>mdmp</string>
+				<string>elf</string>
+				<string>axf</string>
+				<string>map</string>
+				<string>dts</string>
+				<string>dtsi</string>
+				<string>dtb</string>
+				<string>ihex</string>
+				<string>srec</string>
+				<string>s19</string>
+				<string>s28</string>
+				<string>s37</string>
+				<string>mot</string>
+				<string>uf2</string>
+				<string>svd</string>
+				<string>config</string>
+				<string>kconfig</string>
+				<string>defconfig</string>
+				<string>itb</string>
+				<string>its</string>
+				<string>mf4</string>
+				<string>mdf</string>
+				<string>a2l</string>
 			</array>
 		</dict>
 	</array>
