@@ -1197,7 +1197,10 @@ mod tests {
     /// handlers drop a quiet connection after their read timeout, and Windows answers a
     /// drop that leaves request bytes unread with a reset rather than a FIN — so a raw
     /// one-shot socket can see `ConnectionReset` where every real webview's stack
-    /// quietly re-connects. Retry the idempotent GET before concluding the server broke.
+    /// quietly re-connects. The proxy's `unavailable` 502 is retried too: a loaded runner
+    /// has refused the upstream connect outright even against a bound, accepting
+    /// listener, and the upstream thread still waits behind the refused attempt. Retry
+    /// the idempotent GET before concluding the server broke.
     fn loopback_get(address: &str, request: &str) -> String {
         let mut last = "no attempt".to_owned();
         for attempt in 0..4 {
@@ -1214,7 +1217,16 @@ mod tests {
             }
             let mut answer = String::new();
             match stream.read_to_string(&mut answer) {
-                Ok(_) if !answer.is_empty() => return answer,
+                Ok(_) if !answer.is_empty() => {
+                    if answer.starts_with("HTTP/1.1 502")
+                        && answer.contains("unavailable")
+                        && attempt < 3
+                    {
+                        last = "the proxy could not reach its upstream".to_owned();
+                        continue;
+                    }
+                    return answer;
+                }
                 Ok(_) => last = "the connection closed without an answer".to_owned(),
                 Err(error) => last = error.to_string(),
             }
