@@ -118,7 +118,7 @@ describe('the Explorer context menu setting', () => {
 	it('renders as a General checkbox that applies on click', async () => {
 		openSettingsPanel();
 		await flush();
-		const row = Array.from(document.querySelectorAll('.settings-row')).find((r) => r.querySelector('.settings-row-label')?.textContent === 'Explorer Context Menu');
+		const row = Array.from(document.querySelectorAll('.settings-row')).find((r) => r.querySelector('.settings-row-label')?.textContent === 'Explorer / Finder Context Menu');
 		expect(row).toBeTruthy();
 		const box = row!.querySelector('.settings-checkbox') as HTMLInputElement;
 		expect(box.checked).toBe(true);

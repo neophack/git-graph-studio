@@ -162,6 +162,11 @@ if xattr -p com.apple.quarantine "${dest}/${app_name}.app" >/dev/null 2>&1; then
 		die "cannot clear the quarantine attribute — run it by hand: xattr -dr com.apple.quarantine '${dest}/${app_name}.app'"
 fi
 
+lsregister="/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister"
+if [ -x "$lsregister" ]; then
+	"$lsregister" -f "${dest}/${app_name}.app" >/dev/null 2>&1 || true
+fi
+
 echo "==> done: ${dest}/${app_name}.app (v${version})"
 echo "    Open it from Launchpad, or:  open -a '${app_name}'"
 echo "    The 'ggs' command joins your PATH at the app's next launch (its own setting)."

@@ -132,6 +132,27 @@ describe('menus', () => {
 		expect(isMenuOpen()).toBe(false);
 		closeContextMenu();
 	});
+
+	it('promotes menus to the native top layer when the Popover API is available', () => {
+		const showSpy = vi.fn();
+		const hideSpy = vi.fn();
+		const proto = HTMLElement.prototype as HTMLElement & { showPopover?: () => void; hidePopover?: () => void };
+		const origShow = proto.showPopover;
+		const origHide = proto.hidePopover;
+		proto.showPopover = showSpy;
+		proto.hidePopover = hideSpy;
+		try {
+			showContextMenu(10, 10, [{ label: 'Top', run: () => undefined }]);
+			const menu = document.querySelector<HTMLElement>('.context-menu')!;
+			expect(menu.getAttribute('popover')).toBe('manual');
+			expect(showSpy).toHaveBeenCalledTimes(1);
+			closeContextMenu();
+			expect(hideSpy).toHaveBeenCalledTimes(1);
+		} finally {
+			proto.showPopover = origShow;
+			proto.hidePopover = origHide;
+		}
+	});
 });
 
 describe('quick input', () => {

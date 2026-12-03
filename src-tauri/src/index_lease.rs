@@ -25,8 +25,8 @@ use ggs_index::symbols::index::{SymbolIndex, SYMBOL_INDEX_EVENT};
 pub const ANALYSIS_IDLE: Duration = Duration::from_secs(60);
 /// How long the symbol index outlives its last query.
 pub const SYMBOL_IDLE: Duration = Duration::from_secs(5 * 60);
-/// A walked file list older than this is dropped (the readers' window is 5 s).
-pub const FILE_LIST_STALE: Duration = Duration::from_secs(30);
+/// A walked file list older than this is dropped (the readers' window is 60 s).
+pub const FILE_LIST_STALE: Duration = Duration::from_secs(120);
 /// A prewarmed launch document unclaimed for this long is dropped.
 pub const PREWARM_STALE: Duration = Duration::from_secs(60);
 /// How often the sweeper looks. A held index counts as used at each look, so its idle

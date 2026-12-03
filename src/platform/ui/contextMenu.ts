@@ -1,7 +1,7 @@
 // Menus: context menus, the title bar's menus, the "..." menus — one renderer, VS Code's
 // menu keyboard included.
 
-import { el } from './dom';
+import { el, hideTopLayer, showTopLayer } from './dom';
 import { icon } from './codicon';
 import { trText } from '../i18n';
 
@@ -17,8 +17,13 @@ export type MenuEntry = MenuItem | 'separator';
 
 const openMenus: HTMLElement[] = [];
 
+function removeMenu(menu: HTMLElement): void {
+	hideTopLayer(menu);
+	menu.remove();
+}
+
 export function closeContextMenu(): void {
-	for (const menu of openMenus.splice(0)) menu.remove();
+	for (const menu of openMenus.splice(0)) removeMenu(menu);
 	document.querySelector('.menubar-item.open')?.classList.remove('open');
 }
 
@@ -35,7 +40,7 @@ function renderMenu(x: number, y: number, entries: MenuEntry[], level: number, m
 	const closeSubmenu = () => {
 		if (openSubmenu) {
 			const index = openMenus.indexOf(openSubmenu);
-			if (index !== -1) openMenus.splice(index).forEach((m) => m.remove());
+			if (index !== -1) openMenus.splice(index).forEach(removeMenu);
 			openSubmenu = null;
 		}
 	};
@@ -76,7 +81,8 @@ function renderMenu(x: number, y: number, entries: MenuEntry[], level: number, m
 		}
 		menu.appendChild(item);
 	}
-	document.getElementById('overlays')!.appendChild(menu);
+	(document.getElementById('overlays') ?? document.body).appendChild(menu);
+	showTopLayer(menu);
 	openMenus.push(menu);
 	// Keep the menu on screen; a submenu that does not fit to the right opens to the left.
 	const rect = menu.getBoundingClientRect();
@@ -152,7 +158,7 @@ document.addEventListener('keydown', (event) => {
 		case 'ArrowLeft':
 			if (openMenus.length > 1) {
 				event.preventDefault();
-				openMenus.pop()!.remove();
+				removeMenu(openMenus.pop()!);
 			}
 			break;
 		case 'Enter':

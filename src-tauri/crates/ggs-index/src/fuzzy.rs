@@ -278,22 +278,41 @@ pub fn fuzzy_hits(files: &[String], query: &str, limit: usize) -> Vec<FuzzyFileH
     }
 
     let query = FuzzyQuery::new(trimmed);
-    let mut scored: Vec<ScoredHit> = Vec::new();
-    for (index, path) in files.iter().enumerate() {
-        let label_start = label_start_of(path);
-        if let Some((score, ranges)) = score_file(path, (label_start, path.len()), &query) {
-            scored.push((score, index, ranges));
+    let mut scored: Vec<ScoredHit> = if files.len() >= 8_192 {
+        use rayon::prelude::*;
+        files
+            .par_iter()
+            .enumerate()
+            .filter_map(|(index, path)| {
+                let label_start = label_start_of(path);
+                score_file(path, (label_start, path.len()), &query)
+                    .map(|(score, ranges)| (score, index, ranges))
+            })
+            .collect()
+    } else {
+        let mut out = Vec::new();
+        for (index, path) in files.iter().enumerate() {
+            let label_start = label_start_of(path);
+            if let Some((score, ranges)) = score_file(path, (label_start, path.len()), &query) {
+                out.push((score, index, ranges));
+            }
         }
-    }
+        out
+    };
     // VS Code's compareItemsByFuzzyScore, reduced to the file case (`compareFileMatches` in
     // fuzzy.ts): best score first, then the shorter path, then the lexicographically
     // smaller one — the same order whether the backend or the TS fallback answered. Paths
     // compare by their UTF-16 length, the picker's string index domain.
-    scored.sort_by(|a, b| {
+    let cmp = |a: &ScoredHit, b: &ScoredHit| {
         b.0.cmp(&a.0)
             .then_with(|| utf16_len_of(&files[a.1]).cmp(&utf16_len_of(&files[b.1])))
             .then_with(|| files[a.1].cmp(&files[b.1]))
-    });
+    };
+    if limit > 0 && scored.len() > limit {
+        scored.select_nth_unstable_by(limit, cmp);
+        scored.truncate(limit);
+    }
+    scored.sort_by(cmp);
     scored.truncate(limit);
 
     scored
@@ -348,30 +367,72 @@ pub fn fuzzy_hits_multi(
     }
 
     let query = FuzzyQuery::new(trimmed);
-    let mut scored: Vec<(i64, usize, usize, usize, Vec<Range>)> = Vec::new();
-    for (root_idx, (root, files)) in roots.iter().enumerate() {
-        let root_trimmed = root.trim_end_matches(['/', '\\']);
-        let root_utf16 = utf16_len_of(root_trimmed) + 1;
-        for (file_idx, rel) in files.iter().enumerate() {
-            let label_start = label_start_of(rel);
-            let label = &rel[label_start..];
-            if let Some((score, ranges)) = score_file_label_only(label, &query) {
-                scored.push((score, root_utf16 + utf16_len_of(rel), root_idx, file_idx, ranges));
-            } else {
-                let full = join_root(root, rel);
-                let full_label_start = label_start_of(&full);
-                if let Some((score, ranges)) = score_file(&full, (full_label_start, full.len()), &query) {
-                    scored.push((score, utf16_len_of(&full), root_idx, file_idx, ranges));
+    let total_files: usize = roots.iter().map(|(_, f)| f.len()).sum();
+    let mut scored: Vec<(i64, usize, usize, usize, Vec<Range>)> = if total_files >= 8_192 {
+        use rayon::prelude::*;
+        roots
+            .par_iter()
+            .enumerate()
+            .flat_map_iter(|(root_idx, (root, files))| {
+                let root_trimmed = root.trim_end_matches(['/', '\\']);
+                let root_utf16 = utf16_len_of(root_trimmed) + 1;
+                let hits: Vec<(i64, usize, usize, usize, Vec<Range>)> = files
+                    .par_iter()
+                    .enumerate()
+                    .filter_map(|(file_idx, rel)| {
+                        let label_start = label_start_of(rel);
+                        let label = &rel[label_start..];
+                        if let Some((score, ranges)) = score_file_label_only(label, &query) {
+                            Some((
+                                score,
+                                root_utf16 + utf16_len_of(rel),
+                                root_idx,
+                                file_idx,
+                                ranges,
+                            ))
+                        } else {
+                            let full = join_root(root, rel);
+                            let full_label_start = label_start_of(&full);
+                            score_file(&full, (full_label_start, full.len()), &query)
+                                .map(|(score, ranges)| (score, utf16_len_of(&full), root_idx, file_idx, ranges))
+                        }
+                    })
+                    .collect();
+                hits
+            })
+            .collect()
+    } else {
+        let mut out = Vec::new();
+        for (root_idx, (root, files)) in roots.iter().enumerate() {
+            let root_trimmed = root.trim_end_matches(['/', '\\']);
+            let root_utf16 = utf16_len_of(root_trimmed) + 1;
+            for (file_idx, rel) in files.iter().enumerate() {
+                let label_start = label_start_of(rel);
+                let label = &rel[label_start..];
+                if let Some((score, ranges)) = score_file_label_only(label, &query) {
+                    out.push((score, root_utf16 + utf16_len_of(rel), root_idx, file_idx, ranges));
+                } else {
+                    let full = join_root(root, rel);
+                    let full_label_start = label_start_of(&full);
+                    if let Some((score, ranges)) = score_file(&full, (full_label_start, full.len()), &query) {
+                        out.push((score, utf16_len_of(&full), root_idx, file_idx, ranges));
+                    }
                 }
             }
         }
-    }
-    scored.sort_by(|a, b| {
+        out
+    };
+    let cmp = |a: &(i64, usize, usize, usize, Vec<Range>), b: &(i64, usize, usize, usize, Vec<Range>)| {
         b.0.cmp(&a.0)
             .then_with(|| a.1.cmp(&b.1))
             .then_with(|| roots[a.2].0.cmp(&roots[b.2].0))
             .then_with(|| roots[a.2].1[a.3].cmp(&roots[b.2].1[b.3]))
-    });
+    };
+    if limit > 0 && scored.len() > limit {
+        scored.select_nth_unstable_by(limit, cmp);
+        scored.truncate(limit);
+    }
+    scored.sort_by(cmp);
     scored.truncate(limit);
 
     scored

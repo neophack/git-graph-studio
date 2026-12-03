@@ -4,7 +4,7 @@
 // level gives every <select> in the workbench VS Code's flat popup without changing any
 // view's DOM structure, value bindings, or native 'change' listeners.
 
-import { el } from './dom';
+import { el, hideTopLayer, showTopLayer } from './dom';
 
 interface OptionEntry {
 	readonly option: HTMLOptionElement;
@@ -48,6 +48,7 @@ export function installVSCodeSelectDropdown(doc: Document = document): () => voi
 		if (current.typeTimer !== null) clearTimeout(current.typeTimer);
 		current.select.classList.remove('vscode-select-open');
 		current.select.removeAttribute('aria-expanded');
+		hideTopLayer(current.popup);
 		current.popup.remove();
 		current.cleanup();
 		if (restoreFocus && current.select.isConnected) {
@@ -168,6 +169,7 @@ export function installVSCodeSelectDropdown(doc: Document = document): () => voi
 
 		const host = doc.getElementById('overlays') ?? doc.body;
 		host.appendChild(popup);
+		showTopLayer(popup);
 
 		// Position flush against the select border (VS Code SelectBox geometry).
 		const win = doc.defaultView ?? window;

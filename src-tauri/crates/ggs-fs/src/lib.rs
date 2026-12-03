@@ -852,20 +852,29 @@ pub fn walk_files(root: &str) -> Vec<String> {
         })
     });
     let mut files = files.into_inner().unwrap();
-    files.sort();
+    use rayon::prelude::ParallelSliceMut;
+    files.par_sort_unstable();
     files.dedup();
     files
 }
+
+/// Default freshness window for `FileListCache`: 60 seconds. Live `FolderWatcher` and
+/// Explorer create/delete/rename mutations invalidate the cache immediately when paths
+/// change, so a 60 s TTL avoids repeatedly re-walking 80k+ file trees on every Quick Open
+/// or workspace search while still bounding staleness if a watcher is unavailable.
+pub const DEFAULT_FILE_LIST_TTL: Duration = Duration::from_secs(60);
 
 /// One root's walk: when it was taken, and the shared list.
 type WalkedList = (Instant, Arc<Vec<String>>);
 
 /// The Quick Open file list cache, one slot per open root (a multi-root workspace keeps
 /// several), each stamped so a repeat open within the TTL is served without touching the
-/// filesystem.
+/// filesystem. Includes per-root single-flight locks so concurrent cold-cache callers
+/// share one parallel tree walk instead of racing duplicate walks across 100k+ files.
 #[derive(Default)]
 pub struct FileListCache {
     inner: Mutex<std::collections::HashMap<String, WalkedList>>,
+    walk_locks: Mutex<std::collections::HashMap<String, Arc<Mutex<()>>>>,
 }
 
 impl FileListCache {
@@ -900,17 +909,33 @@ impl FileListCache {
         }
         dropped.len()
     }
+
+    fn root_lock(&self, root: &str) -> Arc<Mutex<()>> {
+        let mut locks = self.walk_locks.lock().unwrap();
+        Arc::clone(locks.entry(root.to_owned()).or_default())
+    }
 }
 
 /// Serve `root`'s file list from the cache when it is fresh enough, otherwise walk (via
 /// `walk`) and store the result. The list is shared, not copied: a Quick Open keystroke
-/// used to deep-copy the whole walked tree just to score it.
+/// used to deep-copy the whole walked tree just to score it. Concurrent cold callers for
+/// the same root coalesce behind a per-root single-flight lock so only one walk runs.
 pub fn cached_file_list(
     cache: &FileListCache,
     root: &str,
     ttl: Duration,
     walk: fn(&str) -> Vec<String>,
 ) -> Arc<Vec<String>> {
+    {
+        let cached = cache.inner.lock().unwrap();
+        if let Some((at, files)) = cached.get(root) {
+            if at.elapsed() < ttl {
+                return Arc::clone(files);
+            }
+        }
+    }
+    let lock = cache.root_lock(root);
+    let _guard = lock.lock().unwrap_or_else(|e| e.into_inner());
     {
         let cached = cache.inner.lock().unwrap();
         if let Some((at, files)) = cached.get(root) {

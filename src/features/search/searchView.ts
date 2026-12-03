@@ -776,7 +776,9 @@ export class SearchView {
 			else this.results.splice(low, 0, tagged);
 		}
 		if (inOrder) {
-			for (const tagged of taggedFiles) this.listInner.appendChild(this.renderFileGroup(tagged));
+			const frag = document.createDocumentFragment();
+			for (const tagged of taggedFiles) frag.appendChild(this.renderFileGroup(tagged));
+			this.listInner.appendChild(frag);
 		} else {
 			this.renderResults();
 		}
@@ -1017,7 +1019,20 @@ export class SearchView {
 			this.showResultMenu(event, file, null);
 		});
 		group.append(head);
-		for (const match of file.matches) group.appendChild(this.renderMatchRow(file, match));
+		const MAX_MATCHES_INIT = 200;
+		const initial = Math.min(file.matches.length, MAX_MATCHES_INIT);
+		for (let i = 0; i < initial; i++) group.appendChild(this.renderMatchRow(file, file.matches[i]!));
+		if (file.matches.length > initial) {
+			const remaining = file.matches.length - initial;
+			const more = el('button', 'row search-more-matches', [`Show ${remaining.toLocaleString()} more matches…`]) as HTMLButtonElement;
+			more.type = 'button';
+			more.addEventListener('click', () => {
+				const frag = document.createDocumentFragment();
+				for (let i = initial; i < file.matches.length; i++) frag.appendChild(this.renderMatchRow(file, file.matches[i]!));
+				more.replaceWith(frag);
+			});
+			group.appendChild(more);
+		}
 		this.groups.set(this.fileKey(file), group);
 		return group;
 	}

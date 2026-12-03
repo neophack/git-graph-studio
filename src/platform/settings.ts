@@ -549,8 +549,10 @@ export function updateSetting<K extends keyof AppSettings>(key: K, value: AppSet
 	if (key === 'locale') {
 		setLocale(String(value));
 		// The shell's own New Window label follows the display language: the taskbar jump
-		// list re-renders in it (the recents themselves are language-free).
+		// list re-renders in it (the recents themselves are language-free), and the OS
+		// context menu / Finder Quick Action re-titles to match.
 		syncJumpList();
+		applyExplorerContextMenu(false);
 	}
 	if (key === 'fontSize') applyFontSize();
 	if (key === 'density') applyDensity();

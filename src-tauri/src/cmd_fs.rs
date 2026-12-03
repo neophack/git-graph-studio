@@ -11,7 +11,6 @@ use ggs_git::revision::{
 use serde::Serialize;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::time::Duration;
 
 use ggs_base::workspace::WorkspaceRoots;
 use ggs_git::runner::Git;
@@ -52,8 +51,12 @@ pub async fn list_dir_page(
 #[tauri::command]
 pub async fn read_file(path: String, encoding: Option<String>) -> Result<FileContents, String> {
     guard_global_sandbox(&path, false)?;
-    let bytes = fs::read(&path).map_err(|e| format!("{path}: {e}"))?;
-    Ok(decode(bytes, encoding.as_deref()))
+    tauri::async_runtime::spawn_blocking(move || {
+        let bytes = fs::read(&path).map_err(|e| format!("{path}: {e}"))?;
+        Ok(decode(bytes, encoding.as_deref()))
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 /// The same text as `read_file`, but as raw IPC bytes instead of a JSON string: a large file
@@ -66,17 +69,23 @@ pub async fn read_file_raw(
     encoding: Option<String>,
 ) -> Result<tauri::ipc::Response, String> {
     guard_global_sandbox(&path, false)?;
-    let bytes = fs::read(&path).map_err(|e| format!("{path}: {e}"))?;
-    Ok(tauri::ipc::Response::new(raw_payload(
-        &bytes,
-        encoding.as_deref(),
-    )))
+    tauri::async_runtime::spawn_blocking(move || {
+        let bytes = fs::read(&path).map_err(|e| format!("{path}: {e}"))?;
+        Ok(tauri::ipc::Response::new(raw_payload(
+            &bytes,
+            encoding.as_deref(),
+        )))
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
 pub async fn file_probe(path: String) -> Result<ggs_text::probe::FileProbe, String> {
     guard_global_sandbox(&path, false)?;
-    ggs_text::probe::probe(&path)
+    tauri::async_runtime::spawn_blocking(move || ggs_text::probe::probe(&path))
+        .await
+        .map_err(|e| e.to_string())?
 }
 
 /// A file's bytes as base64 (the image preview, a Markdown preview's relative images). Capped:
@@ -84,27 +93,33 @@ pub async fn file_probe(path: String) -> Result<ggs_text::probe::FileProbe, Stri
 #[tauri::command]
 pub async fn read_file_base64(path: String) -> Result<String, String> {
     guard_global_sandbox(&path, false)?;
-    const MAX: u64 = 32 * 1024 * 1024;
-    let size = fs::metadata(&path)
-        .map_err(|e| format!("{path}: {e}"))?
-        .len();
-    if size > MAX {
-        return Err(format!(
-            "{path} is {} MB; the preview shows images up to {} MB",
-            size / (1024 * 1024),
-            MAX / (1024 * 1024)
-        ));
-    }
-    let bytes = fs::read(&path).map_err(|e| format!("{path}: {e}"))?;
-    use base64::Engine;
-    Ok(base64::engine::general_purpose::STANDARD.encode(bytes))
+    tauri::async_runtime::spawn_blocking(move || {
+        const MAX: u64 = 32 * 1024 * 1024;
+        let size = fs::metadata(&path)
+            .map_err(|e| format!("{path}: {e}"))?
+            .len();
+        if size > MAX {
+            return Err(format!(
+                "{path} is {} MB; the preview shows images up to {} MB",
+                size / (1024 * 1024),
+                MAX / (1024 * 1024)
+            ));
+        }
+        let bytes = fs::read(&path).map_err(|e| format!("{path}: {e}"))?;
+        use base64::Engine;
+        Ok(base64::engine::general_purpose::STANDARD.encode(bytes))
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 /// Read `len` bytes of a file starting at `offset` (clamped to the file's end).
 #[tauri::command]
 pub async fn read_file_chunk(path: String, offset: u64, len: u32) -> Result<FileChunk, String> {
     guard_global_sandbox(&path, false)?;
-    read_chunk(&path, offset, len)
+    tauri::async_runtime::spawn_blocking(move || read_chunk(&path, offset, len))
+        .await
+        .map_err(|e| e.to_string())?
 }
 
 /// Raw-IPC chunk read for HexView and HexCompareView: returns `[u64 LE size][raw bytes]`
@@ -240,21 +255,26 @@ pub fn encodings() -> Vec<[&'static str; 2]> {
 #[tauri::command]
 pub async fn file_fingerprint(path: String) -> Result<Option<String>, String> {
     guard_global_sandbox(&path, false)?;
-    let meta = match fs::metadata(&path) {
-        Ok(meta) => meta,
-        Err(_) => return Ok(None),
-    };
-    let mtime = meta
-        .modified()
-        .ok()
-        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-        .map(|d| d.as_nanos())
-        .unwrap_or(0);
-    Ok(Some(format!("{}:{mtime}", meta.len())))
+    tauri::async_runtime::spawn_blocking(move || {
+        let meta = match fs::metadata(&path) {
+            Ok(meta) => meta,
+            Err(_) => return Ok(None),
+        };
+        let mtime = meta
+            .modified()
+            .ok()
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        Ok(Some(format!("{}:{mtime}", meta.len())))
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 /// Write a file's text, encoded as `encoding` (UTF-8 when absent) with `eol` line endings
-/// (the editor's own `\n` when absent).
+/// (the editor's own `\n` when absent). Only invalidates `FileListCache` when creating a
+/// new file so saving an existing file in a huge workspace never discards the walked list.
 #[tauri::command]
 pub async fn write_file(
     cache: State<'_, std::sync::Arc<ggs_fs::FileListCache>>,
@@ -263,21 +283,30 @@ pub async fn write_file(
     encoding: Option<String>,
     eol: Option<String>,
 ) -> Result<(), String> {
-    cache.invalidate();
     guard_global_sandbox(&path, true)?;
-    let target = Path::new(&path);
-    // Saving a file whose parent vanished (an external delete) would create a stray file.
-    if let Some(parent) = target.parent() {
-        if !parent.exists() {
-            return Err(format!("{path}: the containing folder no longer exists"));
+    let cache = std::sync::Arc::clone(cache.inner());
+    tauri::async_runtime::spawn_blocking(move || {
+        let target = Path::new(&path);
+        let existed = target.exists();
+        // Saving a file whose parent vanished (an external delete) would create a stray file.
+        if let Some(parent) = target.parent() {
+            if !parent.exists() {
+                return Err(format!("{path}: the containing folder no longer exists"));
+            }
         }
-    }
-    let bytes = ggs_text::encoding::encode(
-        &contents,
-        encoding.as_deref().unwrap_or("utf8"),
-        eol.as_deref().unwrap_or("lf"),
-    );
-    fs::write(target, bytes).map_err(|e| format!("{path}: {e}"))
+        let bytes = ggs_text::encoding::encode(
+            &contents,
+            encoding.as_deref().unwrap_or("utf8"),
+            eol.as_deref().unwrap_or("lf"),
+        );
+        fs::write(target, bytes).map_err(|e| format!("{path}: {e}"))?;
+        if !existed {
+            cache.invalidate();
+        }
+        Ok(())
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 /// The revision side's bytes as `FileContents`, decoded exactly like the working-tree
@@ -1143,13 +1172,12 @@ pub async fn list_files(
     cache: State<'_, std::sync::Arc<ggs_fs::FileListCache>>,
     repo: Option<String>,
 ) -> Result<Vec<String>, String> {
-    const TTL: Duration = Duration::from_secs(5);
     let root = repo
         .or_else(|| roots.inner().first())
         .ok_or_else(|| "No folder is open".to_string())?;
     let cache = std::sync::Arc::clone(cache.inner());
     tauri::async_runtime::spawn_blocking(move || {
-        cached_file_list(&cache, &root, TTL, walk_files)
+        cached_file_list(&cache, &root, DEFAULT_FILE_LIST_TTL, walk_files)
             .as_ref()
             .clone()
     })
@@ -1207,24 +1235,31 @@ pub async fn backup_read(path: String) -> Result<String, String> {
 /// tree copy is checked out (a `.git` exists below it). Never errors — anything unreadable
 /// just lists nothing.
 #[tauri::command]
-pub fn repo_submodules(repo: String) -> Vec<String> {
-    let git = Git::new(&repo);
-    let Ok(listing) = git.output(&[
-        "config",
-        "--file",
-        ".gitmodules",
-        "--get-regexp",
-        r"^submodule\..*\.path$",
-    ]) else {
-        return Vec::new();
-    };
-    listing
-        .lines()
-        .filter_map(|line| line.split_once(' ').map(|(_, rel)| rel.trim().to_owned()))
-        .filter(|rel| !rel.is_empty())
-        .filter(|rel| Path::new(&repo).join(rel).join(".git").exists())
-        .map(|rel| Path::new(&repo).join(rel).display().to_string())
-        .collect()
+pub async fn repo_submodules(repo: String) -> Vec<String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        if !Path::new(&repo).join(".gitmodules").is_file() {
+            return Vec::new();
+        }
+        let git = Git::new(&repo);
+        let Ok(listing) = git.output(&[
+            "config",
+            "--file",
+            ".gitmodules",
+            "--get-regexp",
+            r"^submodule\..*\.path$",
+        ]) else {
+            return Vec::new();
+        };
+        listing
+            .lines()
+            .filter_map(|line| line.split_once(' ').map(|(_, rel)| rel.trim().to_owned()))
+            .filter(|rel| !rel.is_empty())
+            .filter(|rel| Path::new(&repo).join(rel).join(".git").exists())
+            .map(|rel| Path::new(&repo).join(rel).display().to_string())
+            .collect()
+    })
+    .await
+    .unwrap_or_default()
 }
 
 #[cfg(test)]

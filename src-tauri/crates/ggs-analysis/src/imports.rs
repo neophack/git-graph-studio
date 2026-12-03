@@ -11,6 +11,7 @@
 
 use std::collections::{HashMap, HashSet};
 
+use rayon::prelude::*;
 use serde::Serialize;
 
 use ggs_index::symbols::sites;
@@ -25,30 +26,141 @@ pub struct ImportGraph {
     pub cycles: Vec<Vec<String>>,
 }
 
-/// Build the import graph over the store's file table: every file the volumes carry,
-/// its import spellings scanned from the text on disk, each resolved the way the
-/// engine's own graph always resolved them. `files` is the snapshot of the volumes'
-/// file table, taken under the store's lock.
-pub fn import_graph(root: &str, files: &[String]) -> ImportGraph {
-    let paths: HashSet<&str> = files.iter().map(String::as_str).collect();
-    let mut edges: Vec<(String, String)> = Vec::new();
-    for file in files {
-        let Ok(bytes) = std::fs::read(std::path::Path::new(root).join(file)) else {
-            continue;
-        };
-        // A non-UTF-8 file decodes lossily and stays resolvable — the security scan's
-        // rule.
-        let text = String::from_utf8_lossy(&bytes);
-        let ext = file.rsplit_once('.').map(|(_, e)| e).unwrap_or("");
-        for import in sites::import_spellings(ext, &text) {
-            if let Some(target) = resolve_import(file, ext, &import, &paths) {
-                if target != *file {
-                    edges.push((file.clone(), target));
+/// Pre-indexed path lookup tables so `resolve_import` stays O(1) for `.rs`/`.java`/`.cs`/`.go`
+/// instead of linearly scanning all 80k+ workspace paths per import statement.
+struct PathIndex<'a> {
+    paths: HashSet<&'a str>,
+    /// Basename (e.g. `extra.rs`, `Foo.java`) -> full repo-relative paths ending with `/<name>`.
+    by_basename: HashMap<&'a str, Vec<&'a str>>,
+    /// Parent dir name + `/mod.rs` (for Rust `foo/mod.rs` lookups).
+    rs_mod_files: HashMap<&'a str, Vec<&'a str>>,
+    /// Go directory -> `.go` files directly inside it.
+    go_by_dir: HashMap<&'a str, Vec<&'a str>>,
+}
+
+impl<'a> PathIndex<'a> {
+    fn build(files: &'a [String]) -> Self {
+        let mut paths = HashSet::with_capacity(files.len());
+        let mut by_basename: HashMap<&'a str, Vec<&'a str>> = HashMap::new();
+        let mut rs_mod_files: HashMap<&'a str, Vec<&'a str>> = HashMap::new();
+        let mut go_by_dir: HashMap<&'a str, Vec<&'a str>> = HashMap::new();
+        for f in files {
+            let s = f.as_str();
+            paths.insert(s);
+            let ext = s.rsplit_once('.').map(|(_, e)| e).unwrap_or("");
+            match ext {
+                "rs" => {
+                    if let Some((dir, base)) = s.rsplit_once('/') {
+                        if base == "mod.rs" {
+                            let parent = dir.rsplit_once('/').map(|(_, p)| p).unwrap_or(dir);
+                            rs_mod_files.entry(parent).or_default().push(s);
+                        } else {
+                            by_basename.entry(base).or_default().push(s);
+                        }
+                    }
                 }
+                "java" | "cs" => {
+                    if let Some((_, base)) = s.rsplit_once('/') {
+                        by_basename.entry(base).or_default().push(s);
+                    }
+                }
+                "go" => {
+                    if let Some((dir, _)) = s.rsplit_once('/') {
+                        go_by_dir.entry(dir).or_default().push(s);
+                    }
+                }
+                _ => {}
             }
         }
+        Self {
+            paths,
+            by_basename,
+            rs_mod_files,
+            go_by_dir,
+        }
     }
-    edges.sort();
+
+    fn resolve(&self, from: &str, ext: &str, import: &str) -> Option<String> {
+        match ext {
+            "rs" => {
+                let rest = import
+                    .strip_prefix("crate::")
+                    .or_else(|| import.strip_prefix("self::"))
+                    .or_else(|| import.strip_prefix("super::"))?;
+                let segments: Vec<&str> = rest.split("::").map(str::trim).collect();
+                for width in (1..=segments.len()).rev() {
+                    let last = segments[width - 1];
+                    let module = segments[..width].join("/");
+                    let tail_rs = format!("/{module}.rs");
+                    let base_rs = format!("{last}.rs");
+                    if let Some(cands) = self.by_basename.get(base_rs.as_str()) {
+                        if let Some(&hit) = cands.iter().find(|p| p.ends_with(&tail_rs)) {
+                            return Some(hit.to_owned());
+                        }
+                    }
+                    let tail_mod = format!("/{module}/mod.rs");
+                    if let Some(cands) = self.rs_mod_files.get(last) {
+                        if let Some(&hit) = cands.iter().find(|p| p.ends_with(&tail_mod)) {
+                            return Some(hit.to_owned());
+                        }
+                    }
+                }
+                None
+            }
+            "java" | "cs" => {
+                let type_name = import.rsplit('.').next()?.trim();
+                if type_name.contains('*') || type_name.is_empty() {
+                    return None;
+                }
+                let base = format!("{type_name}.{ext}");
+                match self.by_basename.get(base.as_str()).map(Vec::as_slice) {
+                    Some([only]) => Some((*only).to_owned()),
+                    _ => None,
+                }
+            }
+            "go" => {
+                let segments: Vec<&str> = import.split('/').filter(|s| !s.is_empty()).collect();
+                for width in (2..=segments.len()).rev() {
+                    let tail = segments[segments.len() - width..].join("/");
+                    if let Some(cands) = self.go_by_dir.get(tail.as_str()) {
+                        if cands.len() == 1 {
+                            return Some(cands[0].to_owned());
+                        }
+                    }
+                }
+                None
+            }
+            _ => resolve_import(from, ext, import, &self.paths),
+        }
+    }
+}
+
+/// Build the import graph over the store's file table in parallel: every file the volumes
+/// carry is read and scanned across rayon workers, resolved in O(1) via `PathIndex`, and
+/// folded into sorted unique edges plus Tarjan SCC cycles.
+pub fn import_graph(root: &str, files: &[String]) -> ImportGraph {
+    let index = PathIndex::build(files);
+    let root_path = std::path::Path::new(root);
+    let mut edges: Vec<(String, String)> = files
+        .par_iter()
+        .flat_map_iter(|file| {
+            let Ok(bytes) = std::fs::read(root_path.join(file)) else {
+                return Vec::new();
+            };
+            let text = String::from_utf8_lossy(&bytes);
+            let ext = file.rsplit_once('.').map(|(_, e)| e).unwrap_or("");
+            let mut local = Vec::new();
+            for import in sites::import_spellings(ext, &text) {
+                if let Some(target) = index.resolve(file, ext, &import) {
+                    if target != *file {
+                        local.push((file.clone(), target));
+                    }
+                }
+            }
+            local
+        })
+        .collect();
+    edges.par_sort_unstable();
     edges.dedup();
     let cycles = cycles_of(&edges);
     ImportGraph { edges, cycles }

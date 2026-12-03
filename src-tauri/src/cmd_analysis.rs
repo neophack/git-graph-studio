@@ -174,23 +174,26 @@ pub async fn analysis_module_edge_detail(
     crate::cmd_symbols::ensure_symbols(&app, symbol_index.inner(), root.clone()).await?;
     let folders = folders.unwrap_or_default();
     let depth = depth.unwrap_or(0);
-    let vol_dir = symbol_index.volume_dir_if_fresh(&root);
-    let plan = symbol_index
-        .with_store(&root, |store| {
-            modules::prepare_edge_detail_from_store_with_vols(
-                store,
-                vol_dir.as_deref(),
-                &from,
-                &to,
-                scope.as_deref(),
-                depth,
-                &folders,
-            )
-        })
-        .ok_or("The symbol index could not be built")?;
-    tauri::async_runtime::spawn_blocking(move || modules::scan_edge_detail(&root, &plan))
-        .await
-        .map_err(|e| e.to_string())
+    let symbols = std::sync::Arc::clone(symbol_index.inner());
+    tauri::async_runtime::spawn_blocking(move || {
+        let vol_dir = symbols.volume_dir_if_fresh(&root);
+        let plan = symbols
+            .with_store(&root, |store| {
+                modules::prepare_edge_detail_from_store_with_vols(
+                    store,
+                    vol_dir.as_deref(),
+                    &from,
+                    &to,
+                    scope.as_deref(),
+                    depth,
+                    &folders,
+                )
+            })
+            .ok_or_else(|| "The symbol index could not be built".to_owned())?;
+        Ok(modules::scan_edge_detail(&root, &plan))
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 /// Every function and method with its measured shape, streamed in batches. The hotspot
@@ -315,22 +318,22 @@ pub async fn analysis_dead_code(
 ) -> Result<(), String> {
     let root = resolve_root(roots.inner(), repo)?;
     crate::cmd_symbols::ensure_symbols(&app, symbol_index.inner(), root.clone()).await?;
-    // The store's facts the rule reads, snapshotted under the store's lock — the file
-    // reads of the confirmation pass run lock-free.
-    let vol_dir = symbol_index.volume_dir_if_fresh(&root);
-    let catalogue = symbol_index
-        .with_store(&root, |store| {
-            ggs_analysis::deadcode::dead_catalogue_with_vols(store, vol_dir.as_deref())
-        })
-        .ok_or("The symbol index could not be built")?;
     let index = std::sync::Arc::clone(analysis_index.inner());
+    let symbols = std::sync::Arc::clone(symbol_index.inner());
     let include_exported = include_exported.unwrap_or(false);
     tauri::async_runtime::spawn_blocking(move || {
+        let vol_dir = symbols.volume_dir_if_fresh(&root);
+        let catalogue = symbols
+            .with_store(&root, |store| {
+                ggs_analysis::deadcode::dead_catalogue_with_vols(store, vol_dir.as_deref())
+            })
+            .ok_or_else(|| "The symbol index could not be built".to_owned())?;
         let mut sink = crate::events::ChannelSink(on_event);
         run_dead_code(&index, &root, &catalogue, include_exported, &mut sink);
+        Ok(())
     })
     .await
-    .map_err(|e| e.to_string())
+    .map_err(|e| e.to_string())?
 }
 
 /// The rule-based security scan (secrets, dangerous and weak-crypto APIs), streamed in
@@ -347,25 +350,25 @@ pub async fn analysis_security(
 ) -> Result<(), String> {
     let root = resolve_root(roots.inner(), repo)?;
     crate::cmd_symbols::ensure_symbols(&app, symbol_index.inner(), root.clone()).await?;
-    let store_files = symbol_index
-        .with_store(&root, |store| {
-            store
-                .files_with_counts()
-                .into_iter()
-                .map(|(path, _)| path)
-                .collect::<Vec<_>>()
-        })
-        .ok_or("The symbol index could not be built")?;
-    // The scan reads raw text lossily — the walk adds the files the store's decoder
-    // refused, so their ASCII secrets still report.
-    let files = ggs_analysis::AnalysisData::report_files(&root, store_files);
     let index = std::sync::Arc::clone(analysis_index.inner());
+    let symbols = std::sync::Arc::clone(symbol_index.inner());
     tauri::async_runtime::spawn_blocking(move || {
+        let store_files = symbols
+            .with_store(&root, |store| {
+                store
+                    .files_with_counts()
+                    .into_iter()
+                    .map(|(path, _)| path)
+                    .collect::<Vec<_>>()
+            })
+            .ok_or_else(|| "The symbol index could not be built".to_owned())?;
+        let files = ggs_analysis::AnalysisData::report_files(&root, store_files);
         let mut sink = crate::events::ChannelSink(on_event);
         run_security(&index, &root, &files, &mut sink);
+        Ok(())
     })
     .await
-    .map_err(|e| e.to_string())
+    .map_err(|e| e.to_string())?
 }
 
 /// The workspace's import graph with its cycles, in one answer — read off the project
@@ -381,16 +384,19 @@ pub async fn analysis_import_graph(
 ) -> Result<ImportGraph, String> {
     let root = resolve_root(roots.inner(), repo)?;
     crate::cmd_symbols::ensure_symbols(&app, symbol_index.inner(), root.clone()).await?;
-    let files = symbol_index
-        .with_store(&root, |store| {
-            store
-                .files_with_counts()
-                .into_iter()
-                .map(|(path, _)| path)
-                .collect::<Vec<_>>()
-        })
-        .ok_or("The symbol index could not be built")?;
-    tauri::async_runtime::spawn_blocking(move || ggs_analysis::imports::import_graph(&root, &files))
-        .await
-        .map_err(|e| e.to_string())
+    let symbols = std::sync::Arc::clone(symbol_index.inner());
+    tauri::async_runtime::spawn_blocking(move || {
+        let files = symbols
+            .with_store(&root, |store| {
+                store
+                    .files_with_counts()
+                    .into_iter()
+                    .map(|(path, _)| path)
+                    .collect::<Vec<_>>()
+            })
+            .ok_or_else(|| "The symbol index could not be built".to_owned())?;
+        Ok(ggs_analysis::imports::import_graph(&root, &files))
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }

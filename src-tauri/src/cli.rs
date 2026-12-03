@@ -4,6 +4,28 @@
 
 use crate::state::StartupAction;
 
+/// Recover a Windows drive-root path mangled by Explorer's `"%1"` / `"%V"` quoting:
+/// `"C:\"` has `\"` before the closing quote, which `CommandLineToArgvW` parses as a
+/// literal `"` (`C:"`) instead of `C:\`. If the raw argument does not exist as-is and
+/// ends with `"`, try replacing that trailing `"` with a path separator (or stripping
+/// it) so drive-root right-clicks open the drive instead of falling back to the last
+/// remembered folder.
+fn normalize_launch_arg(arg: String) -> String {
+    if std::path::Path::new(&arg).exists() {
+        return arg;
+    }
+    if let Some(stripped) = arg.strip_suffix('"') {
+        let with_backslash = format!("{stripped}\\");
+        if std::path::Path::new(&with_backslash).exists() {
+            return with_backslash;
+        }
+        if std::path::Path::new(stripped).exists() {
+            return stripped.to_owned();
+        }
+    }
+    arg
+}
+
 /// The path a launch should open: the last argument that is neither a flag nor a flag's
 /// value, canonicalised when it exists (flags and the `--mcp` / `--measure` folder
 /// arguments never read as paths). The app is multi-instance — every launch is its own
@@ -26,7 +48,8 @@ pub fn launch_path_of(args: &[String]) -> Option<String> {
         }
         path = Some(arg.clone());
     }
-    path.filter(|arg| std::path::Path::new(arg).exists())
+    path.map(normalize_launch_arg)
+        .filter(|arg| std::path::Path::new(arg).exists())
         .map(|arg| {
             std::fs::canonicalize(&arg)
                 .map(|p| {
@@ -309,5 +332,18 @@ mod tests {
             launch_path_of(&args(&["--new-window", "Z:/no/such/dir"])),
             None
         );
+    }
+
+    #[test]
+    fn a_trailing_quote_from_windows_explorer_escaping_still_resolves() {
+        let temp = tempfile::tempdir().unwrap();
+        let mangled = format!("{}\"", temp.path().display());
+        let expected = std::fs::canonicalize(temp.path())
+            .unwrap()
+            .display()
+            .to_string()
+            .trim_start_matches(r"\\?\")
+            .to_owned();
+        assert_eq!(launch_path_of(&args(&[&mangled])), Some(expected));
     }
 }

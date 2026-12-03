@@ -110,4 +110,26 @@ describe('VS Code flat select dropdown', () => {
 		expect(mdDisabled.defaultPrevented).toBe(false);
 		expect(document.querySelector('.vscode-select-dropdown')).toBeNull();
 	});
+
+	it('promotes the dropdown to the native top layer when the Popover API is available', () => {
+		const showSpy = vi.fn();
+		const hideSpy = vi.fn();
+		const proto = HTMLElement.prototype as HTMLElement & { showPopover?: () => void; hidePopover?: () => void };
+		const origShow = proto.showPopover;
+		const origHide = proto.hidePopover;
+		proto.showPopover = showSpy;
+		proto.hidePopover = hideSpy;
+		try {
+			const select = createSelect();
+			select.dispatchEvent(new MouseEvent('mousedown', { bubbles: true, cancelable: true, button: 0 }));
+			const popup = document.querySelector<HTMLElement>('.vscode-select-dropdown')!;
+			expect(popup.getAttribute('popover')).toBe('manual');
+			expect(showSpy).toHaveBeenCalledTimes(1);
+			document.body.dispatchEvent(new MouseEvent('mousedown', { bubbles: true, cancelable: true, button: 0 }));
+			expect(hideSpy).toHaveBeenCalledTimes(1);
+		} finally {
+			proto.showPopover = origShow;
+			proto.hidePopover = origHide;
+		}
+	});
 });

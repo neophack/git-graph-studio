@@ -26,12 +26,17 @@ const STATUS_META: Record<DirDiffEntry['status'], { icon: string; title: string;
 	same: { icon: 'check', title: 'Identical', cls: 'fc-same' }
 };
 
+const FC_RENDER_PAGE = 500;
+const FC_DEBOUNCE_THRESHOLD = 1000;
+
 export class FolderCompareView {
 	private readonly pane: HTMLElement;
 	private readonly left: string;
 	private readonly right: string;
 	private entries: DirDiffEntry[] = [];
 	private filter = '';
+	private filterTimer: ReturnType<typeof setTimeout> | null = null;
+	private renderLimit = FC_RENDER_PAGE;
 	private hideSame = true;
 	private selected: string | null = null;
 	private loading = false;
@@ -72,6 +77,7 @@ export class FolderCompareView {
 
 	private async refreshOnce(): Promise<void> {
 		this.loading = true;
+		this.renderLimit = FC_RENDER_PAGE;
 		this.render();
 		try {
 			const entries = await compareDirs(this.left, this.right, null, null);
@@ -130,12 +136,25 @@ export class FolderCompareView {
 		filter.placeholder = 'Filter by name';
 		filter.spellcheck = false;
 		filter.value = this.filter;
-		filter.addEventListener('input', () => { this.filter = filter.value; this.render(); });
+		filter.addEventListener('input', () => {
+			const apply = () => {
+				this.filter = filter.value;
+				this.renderLimit = FC_RENDER_PAGE;
+				this.render();
+			};
+			if (this.filterTimer !== null) { clearTimeout(this.filterTimer); this.filterTimer = null; }
+			if (this.entries.length < FC_DEBOUNCE_THRESHOLD) {
+				apply();
+			} else {
+				this.filterTimer = setTimeout(() => { this.filterTimer = null; apply(); }, 100);
+			}
+		});
 		filter.addEventListener('keydown', (event) => event.stopPropagation());
 		const hideSame = el('button', 'action-btn toggle' + (this.hideSame ? ' active' : ''), [icon('filter')]);
 		hideSame.title = 'Hide identical files';
 		hideSame.addEventListener('click', () => {
 			this.hideSame = !this.hideSame;
+			this.renderLimit = FC_RENDER_PAGE;
 			hideSame.classList.toggle('active', this.hideSame);
 			this.render();
 		});
@@ -146,6 +165,22 @@ export class FolderCompareView {
 			el('div', 'fc-sides', [side('left', this.left), el('span', 'fc-vs', ['↔']), side('right', this.right)]),
 			el('div', 'fc-controls', [filter, hideSame, refresh])
 		]);
+	}
+
+	private renderEntryRow(entry: DirDiffEntry): HTMLElement {
+		const meta = STATUS_META[entry.status];
+		const row = el('div', `row fc-row ${meta.cls}` + (entry.path === this.selected ? ' selected' : ''), [
+			icon(meta.icon, 'fc-status'),
+			el('span', 'label', [entry.path]),
+			el('span', 'description', [sizes(entry)])
+		]);
+		row.title = `${entry.path} — ${meta.title}`;
+		row.addEventListener('click', () => { this.selected = entry.path; this.render(); });
+		row.addEventListener('contextmenu', (event) => {
+			event.preventDefault();
+			showContextMenu(event.clientX, event.clientY, this.entryMenu(entry));
+		});
+		return row;
 	}
 
 	private list(): HTMLElement {
@@ -160,20 +195,25 @@ export class FolderCompareView {
 			list.appendChild(el('div', 'fc-empty', [this.filter === '' && this.hideSame && this.entries.length > 0 ? 'All files are identical' : 'No files']));
 			return list;
 		}
-		for (const entry of visible) {
-			const meta = STATUS_META[entry.status];
-			const row = el('div', `row fc-row ${meta.cls}` + (entry.path === this.selected ? ' selected' : ''), [
-				icon(meta.icon, 'fc-status'),
-				el('span', 'label', [entry.path]),
-				el('span', 'description', [sizes(entry)])
-			]);
-			row.title = `${entry.path} — ${meta.title}`;
-			row.addEventListener('click', () => { this.selected = entry.path; this.render(); });
-			row.addEventListener('contextmenu', (event) => {
-				event.preventDefault();
-				showContextMenu(event.clientX, event.clientY, this.entryMenu(entry));
+		const limit = Math.min(visible.length, this.renderLimit);
+		const frag = document.createDocumentFragment();
+		for (let i = 0; i < limit; i++) frag.appendChild(this.renderEntryRow(visible[i]!));
+		list.appendChild(frag);
+		if (visible.length > limit) {
+			const remaining = visible.length - limit;
+			const more = el('button', 'fc-more', [`Show more (${remaining.toLocaleString()} remaining)`]) as HTMLButtonElement;
+			more.type = 'button';
+			more.addEventListener('click', () => {
+				const prev = this.renderLimit;
+				this.renderLimit += FC_RENDER_PAGE;
+				const nextLimit = Math.min(visible.length, this.renderLimit);
+				const nextFrag = document.createDocumentFragment();
+				for (let i = prev; i < nextLimit; i++) nextFrag.appendChild(this.renderEntryRow(visible[i]!));
+				more.before(nextFrag);
+				if (nextLimit >= visible.length) more.remove();
+				else more.textContent = `Show more (${(visible.length - nextLimit).toLocaleString()} remaining)`;
 			});
-			list.appendChild(row);
+			list.appendChild(more);
 		}
 		return list;
 	}

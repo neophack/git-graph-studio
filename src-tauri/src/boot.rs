@@ -260,9 +260,12 @@ fn start_watcher(
     crate::watcher::FolderWatcher::new(
         root,
         move |change| {
-            // The caches are stale the moment anything changed; the next Quick Open / search /
-            // Go to Definition re-walks. The webview decides what to refresh from the batch.
-            file_list.invalidate();
+            // Only invalidate the file-list cache when files were created/deleted or the
+            // batch was truncated — pure content edits and `.git/index` writes never change
+            // the set of file paths, avoiding pointless 80k-file re-walks on every save.
+            if !change.created.is_empty() || !change.deleted.is_empty() || change.truncated {
+                file_list.invalidate();
+            }
             if change
                 .paths
                 .iter()

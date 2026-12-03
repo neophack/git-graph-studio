@@ -72,12 +72,15 @@ export function createAnalysisPage(tool: AnalysisToolId, container: HTMLElement,
  *  report has more rows than this, the window keeps the renderer's memory flat and
  *  the footer says so (the totals stay exact). */
 const RETAIN_ROWS = 20_000;
+const REPORT_RENDER_PAGE = 500;
 
 abstract class ReportPage<T> implements AnalysisPageView {
 	protected rows: T[] = [];
 	/** Every row the stream carried, retained or not — the honest total. */
 	protected streamed = 0;
 	protected filter = '';
+	protected renderLimit = REPORT_RENDER_PAGE;
+	private renderRaf: number | null = null;
 	protected error: string | null = null;
 	protected running = false;
 	protected summary = '';
@@ -108,6 +111,7 @@ abstract class ReportPage<T> implements AnalysisPageView {
 			filterTimer = setTimeout(() => {
 				filterTimer = null;
 				this.filter = this.filterInput.value.trim().toLowerCase();
+				this.renderLimit = REPORT_RENDER_PAGE;
 				this.render();
 			}, 100);
 		});
@@ -175,8 +179,10 @@ abstract class ReportPage<T> implements AnalysisPageView {
 
 	protected async start(): Promise<void> {
 		const run = ++this.runId;
+		this.cancelScheduledRender();
 		this.rows = [];
 		this.streamed = 0;
+		this.renderLimit = REPORT_RENDER_PAGE;
 		this.error = null;
 		this.summary = '';
 		this.running = true;
@@ -187,8 +193,30 @@ abstract class ReportPage<T> implements AnalysisPageView {
 			if (run === this.runId) this.error = String(error);
 		}
 		if (run !== this.runId) return; // a newer run took over
+		this.cancelScheduledRender();
 		this.running = false;
 		this.render();
+	}
+
+	/** Coalesce streaming batch paints to at most one per animation frame so heavy
+	 *  analyses on huge repos never block the main thread. */
+	protected scheduleRender(): void {
+		if (typeof requestAnimationFrame !== 'function') {
+			this.render();
+			return;
+		}
+		if (this.renderRaf !== null) return;
+		this.renderRaf = requestAnimationFrame(() => {
+			this.renderRaf = null;
+			this.render();
+		});
+	}
+
+	private cancelScheduledRender(): void {
+		if (this.renderRaf !== null && typeof cancelAnimationFrame === 'function') {
+			cancelAnimationFrame(this.renderRaf);
+		}
+		this.renderRaf = null;
 	}
 
 	/** Guard against a stale channel message after a rerun. */
@@ -201,6 +229,22 @@ abstract class ReportPage<T> implements AnalysisPageView {
 		this.streamed += incoming.length;
 		const room = RETAIN_ROWS - this.rows.length;
 		if (room > 0) this.rows.push(...incoming.slice(0, room));
+	}
+
+	protected renderListRows(visible: T[]): void {
+		const cap = Math.min(visible.length, this.renderLimit);
+		const frag = document.createDocumentFragment();
+		for (let i = 0; i < cap; i++) frag.appendChild(this.renderRow(visible[i]!));
+		this.list.appendChild(frag);
+		if (visible.length > cap) {
+			const more = el('button', 'an-more an-more-btn', [tf('analysis.page.more', visible.length - cap)]) as HTMLButtonElement;
+			more.type = 'button';
+			more.addEventListener('click', () => {
+				this.renderLimit += REPORT_RENDER_PAGE;
+				this.render();
+			});
+			this.list.appendChild(more);
+		}
 	}
 
 	render(): void {
@@ -217,11 +261,7 @@ abstract class ReportPage<T> implements AnalysisPageView {
 			return;
 		}
 		const visible = this.rows.filter((row) => this.matches(row));
-		const cap = 5000;
-		for (const row of visible.slice(0, cap)) this.list.appendChild(this.renderRow(row));
-		if (visible.length > cap) {
-			this.list.appendChild(el('div', 'an-more', [tf('analysis.page.more', visible.length - cap)]));
-		}
+		this.renderListRows(visible);
 		if (this.streamed > this.rows.length) {
 			this.list.appendChild(el('div', 'an-more', [tf('analysis.page.retained', this.rows.length, this.streamed)]));
 		}
@@ -514,7 +554,7 @@ class MetricsPage extends ReportPage<MetricRow> {
 			if (!this.isCurrent(run)) return;
 			if (event.kind === 'batch') {
 				this.retain(event.rows);
-				this.render();
+				this.scheduleRender();
 			} else if (!event.cancelled) {
 				this.summary = tf('analysis.metrics.summary', event.functions);
 			}
@@ -580,11 +620,7 @@ class MetricsPage extends ReportPage<MetricRow> {
 			if (visible.length === 0) {
 				this.list.appendChild(el('div', 'an-empty', [t('analysis.page.empty')]));
 			} else {
-				const cap = 5000;
-				for (const row of visible.slice(0, cap)) this.list.appendChild(this.renderRow(row));
-				if (visible.length > cap) {
-					this.list.appendChild(el('div', 'an-more', [tf('analysis.page.more', visible.length - cap)]));
-				}
+				this.renderListRows(visible);
 			}
 		}
 
@@ -722,7 +758,7 @@ class DeadCodePage extends ReportPage<DeadRow> {
 			if (!this.isCurrent(run)) return;
 			if (event.kind === 'batch') {
 				this.retain(event.rows);
-				this.render();
+				this.scheduleRender();
 			} else if (!event.cancelled) {
 				this.summary = tf('analysis.deadcode.summary', event.found);
 			}
@@ -836,7 +872,7 @@ class SecurityPage extends ReportPage<Finding> {
 			if (!this.isCurrent(run)) return;
 			if (event.kind === 'batch') {
 				this.retain(event.findings);
-				this.render();
+				this.scheduleRender();
 			} else if (!event.cancelled) {
 				this.summary = tf('analysis.security.summary', event.findings);
 			}
@@ -2100,6 +2136,7 @@ class ImportsPage implements AnalysisPageView {
 	private filter = '';
 	private cyclesOnly = false;
 	private hubFilter = '';
+	private edgeRenderLimit = REPORT_RENDER_PAGE;
 	private readonly title: HTMLElement;
 	private readonly ribbonEl: HTMLElement;
 	private readonly hubHost: HTMLElement;
@@ -2123,6 +2160,7 @@ class ImportsPage implements AnalysisPageView {
 			filterTimer = setTimeout(() => {
 				filterTimer = null;
 				this.filter = this.filterInput.value.trim().toLowerCase();
+				this.edgeRenderLimit = REPORT_RENDER_PAGE;
 				this.render();
 			}, 100);
 		});
@@ -2155,6 +2193,7 @@ class ImportsPage implements AnalysisPageView {
 		this.error = null;
 		this.cyclesOnly = false;
 		this.hubFilter = '';
+		this.edgeRenderLimit = REPORT_RENDER_PAGE;
 		this.render();
 		try {
 			const graph = await analysisImportGraph();
@@ -2279,7 +2318,10 @@ class ImportsPage implements AnalysisPageView {
 
 		this.body.appendChild(el('div', 'an-section', [tf('analysis.imports.edges', graph.edges.length)]));
 		const edges = graph.edges.filter(([from, to]) => matches(from) || matches(to));
-		for (const [from, to] of edges.slice(0, 2000)) {
+		const cap = Math.min(edges.length, this.edgeRenderLimit);
+		const frag = document.createDocumentFragment();
+		for (let i = 0; i < cap; i++) {
+			const [from, to] = edges[i]!;
 			const row = el('div', 'an-row an-report-row');
 			row.title = `${from} → ${to}`;
 			row.append(
@@ -2290,10 +2332,17 @@ class ImportsPage implements AnalysisPageView {
 				])
 			);
 			row.addEventListener('click', () => this.showDefinition(from));
-			this.body.appendChild(row);
+			frag.appendChild(row);
 		}
-		if (edges.length > 2000) {
-			this.body.appendChild(el('div', 'an-more', [tf('analysis.page.more', edges.length - 2000)]));
+		this.body.appendChild(frag);
+		if (edges.length > cap) {
+			const more = el('button', 'an-more an-more-btn', [tf('analysis.page.more', edges.length - cap)]) as HTMLButtonElement;
+			more.type = 'button';
+			more.addEventListener('click', () => {
+				this.edgeRenderLimit += REPORT_RENDER_PAGE;
+				this.render();
+			});
+			this.body.appendChild(more);
 		}
 	}
 }

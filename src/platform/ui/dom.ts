@@ -32,6 +32,32 @@ export function escapeHtml(text: string): string {
 	return text.replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[c] as string);
 }
 
+/** Promote a connected floating overlay (context menu, select dropdown) into the browser's
+ *  native Top Layer via `popover="manual"`, so it always paints above every stacking context,
+ *  CodeMirror gutter/panel/tooltip, webview overlay, and GPU-composited layer (including on
+ *  Windows WebView2). Falls back cleanly when the Popover API is unavailable (e.g. jsdom). */
+export function showTopLayer(element: HTMLElement): void {
+	const popoverEl = element as HTMLElement & { showPopover?: () => void };
+	if (typeof popoverEl.showPopover !== 'function') return;
+	element.setAttribute('popover', 'manual');
+	try {
+		popoverEl.showPopover();
+	} catch {
+		element.removeAttribute('popover');
+	}
+}
+
+/** Tear down a Top Layer popover before removing it from the DOM. */
+export function hideTopLayer(element: HTMLElement): void {
+	const popoverEl = element as HTMLElement & { hidePopover?: () => void };
+	if (typeof popoverEl.hidePopover !== 'function' || !element.hasAttribute('popover')) return;
+	try {
+		popoverEl.hidePopover();
+	} catch {
+		// Already hidden or disconnected.
+	}
+}
+
 /* ---------- Delayed tooltips and the busy cursor (M7 7.8) ---------- */
 
 /** How long the pointer must rest on an element before its tooltip appears - long enough

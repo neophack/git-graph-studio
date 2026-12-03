@@ -1138,13 +1138,18 @@ pub fn classified_references_for(
 
 /// Find References with configurable comment/string inclusion: when `include_comments` is
 /// `false`, skips hits inside comments, string literals, and inactive C/C++ preprocessor
-/// branches (`#ifdef`/`#if 0`).
+/// branches (`#ifdef`/`#if 0`). Scans candidate files in parallel chunks and stops once
+/// `MAX_CLASSIFIED_REF_FILES` or `MAX_CLASSIFIED_REF_MATCHES` is reached so clicking a
+/// ubiquitous identifier (e.g. `printk`, `dev`, `u32` in the Linux kernel) returns in
+/// tens of milliseconds instead of scanning tens of thousands of files.
 pub fn classified_references_with_options(
     index: &SymbolIndex,
     root: &str,
     name: &str,
     include_comments: bool,
 ) -> Result<Vec<ClassifiedRefFile>, String> {
+    const MAX_CLASSIFIED_REF_FILES: usize = 250;
+    const MAX_CLASSIFIED_REF_MATCHES: usize = 10_000;
     let matcher = build_matcher(name, false, true, true)?;
     let narrow = if include_comments {
         index.files_containing(root, name)
@@ -1172,69 +1177,83 @@ pub fn classified_references_with_options(
     } else {
         None
     };
-    let out: Vec<ClassifiedRefFile> = files
-        .par_iter()
-        .filter_map(|relative| {
-            let (bytes, _) = read_searchable(&PathBuf::from(root).join(relative))?;
-            let raw_matches = scan_text(&bytes, &matcher);
-            if raw_matches.is_empty() {
-                return None;
-            }
-            let decl_lines = decl_lines_by_file.get(relative);
-            let (code_mask, inactive_ranges) = if !include_comments {
-                let ext = relative.rsplit_once('.').map(|(_, e)| e).unwrap_or("");
-                let text = String::from_utf8_lossy(&bytes);
-                let mask = Some(crate::symbols::mask::mask_for_ext(ext, &text));
-                let ranges = if crate::symbols::sites::lang_family(ext) == "c_cpp" {
-                    cc_db.as_ref().map_or_else(Vec::new, |db| {
-                        crate::symbols::preprocessor::eval_inactive_ranges_in_project(
-                            root, relative, &text, db,
-                        )
-                    })
+    let mut out: Vec<ClassifiedRefFile> = Vec::new();
+    let mut total_matches = 0usize;
+    for chunk in files.chunks(128) {
+        let batch: Vec<ClassifiedRefFile> = chunk
+            .par_iter()
+            .filter_map(|relative| {
+                let (bytes, _) = read_searchable(&PathBuf::from(root).join(relative))?;
+                let raw_matches = scan_text(&bytes, &matcher);
+                if raw_matches.is_empty() {
+                    return None;
+                }
+                let decl_lines = decl_lines_by_file.get(relative);
+                let (code_mask, inactive_ranges) = if !include_comments {
+                    let ext = relative.rsplit_once('.').map(|(_, e)| e).unwrap_or("");
+                    let text = String::from_utf8_lossy(&bytes);
+                    let mask = Some(crate::symbols::mask::mask_for_ext(ext, &text));
+                    let ranges = if crate::symbols::sites::lang_family(ext) == "c_cpp" {
+                        cc_db.as_ref().map_or_else(Vec::new, |db| {
+                            crate::symbols::preprocessor::eval_inactive_ranges_in_project(
+                                root, relative, &text, db,
+                            )
+                        })
+                    } else {
+                        Vec::new()
+                    };
+                    (mask, ranges)
                 } else {
-                    Vec::new()
+                    (None, Vec::new())
                 };
-                (mask, ranges)
-            } else {
-                (None, Vec::new())
-            };
-            let matches: Vec<ClassifiedRefMatch> = raw_matches
-                .into_iter()
-                .filter(|m| {
-                    if include_comments {
-                        return true;
-                    }
-                    let line0 = m.line.saturating_sub(1);
-                    if !inactive_ranges.is_empty()
-                        && crate::symbols::preprocessor::is_line_inactive(&inactive_ranges, line0)
-                    {
-                        return false;
-                    }
-                    if let Some(ref mask) = code_mask {
-                        if mask.is_masked(line0, m.column.saturating_sub(1)) {
+                let matches: Vec<ClassifiedRefMatch> = raw_matches
+                    .into_iter()
+                    .filter(|m| {
+                        if include_comments {
+                            return true;
+                        }
+                        let line0 = m.line.saturating_sub(1);
+                        if !inactive_ranges.is_empty()
+                            && crate::symbols::preprocessor::is_line_inactive(
+                                &inactive_ranges,
+                                line0,
+                            )
+                        {
                             return false;
                         }
-                    }
-                    true
+                        if let Some(ref mask) = code_mask {
+                            if mask.is_masked(line0, m.column.saturating_sub(1)) {
+                                return false;
+                            }
+                        }
+                        true
+                    })
+                    .map(|m| {
+                        let is_decl = decl_lines.is_some_and(|set| set.contains(&m.line));
+                        let access = classify_reference_access(&m.text, m.column, m.length, is_decl);
+                        ClassifiedRefMatch {
+                            line: m.line,
+                            column: m.column,
+                            length: m.length,
+                            text: m.text,
+                            access,
+                        }
+                    })
+                    .collect();
+                (!matches.is_empty()).then(|| ClassifiedRefFile {
+                    path: relative.clone(),
+                    matches,
                 })
-                .map(|m| {
-                    let is_decl = decl_lines.is_some_and(|set| set.contains(&m.line));
-                    let access = classify_reference_access(&m.text, m.column, m.length, is_decl);
-                    ClassifiedRefMatch {
-                        line: m.line,
-                        column: m.column,
-                        length: m.length,
-                        text: m.text,
-                        access,
-                    }
-                })
-                .collect();
-            (!matches.is_empty()).then(|| ClassifiedRefFile {
-                path: relative.clone(),
-                matches,
             })
-        })
-        .collect();
+            .collect();
+        for file in batch {
+            total_matches += file.matches.len();
+            out.push(file);
+            if out.len() >= MAX_CLASSIFIED_REF_FILES || total_matches >= MAX_CLASSIFIED_REF_MATCHES {
+                return Ok(out);
+            }
+        }
+    }
     Ok(out)
 }
 

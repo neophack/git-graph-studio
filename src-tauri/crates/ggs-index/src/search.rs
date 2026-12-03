@@ -19,7 +19,7 @@ pub(crate) const MAX_MATCHES: usize = 5000;
 
 /// How long the file list serves repeat searches without a re-walk - shared with Quick Open's
 /// cache, so one walk feeds both and Explorer mutations drop it for both.
-pub const FILE_LIST_TTL: Duration = Duration::from_secs(5);
+pub const FILE_LIST_TTL: Duration = ggs_fs::DEFAULT_FILE_LIST_TTL;
 
 /// Files per streamed batch: small enough that the first batch lands within a few
 /// milliseconds on any tree, large enough that rayon has work to spread across the cores.

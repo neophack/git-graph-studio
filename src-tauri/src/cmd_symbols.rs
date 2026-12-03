@@ -129,8 +129,15 @@ pub async fn symbol_lookup(
 ) -> Result<Vec<WorkspaceSymbol>, String> {
     let root = resolve_root(roots.inner(), repo)?;
     ensure_symbols(&app, symbol_index.inner(), root.clone()).await?;
-    Ok(symbol_index.lookup_with_base_projects(&root, &name))
+    let index = Arc::clone(symbol_index.inner());
+    tauri::async_runtime::spawn_blocking(move || index.lookup_with_base_projects(&root, &name))
+        .await
+        .map_err(|e| e.to_string())
 }
+
+/// Cap on symbols returned by `symbol_tree` so mega-repos (like the Linux kernel with
+/// ~1.5M+ symbols) never serialize hundreds of megabytes of JSON across IPC.
+const MAX_SYMBOL_TREE_SYMBOLS: usize = 50_000;
 
 /// The whole index as a per-file outline — the Symbol Database page renders it as a
 /// collapsible tree (the MCP server drills per file through `file_symbols` instead).
@@ -143,10 +150,15 @@ pub async fn symbol_tree(
 ) -> Result<Vec<TreeFile>, String> {
     let root = resolve_root(roots.inner(), repo)?;
     ensure_symbols(&app, symbol_index.inner(), root.clone()).await?;
-    let (symbols, counts) = symbol_index.symbols_with_refs(&root).unwrap_or_default();
-    Ok(tree_from(symbols, |name| {
-        counts.get(name).copied().unwrap_or(0)
-    }))
+    let index = Arc::clone(symbol_index.inner());
+    tauri::async_runtime::spawn_blocking(move || {
+        let symbols = index
+            .matching(&root, "", MAX_SYMBOL_TREE_SYMBOLS)
+            .unwrap_or_default();
+        tree_from(symbols, |name| index.ref_count(&root, name).unwrap_or(0))
+    })
+    .await
+    .map_err(|e| e.to_string())
 }
 
 /// Every whole-word occurrence of `name` in the workspace's code files — Find References'
@@ -163,12 +175,13 @@ pub async fn symbol_references(
 ) -> Result<Vec<ClassifiedRefFile>, String> {
     let root = resolve_root(roots.inner(), repo)?;
     ensure_symbols(&app, symbol_index.inner(), root.clone()).await?;
-    classified_references_with_options(
-        &symbol_index,
-        &root,
-        &name,
-        include_comments.unwrap_or(false),
-    )
+    let index = Arc::clone(symbol_index.inner());
+    let include_comments = include_comments.unwrap_or(false);
+    tauri::async_runtime::spawn_blocking(move || {
+        classified_references_with_options(&index, &root, &name, include_comments)
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 /// Receiver-disambiguated Go-to-Definition for member access (`ptr->foo`, `obj.bar`,
@@ -188,11 +201,16 @@ pub async fn symbol_member_lookup(
 ) -> Result<Vec<WorkspaceSymbol>, String> {
     let root = resolve_root(roots.inner(), repo)?;
     ensure_symbols(&app, symbol_index.inner(), root.clone()).await?;
-    Ok(symbol_index
-        .with_store(&root, |store| {
-            resolve_member_symbol(store, &text, &ext, line, column, &name)
-        })
-        .unwrap_or_default())
+    let index = Arc::clone(symbol_index.inner());
+    tauri::async_runtime::spawn_blocking(move || {
+        index
+            .with_store(&root, |store| {
+                resolve_member_symbol(store, &text, &ext, line, column, &name)
+            })
+            .unwrap_or_default()
+    })
+    .await
+    .map_err(|e| e.to_string())
 }
 
 /// Member auto-completion candidates after `.` / `->` / `::` (including inherited bases).
@@ -212,11 +230,16 @@ pub async fn symbol_member_completions(
     let root = resolve_root(roots.inner(), repo)?;
     ensure_symbols(&app, symbol_index.inner(), root.clone()).await?;
     let cap = limit.unwrap_or(64).min(200);
-    Ok(symbol_index
-        .with_store(&root, |store| {
-            member_completions(store, &text, &ext, line, column, cap)
-        })
-        .unwrap_or_default())
+    let index = Arc::clone(symbol_index.inner());
+    tauri::async_runtime::spawn_blocking(move || {
+        index
+            .with_store(&root, |store| {
+                member_completions(store, &text, &ext, line, column, cap)
+            })
+            .unwrap_or_default()
+    })
+    .await
+    .map_err(|e| e.to_string())
 }
 
 /// Zero-disk-I/O semantic kind lookup for visible editor identifiers (Area 3).
@@ -231,16 +254,20 @@ pub async fn symbol_semantic_kinds(
         Ok(r) => r,
         Err(_) => return Ok(HashMap::new()),
     };
-    let map = symbol_index
-        .with_store(&root, |store| {
-            store
-                .semantic_kinds_for(&names)
-                .into_iter()
-                .map(|(k, v)| (k, v.to_owned()))
-                .collect::<HashMap<String, String>>()
-        })
-        .unwrap_or_default();
-    Ok(map)
+    let index = Arc::clone(symbol_index.inner());
+    tauri::async_runtime::spawn_blocking(move || {
+        index
+            .with_store(&root, |store| {
+                store
+                    .semantic_kinds_for(&names)
+                    .into_iter()
+                    .map(|(k, v)| (k, v.to_owned()))
+                    .collect::<HashMap<String, String>>()
+            })
+            .unwrap_or_default()
+    })
+    .await
+    .map_err(|e| e.to_string())
 }
 
 /// Evaluate inactive C/C++ preprocessor branches (`#if/#ifdef/#elif/#else/#endif`)
@@ -256,12 +283,16 @@ pub async fn symbol_inactive_ranges(
         Ok(r) => r,
         Err(_) => return Ok(Vec::new()),
     };
-    let db = load_compile_commands_db_cached(&root);
-    if let Some(p) = path {
-        let rel = store_relative(&root, &p);
-        return Ok(eval_inactive_ranges_in_project(&root, &rel, &text, &db));
-    }
-    Ok(eval_inactive_ranges(&text, &db.default_macros))
+    tauri::async_runtime::spawn_blocking(move || {
+        let db = load_compile_commands_db_cached(&root);
+        if let Some(p) = path {
+            let rel = store_relative(&root, &p);
+            return eval_inactive_ranges_in_project(&root, &rel, &text, &db);
+        }
+        eval_inactive_ranges(&text, &db.default_macros)
+    })
+    .await
+    .map_err(|e| e.to_string())
 }
 
 /// Expand a `#define` macro (with optional call-site argument substitution).
@@ -276,11 +307,16 @@ pub async fn symbol_macro_expand(
 ) -> Result<Option<MacroExpansion>, String> {
     let root = resolve_root(roots.inner(), repo)?;
     ensure_symbols(&app, symbol_index.inner(), root.clone()).await?;
-    Ok(symbol_index
-        .with_store(&root, |store| {
-            expand_macro_at(store, &name, call_line.as_deref())
-        })
-        .flatten())
+    let index = Arc::clone(symbol_index.inner());
+    tauri::async_runtime::spawn_blocking(move || {
+        index
+            .with_store(&root, |store| {
+                expand_macro_at(store, &name, call_line.as_deref())
+            })
+            .flatten()
+    })
+    .await
+    .map_err(|e| e.to_string())
 }
 
 #[tauri::command]
@@ -328,7 +364,10 @@ pub async fn symbols_volume_stats(
     repo: Option<String>,
 ) -> Result<VolumeStats, String> {
     let root = resolve_root(roots.inner(), repo)?;
-    Ok(symbol_index.volume_stats(&root))
+    let index = Arc::clone(symbol_index.inner());
+    tauri::async_runtime::spawn_blocking(move || index.volume_stats(&root))
+        .await
+        .map_err(|e| e.to_string())
 }
 
 /// One row of `symbol_file_outline`'s answer: the file's own definition with its body's
@@ -513,30 +552,39 @@ pub async fn symbol_relation_children(
     repo: Option<String>,
 ) -> Result<RelationAnswerDto, String> {
     let root = resolve_root(roots.inner(), repo)?;
-    // The store's file identity is the repo-relative form; an absolute root crosses
-    // relativized (the same rule `symbol_file_outline` runs).
     let path = store_relative(&root, &path);
     ensure_symbols(&app, symbol_index.inner(), root.clone()).await?;
     let kind = RelationKind::parse(&direction)?;
-    let vol_dir = symbol_index.volume_dir_if_fresh(&root);
-    // A root without a resident index answers the empty ring; the relation query itself
-    // ran inside the store's short lock and its result alone leaves it.
-    let answer = symbol_index
-        .with_store(&root, |store| {
-            relation_children_with_vols(&root, store, vol_dir.as_deref(), &name, &path, line, kind)
-        })
-        .unwrap_or_else(|| {
-            Ok(RelationAnswer {
-                nodes: Vec::new(),
-                truncated: false,
-                root_metrics: None,
+    let index = Arc::clone(symbol_index.inner());
+    tauri::async_runtime::spawn_blocking(move || {
+        let vol_dir = index.volume_dir_if_fresh(&root);
+        let answer = index
+            .with_store(&root, |store| {
+                relation_children_with_vols(
+                    &root,
+                    store,
+                    vol_dir.as_deref(),
+                    &name,
+                    &path,
+                    line,
+                    kind,
+                )
             })
-        })?;
-    Ok(RelationAnswerDto {
-        nodes: answer.nodes,
-        truncated: answer.truncated,
-        root_metrics: answer.root_metrics,
+            .unwrap_or_else(|| {
+                Ok(RelationAnswer {
+                    nodes: Vec::new(),
+                    truncated: false,
+                    root_metrics: None,
+                })
+            })?;
+        Ok(RelationAnswerDto {
+            nodes: answer.nodes,
+            truncated: answer.truncated,
+            root_metrics: answer.root_metrics,
+        })
     })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 /// Multi-level depth-bounded relation graph expansion with visited-set cycle detection
@@ -561,28 +609,33 @@ pub async fn symbol_relation_graph(
     let kind = RelationKind::parse(&direction)?;
     let depth = max_depth.unwrap_or(2).min(8);
     let filter = filter.unwrap_or_default();
-    let vol_dir = symbol_index.volume_dir_if_fresh(&root);
-    symbol_index
-        .with_store(&root, |store| {
-            relation_graph_bounded(
-                &root,
-                store,
-                vol_dir.as_deref(),
-                &name,
-                &path,
-                line,
-                kind,
-                depth,
-                &filter,
-            )
-        })
-        .unwrap_or_else(|| {
-            Ok(RelationGraphResult {
-                entries: Vec::new(),
-                truncated: false,
-                cycles_detected: 0,
+    let index = Arc::clone(symbol_index.inner());
+    tauri::async_runtime::spawn_blocking(move || {
+        let vol_dir = index.volume_dir_if_fresh(&root);
+        index
+            .with_store(&root, |store| {
+                relation_graph_bounded(
+                    &root,
+                    store,
+                    vol_dir.as_deref(),
+                    &name,
+                    &path,
+                    line,
+                    kind,
+                    depth,
+                    &filter,
+                )
             })
-        })
+            .unwrap_or_else(|| {
+                Ok(RelationGraphResult {
+                    entries: Vec::new(),
+                    truncated: false,
+                    cycles_detected: 0,
+                })
+            })
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 /// What `symbol_ref_stats` answers: how many files contain the name in code (`.ggs_xc` /
@@ -614,13 +667,12 @@ pub async fn symbol_ref_stats(
     let root = resolve_root(roots.inner(), repo)?;
     ensure_symbols(&app, symbol_index.inner(), root.clone()).await?;
     let rel_path = path.map(|p| store_relative(&root, &p));
-    Ok(ref_stats_of(
-        symbol_index.inner(),
-        &root,
-        &name,
-        rel_path.as_deref(),
-        line,
-    ))
+    let index = Arc::clone(symbol_index.inner());
+    tauri::async_runtime::spawn_blocking(move || {
+        ref_stats_of(&index, &root, &name, rel_path.as_deref(), line)
+    })
+    .await
+    .map_err(|e| e.to_string())
 }
 
 /// The count inside `with_store`'s short lock, enriched with `.ggs_xr` \ `.ggs_xc`
@@ -666,12 +718,17 @@ pub async fn symbol_rename_preview(
 ) -> Result<RenamePlan, String> {
     let root = resolve_root(roots.inner(), repo)?;
     ensure_symbols(&app, symbol_index.inner(), root.clone()).await?;
-    match symbol_index.with_store(&root, |store| {
-        rename_plan(&root, store, &old_name, &new_name)
-    }) {
-        Some(plan) => plan,
-        None => Err("No index is resident for the open folder".to_owned()),
-    }
+    let index = Arc::clone(symbol_index.inner());
+    tauri::async_runtime::spawn_blocking(move || {
+        match index.with_store(&root, |store| {
+            rename_plan(&root, store, &old_name, &new_name)
+        }) {
+            Some(plan) => plan,
+            None => Err("No index is resident for the open folder".to_owned()),
+        }
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 /// Apply a rename the preview planned: a fresh plan runs first (a stale preview never
@@ -690,12 +747,17 @@ pub async fn symbol_rename_apply(
 ) -> Result<RenameOutcome, String> {
     let root = resolve_root(roots.inner(), repo)?;
     ensure_symbols(&app, symbol_index.inner(), root.clone()).await?;
-    match symbol_index.with_store(&root, |store| {
-        rename_apply(&root, store, &old_name, &new_name)
-    }) {
-        Some(outcome) => outcome,
-        None => Err("No index is resident for the open folder".to_owned()),
-    }
+    let index = Arc::clone(symbol_index.inner());
+    tauri::async_runtime::spawn_blocking(move || {
+        match index.with_store(&root, |store| {
+            rename_apply(&root, store, &old_name, &new_name)
+        }) {
+            Some(outcome) => outcome,
+            None => Err("No index is resident for the open folder".to_owned()),
+        }
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 /// One scope-local definition: a parameter or local variable declared inside the
@@ -727,16 +789,20 @@ pub async fn symbol_scope_lookup(
     text: String,
     ext: String,
 ) -> Vec<ScopeDefinition> {
-    ggs_index::symbols::parse::scope_definitions(&text, &ext, line, &name)
-        .into_iter()
-        .map(|s| ScopeDefinition {
-            kind: s.kind.to_owned(),
-            name: s.name,
-            line: s.line,
-            column: s.column,
-            scope_end: s.scope.map(|(_, to)| to).unwrap_or(s.end_line),
-        })
-        .collect()
+    tauri::async_runtime::spawn_blocking(move || {
+        ggs_index::symbols::parse::scope_definitions(&text, &ext, line, &name)
+            .into_iter()
+            .map(|s| ScopeDefinition {
+                kind: s.kind.to_owned(),
+                name: s.name,
+                line: s.line,
+                column: s.column,
+                scope_end: s.scope.map(|(_, to)| to).unwrap_or(s.end_line),
+            })
+            .collect()
+    })
+    .await
+    .unwrap_or_default()
 }
 
 /// The cap a locals answer cuts at — a pathological giant function must not flood the
@@ -750,7 +816,9 @@ const SYMBOL_LOCALS_CAP: usize = 200;
 /// as written: no folder, no index, no disk read.
 #[tauri::command]
 pub async fn symbol_locals(text: String, ext: String, line: usize) -> Vec<ScopeDefinition> {
-    scope_locals(&text, &ext, line)
+    tauri::async_runtime::spawn_blocking(move || scope_locals(&text, &ext, line))
+        .await
+        .unwrap_or_default()
 }
 
 fn scope_locals(text: &str, ext: &str, line: usize) -> Vec<ScopeDefinition> {

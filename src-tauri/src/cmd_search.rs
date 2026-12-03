@@ -21,7 +21,6 @@ use ggs_index::search::{
     search_files_with_options, search_root_with_options, SearchEvent, SearchOptions, SearchOutcome,
     FILE_LIST_TTL,
 };
-use ggs_index::symbols::index::references_for;
 use ggs_index::symbols::WorkspaceSymbol;
 
 use ggs_base::workspace::WorkspaceRoots;
@@ -77,28 +76,31 @@ pub async fn search_workspace(
         context_lines: context_lines.unwrap_or(0),
     };
     let matcher = build_text_matcher(&query, is_regex, case_sensitive, whole_word)?;
-    let mut files = select_paths(
-        &cached_file_list(cache.inner(), &root, FILE_LIST_TTL, walk_files),
-        include.as_deref().unwrap_or(""),
-        exclude.as_deref().unwrap_or(""),
-    );
-    if !is_regex
-        && whole_word
-        && !opts.invert_match
-        && query.len() >= 2
-        && query.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
-    {
-        if let Some(xr_hits) = symbol_index.inner().filter_files_xr_for(&root, &query) {
-            let xr_set: std::collections::HashSet<&str> = xr_hits.iter().map(String::as_str).collect();
-            if let Some(indexed_files) = symbol_index.inner().files_with_counts(&root) {
-                let indexed_set: std::collections::HashSet<String> =
-                    indexed_files.into_iter().map(|(p, _)| p).collect();
-                files.retain(|p| !indexed_set.contains(p) || xr_set.contains(p.as_str()));
+    let search = std::sync::Arc::clone(search.inner());
+    let cache = std::sync::Arc::clone(cache.inner());
+    let symbol_index = std::sync::Arc::clone(symbol_index.inner());
+    tauri::async_runtime::spawn_blocking(move || {
+        let mut files = select_paths(
+            &cached_file_list(&cache, &root, FILE_LIST_TTL, walk_files),
+            include.as_deref().unwrap_or(""),
+            exclude.as_deref().unwrap_or(""),
+        );
+        if !is_regex
+            && whole_word
+            && !opts.invert_match
+            && query.len() >= 2
+            && query.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+        {
+            if let Some(xr_hits) = symbol_index.filter_files_xr_for(&root, &query) {
+                let xr_set: std::collections::HashSet<&str> =
+                    xr_hits.iter().map(String::as_str).collect();
+                if let Some(indexed_files) = symbol_index.files_with_counts(&root) {
+                    let indexed_set: std::collections::HashSet<String> =
+                        indexed_files.into_iter().map(|(p, _)| p).collect();
+                    files.retain(|p| !indexed_set.contains(p) || xr_set.contains(p.as_str()));
+                }
             }
         }
-    }
-    let search = std::sync::Arc::clone(search.inner());
-    tauri::async_runtime::spawn_blocking(move || {
         let mut sink = crate::events::ChannelSink(on_event);
         let (scanned, truncated, cancelled) = search_files_with_options(
             &files,
@@ -152,12 +154,13 @@ pub async fn search_workspace_advanced(
     let root = repo
         .or_else(|| roots.inner().first())
         .ok_or_else(|| "No folder is open".to_string())?;
-    let files = select_paths(
-        &cached_file_list(cache.inner(), &root, FILE_LIST_TTL, walk_files),
-        include.as_deref().unwrap_or(""),
-        exclude.as_deref().unwrap_or(""),
-    );
+    let cache = std::sync::Arc::clone(cache.inner());
     tauri::async_runtime::spawn_blocking(move || {
+        let files = select_paths(
+            &cached_file_list(&cache, &root, FILE_LIST_TTL, walk_files),
+            include.as_deref().unwrap_or(""),
+            exclude.as_deref().unwrap_or(""),
+        );
         search_root_with_options(files, &root, &query, &options)
     })
     .await
@@ -225,29 +228,32 @@ pub async fn replace_in_files(
     let root = repo
         .or_else(|| roots.inner().first())
         .ok_or_else(|| "No folder is open".to_string())?;
-    let files = replace_files(
-        files,
-        cache.inner(),
-        &root,
-        include.as_deref(),
-        exclude.as_deref(),
-    )?;
-    let outcome = replace_root_with_options(
-        files,
-        &root,
-        &query,
-        &replacement,
-        is_regex,
-        case_sensitive,
-        word_only.unwrap_or(false),
-        preserve_case.unwrap_or(false),
-        skip_comments.unwrap_or(false),
-        only_comments.unwrap_or(false),
-        one_per_line.unwrap_or(false),
-        invert_match.unwrap_or(false),
-    )?;
-    cache.invalidate();
-    Ok(outcome)
+    let cache = std::sync::Arc::clone(cache.inner());
+    tauri::async_runtime::spawn_blocking(move || {
+        let files = replace_files(
+            files,
+            &cache,
+            &root,
+            include.as_deref(),
+            exclude.as_deref(),
+        )?;
+        replace_root_with_options(
+            files,
+            &root,
+            &query,
+            &replacement,
+            is_regex,
+            case_sensitive,
+            word_only.unwrap_or(false),
+            preserve_case.unwrap_or(false),
+            skip_comments.unwrap_or(false),
+            only_comments.unwrap_or(false),
+            one_per_line.unwrap_or(false),
+            invert_match.unwrap_or(false),
+        )
+    })
+    .await
+    .map_err(|e| format!("The replace thread failed: {e}"))?
 }
 
 /// Replace exactly one listed match — a search result row's own file, line and character
@@ -259,7 +265,7 @@ pub async fn replace_in_files(
 #[allow(clippy::too_many_arguments)]
 pub async fn search_replace_one(
     roots: State<'_, WorkspaceRoots>,
-    cache: State<'_, std::sync::Arc<ggs_fs::FileListCache>>,
+    _cache: State<'_, std::sync::Arc<ggs_fs::FileListCache>>,
     path: String,
     line: usize,
     column: usize,
@@ -286,21 +292,24 @@ pub async fn search_replace_one(
     let root = repo
         .or_else(|| roots.inner().first())
         .ok_or_else(|| "No folder is open".to_string())?;
-    let outcome = replace_one_in_file_with_options(
-        &Path::new(&root).join(&path),
-        line,
-        column,
-        &query,
-        &replacement,
-        is_regex,
-        case_sensitive,
-        word_only.unwrap_or(false),
-        preserve_case.unwrap_or(false),
-        skip_comments.unwrap_or(false),
-        only_comments.unwrap_or(false),
-        one_per_line.unwrap_or(false),
-    )?;
-    cache.invalidate();
+    let outcome = tauri::async_runtime::spawn_blocking(move || {
+        replace_one_in_file_with_options(
+            &Path::new(&root).join(&path),
+            line,
+            column,
+            &query,
+            &replacement,
+            is_regex,
+            case_sensitive,
+            word_only.unwrap_or(false),
+            preserve_case.unwrap_or(false),
+            skip_comments.unwrap_or(false),
+            only_comments.unwrap_or(false),
+            one_per_line.unwrap_or(false),
+        )
+    })
+    .await
+    .map_err(|e| format!("The replace thread failed: {e}"))??;
     Ok(outcome.matches)
 }
 
@@ -342,12 +351,15 @@ pub async fn workspace_symbols(
         .or_else(|| roots.inner().first())
         .ok_or_else(|| "No folder is open".to_string())?;
     crate::cmd_symbols::ensure_symbols(&app, symbol_index.inner(), root.clone()).await?;
-    // Volume-accelerated lookup (`.ggs_xsb`/`.ggs_xsd` + `.ggs_xab`/`.ggs_xad` + `.ggs_xf`)
-    // merged with in-memory `store.matching` for 100% completeness.
-    Ok(symbol_index
-        .inner()
-        .matching_with_vols(&root, &query, limit.unwrap_or(usize::MAX))
-        .unwrap_or_default())
+    let cap = limit.unwrap_or(1_000).clamp(1, 10_000);
+    let index = std::sync::Arc::clone(symbol_index.inner());
+    tauri::async_runtime::spawn_blocking(move || {
+        index
+            .matching_with_vols(&root, &query, cap)
+            .unwrap_or_default()
+    })
+    .await
+    .map_err(|e| format!("workspace_symbols failed: {e}"))
 }
 
 /// Every occurrence of `name` as a whole word in the workspace's code files - the raw material
@@ -366,7 +378,16 @@ pub async fn find_references(
         .first()
         .ok_or_else(|| "No folder is open".to_string())?;
     crate::cmd_symbols::ensure_symbols(&app, symbol_index.inner(), root.clone()).await?;
-    references_for(symbol_index.inner(), &root, &name)
+    let index = std::sync::Arc::clone(symbol_index.inner());
+    tauri::async_runtime::spawn_blocking(move || {
+        let narrow = index.files_containing_code(&root, &name);
+        let (files, _) = ggs_index::symbols::index::scan_references_bounded(
+            &root, &name, narrow, 10_000, "",
+        )?;
+        Ok(files)
+    })
+    .await
+    .map_err(|e| format!("find_references failed: {e}"))?
 }
 
 /* ---------- Hex comparison ---------- */
@@ -406,10 +427,14 @@ pub async fn hex_diff(
         .inner()
         .first()
         .ok_or_else(|| "No folder is open".to_string())?;
-    let git = ggs_git::runner::Git::new(&root);
-    let a = bytes_at(&git, &root, &revision_a, &path_a)?;
-    let b = bytes_at(&git, &root, &revision_b, &path_b)?;
-    Ok(hex_of(a, b))
+    tauri::async_runtime::spawn_blocking(move || {
+        let git = ggs_git::runner::Git::new(&root);
+        let a = bytes_at(&git, &root, &revision_a, &path_a)?;
+        let b = bytes_at(&git, &root, &revision_b, &path_b)?;
+        Ok(hex_of(a, b))
+    })
+    .await
+    .map_err(|e| format!("hex_diff failed: {e}"))?
 }
 
 #[cfg(test)]

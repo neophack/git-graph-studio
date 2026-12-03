@@ -30,15 +30,21 @@ export interface FolderNode {
  *  shape it without a backend. */
 export function buildTree(files: TreeFile[]): FolderNode {
 	const root: FolderNode = { name: '', path: '', folders: [], files: [] };
-	const folderAt = (segments: string[], create: boolean): FolderNode | null => {
+	const childrenOf = new Map<FolderNode, Map<string, FolderNode>>();
+	const folderAt = (segments: string[]): FolderNode => {
 		let node = root;
 		let path = '';
 		for (const segment of segments) {
 			path = path ? `${path}/${segment}` : segment;
-			let next = node.folders.find((folder) => folder.name === segment);
+			let byName = childrenOf.get(node);
+			if (!byName) {
+				byName = new Map();
+				childrenOf.set(node, byName);
+			}
+			let next = byName.get(segment);
 			if (!next) {
-				if (!create) return null;
 				next = { name: segment, path, folders: [], files: [] };
+				byName.set(segment, next);
 				node.folders.push(next);
 			}
 			node = next;
@@ -48,15 +54,15 @@ export function buildTree(files: TreeFile[]): FolderNode {
 	for (const file of files) {
 		const segments = file.path.split('/');
 		segments.pop();
-		const folder = folderAt(segments, true)!;
+		const folder = folderAt(segments);
 		folder.files.push({ ...file, path: file.path });
-		folder.files.sort((a, b) => a.path.localeCompare(b.path));
 	}
-	const sortFolders = (node: FolderNode): void => {
-		node.folders.sort((a, b) => a.name.localeCompare(b.name));
-		for (const folder of node.folders) sortFolders(folder);
+	const sortNode = (node: FolderNode): void => {
+		if (node.files.length > 1) node.files.sort((a, b) => a.path.localeCompare(b.path));
+		if (node.folders.length > 1) node.folders.sort((a, b) => a.name.localeCompare(b.name));
+		for (const folder of node.folders) sortNode(folder);
 	};
-	sortFolders(root);
+	sortNode(root);
 	return root;
 }
 
@@ -128,6 +134,9 @@ interface RowSpec {
 	onOpen: (() => void) | null;
 }
 
+const SD_RENDER_PAGE = 500;
+const SD_DEBOUNCE_THRESHOLD = 500;
+
 export class SymbolDatabaseView {
 	private readonly list: HTMLElement;
 	private files: TreeFile[] = [];
@@ -136,10 +145,15 @@ export class SymbolDatabaseView {
 	 *  filter overrides the collapsing. */
 	private collapsed = new Set<string>();
 	private filter = '';
+	private filterTimer: ReturnType<typeof setTimeout> | null = null;
+	private renderLimit = SD_RENDER_PAGE;
 	/** What the body renders: the folders tree (the default) or the kind categories. */
 	private mode: 'folders' | 'categories' = 'folders';
-	/** The kind categories of the cached outline — rebuilt only when `load` lands new
-	 *  data, never on a mode switch. */
+	/** Cached folder tree, precomputed folder counts, and kind categories — rebuilt only
+	 *  when `load` lands new data, never on a toggle or filter keystroke. */
+	private treeRoot: FolderNode = { name: '', path: '', folders: [], files: [] };
+	private folderCounts = new Map<string, { files: number; symbols: number }>();
+	private totalCounts = { files: 0, symbols: 0 };
 	private categories: CategoryNode[] = [];
 
 	onOpen: ((path: string, line: number) => void) | null = null;
@@ -153,8 +167,17 @@ export class SymbolDatabaseView {
 		this.filterInput.placeholder = t('symbols.page.filter');
 		this.filterInput.setAttribute('aria-label', t('symbols.page.filter'));
 		this.filterInput.addEventListener('input', () => {
-			this.filter = this.filterInput.value.trim().toLowerCase();
-			this.render();
+			const apply = () => {
+				this.filter = this.filterInput.value.trim().toLowerCase();
+				this.renderLimit = SD_RENDER_PAGE;
+				this.render();
+			};
+			if (this.filterTimer !== null) { clearTimeout(this.filterTimer); this.filterTimer = null; }
+			if (this.files.length < SD_DEBOUNCE_THRESHOLD) {
+				apply();
+			} else {
+				this.filterTimer = setTimeout(() => { this.filterTimer = null; apply(); }, 100);
+			}
 		});
 		this.modeFolders = el('button', 'sd-mode-btn active');
 		this.modeFolders.type = 'button';
@@ -204,9 +227,30 @@ export class SymbolDatabaseView {
 		} catch {
 			this.files = [];
 		}
-		this.categories = buildCategories(this.files);
+		this.rebuildCaches();
+		this.renderLimit = SD_RENDER_PAGE;
 		this.loading = false;
 		this.render();
+	}
+
+	private rebuildCaches(): void {
+		this.treeRoot = buildTree(this.files);
+		this.folderCounts.clear();
+		const computeCounts = (node: FolderNode): { files: number; symbols: number } => {
+			let fileCount = node.files.length;
+			let symbolCount = 0;
+			for (const f of node.files) symbolCount += f.symbols.length;
+			for (const child of node.folders) {
+				const sub = computeCounts(child);
+				fileCount += sub.files;
+				symbolCount += sub.symbols;
+			}
+			const res = { files: fileCount, symbols: symbolCount };
+			if (node.path) this.folderCounts.set(node.path, res);
+			return res;
+		};
+		this.totalCounts = computeCounts(this.treeRoot);
+		this.categories = buildCategories(this.files);
 	}
 
 	private async rebuild(): Promise<void> {
@@ -223,9 +267,8 @@ export class SymbolDatabaseView {
 	private setCollapsed(collapsed: boolean): void {
 		this.collapsed.clear();
 		if (!collapsed) {
-			// Categories mode folds its open groups away, so they must be re-collected;
-			// the folders tree renders every row either way.
-			if (this.mode === 'categories') this.render();
+			this.renderLimit = SD_RENDER_PAGE;
+			this.render();
 			return;
 		}
 		if (this.mode === 'categories') {
@@ -237,9 +280,10 @@ export class SymbolDatabaseView {
 					walk(folder.folders);
 				}
 			};
-			walk(buildTree(this.files).folders);
+			walk(this.treeRoot.folders);
 			for (const file of this.files) this.collapsed.add(file.path);
 		}
+		this.renderLimit = SD_RENDER_PAGE;
 		this.render();
 	}
 
@@ -254,7 +298,7 @@ export class SymbolDatabaseView {
 	}
 
 	render(): void {
-		const total = subtreeCounts([], this.files);
+		const total = this.totalCounts;
 		this.title.textContent = this.loading
 			? `${t('symbols.indexing')}…`
 			: `${total.files} ${t('symbols.page.files')} · ${total.symbols} ${t('symbols.page.symbols')}`;
@@ -266,10 +310,28 @@ export class SymbolDatabaseView {
 		const rows: { spec: RowSpec; depth: number }[] = [];
 		if (this.mode === 'categories') this.collectCategoryRows(rows);
 		else {
-			const root = buildTree(this.files);
-			this.collectRows(root.folders, root.files, 0, rows);
+			const matchedFolders = this.filter !== '' ? this.computeMatchingFolders(this.treeRoot) : null;
+			this.collectRows(this.treeRoot.folders, this.treeRoot.files, 0, rows, matchedFolders);
 		}
-		this.reconcile(rows);
+		const truncated = rows.length > this.renderLimit;
+		this.reconcile(truncated ? rows.slice(0, this.renderLimit) : rows, truncated ? rows.length - this.renderLimit : 0);
+	}
+
+	private computeMatchingFolders(root: FolderNode): Set<string> {
+		const matched = new Set<string>();
+		const walk = (node: FolderNode): boolean => {
+			let any = false;
+			for (const child of node.folders) {
+				if (walk(child)) any = true;
+			}
+			for (const file of node.files) {
+				if (file.symbols.some((symbol) => this.matches(symbol))) any = true;
+			}
+			if (any && node.path) matched.add(node.path);
+			return any;
+		};
+		walk(root);
+		return matched;
 	}
 
 	/** Switch the body between the folders tree and the kind categories. The outline is
@@ -277,6 +339,7 @@ export class SymbolDatabaseView {
 	private setMode(mode: 'folders' | 'categories'): void {
 		if (this.mode === mode) return;
 		this.mode = mode;
+		this.renderLimit = SD_RENDER_PAGE;
 		this.modeFolders.classList.toggle('active', mode === 'folders');
 		this.modeFolders.setAttribute('aria-pressed', String(mode === 'folders'));
 		this.modeCategories.classList.toggle('active', mode === 'categories');
@@ -328,25 +391,15 @@ export class SymbolDatabaseView {
 	/** The visible rows in tree order: folders first (each followed by its subtree), then
 	 *  the files, each open file followed by its declarations. Pure assembly — the DOM
 	 *  changes only in `reconcile`. */
-	private collectRows(folders: FolderNode[], files: TreeFile[], depth: number, out: { spec: RowSpec; depth: number }[]): void {
-		// With a filter, a folder stays on screen only while something under it matches.
-		const countMatches = (folders: FolderNode[]): number => {
-			let count = 0;
-			for (const folder of folders) {
-				count += countMatches(folder.folders);
-				for (const file of folder.files) count += file.symbols.filter((symbol) => this.matches(symbol)).length;
-			}
-			return count;
-		};
-		const folderVisible = (folder: FolderNode): boolean => this.filter === '' || countMatches([folder]) > 0;
+	private collectRows(folders: FolderNode[], files: TreeFile[], depth: number, out: { spec: RowSpec; depth: number }[], matchedFolders: Set<string> | null): void {
 		for (const folder of folders) {
-			if (!folderVisible(folder)) continue;
-			const counts = subtreeCounts(folder.folders, folder.files);
+			if (matchedFolders !== null && !matchedFolders.has(folder.path)) continue;
+			const counts = this.folderCounts.get(folder.path) ?? { files: 0, symbols: 0 };
 			out.push({
 				depth,
 				spec: { key: folder.path, container: true, glyph: 'folder', label: folder.name, description: `${counts.files} ${t('symbols.page.files')}`, tail: null, onOpen: null }
 			});
-			if (this.isOpen(folder.path)) this.collectRows(folder.folders, folder.files, depth + 1, out);
+			if (this.isOpen(folder.path)) this.collectRows(folder.folders, folder.files, depth + 1, out, matchedFolders);
 		}
 		for (const file of files) {
 			// With a filter, a file stays on screen only while one of its symbols matches.
@@ -379,7 +432,7 @@ export class SymbolDatabaseView {
 	/** Rebuild only the rows whose content changed: a keystroke in the filter, a folder
 	 *  toggle or a reload keeps every unchanged visible row's element (its listeners ride
 	 *  along), so a 20k-symbol index never re-creates thousands of rows per keystroke. */
-	private reconcile(rows: { spec: RowSpec; depth: number }[]): void {
+	private reconcile(rows: { spec: RowSpec; depth: number }[], remaining = 0): void {
 		const existing = new Map<string, HTMLElement>();
 		for (const child of Array.from(this.list.children) as HTMLElement[]) {
 			if (child.dataset['key'] !== undefined) existing.set(child.dataset['key']!, child);
@@ -406,7 +459,20 @@ export class SymbolDatabaseView {
 		// Restore the tree order — skipped entirely when it already holds (the common
 		// keystroke): every append of a kept row is a move, and a no-op order moves nothing.
 		const unchanged = next.length === this.list.children.length && next.every((node, index) => this.list.children[index] === node);
-		if (!unchanged) for (const node of next) this.list.appendChild(node);
+		if (!unchanged) {
+			const frag = document.createDocumentFragment();
+			for (const node of next) frag.appendChild(node);
+			this.list.appendChild(frag);
+		}
+		if (remaining > 0) {
+			const more = el('button', 'sd-more', [`Show more (${remaining.toLocaleString()} remaining)`]) as HTMLButtonElement;
+			more.type = 'button';
+			more.addEventListener('click', () => {
+				this.renderLimit += SD_RENDER_PAGE;
+				this.render();
+			});
+			this.list.appendChild(more);
+		}
 	}
 
 	private toggle(key: string): void {

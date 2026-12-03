@@ -4,9 +4,7 @@
 // fuzzyScorer port); the frontend keeps the TS scorer as the fallback when no folder is
 // open.
 
-use std::time::Duration;
-
-use ggs_fs::{cached_file_list, walk_files};
+use ggs_fs::{cached_file_list, walk_files, DEFAULT_FILE_LIST_TTL};
 
 use ggs_index::fuzzy::{fuzzy_hits, fuzzy_hits_multi, path_entries, FuzzyFileHit, PathEntry};
 
@@ -24,7 +22,6 @@ pub async fn fuzzy_files(
     query: String,
     limit: Option<usize>,
 ) -> Result<Vec<FuzzyFileHit>, String> {
-    const TTL: Duration = Duration::from_secs(5);
     let limit = limit.unwrap_or(60).clamp(1, 200);
     let open = roots.inner().list();
     if open.is_empty() {
@@ -33,13 +30,14 @@ pub async fn fuzzy_files(
     let cache = std::sync::Arc::clone(cache.inner());
     tauri::async_runtime::spawn_blocking(move || {
         if open.len() == 1 {
-            let files = cached_file_list(&cache, &open[0], TTL, walk_files);
+            let files = cached_file_list(&cache, &open[0], DEFAULT_FILE_LIST_TTL, walk_files);
             fuzzy_hits(&files, &query, limit)
         } else {
             let lists: Vec<(String, std::sync::Arc<Vec<String>>)> = open
                 .into_iter()
                 .map(|root| {
-                    let files = cached_file_list(&cache, &root, TTL, walk_files);
+                    let files =
+                        cached_file_list(&cache, &root, DEFAULT_FILE_LIST_TTL, walk_files);
                     (root, files)
                 })
                 .collect();
@@ -60,7 +58,6 @@ pub async fn path_completions(
     prefix: String,
     limit: Option<usize>,
 ) -> Result<Vec<PathEntry>, String> {
-    const TTL: Duration = Duration::from_secs(5);
     let limit = limit.unwrap_or(200).clamp(1, 500);
     let open = roots.inner().list();
     if open.is_empty() {
@@ -70,7 +67,7 @@ pub async fn path_completions(
     let typed = prefix.replace('\\', "/");
     tauri::async_runtime::spawn_blocking(move || {
         if open.len() == 1 {
-            let files = cached_file_list(&cache, &open[0], TTL, walk_files);
+            let files = cached_file_list(&cache, &open[0], DEFAULT_FILE_LIST_TTL, walk_files);
             return path_entries(&files, &typed, limit);
         }
         let mut merged: Vec<PathEntry> = Vec::new();
@@ -78,7 +75,7 @@ pub async fn path_completions(
             if merged.len() >= limit {
                 break;
             }
-            let files = cached_file_list(&cache, root, TTL, walk_files);
+            let files = cached_file_list(&cache, root, DEFAULT_FILE_LIST_TTL, walk_files);
             for entry in path_entries(&files, &typed, limit - merged.len()) {
                 if !merged.iter().any(|e| e.label == entry.label) {
                     merged.push(entry);

@@ -198,12 +198,15 @@ pub fn user_path_apply() -> Result<(), String> {
     }
 }
 
-/// Add or remove the Explorer's "Open with Git Graph Studio" right-click entry. Windows
-/// only - Zed's static shell verb under the per-user HKCU classes (no admin rights, no
-/// shell-extension DLL; Windows 11 lists it under "Show more options", exactly like VS
-/// Code's entry). The label is the localized title the menu should show, resolved by the
-/// caller; the other platforms report an explanatory no-op. Idempotent, and re-applied
-/// at every boot by the frontend, so the verb always names the executable's current path.
+/// Add or remove the file manager's "Open with Git Graph Studio" right-click entry.
+/// - Windows: static shell verbs under per-user HKCU classes (no admin rights, no
+///   shell-extension DLL; Windows 11 lists it under "Show more options", like VS Code).
+/// - macOS: Finder Quick Action `.workflow` under `~/Library/Services/`, which puts the
+///   item on Finder's folder and file right-click menus (Quick Actions / Services) —
+///   `CFBundleDocumentTypes` alone does not add an "Open With" entry on macOS folders.
+/// The label is the localized title the menu should show, resolved by the caller; other
+/// platforms report an explanatory no-op. Idempotent, and re-applied at every boot by
+/// the frontend, so the entry always points at the installed app's current path.
 #[tauri::command]
 pub fn context_menu_apply(on: bool, label: String) -> Result<AssocResult, String> {
     #[cfg(target_os = "windows")]
@@ -220,7 +223,19 @@ pub fn context_menu_apply(on: bool, label: String) -> Result<AssocResult, String
             detail: String::new(),
         })
     }
-    #[cfg(not(target_os = "windows"))]
+    #[cfg(target_os = "macos")]
+    {
+        macos_impl::apply_context_menu(on, &label)?;
+        Ok(AssocResult {
+            message_key: if on {
+                "contextmenu.applied.on".into()
+            } else {
+                "contextmenu.applied.off".into()
+            },
+            detail: String::new(),
+        })
+    }
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
     {
         let _ = (on, label);
         Ok(AssocResult {
@@ -531,13 +546,15 @@ mod windows_impl {
     /// re-titles it), ours alone to create and delete.
     pub const CONTEXT_VERB: &str = "GitGraphStudio";
     /// The targets the verb is registered for, each with the placeholder its command
-    /// receives: `%1` on `*` (the clicked file), `%V` on the folder targets (a background
-    /// click has no `%1` at all - `%V` is the folder the user right-clicked inside).
+    /// receives: `%1` on `*`, `Directory` and `Drive` (the exact clicked file, folder or
+    /// drive — `%V` on `Directory` can fall back to the parent/working directory in some
+    /// Explorer views), and `%V` on `Directory\Background` (a background click has no `%1`
+    /// at all — `%V` is the folder the user right-clicked inside).
     pub const CONTEXT_TARGETS: &[(&str, &str)] = &[
         ("*", "%1"),
-        ("Directory", "%V"),
+        ("Directory", "%1"),
         ("Directory\\Background", "%V"),
-        ("Drive", "%V"),
+        ("Drive", "%1"),
     ];
 
     /// Register (`on`) or remove the context-menu verbs under `classes` (the real HKCU
@@ -551,9 +568,13 @@ mod windows_impl {
                     .map_err(|e| e.to_string())?
                     .to_string_lossy()
                     .into_owned();
-                create_key(classes, &verb, label)?;
-                let icon = create_key(classes, &format!("{verb}\\Icon"), "")?;
-                icon.set_value("", &exe)
+                let verb_key = create_key(classes, &verb, label)?;
+                // Explorer reads the menu icon from the `Icon` REG_SZ value on the verb
+                // key itself (not a subkey); remove any stale `Icon` subkey left by older
+                // builds.
+                let _ = classes.delete_subkey_all(format!("{verb}\\Icon"));
+                verb_key
+                    .set_value("Icon", &exe)
                     .map_err(|e| format!("registry Icon {verb}: {e}"))?;
                 let command = create_key(classes, &format!("{verb}\\command"), "")?;
                 command
@@ -764,7 +785,292 @@ fn apply_linux(selected: &[String]) -> Result<String, String> {
     linux_impl::apply(selected, &data, &config)
 }
 
-/* ---------- Tests: a HKCU test key (Windows) and scratch dirs (Linux) ---------- */
+/* ---------- macOS: Finder Quick Action (.workflow in ~/Library/Services) ---------- */
+
+#[cfg(any(target_os = "macos", test))]
+mod macos_impl {
+    use std::path::{Path, PathBuf};
+
+    /// Identifier stamped into `Info.plist` of the Quick Action bundle we own, so toggling
+    /// the setting off or changing display language removes only our workflow and never
+    /// touches unrelated user workflows in `~/Library/Services`.
+    pub const WORKFLOW_BUNDLE_ID: &str = "com.gitgraph.studio.finder-quick-action";
+
+    fn xml_escape(text: &str) -> String {
+        let mut out = String::with_capacity(text.len());
+        for ch in text.chars() {
+            match ch {
+                '&' => out.push_str("&amp;"),
+                '<' => out.push_str("&lt;"),
+                '>' => out.push_str("&gt;"),
+                '"' => out.push_str("&quot;"),
+                '\'' => out.push_str("&apos;"),
+                _ => out.push(ch),
+            }
+        }
+        out
+    }
+
+    fn shell_single_quote(text: &str) -> String {
+        format!("'{}'", text.replace('\'', "'\\''"))
+    }
+
+    fn sanitize_workflow_name(label: &str) -> String {
+        let cleaned: String = label
+            .trim()
+            .chars()
+            .map(|c| match c {
+                '/' | ':' | '\0' => ' ',
+                _ => c,
+            })
+            .collect();
+        if cleaned.is_empty() {
+            "Open with Git Graph Studio".to_owned()
+        } else {
+            cleaned
+        }
+    }
+
+    /// Locate the enclosing `.app` bundle when `exe` sits at `<App>.app/Contents/MacOS/<bin>`.
+    fn app_bundle_for(exe: &Path) -> Option<PathBuf> {
+        let bundle = exe.parent()?.parent()?.parent()?;
+        if bundle
+            .extension()
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("app"))
+        {
+            Some(bundle.to_path_buf())
+        } else {
+            None
+        }
+    }
+
+    /// Shell command embedded in `document.wflow`'s Run Shell Script action.
+    /// Packaged `.app` launches use `open -a` so macOS delivers `RunEvent::Opened` (which
+    /// opens in-place on an empty window or spawns a sibling window when occupied); dev
+    /// binaries launch directly in the background.
+    fn workflow_shell_command(exe: &Path) -> String {
+        if let Some(bundle) = app_bundle_for(exe) {
+            let quoted = shell_single_quote(&bundle.to_string_lossy());
+            format!("for item in \"$@\"; do\n  open -a {quoted} \"$item\"\ndone\n")
+        } else {
+            let quoted = shell_single_quote(&exe.to_string_lossy());
+            format!("for item in \"$@\"; do\n  {quoted} \"$item\" >/dev/null 2>&1 &\ndone\n")
+        }
+    }
+
+    fn info_plist_xml(label: &str) -> String {
+        let escaped_label = xml_escape(label);
+        format!(
+            r#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>CFBundleIdentifier</key>
+	<string>{WORKFLOW_BUNDLE_ID}</string>
+	<key>NSServices</key>
+	<array>
+		<dict>
+			<key>NSIconName</key>
+			<string>NSActionTemplate</string>
+			<key>NSMenuItem</key>
+			<dict>
+				<key>default</key>
+				<string>{escaped_label}</string>
+			</dict>
+			<key>NSMessage</key>
+			<string>runWorkflowAsService</string>
+			<key>NSRequiredContext</key>
+			<dict>
+				<key>NSApplicationIdentifier</key>
+				<string>com.apple.finder</string>
+			</dict>
+			<key>NSSendFileTypes</key>
+			<array>
+				<string>public.folder</string>
+				<string>public.item</string>
+			</array>
+		</dict>
+	</array>
+</dict>
+</plist>
+"#
+        )
+    }
+
+    fn document_wflow_xml(command: &str) -> String {
+        let escaped_cmd = xml_escape(command);
+        format!(
+            r#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>AMApplicationBuild</key>
+	<string>521.1</string>
+	<key>AMApplicationVersion</key>
+	<string>2.10</string>
+	<key>AMDocumentVersion</key>
+	<string>2</string>
+	<key>actions</key>
+	<array>
+		<dict>
+			<key>action</key>
+			<dict>
+				<key>AMAccepts</key>
+				<dict>
+					<key>Container</key>
+					<string>List</string>
+					<key>Optional</key>
+					<true/>
+					<key>Types</key>
+					<array>
+						<string>com.apple.cocoa.path</string>
+					</array>
+				</dict>
+				<key>AMActionVersion</key>
+				<string>2.0.3</string>
+				<key>AMApplication</key>
+				<array>
+					<string>Automator</string>
+				</array>
+				<key>ActionBundlePath</key>
+				<string>/System/Library/Automator/Run Shell Script.action</string>
+				<key>ActionName</key>
+				<string>Run Shell Script</string>
+				<key>ActionParameters</key>
+				<dict>
+					<key>COMMAND_STRING</key>
+					<string>{escaped_cmd}</string>
+					<key>CheckedForUserDefaultShell</key>
+					<true/>
+					<key>inputMethod</key>
+					<integer>1</integer>
+					<key>shell</key>
+					<string>/bin/bash</string>
+					<key>source</key>
+					<string></string>
+				</dict>
+				<key>BundleIdentifier</key>
+				<string>com.apple.RunShellScript</string>
+				<key>CFBundleVersion</key>
+				<string>2.0.3</string>
+				<key>CanShowSelectedItemsWhenRun</key>
+				<false/>
+				<key>CanShowWhenRun</key>
+				<true/>
+				<key>Category</key>
+				<array>
+					<string>AMCategoryUtilities</string>
+				</array>
+				<key>Class Name</key>
+				<string>RunShellScriptAction</string>
+				<key>InputUUID</key>
+				<string>E4A7C2F1-6B3D-4A9E-9F12-1048A7C3D501</string>
+				<key>OutputUUID</key>
+				<string>F5B8D302-7C4E-4BA0-A023-2159B8D4E602</string>
+				<key>UUID</key>
+				<string>06C9E413-8D5F-4CB1-B134-326AC9E5F703</string>
+				<key>UnlockPlugin</key>
+				<false/>
+				<key>arguments</key>
+				<dict/>
+				<key>isViewVisible</key>
+				<integer>1</integer>
+				<key>location</key>
+				<string>309.500000:253.000000</string>
+				<key>nibPath</key>
+				<string>/System/Library/Automator/Run Shell Script.action/Contents/Resources/English.lproj/main.nib</string>
+			</dict>
+			<key>isViewVisible</key>
+			<integer>1</integer>
+		</dict>
+	</array>
+	<key>connectors</key>
+	<dict/>
+	<key>workflowMetaData</key>
+	<dict>
+		<key>serviceApplicationBundleID</key>
+		<string>com.apple.finder</string>
+		<key>serviceApplicationPath</key>
+		<string>/System/Library/CoreServices/Finder.app</string>
+		<key>serviceInputTypeIdentifier</key>
+		<string>com.apple.Automator.fileSystemObject</string>
+		<key>serviceOutputTypeIdentifier</key>
+		<string>com.apple.Automator.nothing</string>
+		<key>serviceProcessesInput</key>
+		<integer>0</integer>
+		<key>workflowTypeIdentifier</key>
+		<string>com.apple.Automator.servicesMenu</string>
+	</dict>
+</dict>
+</plist>
+"#
+        )
+    }
+
+    fn is_managed_workflow(path: &Path) -> bool {
+        let info = path.join("Contents/Info.plist");
+        std::fs::read_to_string(info)
+            .map(|text| text.contains(WORKFLOW_BUNDLE_ID))
+            .unwrap_or(false)
+    }
+
+    /// Write or remove the Finder Quick Action `.workflow` under `services_dir`.
+    /// Any previously written GGS workflow under a different localized name is cleaned up
+    /// so switching display language never leaves duplicate Finder menu entries.
+    pub fn apply_context_menu_in(
+        services_dir: &Path,
+        on: bool,
+        label: &str,
+        exe: &Path,
+    ) -> Result<(), String> {
+        let target_name = format!("{}.workflow", sanitize_workflow_name(label));
+        let target_dir = services_dir.join(&target_name);
+
+        if let Ok(entries) = std::fs::read_dir(services_dir) {
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if path
+                    .extension()
+                    .is_some_and(|ext| ext.eq_ignore_ascii_case("workflow"))
+                    && is_managed_workflow(&path)
+                    && (!on || path != target_dir)
+                {
+                    let _ = std::fs::remove_dir_all(&path);
+                }
+            }
+        }
+
+        if !on {
+            return Ok(());
+        }
+
+        let contents = target_dir.join("Contents");
+        std::fs::create_dir_all(&contents)
+            .map_err(|e| format!("create {}: {e}", contents.display()))?;
+        let display_label = sanitize_workflow_name(label);
+        std::fs::write(contents.join("Info.plist"), info_plist_xml(&display_label))
+            .map_err(|e| format!("write Info.plist: {e}"))?;
+        let command = workflow_shell_command(exe);
+        std::fs::write(contents.join("document.wflow"), document_wflow_xml(&command))
+            .map_err(|e| format!("write document.wflow: {e}"))?;
+        Ok(())
+    }
+
+    #[cfg(target_os = "macos")]
+    pub fn apply_context_menu(on: bool, label: &str) -> Result<(), String> {
+        let home = std::env::var("HOME").map_err(|e| format!("HOME: {e}"))?;
+        let services_dir = PathBuf::from(home).join("Library/Services");
+        let exe = std::env::current_exe().map_err(|e| format!("current_exe: {e}"))?;
+        apply_context_menu_in(&services_dir, on, label, &exe)?;
+        // Ask macOS's pasteboard/services daemon to pick up the Quick Action right away.
+        let _ = std::process::Command::new("/System/Library/CoreServices/pbs")
+            .arg("-update")
+            .status();
+        Ok(())
+    }
+}
+
+/* ---------- Tests: HKCU test key (Windows), scratch dirs (macOS & Linux) ---------- */
 
 #[cfg(test)]
 mod tests {
@@ -874,8 +1180,9 @@ mod tests {
     }
 
     /// The context-menu verb covers every target Zed's does, with the right placeholder:
-    /// `%1` for files, `%V` for folders, folder backgrounds and drive roots. The title is
-    /// the verb key's default value; removal takes the whole subtree away again.
+    /// `%1` for files, folders and drive roots (exact clicked target), `%V` for folder
+    /// backgrounds (which have no `%1`). The title is the verb key's default value and
+    /// `Icon` is a value on the verb key; removal takes the whole subtree away again.
     #[cfg(target_os = "windows")]
     #[test]
     fn windows_context_menu_writes_and_removes_the_verbs() {
@@ -893,18 +1200,18 @@ mod tests {
                 .get_value::<String, _>("")
                 .unwrap()
         };
-        assert!(
-            command("*").ends_with("\" \"%1\""),
-            "files arrive as %1: {}",
-            command("*")
-        );
-        for target in ["Directory", "Directory\\Background", "Drive"] {
+        for target in ["*", "Directory", "Drive"] {
             assert!(
-                command(target).ends_with("\" \"%V\""),
-                "{target} arrives as %V: {}",
+                command(target).ends_with("\" \"%1\""),
+                "{target} arrives as %1: {}",
                 command(target)
             );
         }
+        assert!(
+            command("Directory\\Background").ends_with("\" \"%V\""),
+            "Directory\\Background arrives as %V: {}",
+            command("Directory\\Background")
+        );
         let verb = base
             .open_subkey("Directory\\shell\\GitGraphStudio")
             .unwrap();
@@ -912,6 +1219,7 @@ mod tests {
             verb.get_value::<String, _>("").unwrap(),
             "Open with Git Graph Studio"
         );
+        assert!(verb.get_value::<String, _>("Icon").is_ok());
         windows_impl::apply_context_menu(&base, false, "").unwrap();
         for (target, _) in windows_impl::CONTEXT_TARGETS {
             assert!(
@@ -923,13 +1231,102 @@ mod tests {
         hkcu.delete_subkey_all(&base_path).unwrap();
     }
 
-    /// The context menu is a Windows feature; the command answers a no-op elsewhere
-    /// instead of failing, so the same toggle works on every platform.
-    #[cfg(not(target_os = "windows"))]
+    /// On Linux the file-manager context menu has no per-user registration; the command
+    /// answers a no-op instead of failing, so the same toggle works on every platform.
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
     #[test]
     fn context_menu_reports_the_noop_off_windows() {
         let result = context_menu_apply(true, "Open with Git Graph Studio".into()).unwrap();
         assert_eq!(result.message_key, "contextmenu.applied.unsupported");
+    }
+
+    /// On macOS `context_menu_apply` manages a Finder Quick Action `.workflow` under
+    /// `~/Library/Services` so right-clicking a folder in Finder offers "Open with Git
+    /// Graph Studio". Switching language replaces the previous localized workflow without
+    /// leaving duplicates, and turning it off removes only ours while keeping foreign
+    /// workflows intact.
+    #[test]
+    fn macos_finder_quick_action_writes_relabels_and_removes_cleanly() {
+        let services = tempfile::tempdir().unwrap();
+        // A foreign workflow in ~/Library/Services must never be touched.
+        let foreign = services.path().join("Other App.workflow/Contents");
+        std::fs::create_dir_all(&foreign).unwrap();
+        std::fs::write(foreign.join("Info.plist"), "<plist/>").unwrap();
+
+        let exe = std::path::Path::new("/Applications/Git Graph Studio.app/Contents/MacOS/ggs");
+        macos_impl::apply_context_menu_in(services.path(), true, "Open with Git Graph Studio", exe)
+            .unwrap();
+
+        let en_dir = services.path().join("Open with Git Graph Studio.workflow");
+        let info = plist::Value::from_file(en_dir.join("Contents/Info.plist")).unwrap();
+        let info_dict = info.as_dictionary().unwrap();
+        assert_eq!(
+            info_dict.get("CFBundleIdentifier").and_then(plist::Value::as_string),
+            Some(macos_impl::WORKFLOW_BUNDLE_ID)
+        );
+        let service = info_dict
+            .get("NSServices")
+            .and_then(plist::Value::as_array)
+            .and_then(|arr| arr.first())
+            .and_then(plist::Value::as_dictionary)
+            .unwrap();
+        assert_eq!(
+            service
+                .get("NSMenuItem")
+                .and_then(plist::Value::as_dictionary)
+                .and_then(|d| d.get("default"))
+                .and_then(plist::Value::as_string),
+            Some("Open with Git Graph Studio")
+        );
+        let send_types: Vec<&str> = service
+            .get("NSSendFileTypes")
+            .and_then(plist::Value::as_array)
+            .unwrap()
+            .iter()
+            .filter_map(plist::Value::as_string)
+            .collect();
+        assert!(send_types.contains(&"public.folder"));
+        assert!(send_types.contains(&"public.item"));
+
+        let wflow = plist::Value::from_file(en_dir.join("Contents/document.wflow")).unwrap();
+        let cmd = wflow
+            .as_dictionary()
+            .and_then(|d| d.get("actions"))
+            .and_then(plist::Value::as_array)
+            .and_then(|a| a.first())
+            .and_then(plist::Value::as_dictionary)
+            .and_then(|d| d.get("action"))
+            .and_then(plist::Value::as_dictionary)
+            .and_then(|d| d.get("ActionParameters"))
+            .and_then(plist::Value::as_dictionary)
+            .and_then(|d| d.get("COMMAND_STRING"))
+            .and_then(plist::Value::as_string)
+            .unwrap();
+        assert!(cmd.contains("open -a '/Applications/Git Graph Studio.app' \"$item\""));
+
+        // Switching language replaces the English workflow with the Chinese one.
+        macos_impl::apply_context_menu_in(
+            services.path(),
+            true,
+            "使用 Git Graph Studio 打开",
+            exe,
+        )
+        .unwrap();
+        assert!(!en_dir.exists(), "old localized workflow removed");
+        let zh_dir = services.path().join("使用 Git Graph Studio 打开.workflow");
+        assert!(zh_dir.join("Contents/Info.plist").is_file());
+        assert!(foreign.join("Info.plist").is_file(), "foreign workflow kept");
+
+        // Turning it off removes ours and leaves the foreign workflow untouched.
+        macos_impl::apply_context_menu_in(
+            services.path(),
+            false,
+            "使用 Git Graph Studio 打开",
+            exe,
+        )
+        .unwrap();
+        assert!(!zh_dir.exists(), "managed workflow removed");
+        assert!(foreign.join("Info.plist").is_file(), "foreign workflow kept");
     }
 
     #[cfg(target_os = "linux")]

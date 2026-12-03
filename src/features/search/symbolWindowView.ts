@@ -87,6 +87,9 @@ function kindBucketOf(kind: string): Exclude<SymbolKindBucket, 'all'> {
 	}
 }
 
+const SW_OUTLINE_PAGE = 1000;
+const SW_DEBOUNCE_THRESHOLD = 500;
+
 function outlineFingerprint(
 	path: string | null,
 	loaded: boolean,
@@ -95,9 +98,10 @@ function outlineFingerprint(
 	filter: string,
 	kindFilter: SymbolKindBucket,
 	collapsed: Set<string>,
-	symbols: FileOutlineSymbol[]
+	symbols: FileOutlineSymbol[],
+	renderLimit: number
 ): string {
-	const head = `${path ?? ''}\u0001${loaded ? 1 : 0}\u0001${failed ? 1 : 0}\u0001${sortMode}\u0001${filter}\u0001${kindFilter}\u0001${[...collapsed].sort().join(',')}`;
+	const head = `${path ?? ''}\u0001${loaded ? 1 : 0}\u0001${failed ? 1 : 0}\u0001${sortMode}\u0001${filter}\u0001${kindFilter}\u0001${renderLimit}\u0001${[...collapsed].sort().join(',')}`;
 	const body = symbols.map((s) => `${s.kind}|${s.container ?? ''}|${s.name}|${s.line}|${s.endLine}`).join('\u0002');
 	return `${head}\u0000${body}`;
 }
@@ -275,6 +279,8 @@ export class SymbolWindowView {
 	private importsCollapsed = false;
 
 	private filterText = '';
+	private filterTimer: ReturnType<typeof setTimeout> | null = null;
+	private outlineRenderLimit = SW_OUTLINE_PAGE;
 	private kindFilter: SymbolKindBucket = 'all';
 
 	/** The sort's state — the three states, persisted; only the line sort folds. */
@@ -376,9 +382,18 @@ export class SymbolWindowView {
 		this.filterInput.placeholder = t('symbols.window.filter');
 		this.filterInput.setAttribute('aria-label', t('symbols.window.filter'));
 		this.filterInput.addEventListener('input', () => {
-			this.filterText = this.filterInput.value.trim().toLowerCase();
-			this.patchOutline();
-			this.updateHighlight();
+			const apply = () => {
+				this.filterText = this.filterInput.value.trim().toLowerCase();
+				this.outlineRenderLimit = SW_OUTLINE_PAGE;
+				this.patchOutline();
+				this.updateHighlight();
+			};
+			if (this.filterTimer !== null) { clearTimeout(this.filterTimer); this.filterTimer = null; }
+			if (this.symbols.length < SW_DEBOUNCE_THRESHOLD) {
+				apply();
+			} else {
+				this.filterTimer = setTimeout(() => { this.filterTimer = null; apply(); }, 100);
+			}
 		});
 		this.sortButton = el('button', 'sw-sort');
 		this.sortButton.addEventListener('click', () => this.cycleSort());
@@ -569,6 +584,7 @@ export class SymbolWindowView {
 		// Switching to a different file: reset per-file fold & scroll state cleanly.
 		this.liveRootActive = false;
 		this.kindFilter = 'all';
+		this.outlineRenderLimit = SW_OUTLINE_PAGE;
 		this.collapsed.clear();
 		this.generation++;
 		this.loadedPath = null;
@@ -729,7 +745,8 @@ export class SymbolWindowView {
 			this.filterText,
 			this.kindFilter,
 			this.collapsed,
-			this.symbols
+			this.symbols,
+			this.outlineRenderLimit
 		);
 		if (sig === this.lastOutlineSig) return;
 		this.lastOutlineSig = sig;
@@ -752,8 +769,20 @@ export class SymbolWindowView {
 			? this.symbols
 			: this.symbols.filter((s) => kindBucketOf(s.kind) === this.kindFilter);
 		const rows = this.sortMode === 'line' ? outlineRows(source, query, this.collapsed) : flatRows(source, this.sortMode, query);
+		const cap = Math.min(rows.length, this.outlineRenderLimit);
 		const frag = document.createDocumentFragment();
-		for (const row of rows) frag.appendChild(this.symbolRow(row));
+		for (let i = 0; i < cap; i++) frag.appendChild(this.symbolRow(rows[i]!));
+		if (rows.length > cap) {
+			const remaining = rows.length - cap;
+			const more = el('button', 'sw-more', [`Show more (${remaining.toLocaleString()} remaining)`]) as HTMLButtonElement;
+			more.type = 'button';
+			more.addEventListener('click', () => {
+				this.outlineRenderLimit += SW_OUTLINE_PAGE;
+				this.patchOutline();
+				this.updateHighlight();
+			});
+			frag.appendChild(more);
+		}
 		this.outlineSlot.appendChild(frag);
 		if (prevScroll > 0) this.body.scrollTop = prevScroll;
 	}
