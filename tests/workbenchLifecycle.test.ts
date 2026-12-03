@@ -360,6 +360,29 @@ describe('single-file mode', () => {
 		expect(workbench.currentRepo).toBeNull();
 		expect(ExtensionHost.workspaceFolders).toEqual([]);
 	});
+
+	it('keeps the terminal panel hidden on single-file boot even when panelVisible was saved true', async () => {
+		workbench.dispose();
+		state.layout.panelVisible = true;
+		state.saveLayout();
+		backend.handlers.set('boot_context', () => ({ file: STANDALONE, actions: [], repo: null }));
+		workbench = new Workbench();
+		await workbench.boot();
+		await flush(10);
+		expect(workbench.singleFile).toBe(STANDALONE);
+		expect(workbench.panel.isVisible()).toBe(false);
+		expect(document.getElementById('panel')!.hidden).toBe(true);
+		expect(document.getElementById('panelSash')!.hidden).toBe(true);
+	});
+
+	it('hides an already-open terminal panel when switching to single-file mode', async () => {
+		workbench.panel.show('terminal');
+		expect(workbench.panel.isVisible()).toBe(true);
+		await workbench.openFileStandalone(STANDALONE);
+		await flush(8);
+		expect(workbench.panel.isVisible()).toBe(false);
+		expect(document.getElementById('panel')!.hidden).toBe(true);
+	});
 });
 
 describe('the keyboard routing', () => {

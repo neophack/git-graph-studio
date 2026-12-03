@@ -1083,10 +1083,11 @@ export const bootMethods: ThisType<Workbench> = {
 		// terminal (its xterm chunk and a shell process), the extension host (its frame and
 		// every installed bundle) and the backup recovery run once that first burst is
 		// through - at the next idle moment, or within two seconds regardless. Every launch
-		// form above falls through here: a file or workspace launch needs the extensions and
-		// the panel restore as much as a folder launch does.
+		// form above falls through here: a file or workspace launch needs the extensions as
+		// much as a folder launch does, while a single-file window keeps its panel hidden
+		// (matching openFileStandalone's single-file editor layout).
 		whenIdle(() => {
-			if (state.layout.panelVisible) this.panel.show('terminal');
+			if (state.layout.panelVisible && this.singleFile === null) this.panel.show('terminal');
 			// Extensions activate after the workbench is up: their commands join the registry
 			// late, which the palette and menus pick up on their next render.
 			void this.extensionHost.activateInstalled();

@@ -159,7 +159,7 @@ export const lifecycleMethods: ThisType<Workbench> = {
 		state.layout.sidebarVisible = false;
 		this.sidebar.hidden = true;
 		this.sidebarSash.hidden = true;
-		if (this.panel.isVisible()) this.panel.toggle();
+		this.panel.hide();
 		for (const id of ['explorer', 'search', 'scm', 'analysis', 'extensions', 'symbolWindow', 'sandbox']) this.activityItems[id]?.classList.remove('active');
 		state.saveLayout();
 		document.title = `${basename(path)} - Git Graph Studio`;
@@ -192,6 +192,7 @@ export const lifecycleMethods: ThisType<Workbench> = {
 
 	async applyRoots(roots: string[], anyRepo: boolean, workspaceFile: string | null): Promise<void> {
 		await this.editors.closeAll();
+		this.singleFile = null;
 		this.repoPaths = roots;
 		this.workspaceFile = workspaceFile;
 		this.repoPath = roots[0]!;
