@@ -528,8 +528,9 @@ fn rewrite_origin_value(value: &str, from_port: u16, to_port: u16) -> String {
     out
 }
 
-/// Strip `Secure` and loopback `Domain` attributes from `Set-Cookie` headers forwarded over
-/// the plain-HTTP `127.0.0.1` loopback proxy so WKWebView accepts and returns them.
+/// Strip `Secure`, `Partitioned`, and loopback `Domain` attributes from `Set-Cookie` headers
+/// forwarded over the plain-HTTP `127.0.0.1` loopback proxy, and downgrade `SameSite=None` to
+/// `SameSite=Lax` (WKWebView rejects `SameSite=None` cookies without `Secure`).
 fn rewrite_proxy_set_cookie(value: &str) -> String {
     let mut parts = value.split(';').map(str::trim);
     let Some(name_val) = parts.next() else {
@@ -537,11 +538,19 @@ fn rewrite_proxy_set_cookie(value: &str) -> String {
     };
     let mut kept = vec![name_val.to_owned()];
     for attr in parts {
-        if attr.is_empty() || attr.eq_ignore_ascii_case("secure") {
+        if attr.is_empty()
+            || attr.eq_ignore_ascii_case("secure")
+            || attr.eq_ignore_ascii_case("partitioned")
+        {
             continue;
         }
-        if let Some((k, _)) = attr.split_once('=') {
-            if k.trim().eq_ignore_ascii_case("domain") {
+        if let Some((k, v)) = attr.split_once('=') {
+            let key = k.trim();
+            if key.eq_ignore_ascii_case("domain") {
+                continue;
+            }
+            if key.eq_ignore_ascii_case("samesite") && v.trim().eq_ignore_ascii_case("none") {
+                kept.push("SameSite=Lax".to_owned());
                 continue;
             }
         }
@@ -1444,8 +1453,8 @@ mod tests {
     #[test]
     fn proxy_strips_secure_and_domain_from_set_cookie() {
         assert_eq!(
-            rewrite_proxy_set_cookie("sid=abc123; Path=/; Domain=localhost; Secure; HttpOnly; SameSite=None"),
-            "sid=abc123; Path=/; HttpOnly; SameSite=None"
+            rewrite_proxy_set_cookie("sid=abc123; Path=/; Domain=localhost; Secure; Partitioned; HttpOnly; SameSite=None"),
+            "sid=abc123; Path=/; HttpOnly; SameSite=Lax"
         );
         assert_eq!(
             rewrite_proxy_set_cookie("csrf=xyz; Secure"),

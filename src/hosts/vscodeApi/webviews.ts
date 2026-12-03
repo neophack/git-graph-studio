@@ -253,8 +253,15 @@ export class WebviewView {
 
 	dispose(): void {
 		if (this.gone) return;
-		this.gone = true;
 		void this.bridge.request('webviewView.dispose', [this.viewType]);
+		this.close();
+	}
+
+	/** The host tore down the view's frame (re-resolving a fresh view): fire onDidDispose
+	 *  locally without echoing a dispose request back to the host. */
+	close(): void {
+		if (this.gone) return;
+		this.gone = true;
 		this.disposed.fire();
 		this.messages.dispose();
 		this.visibilityChanged.dispose();

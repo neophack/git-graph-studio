@@ -418,10 +418,32 @@ export function localizeAssetRoots(html: string): string {
 interface FrameLoadState {
 	generation: number;
 	pendingNavigation: boolean;
+	crossOrigin: boolean;
 	staleDoc: Document | null;
 }
 
 const FRAME_LOAD_STATES = new WeakMap<HTMLIFrameElement, FrameLoadState>();
+
+/** Whether a frame currently holds a cross-origin document (a loopback-staged webview on
+ *  `http://127.0.0.1:<port>`): WebKit logs a console security error on `frame.contentDocument`
+ *  access even inside `try/catch`, so callers must check this before touching `contentDocument`. */
+function isCrossOriginFrame(frame: HTMLIFrameElement): boolean {
+	if (FRAME_LOAD_STATES.get(frame)?.crossOrigin) return true;
+	const src = frame.getAttribute('src');
+	if (!src) return false;
+	try {
+		return new URL(src, window.location.href).origin !== window.location.origin;
+	} catch {
+		return true;
+	}
+}
+
+/** Whether a webview document embeds an iframe carrying a one-time bootstrap token (`#t=`),
+ *  such as Antigravity's `agy` hub URL: replaying cached HTML on remount reuses the already
+ *  consumed token and fails `/auth` with 401 before the re-resolved provider delivers a fresh one. */
+function hasOneTimeBootstrapToken(html: string): boolean {
+	return /<iframe\b[^>]*#t=[^&"'<\s>]+/i.test(html);
+}
 
 /** The DOM mirror's in-frame agent as one script (virtual:mirror-frame-agent — bundled by
  *  scripts/mirror-frame-agent.mjs). Loaded with the first webview that embeds an iframe on
@@ -452,16 +474,20 @@ export function loadFrameDoc(frame: HTMLIFrameElement, html: string, theme: { ki
 	const compose = (agent: string | null): string => composeWebview(localizeAssetRoots(html), theme, fileRoot, owner, agent);
 	const composed = compose(null);
 	const started = performance.now();
+	const wasCrossOrigin = isCrossOriginFrame(frame);
 	let staleDoc: Document | null = null;
-	try {
-		const current = frame.contentDocument;
-		if (current !== null && current.querySelector('script, style, link') !== null) {
-			staleDoc = current;
-		}
-	} catch { /* cross-origin previous document: cannot match a same-origin settle check */ }
+	if (!staged && !wasCrossOrigin) {
+		try {
+			const current = frame.contentDocument;
+			if (current !== null && current.querySelector('script, style, link') !== null) {
+				staleDoc = current;
+			}
+		} catch { /* cross-origin previous document: cannot match a same-origin settle check */ }
+	}
 	const navState: FrameLoadState = {
 		generation: (FRAME_LOAD_STATES.get(frame)?.generation ?? 0) + 1,
 		pendingNavigation: true,
+		crossOrigin: staged,
 		staleDoc
 	};
 	FRAME_LOAD_STATES.set(frame, navState);
@@ -499,6 +525,8 @@ export function loadFrameDoc(frame: HTMLIFrameElement, html: string, theme: { ki
 					extLog('warn', 'host', `webview ${owner}: loopback document failed (${String(error)}) — falling back to srcdoc`);
 					finish('assigned as srcdoc after the loopback failure', composed);
 					navState.pendingNavigation = false;
+					navState.crossOrigin = false;
+					frame.removeAttribute('src');
 					frame.srcdoc = composed;
 					armLoadWatchdog(frame, composed, owner, started);
 				});
@@ -506,6 +534,7 @@ export function loadFrameDoc(frame: HTMLIFrameElement, html: string, theme: { ki
 		}
 		finish(frame.isConnected ? 'assigned' : 'ASSIGNED INTO A DETACHED FRAME (the navigation will drop)', composed);
 		navState.pendingNavigation = false;
+		frame.removeAttribute('src');
 		frame.srcdoc = composed;
 		armLoadWatchdog(frame, composed, owner, started);
 	};
@@ -548,6 +577,7 @@ function armLoadWatchdog(frame: HTMLIFrameElement, composed: string, owner: stri
 		extLog('info', 'host', `webview ${owner}: load event fired (${Math.round(performance.now() - startedAt)} ms)`);
 	}, { once: true });
 	const snapshot = (): string | null => {
+		if (isCrossOriginFrame(frame)) return null;
 		try {
 			const doc = frame.contentDocument;
 			if (doc === null) return null;
@@ -556,7 +586,7 @@ function armLoadWatchdog(frame: HTMLIFrameElement, composed: string, owner: stri
 	};
 	const baseline = snapshot();
 	setTimeout(() => {
-		if (loaded) return;
+		if (loaded || isCrossOriginFrame(frame)) return;
 		const now = snapshot();
 		if (now === null || now !== baseline) {
 			// Gone, or a slow load that moved since the arm: keep waiting on the same
@@ -602,7 +632,7 @@ function armLoadWatchdog(frame: HTMLIFrameElement, composed: string, owner: stri
 
 function frameDocumentSettled(frame: HTMLIFrameElement): boolean {
 	const nav = FRAME_LOAD_STATES.get(frame);
-	if (nav?.pendingNavigation) return false;
+	if (nav?.pendingNavigation || isCrossOriginFrame(frame)) return false;
 	try {
 		const doc = frame.contentDocument;
 		if (doc === null || doc === nav?.staleDoc) return false;
@@ -755,7 +785,7 @@ export const webviewsMethods: ThisType<ExtensionHost> = {
 				// exists.
 				if (record.loadGrace !== null) clearTimeout(record.loadGrace);
 				if (record.firstPaintTimer !== null) clearTimeout(record.firstPaintTimer);
-				this.webviewViews.set(viewId, { extId: record.extId, html: record.html, title: record.title, description: record.description, frame: null, pending: [], loaded: false, painted: null, loadGrace: null, firstPaintTimer: null });
+				this.webviewViews.set(viewId, { extId: record.extId, html: hasOneTimeBootstrapToken(record.html) ? '' : record.html, title: record.title, description: record.description, frame: null, pending: [], loaded: false, painted: null, loadGrace: null, firstPaintTimer: null });
 				this.resolvedWebviewViews.delete(viewId);
 			}
 			this.noteOwnWebviewHosted(extId, hook('webviewStreams')!.viewStream(viewId), false);

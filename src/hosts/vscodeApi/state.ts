@@ -181,9 +181,21 @@ export function createShimState(ctx: HostContext, bridge: HostBridge): ShimState
 		// Resolved already — by another frontend of the same backend (the desktop
 		// window, while a remote page shows the view now): the provider resolves a
 		// view once, so the page it set is re-sent to the frontend asking.
+		// Exception: a view whose HTML embeds an iframe with a one-time bootstrap
+		// token (`#t=`, e.g. Antigravity's `agy` hub) cannot be republished from
+		// cache because the token is single-use and fails `/auth` with 401. Dispose
+		// the stale view locally and re-run `resolveWebviewView` so the provider
+		// mints a fresh token.
 		if (view.resolved) {
-			view.republish();
-			return true;
+			if (!/<iframe\b[^>]*#t=[^&"'<\s>]+/i.test(view.webview.html)) {
+				view.republish();
+				return true;
+			}
+			const wasVisible = view.visible;
+			view.close();
+			view = new WebviewView(s.bridge, s.ctx, viewId, {});
+			s.webviewViews.set(viewId, view);
+			view.setVisible(wasVisible);
 		}
 		view.resolved = true;
 		try {
