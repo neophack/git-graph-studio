@@ -166,6 +166,10 @@ body.mac .window-controls { display: none; }
 	border-top: 1px solid var(--vscode-statusBar-border); font-size: 12px;
 }
 body.no-folder #statusbar { background: var(--vscode-statusBar-noFolderBackground); }
+/* Every child overlay positions itself. The root sits after the status bar in body’s flex
+ * column, so it must stay zero-sized and out of flow: a normal-flow child would otherwise
+ * take window height and push the status bar up, leaving a blank strip beneath it. */
+#overlays { position: fixed; inset: 0; width: 0; height: 0; }
 
 /* ---------- Activity bar ---------- */
 #activitybar {
