@@ -74,7 +74,10 @@ pub fn attach_app(app: &tauri::AppHandle) {
             use tauri::Emitter;
             let ok = emitter.emit(event, payload).is_ok();
             if event == ggs_ext::process::BACKEND_STATE_EVENT {
-                crate::cmd_sandbox::emit_sandbox_status(&emitter);
+                let app_for_sandbox = emitter.clone();
+                tauri::async_runtime::spawn_blocking(move || {
+                    crate::cmd_sandbox::emit_sandbox_status(&app_for_sandbox);
+                });
             }
             ok
         }),

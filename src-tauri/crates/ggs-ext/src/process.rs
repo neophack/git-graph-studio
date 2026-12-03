@@ -480,7 +480,11 @@ impl ExtHost {
             }),
             Err(message) => json!({ "extId": ext_id, "running": false, "error": message }),
         };
-        if let Some(hooks) = self.hooks.lock().unwrap().clone() {
+        // Drop `self.hooks` before invoking the callback: `emit` listeners (such as
+        // `cmd_sandbox::emit_sandbox_status`) may call back into `ExtHost::status()` and
+        // lock `self.procs`, which would AB-BA deadlock against concurrent `start_inner`.
+        let hooks = self.hooks.lock().unwrap_or_else(|p| p.into_inner()).clone();
+        if let Some(hooks) = hooks {
             (hooks.emit)(BACKEND_STATE_EVENT, event);
         }
         match settled {
@@ -692,6 +696,9 @@ impl ExtHost {
             .unwrap()
             .insert(HANDSHAKE_REQUEST_ID, handshake_tx.clone());
 
+        // Snapshot hooks before locking `self.procs` so `procs` and `hooks` are never
+        // held simultaneously.
+        let reader_hooks = self.hooks.lock().unwrap_or_else(|p| p.into_inner()).clone();
         let mut procs = self.procs.lock().unwrap();
         if let Some(existing) = procs.get(ext_id) {
             // Another thread started this same extension while we were spawning; reap ours.
@@ -709,7 +716,7 @@ impl ExtHost {
             history: Arc::clone(&self.history),
             ext_id: ext_id.to_owned(),
             pid: spawned_pid,
-            hooks: self.hooks.lock().unwrap_or_else(|p| p.into_inner()).clone(),
+            hooks: reader_hooks,
         };
         std::thread::spawn(move || reader.serve(BufReader::with_capacity(64 * 1024, stdout)));
         let stderr_log = Arc::clone(&log);
@@ -2120,5 +2127,40 @@ mod tests {
         let host = ExtHost::default();
         let error = host.stop("acme.demo").unwrap_err();
         assert!(error.contains("has no running backend"), "{error}");
+    }
+
+    /// Regression test for the startup AB-BA deadlock between `ExtHost::start` and
+    /// `ExtHost::start_inner`: `start()` must drop `self.hooks` before invoking
+    /// `(hooks.emit)(BACKEND_STATE_EVENT, ...)` so an emit listener that queries
+    /// `host.status()` (locking `self.procs`) cannot deadlock against another thread
+    /// holding `self.procs` while snapshotting `self.hooks`.
+    #[test]
+    fn start_drops_hooks_lock_before_emitting_backend_state() {
+        use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
+
+        let host = ExtHost::default();
+        let host_in_emit = host.clone();
+        let saw_event = Arc::new(AtomicBool::new(false));
+        let saw_event_in_emit = Arc::clone(&saw_event);
+
+        host.attach_hooks(HostHooks {
+            emit: Box::new(move |event, _| {
+                if event == BACKEND_STATE_EVENT {
+                    assert!(
+                        host_in_emit.hooks.try_lock().is_ok(),
+                        "self.hooks lock must be dropped before invoking hooks.emit"
+                    );
+                    let _ = host_in_emit.status();
+                    saw_event_in_emit.store(true, AtomicOrdering::SeqCst);
+                }
+                true
+            }),
+            node_host_resources: None,
+            frontend_of: None,
+        });
+
+        let tmp = tempfile::tempdir().unwrap();
+        let _ = host.start(tmp.path(), "acme.missing");
+        assert!(saw_event.load(AtomicOrdering::SeqCst));
     }
 }
