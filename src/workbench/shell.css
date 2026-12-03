@@ -2365,10 +2365,10 @@ button.ggs-symbol-hover-relations:hover { text-decoration: underline; color: var
 
 .an-page { display: flex; flex-direction: column; min-height: 0; height: 100%; }
 .an-header {
-	display: flex; align-items: center; gap: 8px; padding: 6px 12px; flex: none;
+	display: flex; align-items: center; flex-wrap: wrap; gap: 6px 8px; padding: 6px 12px; flex: none;
 	border-bottom: 1px solid var(--vscode-panel-border);
 }
-.an-title { font-size: 12px; color: var(--vscode-descriptionForeground); white-space: nowrap; }
+.an-title { font-size: 12px; color: var(--vscode-descriptionForeground); white-space: nowrap; min-width: 0; overflow: hidden; text-overflow: ellipsis; }
 .an-filter {
 	flex: 0 1 180px; min-width: 110px; max-width: 220px; height: 24px; padding: 0 8px; border-radius: 4px;
 	background: var(--vscode-input-background); color: var(--vscode-input-foreground);
@@ -2490,7 +2490,7 @@ button.ggs-symbol-hover-relations:hover { text-decoration: underline; color: var
 
 /* Code Metrics: Quality-Gate Presets, KPI Ribbon & Precision Threshold Drawer */
 .an-metrics-filter-btn {
-	display: inline-flex; align-items: center; gap: 4px; height: 24px; padding: 0 8px; border-radius: 5px;
+	display: inline-flex; align-items: center; gap: 4px; flex: none; white-space: nowrap; height: 24px; padding: 0 8px; border-radius: 5px;
 	background: transparent; color: var(--vscode-descriptionForeground); font-size: 11px; cursor: pointer;
 	border: 1px solid color-mix(in srgb, var(--vscode-editor-foreground, #888) 18%, transparent);
 	transition: background 120ms ease, border-color 120ms ease, color 120ms ease;
@@ -2633,12 +2633,14 @@ button.ggs-symbol-hover-relations:hover { text-decoration: underline; color: var
 /* The Module Analysis page's view toggle, and the sort picker the metrics page
    shares the header row with. */
 .an-toggles {
-	display: inline-flex; gap: 2px; padding: 2px; border-radius: 7px;
+	display: inline-flex; align-items: center; flex: none; gap: 2px; padding: 2px; border-radius: 7px;
 	background: color-mix(in srgb, var(--vscode-editor-foreground, #888) 7%, transparent);
 	border: 1px solid color-mix(in srgb, var(--vscode-editor-foreground, #888) 10%, transparent);
 }
 .an-toggle {
+	display: inline-flex; align-items: center; justify-content: center; flex: none;
 	height: 22px; padding: 0 10px; font-size: 11px; font-weight: 500; border: none; border-radius: 5px;
+	white-space: nowrap; word-break: keep-all;
 	background: transparent; color: var(--vscode-descriptionForeground); cursor: pointer;
 	transition: background 120ms ease, color 120ms ease, box-shadow 120ms ease;
 }
@@ -2649,7 +2651,7 @@ button.ggs-symbol-hover-relations:hover { text-decoration: underline; color: var
 	box-shadow: 0 1px 2px color-mix(in srgb, #000 18%, transparent);
 }
 .an-sort {
-	height: 24px; font-size: 12px;
+	height: 24px; font-size: 12px; flex: none;
 }
 
 /* Module Architecture Infinite Canvas & Properties Inspector (module 17) */
@@ -2768,6 +2770,7 @@ button.ggs-symbol-hover-relations:hover { text-decoration: underline; color: var
 .an-crumb-scope { margin-left: auto; font-size: 11px; color: var(--vscode-descriptionForeground); }
 
 .an-cycles-btn {
+	flex: none; white-space: nowrap;
 	height: 26px; padding: 0 10px; border-radius: 999px; font-size: 11px; font-weight: 500; cursor: pointer;
 	--an-cycle-accent: color-mix(in srgb, var(--vscode-charts-orange, #d18616) 72%, var(--vscode-editorError-foreground, #f14c4c));
 	background: color-mix(in srgb, var(--an-cycle-accent) 12%, transparent);
