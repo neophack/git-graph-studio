@@ -81,7 +81,7 @@ export function createFileList(hooks: FileListHooks) {
 		: null;
 
 	async function loadPage(path: string, offset: number, mine: number, limit = FILES_PAGE): Promise<void> {
-		const page = await listDirPage(path, offset, limit);
+		const page = await listDirPage(path, offset, limit, true);
 		if (mine !== generation) return;
 		total = page.total;
 		if (offset === 0) entries = page.entries;

@@ -143,12 +143,18 @@ fn status_word(letter: u8) -> Option<&'static str> {
     }
 }
 
+/// Maximum untracked entries parsed from `git status` so a repository with tens of
+/// thousands of untracked build/data files never stalls IPC or the Source Control view.
+/// Tracked changes (staged, unstaged, conflicted) are always kept in full.
+const MAX_UNTRACKED_CHANGES: usize = 5_000;
+
 /// Parse `git status --porcelain=v1 -z --untracked-files=all` output into the view's change
 /// list. The `-z` form is NUL-separated — `XY <path>\0`, with the original path as a second
 /// NUL-terminated field after a renamed (`R`/`C`) entry — so paths with spaces or quotes pass
 /// through without quoting.
 pub fn parse_status_z(output: &str) -> Vec<ScmStatusChange> {
     let mut changes = Vec::new();
+    let mut untracked_seen = 0usize;
     let mut fields = output.split('\0');
     while let Some(entry) = fields.next() {
         // "XY <path>" — at least three prefix bytes and a non-empty path.
@@ -164,6 +170,10 @@ pub fn parse_status_z(output: &str) -> Vec<ScmStatusChange> {
             None
         };
         if x == b'?' && y == b'?' {
+            if untracked_seen >= MAX_UNTRACKED_CHANGES {
+                continue;
+            }
+            untracked_seen += 1;
             changes.push(ScmStatusChange {
                 path,
                 old_path: None,

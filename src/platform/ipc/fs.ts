@@ -60,7 +60,8 @@ export interface BackupEntry {
 }
 
 export const listDir = (path: string) => invoke<DirEntryInfo[]>('list_dir', { path });
-export const listDirPage = (path: string, offset: number, limit: number) => invoke<DirPage>('list_dir_page', { path, offset, limit });
+export const listDirPage = (path: string, offset: number, limit: number, includeChildren?: boolean) =>
+	invoke<DirPage>('list_dir_page', { path, offset, limit, ...(includeChildren !== undefined && { includeChildren }) });
 export const readFile = (path: string) => invoke<FileContents>('read_file', { path });
 /** The raw-IPC read path: the payload is a length-prefixed binary the caller decodes —
  *  the JSON bridge re-escapes and re-copies the whole document on both sides. */

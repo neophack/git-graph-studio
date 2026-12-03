@@ -206,7 +206,8 @@ pub fn dead_rows_streaming(
         if !is_current() {
             break;
         }
-        let chunk_results: Vec<(Vec<String>, Vec<((&str, &str), bool)>)> = chunk
+        type ChunkResult<'a> = (Vec<String>, Vec<((&'a str, &'a str), bool)>);
+        let chunk_results: Vec<ChunkResult<'_>> = chunk
             .par_iter()
             .map(|&path| {
                 let Ok(bytes) = std::fs::read(std::path::Path::new(root).join(path)) else {

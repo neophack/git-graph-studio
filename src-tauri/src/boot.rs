@@ -71,16 +71,9 @@ async fn open_folder_impl(
         crate::cmd_providers::apply_claude_integration(std::slice::from_ref(&root));
         crate::remote_host::notify_folders(std::slice::from_ref(&root));
     }
-    // Warm Quick Open's file list in the background: by the time the user hits Ctrl+P the
-    // walk has usually finished and the picker opens on a cache hit. This walk is the one
-    // background service that stays on the open path - it is cheap, and Quick Open's first
-    // keystroke can come at any moment.
-    let prefetch_root = root.clone();
-    let cache = folders.file_list_cache.clone();
-    std::thread::spawn(move || {
-        let files = ggs_fs::walk_files(&prefetch_root);
-        cache.store(&prefetch_root, files);
-    });
+    // Do not eagerly walk the entire tree on folder open: on directories with hundreds of
+    // thousands of files, an unconditional background walk saturates CPU/disk I/O immediately.
+    // Quick Open (`fuzzy_files`) and `list_files` populate `FileListCache` lazily on demand.
     // The file watcher records itself here but starts only with `post_first_paint`, once
     // the shell has painted its first frame with this folder: its recursive scan must not
     // share the CPU with that frame and the graph view's boot. The symbol and analysis
@@ -569,17 +562,8 @@ pub async fn open_workspace(
     crate::remote_host::notify_folders(&root_paths);
     crate::cmd_sandbox::emit_sandbox_status(&app);
 
-    // The Quick Open prefetch stays on the open path (cheap, and the first Ctrl+P can come
-    // at any moment); the watchers wait for the first painted frame,
-    // exactly as in `open_folder` - see `post_first_paint`.
-    for root in &roots {
-        let prefetch_root = root.root.clone();
-        let cache = folders.file_list_cache.clone();
-        std::thread::spawn(move || {
-            let files = ggs_fs::walk_files(&prefetch_root);
-            cache.store(&prefetch_root, files);
-        });
-    }
+    // File lists are walked lazily on demand by Quick Open / search rather than eagerly on
+    // workspace open so huge trees never saturate CPU/IO at startup.
     folders
         .deferred
         .record(roots.iter().map(|root| root.root.clone()).collect());

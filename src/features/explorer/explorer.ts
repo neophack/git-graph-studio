@@ -19,11 +19,14 @@ import { actionButton, basename, confirmDialog, dirname, el, icon, joinPath, liv
 
 import './explorer.css';
 
-/** Remote traffic (docs/ggs-remote-plan.md §10.3): over the WebSocket every byte is metered,
- *  so a huge directory pages — the first `REMOTE_DIR_PAGE` entries render and a "load more"
- *  row fetches the rest on demand. The desktop workbench keeps the whole listing; the
- *  `data-remote-shell` marker boot.ts sets is what makes a build remote (openThreshold.ts). */
-const REMOTE_DIR_PAGE = 500;
+/** Directory page size for both desktop and remote Explorer: a huge directory renders its
+ *  first `DIR_PAGE_SIZE` entries and gates the rest behind a "load more" row on demand,
+ *  preventing tens of thousands of synchronous DOM nodes from freezing the UI thread. */
+const DIR_PAGE_SIZE = 500;
+
+/** Cap restored expanded folders from a previous session so reopening a massive workspace
+ *  only expands the shallowest folders automatically; deeper ones load lazily on click. */
+const MAX_RESTORE_EXPANDED = 40;
 
 /** How long the typed label's buffer lives idle before the next key restarts it — VS Code's
  *  type navigation keeps roughly a second of quiet between separate words. */
@@ -195,9 +198,12 @@ onModuleAnalysis: ((folders: string[]) => void) | null = null;
 		this.expanded.clear();
 		this.dirPages.clear(); // the old tree's paging state belongs to the old tree
 		this.clipboard = null; // the clipped entries belonged to the old tree
-		if (rootPath) {
+		if (rootPath && expanded.length > 0) {
 			const separator = rootPath.includes('\\') ? '\\' : '/';
-			for (const folder of expanded) this.expanded.add(rootPath.replace(/[\\/]+$/, '') + separator + folder.replaceAll('/', separator));
+			const capped = expanded.length <= MAX_RESTORE_EXPANDED
+				? expanded
+				: [...expanded].sort((a, b) => a.split('/').length - b.split('/').length).slice(0, MAX_RESTORE_EXPANDED);
+			for (const folder of capped) this.expanded.add(rootPath.replace(/[\\/]+$/, '') + separator + folder.replaceAll('/', separator));
 		}
 		this.selected = null;
 		this.selection = [];
@@ -443,29 +449,44 @@ onModuleAnalysis: ((folders: string[]) => void) | null = null;
 		return existing;
 	}
 
+	private async fetchDirPage(dirPath: string, offset: number, limit: number): Promise<{ entries: DirEntryInfo[]; total: number; offset: number; limit: number }> {
+		// Prefer backend-side `list_dir_page`; fall back to `list_dir` with client-side
+		// slicing when a host or test harness only implements `list_dir`.
+		let page: { entries: DirEntryInfo[]; total: number; offset: number; limit: number } | null = null;
+		try {
+			page = await listDirPage(dirPath, offset, limit);
+		} catch {
+			page = null;
+		}
+		if (page && Array.isArray(page.entries)) return page;
+		const all = await listDir(dirPath);
+		return {
+			entries: all.slice(offset, offset + limit),
+			total: all.length,
+			offset,
+			limit
+		};
+	}
+
 	private async renderLevel(parent: HTMLElement, dirPath: string, depth: number): Promise<void> {
 		const generation = this.generation;
 		let entries: DirEntryInfo[];
-		/** Remote paging (§10.3): how much of this directory is loaded, and whether more
-		 *  waits behind the "load more" row. Desktop stays null — the whole listing. */
+		/** Paged directory state: how much of this directory is loaded, and whether more
+		 *  waits behind the "load more" row (enabled on both desktop and remote). */
 		let paging: { total: number } | null = null;
 		try {
-			if (remoteShell()) {
-				const record = this.dirPages.get(dirPath);
-				if (record?.fresh) {
-					// A load-more just merged its page: render from what is loaded, no refetch.
-					record.fresh = false;
-					entries = record.entries;
-					paging = record.entries.length < record.total ? { total: record.total } : null;
-				} else {
-					const limit = Math.max(REMOTE_DIR_PAGE, record?.entries.length ?? 0);
-					const page = await listDirPage(dirPath, 0, limit);
-					this.dirPages.set(dirPath, { entries: page.entries, total: page.total, fresh: false });
-					entries = page.entries;
-					if (page.entries.length < page.total) paging = { total: page.total };
-				}
+			const record = this.dirPages.get(dirPath);
+			if (record?.fresh) {
+				// A load-more just merged its page: render from what is loaded, no refetch.
+				record.fresh = false;
+				entries = record.entries;
+				paging = record.entries.length < record.total ? { total: record.total } : null;
 			} else {
-				entries = await listDir(dirPath);
+				const limit = Math.max(DIR_PAGE_SIZE, record?.entries.length ?? 0);
+				const page = await this.fetchDirPage(dirPath, 0, limit);
+				this.dirPages.set(dirPath, { entries: page.entries, total: page.total, fresh: false });
+				entries = page.entries;
+				if (page.entries.length < page.total) paging = { total: page.total };
 			}
 		} catch (error) {
 			if (generation !== this.generation) return;
@@ -547,7 +568,7 @@ onModuleAnalysis: ((folders: string[]) => void) | null = null;
 			row.appendChild(el('span', 'label'));
 			row.addEventListener('click', () => {
 				const loaded = this.dirPages.get(dirPath)?.entries.length ?? 0;
-				void listDirPage(dirPath, loaded, REMOTE_DIR_PAGE)
+				void this.fetchDirPage(dirPath, loaded, DIR_PAGE_SIZE)
 					.then((page) => {
 						const current = this.dirPages.get(dirPath);
 						// Another load-more (or a refresh) raced ahead: keep whichever saw more.

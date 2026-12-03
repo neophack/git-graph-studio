@@ -26,25 +26,25 @@ fn guard_global_sandbox(path: &str, write: bool) -> Result<(), String> {
 #[tauri::command]
 pub async fn list_dir(path: String) -> Result<Vec<DirEntryInfo>, String> {
     guard_global_sandbox(&path, false)?;
-    read_dir_sorted(&path)
+    tauri::async_runtime::spawn_blocking(move || read_dir_sorted(&path))
+        .await
+        .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
-pub async fn list_dir_page(path: String, offset: u32, limit: u32) -> Result<DirPage, String> {
+pub async fn list_dir_page(
+    path: String,
+    offset: u32,
+    limit: u32,
+    include_children: Option<bool>,
+) -> Result<DirPage, String> {
     guard_global_sandbox(&path, false)?;
-    let all = read_dir_sorted(&path)?;
-    let total = all.len() as u32;
-    let window = all
-        .into_iter()
-        .skip(offset as usize)
-        .take(limit.min(2000) as usize)
-        .collect();
-    Ok(DirPage {
-        entries: window,
-        total,
-        offset,
-        limit: limit.min(2000),
+    let with_children = include_children.unwrap_or(false);
+    tauri::async_runtime::spawn_blocking(move || {
+        read_dir_sorted_page(&path, offset, limit, with_children)
     })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 /// Read a file as text, detecting its encoding - or decoding it as `encoding` when the user
@@ -698,18 +698,18 @@ mod paging_tests {
         }
         std::fs::create_dir(dir.path().join("zed")).unwrap();
         let path = dir.path().display().to_string();
-        let page = list_dir_page(path.clone(), 0, 3).await.unwrap();
+        let page = list_dir_page(path.clone(), 0, 3, None).await.unwrap();
         assert_eq!(page.total, 8);
         assert_eq!(page.entries.len(), 3);
         // The folder leads: zed, then f0….
         assert_eq!(page.entries[0].name, "zed");
         assert_eq!(page.entries[1].name, "f0.txt");
-        let next = list_dir_page(path.clone(), 3, 3).await.unwrap();
+        let next = list_dir_page(path.clone(), 3, 3, None).await.unwrap();
         assert_eq!(next.entries[0].name, "f2.txt"); // page 1 was zed, f0, f1
-        let tail = list_dir_page(path.clone(), 6, 3).await.unwrap();
+        let tail = list_dir_page(path.clone(), 6, 3, None).await.unwrap();
         assert_eq!(tail.entries.len(), 2);
         // Past the end: empty, not an error.
-        let past = list_dir_page(path, 99, 3).await.unwrap();
+        let past = list_dir_page(path, 99, 3, None).await.unwrap();
         assert!(past.entries.is_empty());
     }
 }
@@ -934,14 +934,22 @@ pub async fn repo_head(
 ) -> Result<HeadInfo, String> {
     // `repo` names a submodule's section of the Source Control view; the open repository otherwise.
     let repo_path = roots.inner().resolve_repo(repo)?;
-    let git = Git::new(&repo_path);
-    // One subprocess instead of four (each git spawn costs ~50-90 ms on Windows): the
-    // porcelain v2 branch header carries the branch, the oid, the upstream and the
-    // ahead/behind counts in a single `git status`.
-    let out = git.output(&["status", "--porcelain=v2", "--branch"])?;
-    let mut info = parse_status_branch(&out);
-    info.repo = repo_folder_name(&repo_path);
-    Ok(info)
+    tauri::async_runtime::spawn_blocking(move || {
+        let git = Git::new(&repo_path);
+        // `--untracked-files=no` avoids scanning massive untracked trees a second time
+        // when we only read the `# branch.*` header lines.
+        let out = git.output(&[
+            "status",
+            "--porcelain=v2",
+            "--branch",
+            "--untracked-files=no",
+        ])?;
+        let mut info = parse_status_branch(&out);
+        info.repo = repo_folder_name(&repo_path);
+        Ok(info)
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 /* ---------- Explorer operations ---------- */
@@ -1139,9 +1147,14 @@ pub async fn list_files(
     let root = repo
         .or_else(|| roots.inner().first())
         .ok_or_else(|| "No folder is open".to_string())?;
-    Ok(cached_file_list(cache.inner(), &root, TTL, walk_files)
-        .as_ref()
-        .clone())
+    let cache = std::sync::Arc::clone(cache.inner());
+    tauri::async_runtime::spawn_blocking(move || {
+        cached_file_list(&cache, &root, TTL, walk_files)
+            .as_ref()
+            .clone()
+    })
+    .await
+    .map_err(|e| e.to_string())
 }
 
 /* ---------- Hot exit: backups of unsaved buffers ---------- */
@@ -1284,9 +1297,11 @@ mod remote_gate_tests {
         let extra = dir.path().join("extra").display().to_string();
         let single = dir.path().join("single.rs").display().to_string();
 
-        let mut cfg = ggs_sandbox::SandboxPluginConfig::default();
-        cfg.global_sandbox = true;
-        cfg.remote_path_scope = ggs_sandbox::RemotePathScope::SandboxOnly;
+        let mut cfg = ggs_sandbox::SandboxPluginConfig {
+            global_sandbox: true,
+            remote_path_scope: ggs_sandbox::RemotePathScope::SandboxOnly,
+            ..Default::default()
+        };
         assert_eq!(
             resolve_remote_paths_policy(&cfg, vec![workspace.clone()], None),
             vec![workspace.clone()],

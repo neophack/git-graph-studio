@@ -125,12 +125,17 @@ fn build_shell_command(
     let custom_args = shell_args.filter(|args| !args.is_empty());
     let (mut command, name) = match shell_path {
         Some(path) => {
-            let mut command = CommandBuilder::new(path);
+            let resolved = if cfg!(windows) {
+                resolve_windows_bare_shell(path)
+            } else {
+                path.to_owned()
+            };
+            let mut command = CommandBuilder::new(&resolved);
             command.env("TERM", "xterm-256color");
-            let name = std::path::Path::new(path)
+            let name = std::path::Path::new(&resolved)
                 .file_stem()
                 .map(|stem| stem.to_string_lossy().into_owned())
-                .unwrap_or_else(|| path.to_owned());
+                .unwrap_or_else(|| resolved.clone());
             (command, name)
         }
         None => shell_command(shell, custom_args.is_none())?,
@@ -638,16 +643,25 @@ fn gather_batch(
 /// directory. ConPTY refuses to spawn into a working directory that does not exist, so
 /// a stale workspace used to fail EVERY new terminal until a valid folder was opened.
 fn resolve_cwd(requested: Option<&str>, workspace: &str) -> String {
+    let normalize = |path: &str| {
+        if cfg!(windows) {
+            path.replace('/', "\\")
+        } else {
+            path.to_string()
+        }
+    };
     let is_dir = |path: &str| std::fs::metadata(path).map(|m| m.is_dir()).unwrap_or(false);
     if let Some(folder) = requested {
         if is_dir(folder) {
-            return folder.to_string();
+            return normalize(folder);
         }
     }
     if is_dir(workspace) {
-        return workspace.to_string();
+        return normalize(workspace);
     }
-    home_dir().unwrap_or_else(|| ".".to_string())
+    home_dir()
+        .map(|h| normalize(&h))
+        .unwrap_or_else(|| ".".to_string())
 }
 
 /// The user's home directory — the last resort a terminal's working directory has.
@@ -775,11 +789,250 @@ fn shell_command(shell: Option<&str>, default_args: bool) -> Result<(CommandBuil
         command.env("TERM", "xterm-256color");
         return Ok((command, "ggs-bash".to_owned()));
     }
-    let mut command = CommandBuilder::new("powershell.exe");
+    let spec = resolve_windows_powershell();
+    let mut command = CommandBuilder::new(&spec.program);
     if default_args {
-        command.arg("-NoLogo");
+        for arg in spec.default_args {
+            command.arg(arg);
+        }
     }
-    Ok((command, "powershell".to_owned()))
+    Ok((command, spec.name.to_owned()))
+}
+
+/// Resolved Windows fallback shell specification (PowerShell 5.1 -> PowerShell 7 -> cmd.exe).
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct WindowsShellSpec {
+    program: String,
+    default_args: Vec<&'static str>,
+    name: &'static str,
+}
+
+/// Expand literal `%SystemRoot%` / `%WINDIR%` tokens that remain unexpanded when a Windows
+/// registry `PATH` entry is stored as `REG_SZ` instead of `REG_EXPAND_SZ`.
+fn expand_windows_system_root(entry: &str, system_root: &str) -> String {
+    let mut out = String::with_capacity(entry.len());
+    let mut rest = entry;
+    while let Some(start) = rest.find('%') {
+        out.push_str(&rest[..start]);
+        let after = &rest[start + 1..];
+        let Some(end) = after.find('%') else {
+            out.push_str(&rest[start..]);
+            return out;
+        };
+        let token = &after[..end];
+        if token.eq_ignore_ascii_case("SystemRoot") || token.eq_ignore_ascii_case("WINDIR") {
+            out.push_str(system_root);
+        } else {
+            out.push('%');
+            out.push_str(token);
+            out.push('%');
+        }
+        rest = &after[end + 1..];
+    }
+    out.push_str(rest);
+    out
+}
+
+/// Pure resolver for the Windows PowerShell / fallback shell.
+/// `portable-pty` passes `argv[0]` as `CreateProcessW`'s non-null `lpApplicationName`, so a
+/// bare `"powershell.exe"` fails with `ERROR_FILE_NOT_FOUND` (os error 2) whenever
+/// `WindowsPowerShell\v1.0` is absent from or unexpanded in `PATH`. Resolving an explicit
+/// absolute path avoids relying on `PATH` lookup inside `portable-pty`.
+fn resolve_windows_powershell_with<F>(
+    system_root: &str,
+    comspec: Option<&str>,
+    program_files: &[String],
+    local_app_data: Option<&str>,
+    path_dirs: &[String],
+    is_file: F,
+) -> WindowsShellSpec
+where
+    F: Fn(&std::path::Path) -> bool,
+{
+    let root = std::path::Path::new(system_root);
+    // 1. Standard Windows PowerShell 5.1 locations (independent of PATH).
+    for subdir in ["System32", "Sysnative"] {
+        let candidate = root
+            .join(subdir)
+            .join("WindowsPowerShell")
+            .join("v1.0")
+            .join("powershell.exe");
+        if is_file(&candidate) {
+            return WindowsShellSpec {
+                program: candidate.to_string_lossy().into_owned(),
+                default_args: vec!["-NoLogo"],
+                name: "powershell",
+            };
+        }
+    }
+
+    // 2. Search PATH (with %SystemRoot% / %WINDIR% expanded) for powershell.exe.
+    for raw_dir in path_dirs {
+        let expanded = expand_windows_system_root(raw_dir, system_root);
+        let candidate = std::path::Path::new(&expanded).join("powershell.exe");
+        if is_file(&candidate) {
+            return WindowsShellSpec {
+                program: candidate.to_string_lossy().into_owned(),
+                default_args: vec!["-NoLogo"],
+                name: "powershell",
+            };
+        }
+    }
+
+    // 3. Fall back to PowerShell 7+ (pwsh.exe) in PATH or standard install locations.
+    for raw_dir in path_dirs {
+        let expanded = expand_windows_system_root(raw_dir, system_root);
+        let candidate = std::path::Path::new(&expanded).join("pwsh.exe");
+        if is_file(&candidate) {
+            return WindowsShellSpec {
+                program: candidate.to_string_lossy().into_owned(),
+                default_args: vec!["-NoLogo"],
+                name: "powershell",
+            };
+        }
+    }
+    for pf in program_files {
+        let candidate = std::path::Path::new(pf)
+            .join("PowerShell")
+            .join("7")
+            .join("pwsh.exe");
+        if is_file(&candidate) {
+            return WindowsShellSpec {
+                program: candidate.to_string_lossy().into_owned(),
+                default_args: vec!["-NoLogo"],
+                name: "powershell",
+            };
+        }
+    }
+    if let Some(lad) = local_app_data {
+        let candidate = std::path::Path::new(lad)
+            .join("Microsoft")
+            .join("WindowsApps")
+            .join("pwsh.exe");
+        if is_file(&candidate) {
+            return WindowsShellSpec {
+                program: candidate.to_string_lossy().into_owned(),
+                default_args: vec!["-NoLogo"],
+                name: "powershell",
+            };
+        }
+    }
+
+    // 4. Final fallback: cmd.exe (%ComSpec% or %SystemRoot%\System32\cmd.exe).
+    if let Some(cs) = comspec {
+        if !cs.is_empty() && is_file(std::path::Path::new(cs)) {
+            return WindowsShellSpec {
+                program: cs.to_owned(),
+                default_args: vec![],
+                name: "cmd",
+            };
+        }
+    }
+    let cmd_exe = root.join("System32").join("cmd.exe");
+    if is_file(&cmd_exe) {
+        return WindowsShellSpec {
+            program: cmd_exe.to_string_lossy().into_owned(),
+            default_args: vec![],
+            name: "cmd",
+        };
+    }
+
+    WindowsShellSpec {
+        program: "powershell.exe".to_owned(),
+        default_args: vec!["-NoLogo"],
+        name: "powershell",
+    }
+}
+
+fn windows_system_root() -> String {
+    std::env::var("SystemRoot")
+        .or_else(|_| std::env::var("WINDIR"))
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| r"C:\Windows".to_owned())
+}
+
+fn windows_path_dirs() -> Vec<String> {
+    std::env::var_os("PATH")
+        .map(|p| {
+            std::env::split_paths(&p)
+                .map(|d| d.to_string_lossy().into_owned())
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn resolve_windows_powershell() -> WindowsShellSpec {
+    let system_root = windows_system_root();
+    let comspec = std::env::var("ComSpec").ok();
+    let mut program_files = Vec::new();
+    for key in ["ProgramFiles", "ProgramW6432"] {
+        if let Ok(val) = std::env::var(key) {
+            if !val.trim().is_empty() && !program_files.contains(&val) {
+                program_files.push(val);
+            }
+        }
+    }
+    if program_files.is_empty() {
+        program_files.push(r"C:\Program Files".to_owned());
+    }
+    let local_app_data = std::env::var("LOCALAPPDATA").ok();
+    let path_dirs = windows_path_dirs();
+    resolve_windows_powershell_with(
+        &system_root,
+        comspec.as_deref(),
+        &program_files,
+        local_app_data.as_deref(),
+        &path_dirs,
+        |p| p.is_file(),
+    )
+}
+
+/// Resolve a bare executable name passed via `shell_path` on Windows (such as
+/// `"powershell.exe"` or `"cmd.exe"`) into an absolute path so `CreateProcessW` does not
+/// fail with `os error 2` when the executable's directory is missing from `PATH`.
+fn resolve_windows_bare_shell(path: &str) -> String {
+    if path.contains('\\') || path.contains('/') {
+        return path.to_owned();
+    }
+    let lower = path.to_ascii_lowercase();
+    if lower == "powershell" || lower == "powershell.exe" {
+        return resolve_windows_powershell().program;
+    }
+    let system_root = windows_system_root();
+    if lower == "cmd" || lower == "cmd.exe" {
+        if let Ok(cs) = std::env::var("ComSpec") {
+            if !cs.is_empty() && std::path::Path::new(&cs).is_file() {
+                return cs;
+            }
+        }
+        let cmd = std::path::Path::new(&system_root)
+            .join("System32")
+            .join("cmd.exe");
+        if cmd.is_file() {
+            return cmd.to_string_lossy().into_owned();
+        }
+    }
+    let with_exe = if lower.ends_with(".exe") {
+        None
+    } else {
+        Some(format!("{path}.exe"))
+    };
+    for raw_dir in windows_path_dirs() {
+        let expanded = expand_windows_system_root(&raw_dir, &system_root);
+        let dir = std::path::Path::new(&expanded);
+        let direct = dir.join(path);
+        if direct.is_file() {
+            return direct.to_string_lossy().into_owned();
+        }
+        if let Some(ref exe_name) = with_exe {
+            let cand = dir.join(exe_name);
+            if cand.is_file() {
+                return cand.to_string_lossy().into_owned();
+            }
+        }
+    }
+    path.to_owned()
 }
 
 fn with_session<T>(
@@ -1029,8 +1282,11 @@ mod tests {
             })
             .unwrap();
         let mut command = if cfg!(windows) {
-            let mut c = CommandBuilder::new("powershell.exe");
-            c.arg("-NoLogo");
+            let spec = super::resolve_windows_powershell();
+            let mut c = CommandBuilder::new(&spec.program);
+            for arg in spec.default_args {
+                c.arg(arg);
+            }
             c
         } else {
             CommandBuilder::new("sh")
@@ -1115,8 +1371,11 @@ mod tests {
             })
             .unwrap();
         let mut command = if cfg!(windows) {
-            let mut c = CommandBuilder::new("powershell.exe");
-            c.arg("-NoLogo");
+            let spec = super::resolve_windows_powershell();
+            let mut c = CommandBuilder::new(&spec.program);
+            for arg in spec.default_args {
+                c.arg(arg);
+            }
             c
         } else {
             CommandBuilder::new("sh")
@@ -1191,8 +1450,11 @@ mod tests {
             })
             .unwrap();
         let mut command = if cfg!(windows) {
-            let mut c = CommandBuilder::new("powershell.exe");
-            c.arg("-NoLogo");
+            let spec = super::resolve_windows_powershell();
+            let mut c = CommandBuilder::new(&spec.program);
+            for arg in spec.default_args {
+                c.arg(arg);
+            }
             c
         } else {
             CommandBuilder::new("sh")
@@ -1347,5 +1609,73 @@ mod tests {
             assert_eq!(argv[1], std::ffi::OsString::from("-x"), "defaults replaced: {argv:?}");
             assert!(name == "git-bash" || name == "ggs-bash", "the setting's bash spawns: {name}");
         }
+    }
+
+    #[test]
+    fn windows_powershell_resolves_system32_even_with_empty_path() {
+        let root = std::path::Path::new("/fake-win");
+        let expected = root
+            .join("System32")
+            .join("WindowsPowerShell")
+            .join("v1.0")
+            .join("powershell.exe");
+        let spec = super::resolve_windows_powershell_with(
+            "/fake-win",
+            None,
+            &[],
+            None,
+            &[],
+            |p| p == expected,
+        );
+        assert_eq!(spec.program, expected.to_string_lossy());
+        assert_eq!(spec.default_args, vec!["-NoLogo"]);
+        assert_eq!(spec.name, "powershell");
+    }
+
+    #[test]
+    fn windows_powershell_expands_unexpanded_systemroot_in_path() {
+        let expected = std::path::Path::new("/fake-win/custom/ps/powershell.exe");
+        let path_dirs = vec!["%SystemRoot%/custom/ps".to_owned()];
+        let spec = super::resolve_windows_powershell_with(
+            "/fake-win",
+            None,
+            &[],
+            None,
+            &path_dirs,
+            |p| p == expected,
+        );
+        assert_eq!(spec.program, expected.to_string_lossy());
+        assert_eq!(spec.default_args, vec!["-NoLogo"]);
+        assert_eq!(spec.name, "powershell");
+    }
+
+    #[test]
+    fn windows_powershell_falls_back_to_pwsh_then_cmd() {
+        let pwsh = std::path::Path::new("/pf/PowerShell/7/pwsh.exe");
+        let spec = super::resolve_windows_powershell_with(
+            "/fake-win",
+            Some("/fake-win/System32/cmd.exe"),
+            &["/pf".to_owned()],
+            None,
+            &[],
+            |p| p == pwsh,
+        );
+        assert_eq!(spec.program, pwsh.to_string_lossy());
+        assert_eq!(spec.default_args, vec!["-NoLogo"]);
+        assert_eq!(spec.name, "powershell");
+
+        // Neither powershell.exe nor pwsh.exe exists -> falls back to cmd.exe with no -NoLogo.
+        let cmd = std::path::Path::new("/fake-win/System32/cmd.exe");
+        let spec = super::resolve_windows_powershell_with(
+            "/fake-win",
+            Some("/fake-win/System32/cmd.exe"),
+            &["/pf".to_owned()],
+            None,
+            &[],
+            |p| p == cmd,
+        );
+        assert_eq!(spec.program, cmd.to_string_lossy());
+        assert!(spec.default_args.is_empty());
+        assert_eq!(spec.name, "cmd");
     }
 }

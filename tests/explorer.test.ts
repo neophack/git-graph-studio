@@ -646,16 +646,25 @@ describe('explorer renames and refreshes', () => {
 		}
 	}, 20_000);
 
-	it('keeps the whole listing on the desktop (no remote shell marker)', async () => {
+	it('pages huge directories on the desktop too, loading more on demand', async () => {
 		const many = Array.from({ length: 1200 }, (_, i) => `f${i}.txt`);
 		fileSystem({ [ROOT]: many });
 		const explorer = new Explorer(document.getElementById('sidebar')!);
 		explorer.setRoot(ROOT);
 		await flush();
-		expect(backend.callsTo('list_dir_page')).toHaveLength(0);
-		expect(document.querySelectorAll('.tree .row')).toHaveLength(1200);
+		expect(document.querySelectorAll('.tree .row:not(.load-more)')).toHaveLength(500);
+		const more = document.querySelector<HTMLElement>('.tree .row.load-more')!;
+		expect(more).not.toBeNull();
+		expect(more.textContent).toContain('500');
+		expect(more.textContent).toContain('1200');
+		click(more);
+		await flush();
+		expect(document.querySelectorAll('.tree .row:not(.load-more)')).toHaveLength(1000);
+		click(document.querySelector('.tree .row.load-more')!);
+		await flush();
+		expect(document.querySelectorAll('.tree .row:not(.load-more)')).toHaveLength(1200);
 		expect(document.querySelector('.tree .row.load-more')).toBeNull();
-	});
+	}, 20_000);
 });
 
 describe('explorer multi-root workspaces', () => {

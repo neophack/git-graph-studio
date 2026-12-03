@@ -1229,9 +1229,7 @@ fn sfnt_end(d: &Detect, at: u64) -> Option<(u64, Vec<[u8; 4]>)> {
         let tag: [u8; 4] = head[e..e + 4].try_into().expect("4 bytes");
         let off = u32_be(head, e + 8) as usize;
         let len = u32_be(head, e + 12) as usize;
-        let Some(table_end) = off.checked_add(len) else {
-            return None;
-        };
+        let table_end = off.checked_add(len)?;
         end = end.max(table_end);
         tags.push(tag);
     }
@@ -1425,7 +1423,7 @@ fn mpeg_frame_len(hdr: &[u8]) -> Option<u64> {
 /// trailing 128-byte ID3v1 `TAG`.
 fn mp3_id3(d: &Detect) -> Vec<CarveHit> {
     let head = d.head(10);
-    if head.len() < 10 || &head[0..3] != b"ID3" || !matches!(head[3], 0x02 | 0x03 | 0x04) {
+    if head.len() < 10 || &head[0..3] != b"ID3" || !matches!(head[3], 0x02..=0x04) {
         return Vec::new();
     }
     if head[6..10].iter().any(|&b| b & 0x80 != 0) {
@@ -1585,7 +1583,7 @@ fn xm(d: &Detect) -> Vec<CarveHit> {
     let channels = u16_at(head, 68);
     let patterns = u16_at(head, 70);
     let instruments = u16_at(head, 72);
-    if hdr_size < 20 || hdr_size > 1024 || channels == 0 || channels > 64 || patterns > 256 || instruments > 128 {
+    if !(20..=1024).contains(&hdr_size) || channels == 0 || channels > 64 || patterns > 256 || instruments > 128 {
         return Vec::new();
     }
     let limit = d
@@ -1599,7 +1597,7 @@ fn xm(d: &Detect) -> Vec<CarveHit> {
         }
         let phdr = u64::from(d.u32_le_at(pos));
         let pdata = u64::from(d.u16_le_at(pos + 7));
-        if phdr < 9 || phdr > 64 {
+        if !(9..=64).contains(&phdr) {
             return Vec::new();
         }
         pos += phdr + pdata;
@@ -1612,8 +1610,8 @@ fn xm(d: &Detect) -> Vec<CarveHit> {
             return Vec::new();
         }
         let ihdr = u64::from(d.u32_le_at(pos));
-        let num_samples = u16::from(d.u16_le_at(pos + 27));
-        if ihdr < 29 || ihdr > 1024 || num_samples > 64 {
+        let num_samples = d.u16_le_at(pos + 27);
+        if !(29..=1024).contains(&ihdr) || num_samples > 64 {
             return Vec::new();
         }
         let shdr_size = if num_samples > 0 && ihdr >= 33 {
@@ -1901,7 +1899,7 @@ fn iso_bmff(d: &Detect) -> Vec<CarveHit> {
     let Some((ftyp_sz, ftyp_hlen, ftyp_cc)) = bmff_box(d, start, limit) else {
         return Vec::new();
     };
-    if &ftyp_cc != b"ftyp" || ftyp_sz < 16 || ftyp_sz > 512 {
+    if &ftyp_cc != b"ftyp" || !(16..=512).contains(&ftyp_sz) {
         return Vec::new();
     }
     let brand = d.read_at(start + ftyp_hlen, 4);

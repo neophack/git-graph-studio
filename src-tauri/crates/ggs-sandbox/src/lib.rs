@@ -1123,19 +1123,21 @@ mod tests {
         let a_str = folder_a.to_string_lossy().into_owned();
         let b_str = folder_b.to_string_lossy().into_owned();
 
-        let mut cfg = SandboxPluginConfig::default();
-        cfg.global_sandbox = false;
-        cfg.sandboxed_folders = vec![a_str.clone()];
+        let mut cfg = SandboxPluginConfig {
+            global_sandbox: false,
+            sandboxed_folders: vec![a_str.clone()],
+            ..Default::default()
+        };
         write_sandbox_plugin_config(&ggs_home, &cfg).unwrap();
 
         assert!(cfg.is_folder_sandboxed(&a_str));
         assert!(!cfg.is_folder_sandboxed(&b_str));
-        assert!(cfg.is_sandbox_active_for_roots(&[a_str.clone()]));
-        assert!(!cfg.is_sandbox_active_for_roots(&[b_str.clone()]));
+        assert!(cfg.is_sandbox_active_for_roots(std::slice::from_ref(&a_str)));
+        assert!(!cfg.is_sandbox_active_for_roots(std::slice::from_ref(&b_str)));
 
         cfg.global_sandbox = true;
         write_sandbox_plugin_config(&ggs_home, &cfg).unwrap();
-        set_current_workspace_roots(&[b_str.clone()]);
+        set_current_workspace_roots(std::slice::from_ref(&b_str));
         let reloaded = read_sandbox_plugin_config(&ggs_home);
         assert!(reloaded.allowed_paths.is_empty());
         assert!(check_global_sandbox_path(&ggs_home, &folder_b.join("file.rs"), true).is_ok());

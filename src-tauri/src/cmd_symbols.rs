@@ -399,12 +399,57 @@ fn import_line(text: &str, name: &str) -> usize {
         .unwrap_or(0)
 }
 
-/// The open file's outline over the persistent index — the outline pane and the relation
-/// window's subject list read it. `null` when no folder is open (the same contract
-/// `symbol_tree` keeps); empty symbols when the file is not (yet) indexed.
+/// Parse a single file's outline and imports directly from disk without requiring the full
+/// workspace symbol index to be built first.
+fn direct_file_outline(root: &str, rel_path: &str) -> FileOutline {
+    let Some(ext) = rel_path.rsplit_once('.').map(|(_, ext)| ext.to_owned()) else {
+        return FileOutline {
+            symbols: Vec::new(),
+            imports: Vec::new(),
+        };
+    };
+    let Some((bytes, _)) = read_searchable(&std::path::Path::new(root).join(rel_path)) else {
+        return FileOutline {
+            symbols: Vec::new(),
+            imports: Vec::new(),
+        };
+    };
+    if bytes.len() > IMPORT_PARSE_CAP {
+        return FileOutline {
+            symbols: Vec::new(),
+            imports: Vec::new(),
+        };
+    }
+    let text = String::from_utf8_lossy(&bytes);
+    let parsed = ggs_index::symbols::parse::parse_file(&text, &ext);
+    let symbols = parsed
+        .symbols
+        .into_iter()
+        .map(|row| FileOutlineSymbol {
+            kind: row.kind.to_owned(),
+            name: row.name,
+            container: row.container,
+            line: row.line,
+            end_line: row.end_line,
+        })
+        .collect();
+    let imports = parsed
+        .imports
+        .into_iter()
+        .map(|name| FileOutlineImport {
+            line: import_line(&text, &name),
+            name,
+        })
+        .collect();
+    FileOutline { symbols, imports }
+}
+
+/// The open file's outline — the Symbol Window reads this whenever a file is opened or
+/// refreshed. If the workspace symbol index is already resident, uses it; otherwise parses
+/// the single file directly so opening a file in a huge workspace never triggers a full
+/// workspace index build just to render one file's outline.
 #[tauri::command]
 pub async fn symbol_file_outline(
-    app: tauri::AppHandle,
     roots: State<'_, WorkspaceRoots>,
     symbol_index: State<'_, Arc<SymbolIndex>>,
     path: String,
@@ -417,21 +462,27 @@ pub async fn symbol_file_outline(
     // The editor hands absolute paths; the store's binary search wants the repo-relative
     // form it filed the file under.
     let path = store_relative(&root, &path);
-    ensure_symbols(&app, symbol_index.inner(), root.clone()).await?;
-    let symbols = symbol_index
-        .file_symbols(&root, &path)
-        .unwrap_or_default()
-        .into_iter()
-        .map(|row| FileOutlineSymbol {
-            kind: row.kind.to_owned(),
-            name: row.name,
-            container: row.container,
-            line: row.line,
-            end_line: row.end_line,
-        })
-        .collect();
-    let imports = imports_of(&root, &path);
-    Ok(Some(FileOutline { symbols, imports }))
+    let resident = symbol_index.file_symbols(&root, &path);
+    tauri::async_runtime::spawn_blocking(move || {
+        if let Some(rows) = resident {
+            let symbols = rows
+                .into_iter()
+                .map(|row| FileOutlineSymbol {
+                    kind: row.kind.to_owned(),
+                    name: row.name,
+                    container: row.container,
+                    line: row.line,
+                    end_line: row.end_line,
+                })
+                .collect();
+            let imports = imports_of(&root, &path);
+            Ok(Some(FileOutline { symbols, imports }))
+        } else {
+            Ok(Some(direct_file_outline(&root, &path)))
+        }
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 /// One ring of the relation window: the definitions referencing

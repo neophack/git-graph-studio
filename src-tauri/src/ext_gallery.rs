@@ -80,6 +80,7 @@ pub async fn ext_gallery_asset(gallery: Option<String>, url: String) -> Result<S
 /// it runs. The download streams [`GalleryProgress`] ticks over `on_progress`, and the
 /// install toast's Cancel stops it mid-body through the shared flag.
 #[tauri::command]
+#[allow(clippy::too_many_arguments)]
 pub async fn ext_gallery_install(
     app: tauri::AppHandle,
     webview: tauri::Webview,

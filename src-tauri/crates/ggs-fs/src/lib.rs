@@ -43,6 +43,20 @@ pub struct DirEntryInfo {
 /// program may delete at any time, hidden beside the code like `.git` is.
 const EXCLUDED: &[&str] = &[".git", ".ggs", ".svn", ".hg", "CVS", ".DS_Store", "Thumbs.db"];
 
+/// Cap per-subdirectory child counting so a single massive unexpanded folder never stalls
+/// a paged remote listing.
+const CHILD_COUNT_CAP: usize = 10_000;
+
+fn count_direct_children(dir: &Path) -> Option<u32> {
+    let list = fs::read_dir(dir).ok()?;
+    let count = list
+        .flatten()
+        .filter(|child| !EXCLUDED.contains(&child.file_name().to_string_lossy().as_ref()))
+        .take(CHILD_COUNT_CAP)
+        .count();
+    Some(count as u32)
+}
+
 pub fn read_dir_sorted(path: &str) -> Result<Vec<DirEntryInfo>, String> {
     let mut dirs = Vec::new();
     let mut files = Vec::new();
@@ -59,25 +73,13 @@ pub fn read_dir_sorted(path: &str) -> Result<Vec<DirEntryInfo>, String> {
             .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
             .map(|d| d.as_secs());
         let is_dir = meta.is_dir();
-        let children = if is_dir {
-            fs::read_dir(entry.path()).map(|list| {
-                list.flatten()
-                    .filter(|child| {
-                        !EXCLUDED.contains(&child.file_name().to_string_lossy().as_ref())
-                    })
-                    .count() as u32
-            })
-            .ok()
-        } else {
-            None
-        };
         let info = DirEntryInfo {
             name,
             path: entry.path().display().to_string(),
             is_dir,
             size: meta.len(),
             modified,
-            children,
+            children: None,
         };
         if is_dir {
             dirs.push(info);
@@ -89,6 +91,38 @@ pub fn read_dir_sorted(path: &str) -> Result<Vec<DirEntryInfo>, String> {
     files.sort_by_key(|e| e.name.to_lowercase());
     dirs.extend(files);
     Ok(dirs)
+}
+
+/// Read one sorted page of a directory. When `include_children` is true (used by the
+/// remote file browser), direct child counts are computed only for directories inside the
+/// returned page slice and capped at `CHILD_COUNT_CAP`.
+pub fn read_dir_sorted_page(
+    path: &str,
+    offset: u32,
+    limit: u32,
+    include_children: bool,
+) -> Result<DirPage, String> {
+    let all = read_dir_sorted(path)?;
+    let total = all.len() as u32;
+    let capped_limit = limit.min(2000);
+    let mut window: Vec<DirEntryInfo> = all
+        .into_iter()
+        .skip(offset as usize)
+        .take(capped_limit as usize)
+        .collect();
+    if include_children {
+        for entry in &mut window {
+            if entry.is_dir {
+                entry.children = count_direct_children(Path::new(&entry.path));
+            }
+        }
+    }
+    Ok(DirPage {
+        entries: window,
+        total,
+        offset,
+        limit: capped_limit,
+    })
 }
 
 /// A window of a directory listing (docs/ggs-remote-plan.md §10.3): the same order
@@ -746,12 +780,18 @@ const SKIPPED_DIRS: &[&str] = &[
     "bower_components",
 ];
 
+/// Hard safety ceiling on a single `walk_files` scan so opening a multi-million-file
+/// directory without `.gitignore` cannot exhaust RAM or spin forever.
+const MAX_WALK_FILES: usize = 250_000;
+
 /// One walk of the tree, `.gitignore`-aware and parallel; see `list_files`. Sorted, so the
 /// Search view's batches and Quick Open's candidates come in a stable order.
 pub fn walk_files(root: &str) -> Vec<String> {
+    use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::Mutex;
     let root_path = PathBuf::from(root);
     let files: Mutex<Vec<String>> = Mutex::new(Vec::new());
+    let seen = AtomicUsize::new(0);
     let mut builder = ignore::WalkBuilder::new(&root_path);
     builder
         // Dotfiles are project files too (`.github/`, `.eslintrc`); only the VCS folders go.
@@ -791,9 +831,16 @@ pub fn walk_files(root: &str) -> Vec<String> {
             shared: &files,
         };
         let root_path = &root_path;
+        let seen = &seen;
         Box::new(move |entry| {
+            if seen.load(Ordering::Relaxed) >= MAX_WALK_FILES {
+                return ignore::WalkState::Quit;
+            }
             if let Ok(entry) = entry {
                 if entry.file_type().is_some_and(|t| t.is_file()) {
+                    if seen.fetch_add(1, Ordering::Relaxed) >= MAX_WALK_FILES {
+                        return ignore::WalkState::Quit;
+                    }
                     if let Ok(relative) = entry.path().strip_prefix(root_path) {
                         gather
                             .local

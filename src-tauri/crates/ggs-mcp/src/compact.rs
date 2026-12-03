@@ -630,6 +630,7 @@ impl McpServer {
     ///   2. 1-hop callee signatures & referenced type signatures (so AI understands helpers
     ///      and data structures without extra calls)
     ///   3. Compact file-grouped callers (blast radius)
+    ///
     /// Strictly respects `tokenBudget` (default 1500 tokens).
     pub(crate) fn tool_code_slice(&self, args: &Value) -> Result<String, (i64, String)> {
         let query = args.get("query").and_then(Value::as_str).map(str::trim);

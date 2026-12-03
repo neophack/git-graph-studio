@@ -157,21 +157,35 @@ export interface TreeNode {
 	file: ScmChange | null;
 }
 
-/** VS Code's tree view of changes: folders nested, single-child folder chains compacted. */
+/** VS Code's tree view of changes: folders nested, single-child folder chains compacted.
+ *  Uses a per-parent Map index so building trees for thousands of changed files stays O(N). */
 export function buildChangeTree(files: ScmChange[]): TreeNode[] {
 	const root: TreeNode = { name: '', path: '', children: [], file: null };
+	const childIndex = new WeakMap<TreeNode, Map<string, TreeNode>>();
+	const mapOf = (node: TreeNode): Map<string, TreeNode> => {
+		let m = childIndex.get(node);
+		if (!m) {
+			m = new Map();
+			childIndex.set(node, m);
+		}
+		return m;
+	};
 	for (const file of files) {
 		const parts = toPosix(file.path).split('/');
 		let node = root;
-		parts.forEach((part, index) => {
+		for (let index = 0; index < parts.length; index++) {
+			const part = parts[index]!;
 			const isLeaf = index === parts.length - 1;
-			let child = node.children.find((c) => c.name === part && (c.file === null) === !isLeaf);
+			const key = (isLeaf ? 'F:' : 'D:') + part;
+			const indexMap = mapOf(node);
+			let child = indexMap.get(key);
 			if (!child) {
 				child = { name: part, path: parts.slice(0, index + 1).join('/'), children: [], file: isLeaf ? file : null };
 				node.children.push(child);
+				indexMap.set(key, child);
 			}
 			node = child;
-		});
+		}
 	}
 	const compact = (node: TreeNode): TreeNode => {
 		node.children = node.children.map(compact);
