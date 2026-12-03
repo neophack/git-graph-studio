@@ -22,20 +22,24 @@
 
 .rg-controls {
 	display: inline-flex;
-	gap: 2px;
+	gap: 1px;
 	align-items: center;
+	flex: none;
 }
 
 .rg-dir {
 	background: none;
 	border: 1px solid transparent;
-	padding: 1px 7px;
+	padding: 0;
+	width: 20px;
+	height: 20px;
 	border-radius: 3px;
 	color: var(--vscode-descriptionForeground);
 	font-size: 11px;
 	white-space: nowrap;
 	display: inline-flex;
 	align-items: center;
+	justify-content: center;
 	cursor: pointer;
 }
 
@@ -55,10 +59,9 @@
 	background: var(--vscode-toolbar-hoverBackground);
 }
 
-.rg-dir > .codicon { font-size: 14px; }
-.rg-kind { gap: 3px; padding-right: 5px; }
-.rg-kind .rg-kind-label { font-weight: 500; }
-.rg-kind > .codicon { font-size: 12px; }
+.rg-dir > .codicon { font-size: 13px; }
+.rg-kind { width: auto; padding: 0 2px 0 3px; gap: 1px; }
+.rg-kind > .rg-kind-caret { font-size: 10px; opacity: 0.75; }
 
 .rg-hint {
 	color: var(--vscode-descriptionForeground);

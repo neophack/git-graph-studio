@@ -86,20 +86,20 @@ const EXPANDER_OFF = 13;
 const MOVE_MS = 220;
 const ARROW_PAN = 48;
 
-export const RELATION_KINDS: { kind: RelationKind; label: LocaleKey }[] = [
-	{ kind: 'calls', label: 'relations.kind.calls' },
-	{ kind: 'callers', label: 'relations.kind.callers' },
-	{ kind: 'callsAndCallers', label: 'relations.kind.callsAndCallers' },
-	{ kind: 'referencedByFunctions', label: 'relations.kind.referencedByFunctions' },
-	{ kind: 'referencedByFiles', label: 'relations.kind.referencedByFiles' },
-	{ kind: 'referencedByModules', label: 'relations.kind.referencedByModules' },
-	{ kind: 'contains', label: 'relations.kind.contains' },
-	{ kind: 'container', label: 'relations.kind.container' },
-	{ kind: 'baseClasses', label: 'relations.kind.baseClasses' },
-	{ kind: 'derivedClasses', label: 'relations.kind.derivedClasses' },
-	{ kind: 'memberTypes', label: 'relations.kind.memberTypes' },
-	{ kind: 'memberClasses', label: 'relations.kind.memberClasses' },
-	{ kind: 'typesUsed', label: 'relations.kind.typesUsed' }
+export const RELATION_KINDS: { kind: RelationKind; label: LocaleKey; icon: string }[] = [
+	{ kind: 'calls', label: 'relations.kind.calls', icon: 'call-outgoing' },
+	{ kind: 'callers', label: 'relations.kind.callers', icon: 'call-incoming' },
+	{ kind: 'callsAndCallers', label: 'relations.kind.callsAndCallers', icon: 'arrow-swap' },
+	{ kind: 'referencedByFunctions', label: 'relations.kind.referencedByFunctions', icon: 'references' },
+	{ kind: 'referencedByFiles', label: 'relations.kind.referencedByFiles', icon: 'files' },
+	{ kind: 'referencedByModules', label: 'relations.kind.referencedByModules', icon: 'package' },
+	{ kind: 'contains', label: 'relations.kind.contains', icon: 'list-tree' },
+	{ kind: 'container', label: 'relations.kind.container', icon: 'symbol-namespace' },
+	{ kind: 'baseClasses', label: 'relations.kind.baseClasses', icon: 'type-hierarchy-super' },
+	{ kind: 'derivedClasses', label: 'relations.kind.derivedClasses', icon: 'type-hierarchy-sub' },
+	{ kind: 'memberTypes', label: 'relations.kind.memberTypes', icon: 'symbol-field' },
+	{ kind: 'memberClasses', label: 'relations.kind.memberClasses', icon: 'symbol-class' },
+	{ kind: 'typesUsed', label: 'relations.kind.typesUsed', icon: 'symbol-interface' }
 ];
 
 const PICKER_KINDS = RELATION_KINDS;
@@ -130,6 +130,12 @@ const VIEW_LABELS: Record<RelationViewMode, LocaleKey> = {
 	outline: 'relations.view.outline',
 	graphVertical: 'relations.view.graphVertical',
 	graphHorizontal: 'relations.view.graphHorizontal'
+};
+
+const VIEW_ICONS: Record<RelationViewMode, string> = {
+	outline: 'list-flat',
+	graphVertical: 'graph',
+	graphHorizontal: 'graph-left'
 };
 
 const VIEW_KEY = 'relation.viewMode';
@@ -1309,8 +1315,9 @@ export class RelationGraphView {
 		const displayKind = this.kind === 'refsTo' ? 'referencedByFunctions' : this.kind;
 		const current = PICKER_KINDS.find((entry) => entry.kind === displayKind) ?? PICKER_KINDS[0];
 		this.kindButton.textContent = '';
-		this.kindButton.append(el('span', 'rg-kind-label', [t(current.label)]), icon('chevron-down'));
-		this.kindButton.title = t('relations.kind.pick');
+		this.kindButton.append(icon(current.icon), icon('chevron-down', 'rg-kind-caret'));
+		this.kindButton.dataset['kind'] = current.kind;
+		this.kindButton.title = `${t(current.label)} — ${t('relations.kind.pick')}`;
 		this.kindButton.setAttribute('aria-label', this.kindButton.title);
 		this.pinButton.title = this.pinned ? t('relations.unpin') : t('relations.pin');
 		this.pinButton.setAttribute('aria-label', this.pinButton.title);
@@ -1332,8 +1339,9 @@ export class RelationGraphView {
 
 	private paintViewButton(): void {
 		this.viewButton.textContent = '';
-		this.viewButton.append(icon(this.viewMode === 'outline' ? 'list-flat' : 'graph'), el('span', 'rg-kind-label', [t(VIEW_LABELS[this.viewMode])]));
-		this.viewButton.title = t('relations.view.next');
+		this.viewButton.appendChild(icon(VIEW_ICONS[this.viewMode]));
+		this.viewButton.dataset['view'] = this.viewMode;
+		this.viewButton.title = `${t(VIEW_LABELS[this.viewMode])} — ${t('relations.view.next')}`;
 		this.viewButton.setAttribute('aria-label', this.viewButton.title);
 	}
 

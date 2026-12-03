@@ -440,8 +440,11 @@ describe("the pointer (the graph's own vocabulary)", () => {
 		await flush();
 		const last = backend.callsTo('symbol_relation_children').at(-1)!;
 		expect(last['direction']).toBe('callsAndCallers');
-		// The picker's label answers the new kind's name.
-		await until(() => (view.controls.children[0] as HTMLElement).textContent?.includes('Calls and Callers'));
+		// The picker's icon & tooltip answer the new kind's name.
+		await until(() => {
+			const btn = view.controls.children[0] as HTMLElement;
+			return btn.dataset['kind'] === 'callsAndCallers' && btn.title.includes('Calls and Callers') && btn.querySelector('.codicon-arrow-swap') !== null;
+		});
 		view.dispose();
 	});
 
@@ -736,13 +739,17 @@ describe("the three views, history and rules", () => {
 		const view = mountView();
 		view.setRoot({ ...ROOT });
 		await untilCards(4);
-		const viewButton = view.controls.querySelector('.rg-view')!;
-		// The button names the view it shows; the click walks the cycle.
-		expect(viewButton.textContent).toContain('Graph Vertical');
+		const viewButton = view.controls.querySelector<HTMLButtonElement>('.rg-view')!;
+		// The compact icon button indicates the active view via icon + tooltip; the click walks the cycle.
+		expect(viewButton.dataset['view']).toBe('graphVertical');
+		expect(viewButton.querySelector('.codicon-graph')).not.toBeNull();
+		expect(viewButton.title).toContain('Graph Vertical');
 		click(viewButton);
 		await flush();
 		// The first step is the Outline: the board hides, the list shows.
-		expect(view.controls.querySelector('.rg-view')!.textContent).toContain('Outline');
+		expect(viewButton.dataset['view']).toBe('outline');
+		expect(viewButton.querySelector('.codicon-list-flat')).not.toBeNull();
+		expect(viewButton.title).toContain('Outline');
 		expect((view.element.querySelector('.rg-stage') as HTMLElement).style.display).toBe('none');
 		const head = [...view.element.querySelectorAll<HTMLElement>('.rg-ol-head > span')]
 			.map((span) => span.textContent)
@@ -764,15 +771,18 @@ describe("the three views, history and rules", () => {
 		// The second step is the horizontal board — its cards carry the same rings.
 		click(viewButton);
 		await flush();
-		expect(view.controls.querySelector('.rg-view')!.textContent).toContain('Graph Horizontal');
+		expect(viewButton.dataset['view']).toBe('graphHorizontal');
+		expect(viewButton.querySelector('.codicon-graph-left')).not.toBeNull();
+		expect(viewButton.title).toContain('Graph Horizontal');
 		expect((view.element.querySelector('.rg-stage') as HTMLElement).style.display).toBe('');
 		// The third step is back on the vertical board, the rings' state carried across.
 		click(viewButton);
 		await flush();
-		expect(view.controls.querySelector('.rg-view')!.textContent).toContain('Graph Vertical');
+		expect(viewButton.dataset['view']).toBe('graphVertical');
+		expect(viewButton.querySelector('.codicon-graph')).not.toBeNull();
 		expect(cards().length).toBe(4);
-		// The cycle's title is the command itself.
-		expect(viewButton.title).toBe('Next Relation Window View');
+		// The cycle's title includes both the active view and the command.
+		expect(viewButton.title).toContain('Next Relation Window View');
 		view.dispose();
 	});
 

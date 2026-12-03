@@ -56,8 +56,9 @@
 .sw-graph.collapsed .rg-root { display: none; }
 .sw-graph-head {
 	cursor: pointer; padding-left: 8px; flex: none;
-	display: flex; align-items: center; gap: 6px; height: var(--row-height); white-space: nowrap;
+	display: flex; align-items: center; gap: 4px; height: var(--row-height); white-space: nowrap;
 	color: var(--vscode-sideBar-foreground);
+	overflow: hidden;
 }
 .sw-graph-head:hover { background: var(--vscode-list-hoverBackground); }
 .sw-graph-head .twistie { width: 16px; flex: none; font-size: 14px; display: inline-flex; justify-content: center; }
@@ -70,7 +71,7 @@
 	white-space: nowrap;
 	min-width: 0;
 }
-.sw-graph-head .rg-controls { margin-left: auto; padding-right: 8px; }
+.sw-graph-head .rg-controls { margin-left: auto; padding-right: 6px; flex-shrink: 0; }
 .sw-graph.collapsed .sw-graph-head { border-bottom: none; }
 
 /* The collapsible tree: the fold gutter rides every row, the sort cycle sits beside the
