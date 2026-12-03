@@ -166,6 +166,10 @@ lsregister="/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchS
 if [ -x "$lsregister" ]; then
 	"$lsregister" -f "${dest}/${app_name}.app" >/dev/null 2>&1 || true
 fi
+if [ -x "/System/Library/CoreServices/pbs" ]; then
+	/System/Library/CoreServices/pbs -flush >/dev/null 2>&1 || true
+	/System/Library/CoreServices/pbs -update >/dev/null 2>&1 || true
+fi
 
 echo "==> done: ${dest}/${app_name}.app (v${version})"
 echo "    Open it from Launchpad, or:  open -a '${app_name}'"

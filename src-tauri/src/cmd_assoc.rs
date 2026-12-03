@@ -884,6 +884,12 @@ mod macos_impl {
         }
     }
 
+    /// `Contents/Info.plist` for the Finder Service `.workflow`.
+    /// Deliberately omits `NSIconName` / `NSBackgroundColorName`: on macOS 13–15, setting
+    /// `NSIconName` classifies the bundle as a Quick Action (hidden under Quick Actions
+    /// and often disabled until manually enabled in System Settings) while conflicting
+    /// with `com.apple.Automator.servicesMenu` in `document.wflow`. Without `NSIconName`,
+    /// macOS registers it as a standard Finder Service enabled by default.
     fn info_plist_xml(label: &str) -> String {
         let escaped_label = xml_escape(label);
         format!(
@@ -896,8 +902,6 @@ mod macos_impl {
 	<key>NSServices</key>
 	<array>
 		<dict>
-			<key>NSIconName</key>
-			<string>NSActionTemplate</string>
 			<key>NSMenuItem</key>
 			<dict>
 				<key>default</key>
@@ -1040,17 +1044,19 @@ mod macos_impl {
             .unwrap_or(false)
     }
 
-    /// Write or remove the Finder Quick Action `.workflow` under `services_dir`.
+    /// Write or remove the Finder Service `.workflow` under `services_dir`.
     /// Any previously written GGS workflow under a different localized name is cleaned up
     /// so switching display language never leaves duplicate Finder menu entries.
+    /// Returns `true` when any file on disk was created, updated, or removed.
     pub fn apply_context_menu_in(
         services_dir: &Path,
         on: bool,
         label: &str,
         exe: &Path,
-    ) -> Result<(), String> {
+    ) -> Result<bool, String> {
         let target_name = format!("{}.workflow", sanitize_workflow_name(label));
         let target_dir = services_dir.join(&target_name);
+        let mut changed = false;
 
         if let Ok(entries) = std::fs::read_dir(services_dir) {
             for entry in entries.flatten() {
@@ -1060,26 +1066,37 @@ mod macos_impl {
                     .is_some_and(|ext| ext.eq_ignore_ascii_case("workflow"))
                     && is_managed_workflow(&path)
                     && (!on || path != target_dir)
+                    && std::fs::remove_dir_all(&path).is_ok()
                 {
-                    let _ = std::fs::remove_dir_all(&path);
+                    changed = true;
                 }
             }
         }
 
         if !on {
-            return Ok(());
+            return Ok(changed);
         }
 
         let contents = target_dir.join("Contents");
+        let display_label = sanitize_workflow_name(label);
+        let desired_info = info_plist_xml(&display_label);
+        let desired_wflow = document_wflow_xml(&workflow_shell_command(exe));
+        let info_path = contents.join("Info.plist");
+        let wflow_path = contents.join("document.wflow");
+
+        let up_to_date = std::fs::read_to_string(&info_path).ok().as_deref() == Some(&desired_info)
+            && std::fs::read_to_string(&wflow_path).ok().as_deref() == Some(&desired_wflow);
+        if up_to_date {
+            return Ok(changed);
+        }
+
         std::fs::create_dir_all(&contents)
             .map_err(|e| format!("create {}: {e}", contents.display()))?;
-        let display_label = sanitize_workflow_name(label);
-        std::fs::write(contents.join("Info.plist"), info_plist_xml(&display_label))
+        std::fs::write(&info_path, desired_info)
             .map_err(|e| format!("write Info.plist: {e}"))?;
-        let command = workflow_shell_command(exe);
-        std::fs::write(contents.join("document.wflow"), document_wflow_xml(&command))
+        std::fs::write(&wflow_path, desired_wflow)
             .map_err(|e| format!("write document.wflow: {e}"))?;
-        Ok(())
+        Ok(true)
     }
 
     #[cfg(target_os = "macos")]
@@ -1087,11 +1104,19 @@ mod macos_impl {
         let home = std::env::var("HOME").map_err(|e| format!("HOME: {e}"))?;
         let services_dir = PathBuf::from(home).join("Library/Services");
         let exe = std::env::current_exe().map_err(|e| format!("current_exe: {e}"))?;
-        apply_context_menu_in(&services_dir, on, label, &exe)?;
-        // Ask macOS's pasteboard/services daemon to pick up the Quick Action right away.
-        let _ = std::process::Command::new("/System/Library/CoreServices/pbs")
-            .arg("-update")
-            .status();
+        let changed = apply_context_menu_in(&services_dir, on, label, &exe)?;
+        if changed {
+            // Flush and rebuild macOS's pasteboard/services cache in the background:
+            // `pbs -update` alone often keeps stale entries until `-flush` runs first.
+            std::thread::spawn(|| {
+                let _ = std::process::Command::new("/System/Library/CoreServices/pbs")
+                    .arg("-flush")
+                    .status();
+                let _ = std::process::Command::new("/System/Library/CoreServices/pbs")
+                    .arg("-update")
+                    .status();
+            });
+        }
         Ok(())
     }
 }
@@ -1287,8 +1312,21 @@ mod tests {
         std::fs::write(foreign.join("Info.plist"), "<plist/>").unwrap();
 
         let exe = std::path::Path::new("/Applications/Git Graph Studio.app/Contents/MacOS/ggs");
-        macos_impl::apply_context_menu_in(services.path(), true, "Open with Git Graph Studio", exe)
-            .unwrap();
+        assert!(macos_impl::apply_context_menu_in(
+            services.path(),
+            true,
+            "Open with Git Graph Studio",
+            exe,
+        )
+        .unwrap());
+        // Re-applying with identical inputs is a no-op so boot avoids unnecessary pbs flushes.
+        assert!(!macos_impl::apply_context_menu_in(
+            services.path(),
+            true,
+            "Open with Git Graph Studio",
+            exe,
+        )
+        .unwrap());
 
         let en_dir = services.path().join("Open with Git Graph Studio.workflow");
         let info = plist::Value::from_file(en_dir.join("Contents/Info.plist")).unwrap();
@@ -1303,6 +1341,10 @@ mod tests {
             .and_then(|arr| arr.first())
             .and_then(plist::Value::as_dictionary)
             .unwrap();
+        assert!(
+            service.get("NSIconName").is_none(),
+            "service workflows must omit NSIconName so macOS exposes them as Finder Services"
+        );
         assert_eq!(
             service
                 .get("NSMenuItem")
@@ -1338,26 +1380,26 @@ mod tests {
         assert!(cmd.contains("open -a '/Applications/Git Graph Studio.app' \"$item\""));
 
         // Switching language replaces the English workflow with the Chinese one.
-        macos_impl::apply_context_menu_in(
+        assert!(macos_impl::apply_context_menu_in(
             services.path(),
             true,
             "使用 Git Graph Studio 打开",
             exe,
         )
-        .unwrap();
+        .unwrap());
         assert!(!en_dir.exists(), "old localized workflow removed");
         let zh_dir = services.path().join("使用 Git Graph Studio 打开.workflow");
         assert!(zh_dir.join("Contents/Info.plist").is_file());
         assert!(foreign.join("Info.plist").is_file(), "foreign workflow kept");
 
         // Turning it off removes ours and leaves the foreign workflow untouched.
-        macos_impl::apply_context_menu_in(
+        assert!(macos_impl::apply_context_menu_in(
             services.path(),
             false,
             "使用 Git Graph Studio 打开",
             exe,
         )
-        .unwrap();
+        .unwrap());
         assert!(!zh_dir.exists(), "managed workflow removed");
         assert!(foreign.join("Info.plist").is_file(), "foreign workflow kept");
     }
