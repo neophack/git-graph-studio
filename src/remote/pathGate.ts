@@ -268,6 +268,7 @@ export const PATH_GATED: Record<
 	embedded_firmware_diff: { args: ['leftPath', 'rightPath'] },
 	embedded_kconfig_diff: { args: ['leftPath', 'rightPath'] },
 	elf_open: { args: ['path'] },
+	elf_diff: { args: ['leftPath', 'rightPath'] },
 	dump_open: { args: ['path'] },
 	dump_scan: { args: ['path'] },
 	dump_preview: { args: ['path'] },

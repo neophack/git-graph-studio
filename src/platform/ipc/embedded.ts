@@ -308,10 +308,66 @@ export type EmbeddedOpenResult =
 	| { kind: 'a2l'; doc: A2lDocument }
 	| { kind: 'pcap'; doc: PcapDocument };
 
+export interface MapNamedDelta {
+	name: string;
+	left: number;
+	right: number;
+	delta: number;
+}
+
+export interface MapDiff {
+	leftToolchain: string;
+	rightToolchain: string;
+	romDelta: number;
+	ramDelta: number;
+	leftRom: number;
+	rightRom: number;
+	leftRam: number;
+	rightRam: number;
+	sectionDeltas: MapNamedDelta[];
+	objectDeltas: MapNamedDelta[];
+	symbolDeltas: MapNamedDelta[];
+}
+
+export interface FirmwareDiffRegion {
+	address: number;
+	size: number;
+	kind: string;
+}
+
+export interface FirmwareDiff {
+	leftFormat: string;
+	rightFormat: string;
+	leftPayloadBytes: number;
+	rightPayloadBytes: number;
+	payloadDelta: number;
+	changedBytes: number;
+	addedBytes: number;
+	removedBytes: number;
+	regions: FirmwareDiffRegion[];
+}
+
+export interface KconfigDiffItem {
+	symbol: string;
+	kind: string;
+	leftValue?: string;
+	rightValue?: string;
+	section: string;
+}
+
+export interface KconfigDiff {
+	added: number;
+	removed: number;
+	enabled: number;
+	disabled: number;
+	changed: number;
+	items: KconfigDiffItem[];
+}
+
 export const embeddedOpen = (path: string) => invoke<EmbeddedOpenResult>('embedded_open', { path });
 export const embeddedMapDiff = (leftPath: string, rightPath: string) =>
-	invoke<Record<string, unknown>>('embedded_map_diff', { leftPath, rightPath });
+	invoke<MapDiff>('embedded_map_diff', { leftPath, rightPath });
 export const embeddedFirmwareDiff = (leftPath: string, rightPath: string) =>
-	invoke<Record<string, unknown>>('embedded_firmware_diff', { leftPath, rightPath });
+	invoke<FirmwareDiff>('embedded_firmware_diff', { leftPath, rightPath });
 export const embeddedKconfigDiff = (leftPath: string, rightPath: string) =>
-	invoke<Record<string, unknown>>('embedded_kconfig_diff', { leftPath, rightPath });
+	invoke<KconfigDiff>('embedded_kconfig_diff', { leftPath, rightPath });

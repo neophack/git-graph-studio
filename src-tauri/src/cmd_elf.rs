@@ -55,3 +55,16 @@ pub fn elf_close(state: State<'_, ElfState>, doc_id: u32) -> Result<(), String> 
     state.release(doc_id);
     Ok(())
 }
+
+/// Compares two ELF images (`left_path` vs `right_path`) and returns ROM/RAM,
+/// section, and symbol size deltas.
+#[tauri::command]
+pub async fn elf_diff(left_path: String, right_path: String) -> Result<ggs_elf::ElfDiff, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let left = ggs_elf::open_doc(Path::new(&left_path))?;
+        let right = ggs_elf::open_doc(Path::new(&right_path))?;
+        Ok(ggs_elf::diff_docs(&left, &right))
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}

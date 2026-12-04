@@ -6,17 +6,21 @@
 
 import './elf.css';
 import {
+	type ElfDiff,
 	type ElfOpenResult,
 	type ElfSection,
 	type ElfSymbolLine,
 	elfClose,
+	elfDiff,
 	elfOpen,
 	elfSymbols,
 } from '../../platform/ipc/elf';
+import { open as openDialog } from '@tauri-apps/plugin-dialog';
+import { writeText } from '@tauri-apps/plugin-clipboard-manager';
 import { attachWheel, type Disposable } from '../../scroll/input';
 import { ScrollModel } from '../../scroll/model';
 import { Scrollbar } from '../../scroll/scrollbar';
-import { basename, el, icon } from '../../platform/ui/index';
+import { basename, el, icon, notify } from '../../platform/ui/index';
 import { t, tf } from '../../platform/i18n';
 
 /** Fixed row height for the virtualized symbol list. */
@@ -55,6 +59,7 @@ export class ElfView {
 	private readonly liveText: HTMLElement;
 	private readonly sectionsChip: HTMLButtonElement;
 	private readonly symbolsChip: HTMLButtonElement;
+	private readonly diffChip: HTMLButtonElement;
 	private readonly search: HTMLInputElement;
 	private readonly searchClear: HTMLButtonElement;
 	private readonly summary: HTMLElement;
@@ -62,6 +67,7 @@ export class ElfView {
 	private readonly segmentsPane: HTMLElement;
 	private readonly sectionsPane: HTMLElement;
 	private readonly symbolsPane: HTMLElement;
+	private readonly diffPane: HTMLElement;
 	private readonly symCountBadge: HTMLElement;
 	/** The symbols' viewport position over the filtered rows (scroll/model.ts). */
 	readonly scroll: ScrollModel;
@@ -71,8 +77,9 @@ export class ElfView {
 	private readonly sizer: ResizeObserver | null;
 	private readonly wheel: Disposable;
 	private doc: ElfOpenResult | null = null;
+	private diffResult: { otherPath: string; diff: ElfDiff } | null = null;
 	private failed = false;
-	private mode: 'sections' | 'symbols' = 'sections';
+	private mode: 'sections' | 'symbols' | 'diff' = 'sections';
 	private filter = '';
 	private sectionFilter: SectionFilter = 'all';
 	private sectionSort: { key: SectionSortKey; desc: boolean } = { key: 'index', desc: false };
@@ -103,9 +110,20 @@ export class ElfView {
 		this.symbolsChip.title = t('elf.symbols.title');
 		this.symbolsChip.setAttribute('aria-pressed', 'false');
 
+		this.diffChip = el('button', 'elf-mode-chip', [icon('diff'), ' Compare…']) as HTMLButtonElement;
+		this.diffChip.type = 'button';
+		this.diffChip.title = 'Compare this ELF against another ELF binary (ROM/RAM/Section/Symbol deltas)';
+		this.diffChip.setAttribute('aria-pressed', 'false');
+
 		this.sectionsChip.addEventListener('click', () => this.setMode('sections'));
 		this.symbolsChip.addEventListener('click', () => this.setMode('symbols'));
-		const tabs = el('div', 'elf-tabs', [this.sectionsChip, this.symbolsChip]);
+		this.diffChip.addEventListener('click', () => void this.pickAndCompareElf());
+		const tabs = el('div', 'elf-tabs', [this.sectionsChip, this.symbolsChip, this.diffChip]);
+
+		const exportCsvBtn = el('button', 'button secondary', [icon('export'), ' CSV']) as HTMLButtonElement;
+		exportCsvBtn.type = 'button';
+		exportCsvBtn.title = 'Copy sections table as CSV';
+		exportCsvBtn.addEventListener('click', () => void this.exportSectionsCsv());
 
 		this.liveText = el('span', 'can-live-text', [t('elf.live.opening')]);
 		const live = el('span', 'can-live can-live-parsing', [el('span', 'can-live-dot'), this.liveText]);
@@ -125,7 +143,7 @@ export class ElfView {
 		this.search.addEventListener('input', () => this.onSearchInput());
 		const searchWrap = el('div', 'elf-search-wrap', [icon('search'), this.search, this.searchClear]);
 
-		const toolbar = el('div', 'elf-toolbar', [this.archPill, pathChip, tabs, live, searchWrap]);
+		const toolbar = el('div', 'elf-toolbar', [this.archPill, pathChip, tabs, live, searchWrap, exportCsvBtn]);
 
 		this.summary = el('div', 'elf-summary');
 		this.segmentsPane = el('div', 'elf-segments elf-card');
@@ -159,7 +177,9 @@ export class ElfView {
 		this.sizer = typeof ResizeObserver === 'undefined' ? null : new ResizeObserver(() => this.layout());
 		this.sizer?.observe(scroller);
 
-		this.root = el('div', 'can-view elf-view', [toolbar, this.summary, this.overviewScroll, this.symbolsPane]);
+		this.diffPane = el('div', 'elf-overview-scroll');
+		this.diffPane.hidden = true;
+		this.root = el('div', 'can-view elf-view', [toolbar, this.summary, this.overviewScroll, this.symbolsPane, this.diffPane]);
 		this.symbolsPane.hidden = true;
 		void this.load();
 	}
@@ -520,21 +540,26 @@ export class ElfView {
 
 	/* ---------- modes ---------- */
 
-	private setMode(mode: 'sections' | 'symbols'): void {
+	private setMode(mode: 'sections' | 'symbols' | 'diff'): void {
 		if (this.mode === mode) return;
 		this.mode = mode;
 		this.syncChips();
 		const inSections = mode === 'sections';
+		const inSymbols = mode === 'symbols';
+		const inDiff = mode === 'diff';
 		this.overviewScroll.hidden = !inSections;
 		this.segmentsPane.hidden = !inSections || !this.doc || this.doc.segments.length === 0;
 		this.sectionsPane.hidden = !inSections;
-		this.symbolsPane.hidden = inSections;
+		this.symbolsPane.hidden = !inSymbols;
+		this.diffPane.hidden = !inDiff;
 		this.search.placeholder = inSections ? t('elf.search.sections') : t('elf.search');
-		if (mode === 'symbols') {
+		if (inSymbols) {
 			this.refetchWindow(0);
 			this.layout();
-		} else {
+		} else if (inSections) {
 			this.renderSections();
+		} else {
+			this.renderDiff();
 		}
 	}
 
@@ -543,6 +568,85 @@ export class ElfView {
 		this.sectionsChip.setAttribute('aria-pressed', String(this.mode === 'sections'));
 		this.symbolsChip.classList.toggle('can-chip-on', this.mode === 'symbols');
 		this.symbolsChip.setAttribute('aria-pressed', String(this.mode === 'symbols'));
+		this.diffChip.classList.toggle('can-chip-on', this.mode === 'diff');
+		this.diffChip.setAttribute('aria-pressed', String(this.mode === 'diff'));
+	}
+
+	private async exportSectionsCsv(): Promise<void> {
+		if (!this.doc) return;
+		const rows = [
+			'name,kind,addr,offset,size,alloc,write,exec',
+			...this.doc.sections.map((s) =>
+				`"${s.name.replace(/"/g, '""')}",${s.kind},0x${s.addr.toString(16)},0x${s.offset.toString(16)},${s.size},${s.alloc},${s.write},${s.exec}`
+			)
+		];
+		await writeText(rows.join('\n')).then(() => notify('info', 'ELF sections CSV copied to clipboard.'), () => undefined);
+	}
+
+	private async pickAndCompareElf(): Promise<void> {
+		const picked = await openDialog({
+			title: 'Select ELF binary to compare against',
+			multiple: false,
+			filters: [{ name: 'ELF Binaries', extensions: ['elf', 'axf', 'out', 'so', 'o', 'bin'] }]
+		}).catch(() => null);
+		const otherPath = typeof picked === 'string' ? picked : null;
+		if (!otherPath || this.disposed) return;
+		this.setMode('diff');
+		this.diffPane.replaceChildren(el('div', 'elf-card', [el('div', 'elf-empty-row', ['Computing ELF diff…'])]));
+		try {
+			const diff = await elfDiff(this.path, otherPath);
+			if (this.disposed) return;
+			this.diffResult = { otherPath, diff };
+			this.renderDiff();
+		} catch (err) {
+			if (this.disposed) return;
+			this.diffPane.replaceChildren(el('div', 'can-error dbc-banner', [String(err)]));
+		}
+	}
+
+	private renderDiff(): void {
+		if (!this.diffResult) {
+			this.diffPane.replaceChildren(el('div', 'elf-card', [el('div', 'elf-empty-row', ['Click Compare… to select another ELF binary.'])]));
+			return;
+		}
+		const { otherPath, diff } = this.diffResult;
+		const fmtDelta = (d: number) => `${d > 0 ? '+' : d < 0 ? '-' : ''}${fmtSize(Math.abs(d))} (${d >= 0 ? '+' : ''}${d} B)`;
+		const header = el('div', 'elf-card', [
+			el('div', 'elf-card-head', [
+				el('span', 'elf-card-title', [`ELF Diff: ${basename(this.path)} → ${basename(otherPath)}`])
+			]),
+			el('div', 'elf-kpi-grid', [
+				el('div', 'elf-sum-row elf-kpi', [el('span', 'elf-sum-label', ['ROM Delta']), el('span', 'elf-sum-value', [fmtDelta(diff.romDelta)])]),
+				el('div', 'elf-sum-row elf-kpi', [el('span', 'elf-sum-label', ['RAM Delta']), el('span', 'elf-sum-value', [fmtDelta(diff.ramDelta)])]),
+				el('div', 'elf-sum-row elf-kpi', [el('span', 'elf-sum-label', ['File Delta']), el('span', 'elf-sum-value', [fmtDelta(diff.totalDelta)])])
+			])
+		]);
+		const secRows = diff.sections.length === 0
+			? [el('div', 'elf-empty-row', ['No section size changes.'])]
+			: diff.sections.map((s) => el('div', 'elf-t-row elf-sec-row', [
+				el('span', 'elf-cell elf-a-name', [s.name]),
+				el('span', 'elf-cell elf-mono elf-num', [fmtSize(s.leftSize)]),
+				el('span', 'elf-cell elf-mono elf-num', [fmtSize(s.rightSize)]),
+				el('span', 'elf-cell elf-mono elf-num', [fmtDelta(s.delta)])
+			]));
+		const secCard = el('div', 'elf-card', [
+			el('div', 'elf-card-head', [el('span', 'elf-card-title', [`Changed Sections (${diff.sections.length})`])]),
+			el('div', 'elf-t-body', secRows)
+		]);
+		const symRows = diff.symbols.length === 0
+			? [el('div', 'elf-empty-row', ['No symbol size changes.'])]
+			: diff.symbols.slice(0, 200).map((s) => el('div', 'elf-t-row elf-sym-row', [
+				el('span', 'elf-cell elf-b-name', [s.name]),
+				el('span', 'elf-cell elf-b-kind', [el('span', 'elf-badge', [s.kind])]),
+				el('span', 'elf-cell elf-mono elf-num', [fmtSize(s.leftSize)]),
+				el('span', 'elf-cell elf-mono elf-num', [fmtSize(s.rightSize)]),
+				el('span', 'elf-cell elf-mono elf-num', [fmtDelta(s.delta)])
+			]));
+		const symCard = el('div', 'elf-card', [
+			el('div', 'elf-card-head', [el('span', 'elf-card-title', [`Changed Symbols (${diff.symbols.length})`])]),
+			el('div', 'elf-t-body', symRows)
+		]);
+		this.diffPane.replaceChildren(header, secCard, symCard);
 	}
 
 	/* ---------- the symbol table ---------- */

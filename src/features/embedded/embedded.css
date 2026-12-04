@@ -500,6 +500,87 @@
 	align-items: center;
 }
 
+.emb-diff-banner {
+	display: flex;
+	align-items: center;
+	gap: 10px;
+	flex-shrink: 0;
+}
+
+.emb-diff-title {
+	font-weight: 600;
+	font-family: var(--ins-mono, monospace);
+}
+
+.emb-svd-bin {
+	font-family: var(--ins-mono, monospace);
+	font-size: 11px;
+	color: var(--ins-fg-muted, #999);
+	word-break: break-all;
+}
+
+.emb-svd-field-select {
+	min-width: 120px;
+	max-width: 220px;
+	height: 22px;
+	font-size: 11.5px;
+}
+
+.emb-svd-field-input {
+	width: 96px;
+	height: 22px;
+	font-size: 11.5px;
+	font-family: var(--ins-mono, monospace);
+}
+
+.emb-svd-check-wrap {
+	display: inline-flex;
+	align-items: center;
+	gap: 6px;
+	cursor: pointer;
+}
+
+.emb-bar-clickable {
+	cursor: pointer;
+}
+
+.emb-bar-clickable.active {
+	border-color: var(--ins-blue, #3794ff);
+	background: color-mix(in srgb, var(--ins-blue, #3794ff) 12%, transparent);
+}
+
+.emb-row-clickable {
+	cursor: pointer;
+}
+
+.emb-row-selected td {
+	background: var(--ins-surface-active, rgba(14, 99, 156, 0.26));
+}
+
+.emb-pcap-detail-actions {
+	margin-left: auto;
+	display: inline-flex;
+	align-items: center;
+	gap: 6px;
+}
+
+.emb-pcap-meta {
+	padding: 6px 12px;
+	font-size: 11.5px;
+	color: var(--ins-fg-muted, #999);
+	border-bottom: 1px solid var(--ins-border-subtle, rgba(128, 128, 128, 0.16));
+}
+
+.emb-pcap-hex {
+	margin: 0;
+	padding: 8px 12px;
+	font-family: var(--ins-mono, monospace);
+	font-size: 11.5px;
+	line-height: 1.45;
+	overflow: auto;
+	max-height: 180px;
+}
+
 /* ==========================================================================
  * 2D Container Queries for All 8 Embedded Views (Width + Height)
  * ========================================================================== */

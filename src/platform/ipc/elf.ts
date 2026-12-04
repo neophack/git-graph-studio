@@ -64,7 +64,38 @@ export interface ElfSymbolWindow {
 	lines: ElfSymbolLine[];
 }
 
+export interface ElfSectionDelta {
+	name: string;
+	leftSize: number;
+	rightSize: number;
+	delta: number;
+}
+
+export interface ElfSymbolDelta {
+	name: string;
+	kind: string;
+	leftSize: number;
+	rightSize: number;
+	delta: number;
+}
+
+export interface ElfDiff {
+	leftRom: number;
+	rightRom: number;
+	romDelta: number;
+	leftRam: number;
+	rightRam: number;
+	ramDelta: number;
+	leftTotal: number;
+	rightTotal: number;
+	totalDelta: number;
+	sections: ElfSectionDelta[];
+	symbols: ElfSymbolDelta[];
+}
+
 export const elfOpen = (path: string) => invoke<ElfOpenResult>('elf_open', { path });
 export const elfSymbols = (docId: number, start: number, end: number, filter: string | null) =>
 	invoke<ElfSymbolWindow>('elf_symbols', { docId, start, end, filter });
 export const elfClose = (docId: number) => invoke<void>('elf_close', { docId });
+export const elfDiff = (leftPath: string, rightPath: string) =>
+	invoke<ElfDiff>('elf_diff', { leftPath, rightPath });

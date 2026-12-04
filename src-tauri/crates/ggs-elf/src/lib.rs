@@ -617,6 +617,135 @@ pub fn symbols_of(doc: &ElfDocument, start: usize, end: usize, filter: Option<&s
     SymbolWindow { total, lines }
 }
 
+/* ---------- ELF Diff ---------- */
+
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ElfSectionDelta {
+    pub name: String,
+    pub left_size: u64,
+    pub right_size: u64,
+    pub delta: i64,
+}
+
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ElfSymbolDelta {
+    pub name: String,
+    pub kind: String,
+    pub left_size: u64,
+    pub right_size: u64,
+    pub delta: i64,
+}
+
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ElfDiff {
+    pub left_rom: u64,
+    pub right_rom: u64,
+    pub rom_delta: i64,
+    pub left_ram: u64,
+    pub right_ram: u64,
+    pub ram_delta: i64,
+    pub left_total: u64,
+    pub right_total: u64,
+    pub total_delta: i64,
+    pub sections: Vec<ElfSectionDelta>,
+    pub symbols: Vec<ElfSymbolDelta>,
+}
+
+/// Compares two parsed ELF images: ROM/RAM/file footprint deltas, per-section size
+/// deltas, and top symbol size regressions/savings (sorted by |delta| descending).
+pub fn diff_docs(left: &ElfDocument, right: &ElfDocument) -> ElfDiff {
+    let mut left_secs: HashMap<&str, u64> = HashMap::new();
+    for s in &left.sections {
+        if !s.name.is_empty() {
+            *left_secs.entry(s.name.as_str()).or_insert(0) += s.size;
+        }
+    }
+    let mut right_secs: HashMap<&str, u64> = HashMap::new();
+    for s in &right.sections {
+        if !s.name.is_empty() {
+            *right_secs.entry(s.name.as_str()).or_insert(0) += s.size;
+        }
+    }
+    let mut sec_names: std::collections::BTreeSet<&str> = std::collections::BTreeSet::new();
+    sec_names.extend(left_secs.keys().copied());
+    sec_names.extend(right_secs.keys().copied());
+    let mut sections: Vec<ElfSectionDelta> = sec_names
+        .into_iter()
+        .filter_map(|name| {
+            let l = *left_secs.get(name).unwrap_or(&0);
+            let r = *right_secs.get(name).unwrap_or(&0);
+            let delta = r as i64 - l as i64;
+            if delta == 0 {
+                None
+            } else {
+                Some(ElfSectionDelta {
+                    name: name.to_owned(),
+                    left_size: l,
+                    right_size: r,
+                    delta,
+                })
+            }
+        })
+        .collect();
+    sections.sort_by(|a, b| b.delta.abs().cmp(&a.delta.abs()).then(a.name.cmp(&b.name)));
+
+    let mut left_syms: HashMap<&str, (u64, &str)> = HashMap::new();
+    for s in &left.symbols {
+        if !s.name.is_empty() {
+            let e = left_syms.entry(s.name.as_str()).or_insert((0, s.kind.as_str()));
+            e.0 = e.0.saturating_add(s.size);
+        }
+    }
+    let mut right_syms: HashMap<&str, (u64, &str)> = HashMap::new();
+    for s in &right.symbols {
+        if !s.name.is_empty() {
+            let e = right_syms.entry(s.name.as_str()).or_insert((0, s.kind.as_str()));
+            e.0 = e.0.saturating_add(s.size);
+        }
+    }
+    let mut sym_names: std::collections::BTreeSet<&str> = std::collections::BTreeSet::new();
+    sym_names.extend(left_syms.keys().copied());
+    sym_names.extend(right_syms.keys().copied());
+    let mut symbols: Vec<ElfSymbolDelta> = sym_names
+        .into_iter()
+        .filter_map(|name| {
+            let (l, lk) = left_syms.get(name).copied().unwrap_or((0, ""));
+            let (r, rk) = right_syms.get(name).copied().unwrap_or((0, ""));
+            let delta = r as i64 - l as i64;
+            if delta == 0 {
+                None
+            } else {
+                Some(ElfSymbolDelta {
+                    name: name.to_owned(),
+                    kind: if !rk.is_empty() { rk } else { lk }.to_owned(),
+                    left_size: l,
+                    right_size: r,
+                    delta,
+                })
+            }
+        })
+        .collect();
+    symbols.sort_by(|a, b| b.delta.abs().cmp(&a.delta.abs()).then(a.name.cmp(&b.name)));
+    symbols.truncate(500);
+
+    ElfDiff {
+        left_rom: left.rom_bytes,
+        right_rom: right.rom_bytes,
+        rom_delta: right.rom_bytes as i64 - left.rom_bytes as i64,
+        left_ram: left.ram_bytes,
+        right_ram: right.ram_bytes,
+        ram_delta: right.ram_bytes as i64 - left.ram_bytes as i64,
+        left_total: left.total_bytes,
+        right_total: right.total_bytes,
+        total_delta: right.total_bytes as i64 - left.total_bytes as i64,
+        sections,
+        symbols,
+    }
+}
+
 /* ---------- Tests ---------- */
 
 #[cfg(test)]

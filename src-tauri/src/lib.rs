@@ -671,6 +671,7 @@ mod desktop {
                 cmd_elf::elf_open,
                 cmd_elf::elf_symbols,
                 cmd_elf::elf_close,
+                cmd_elf::elf_diff,
                 cmd_dts::devtree_open,
                 cmd_plist::plist_open,
                 cmd_plist::plist_save,
