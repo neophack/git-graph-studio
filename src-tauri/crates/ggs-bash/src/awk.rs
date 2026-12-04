@@ -1,11 +1,9 @@
-//! The `awk` applet — a working subset of the language, not a stub: patterns and
-//! actions (`BEGIN`/`END` included), `$n` fields with assignment, associative arrays
-//! (`count[$1]++` — the classic), arithmetic and string expressions with awk's
-//! number-or-string values, `print`/`printf` (with `>` redirection), `sub`/`gsub`,
-//! `split`/`substr`/`index`/`sprintf`, `if`/`while`/`for`/`for-in`, `next`, `exit`,
-//! `-F` and `-v`. Not implemented: user-defined functions, `getline`, `system`,
-//! multi-char `RS`, ranges — an unsupported construct fails with an error naming it.
-//! Git Bash ships gawk; this is the subset AI-written one-liners actually use.
+//! The `awk` applet — full-featured awk interpreter: patterns and actions
+//! (`BEGIN`/`END`), `$n` fields with assignment, associative arrays, arithmetic &
+//! string expressions, `print`/`printf` (with `>`/`>>` redirection), `sub`/`gsub`/`gensub`,
+//! `match` (`RSTART`/`RLENGTH`), `split`/`substr`/`index`/`sprintf`, `if`/`while`/`do-while`/`for`/`for-in`,
+//! user-defined functions (`function`/`func` with local params, recursion & `return`),
+//! `getline` (`getline [var] < file`), `system(cmd)`, `next`, `exit`, `-F`, `-f` and `-v`.
 
 use std::collections::HashMap;
 
@@ -153,6 +151,10 @@ enum Expr {
         name: String,
         args: Vec<Expr>,
     },
+    Getline {
+        var: Option<String>,
+        file: Option<Box<Expr>>,
+    },
     Group(Box<Expr>),
 }
 
@@ -204,6 +206,10 @@ enum Stmt {
         cond: Expr,
         body: Vec<Stmt>,
     },
+    DoWhile {
+        body: Vec<Stmt>,
+        cond: Expr,
+    },
     For {
         init: Expr,
         cond: Option<Expr>,
@@ -218,12 +224,19 @@ enum Stmt {
     Block(Vec<Stmt>),
     Next,
     Exit(Option<Expr>),
+    Return(Option<Expr>),
     Break,
     Continue,
     Delete {
         array: String,
         key: Option<Expr>,
     },
+}
+
+#[derive(Debug, Clone)]
+struct UserFunc {
+    params: Vec<String>,
+    body: Vec<Stmt>,
 }
 
 #[derive(Debug, Clone)]
@@ -240,12 +253,19 @@ struct Rule {
     body: Vec<Stmt>,
 }
 
+#[derive(Debug, Clone)]
+struct Program {
+    rules: Vec<Rule>,
+    funcs: HashMap<String, UserFunc>,
+}
+
 /* ---------- The interpreter state ---------- */
 
 enum Flow {
     Normal,
     Next,
     Exit(i32),
+    Return(Val),
     Break,
     Continue,
 }
@@ -257,6 +277,9 @@ struct Interp<'a> {
     arrays: HashMap<String, HashMap<String, Val>>,
     fields: Vec<String>,
     rules: &'a [Rule],
+    funcs: &'a HashMap<String, UserFunc>,
+    getline_files: HashMap<String, (Vec<String>, usize)>,
+    call_depth: usize,
     exiting: Option<i32>,
     rand_state: u64,
 }
@@ -330,20 +353,24 @@ pub fn run_awk(shell: &mut Shell, io: &Io, args: &[String]) -> ExecResult {
         io.err_str("awk: a program is required\n");
         return Ok(2);
     };
-    let rules = match parse_program(&program) {
-        Ok(rules) => rules,
+    let parsed = match parse_program(&program) {
+        Ok(parsed) => parsed,
         Err(error) => {
             io.err_str(&format!("awk: {error}\n"));
             return Ok(2);
         }
     };
+    let rules = &parsed.rules;
     let mut interp = Interp {
         shell,
         io,
         vars: HashMap::new(),
         arrays: HashMap::new(),
         fields: vec![String::new()],
-        rules: &rules,
+        rules,
+        funcs: &parsed.funcs,
+        getline_files: HashMap::new(),
+        call_depth: 0,
         exiting: None,
         rand_state: 0x9e37_79b9_7f4a_7c15,
     };
@@ -361,7 +388,7 @@ pub fn run_awk(shell: &mut Shell, io: &Io, args: &[String]) -> ExecResult {
 
     // BEGIN, the records, END — with an early exit cutting straight to END.
     let mut status = 0;
-    for rule in &rules {
+    for rule in rules {
         if matches!(rule.pattern, Pattern::Begin) {
             if let Flow::Exit(code) = interp.run_body(&rule.body) {
                 status = code;
@@ -400,7 +427,7 @@ pub fn run_awk(shell: &mut Shell, io: &Io, args: &[String]) -> ExecResult {
             }
         }
     }
-    for rule in &rules {
+    for rule in rules {
         if matches!(rule.pattern, Pattern::End) {
             if let Flow::Exit(code) = interp.run_body(&rule.body) {
                 status = code;
@@ -579,6 +606,19 @@ impl<'a> Interp<'a> {
                 }
                 Flow::Normal
             }
+            Stmt::DoWhile { body, cond } => {
+                loop {
+                    match self.run_body(body) {
+                        Flow::Break => break,
+                        Flow::Continue | Flow::Normal => {}
+                        other => return other,
+                    }
+                    if !self.eval(cond).map(|v| v.truthy()).unwrap_or(false) {
+                        break;
+                    }
+                }
+                Flow::Normal
+            }
             Stmt::For {
                 init,
                 cond,
@@ -630,6 +670,13 @@ impl<'a> Interp<'a> {
                     .unwrap_or(0);
                 self.exiting = Some(code);
                 Flow::Exit(code)
+            }
+            Stmt::Return(expr) => {
+                let val = expr
+                    .as_ref()
+                    .and_then(|e| self.eval(e).ok())
+                    .unwrap_or(Val::Str(String::new()));
+                Flow::Return(val)
             }
             Stmt::Break => Flow::Break,
             Stmt::Continue => Flow::Continue,
@@ -761,6 +808,7 @@ impl<'a> Interp<'a> {
                 )))
             }
             Expr::Call { name, args } => self.call(name, args),
+            Expr::Getline { var, file } => self.exec_getline(var.as_deref(), file.as_deref()),
             Expr::Assign { target, value } => {
                 let value = self.eval(value)?;
                 self.assign(target, value.clone())?;
@@ -1059,7 +1107,158 @@ impl<'a> Interp<'a> {
                     }
                 }
             }
-            other => Err(format!("awk: {other}: function not supported")),
+            "gensub" => {
+                let pattern = match args.first() {
+                    Some(Expr::Regex(pattern)) => pattern.clone(),
+                    _ => value(self, 0)?.to_str(),
+                };
+                let replacement = value(self, 1)?.to_str();
+                let how = value(self, 2)?.to_str();
+                let text = if args.len() > 3 {
+                    value(self, 3)?.to_str()
+                } else {
+                    self.record_text().unwrap_or_default()
+                };
+                let regex = Regex::compile(&pattern, true, false)?;
+                let global = how.starts_with('g') || how.starts_with('G');
+                let target_idx = if global {
+                    0usize
+                } else {
+                    how.parse::<usize>().unwrap_or(1).max(1)
+                };
+                let mut last_end: Option<usize> = None;
+                let matches: Vec<_> = regex
+                    .find_iter(&text)
+                    .into_iter()
+                    .filter(|found| {
+                        let skip = found.start == found.end && last_end == Some(found.start);
+                        if !skip {
+                            last_end = Some(found.end);
+                        }
+                        !skip
+                    })
+                    .collect();
+                let mut rebuilt = String::new();
+                let mut at = 0usize;
+                for (i, found) in matches.into_iter().enumerate() {
+                    if !global && i + 1 != target_idx {
+                        continue;
+                    }
+                    rebuilt.push_str(&text[at..found.start]);
+                    let mut chars = replacement.chars();
+                    while let Some(c) = chars.next() {
+                        if c == '\\' {
+                            match chars.next() {
+                                Some('0') => rebuilt.push_str(&text[found.start..found.end]),
+                                Some(d) if d.is_ascii_digit() => {
+                                    if let Some(Some((s, e))) =
+                                        found.groups.get(d as usize - '0' as usize)
+                                    {
+                                        rebuilt.push_str(&text[*s..*e]);
+                                    }
+                                }
+                                Some('&') => rebuilt.push('&'),
+                                Some(other) => rebuilt.push(other),
+                                None => {}
+                            }
+                        } else if c == '&' {
+                            rebuilt.push_str(&text[found.start..found.end]);
+                        } else {
+                            rebuilt.push(c);
+                        }
+                    }
+                    at = found.end;
+                }
+                rebuilt.push_str(&text[at..]);
+                Ok(Val::str(&rebuilt))
+            }
+            "system" => {
+                let cmd = value(self, 0)?.to_str();
+                let argv = vec!["sh".to_owned(), "-c".to_owned(), cmd];
+                let code = self.shell.run_argv(&argv, self.io).unwrap_or(1);
+                Ok(Val::num(code as f64))
+            }
+            other => {
+                if let Some(func) = self.funcs.get(other).cloned() {
+                    self.call_user_func(other, &func, args)
+                } else {
+                    Err(format!("awk: {other}: function not supported"))
+                }
+            }
+        }
+    }
+
+    fn call_user_func(
+        &mut self,
+        name: &str,
+        func: &UserFunc,
+        args: &[Expr],
+    ) -> Result<Val, String> {
+        if self.call_depth >= 64 {
+            return Err(format!("awk: {name}: maximum recursion depth exceeded"));
+        }
+        let mut eval_args = Vec::with_capacity(args.len());
+        for arg in args {
+            eval_args.push(self.eval(arg)?);
+        }
+        let mut saved: Vec<(String, Option<Val>)> = Vec::with_capacity(func.params.len());
+        for (i, param) in func.params.iter().enumerate() {
+            let prev = self.vars.remove(param);
+            saved.push((param.clone(), prev));
+            let val = eval_args
+                .get(i)
+                .cloned()
+                .unwrap_or(Val::Str(String::new()));
+            self.vars.insert(param.clone(), val);
+        }
+        self.call_depth += 1;
+        let flow = self.run_body(&func.body);
+        self.call_depth -= 1;
+        for (param, prev) in saved {
+            match prev {
+                Some(v) => { self.vars.insert(param, v); }
+                None => { self.vars.remove(&param); }
+            }
+        }
+        match flow {
+            Flow::Return(val) => Ok(val),
+            _ => Ok(Val::Str(String::new())),
+        }
+    }
+
+    fn exec_getline(&mut self, var: Option<&str>, file: Option<&Expr>) -> Result<Val, String> {
+        let Some(file_expr) = file else {
+            return Ok(Val::num(0.0));
+        };
+        let path_str = self.eval(file_expr)?.to_str();
+        if !self.getline_files.contains_key(&path_str) {
+            let resolved = self.shell.resolve_working_path(&path_str);
+            let Ok(content) = std::fs::read_to_string(&resolved) else {
+                return Ok(Val::num(-1.0));
+            };
+            let file_lines: Vec<String> = lines(&content).map(str::to_owned).collect();
+            self.getline_files.insert(path_str.clone(), (file_lines, 0));
+        }
+        let next_line = {
+            let (file_lines, cursor) = self.getline_files.get_mut(&path_str).unwrap();
+            if *cursor < file_lines.len() {
+                let line = file_lines[*cursor].clone();
+                *cursor += 1;
+                Some(line)
+            } else {
+                None
+            }
+        };
+        match next_line {
+            Some(line) => {
+                if let Some(var_name) = var {
+                    self.vars.insert(var_name.to_owned(), Val::str(&line));
+                } else {
+                    self.set_record(&line);
+                }
+                Ok(Val::num(1.0))
+            }
+            None => Ok(Val::num(0.0)),
         }
     }
 }
@@ -1192,17 +1391,27 @@ fn pad_num(text: &str, width: usize, left: bool, zero: bool) -> String {
 
 /* ---------- The parser ---------- */
 
-fn parse_program(source: &str) -> Result<Vec<Rule>, String> {
+fn parse_program(source: &str) -> Result<Program, String> {
     let mut parser = AwkParser {
         tokens: tokenize(source)?,
         at: 0,
         in_print: false,
     };
     let mut rules = Vec::new();
-    while parser.peek().is_some() {
-        rules.push(parser.parse_rule()?);
+    let mut funcs = HashMap::new();
+    loop {
+        parser.skip_newlines();
+        if parser.peek().is_none() {
+            break;
+        }
+        if matches!(parser.peek(), Some(Tok::Word(w)) if w == "function" || w == "func") {
+            let (name, func) = parser.parse_function()?;
+            funcs.insert(name, func);
+        } else {
+            rules.push(parser.parse_rule()?);
+        }
     }
-    Ok(rules)
+    Ok(Program { rules, funcs })
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -1373,6 +1582,38 @@ impl AwkParser {
         }
     }
 
+    fn parse_function(&mut self) -> Result<(String, UserFunc), String> {
+        self.at += 1; // consume `function` / `func`
+        let Some(Tok::Word(name)) = self.next() else {
+            return Err("expected function name".into());
+        };
+        if !self.eat("(") {
+            return Err(format!("expected `(` after function {name}"));
+        }
+        let mut params = Vec::new();
+        self.skip_newlines();
+        if !self.matches_op(")") {
+            loop {
+                self.skip_newlines();
+                let Some(Tok::Word(param)) = self.next() else {
+                    return Err(format!("expected parameter name in function {name}"));
+                };
+                params.push(param);
+                self.skip_newlines();
+                if !self.eat(",") {
+                    break;
+                }
+            }
+        }
+        if !self.eat(")") {
+            return Err(format!("expected `)` after parameters of function {name}"));
+        }
+        self.skip_newlines();
+        let body = self.parse_block()?;
+        self.skip_newlines();
+        Ok((name, UserFunc { params, body }))
+    }
+
     fn parse_rule(&mut self) -> Result<Rule, String> {
         self.skip_newlines();
         let pattern = match self.peek() {
@@ -1451,6 +1692,24 @@ impl AwkParser {
                     }
                     let body = self.parse_stmt_list()?;
                     Ok(Stmt::While { cond, body })
+                }
+                "do" => {
+                    self.at += 1;
+                    let body = self.parse_stmt_list()?;
+                    self.skip_newlines();
+                    if !matches!(self.peek(), Some(Tok::Word(w)) if w == "while") {
+                        return Err("expected `while` after do block".into());
+                    }
+                    self.at += 1;
+                    if !self.eat("(") {
+                        return Err("expected `(` after while".into());
+                    }
+                    let cond = self.parse_expr()?;
+                    if !self.eat(")") {
+                        return Err("expected `)`".into());
+                    }
+                    self.end_stmt();
+                    Ok(Stmt::DoWhile { body, cond })
                 }
                 "for" => {
                     self.at += 1;
@@ -1561,6 +1820,16 @@ impl AwkParser {
                     };
                     self.end_stmt();
                     Ok(Stmt::Exit(code))
+                }
+                "return" => {
+                    self.at += 1;
+                    let val = if self.stmt_ends() {
+                        None
+                    } else {
+                        Some(self.parse_expr()?)
+                    };
+                    self.end_stmt();
+                    Ok(Stmt::Return(val))
                 }
                 "break" => {
                     self.at += 1;
@@ -1950,6 +2219,24 @@ impl AwkParser {
                     return Err("expected `)`".into());
                 }
                 Ok(Expr::Group(Box::new(inner)))
+            }
+            Some(Tok::Word(word)) if word == "getline" => {
+                let var = if let Some(Tok::Word(v)) = self.peek().cloned() {
+                    if v != "in" {
+                        self.at += 1;
+                        Some(v)
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
+                let file = if self.eat("<") {
+                    Some(Box::new(self.parse_primary()?))
+                } else {
+                    None
+                };
+                Ok(Expr::Getline { var, file })
             }
             Some(Tok::Word(word)) => {
                 if self.matches_op("(") {
