@@ -287,6 +287,15 @@
 	border-top: 1px solid var(--ins-border-subtle, rgba(128, 128, 128, 0.16));
 }
 
+/* The packet capture's parser warnings, standing with the truncation note. */
+.emb-warn {
+	color: var(--ins-warn, #cca700);
+}
+.emb-warn .codicon {
+	font-size: 12px;
+	vertical-align: -1px;
+}
+
 /* ---------- Semantic Badges ---------- */
 .emb-badge {
 	display: inline-flex;

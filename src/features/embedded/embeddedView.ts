@@ -1202,6 +1202,18 @@ export class EmbeddedView {
 		];
 		if (protoBox) children.push(protoBox);
 		if (filterChips.length > 0) children.push(el('div', 'emb-tabs', filterChips));
+		// The backend hands the table a cut of the capture while the protocol cards count
+		// all of it: the note says both, and the parser's warnings stand with it.
+		if (doc.packets.length < doc.totalPackets) {
+			children.push(
+				el('div', 'emb-cap', [
+					`Showing the first ${doc.packets.length.toLocaleString()} of ${doc.totalPackets.toLocaleString()} packets — the protocol cards count the whole capture.`,
+				])
+			);
+		}
+		if (doc.warnings.length > 0) {
+			children.push(el('div', 'emb-warnings', doc.warnings.map((w) => el('div', 'emb-cap emb-warn', [icon('warning'), ' ', w]))));
+		}
 		children.push(
 			this.table(
 				headers,
@@ -1239,7 +1251,7 @@ export class EmbeddedView {
 					el('span', 'emb-pcap-detail-actions', [copyHexBtn, closeBtn]),
 				]),
 				el('div', 'emb-pcap-meta', [
-					`Time: ${selectedPkt.timestampSecs.toFixed(6)}s · Info: ${selectedPkt.info || '—'}`,
+					`Time: ${selectedPkt.timestampSecs.toFixed(6)}s · Info: ${selectedPkt.info || '—'} · first ${selectedPkt.previewHex.trim().split(/\s+/).filter(Boolean).length} of ${selectedPkt.capturedLen} captured bytes`,
 				]),
 				el('pre', 'emb-pcap-hex', [formatHexAsciiDump(selectedPkt.previewHex)]),
 			]);
