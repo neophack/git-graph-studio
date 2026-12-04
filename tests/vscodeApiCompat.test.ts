@@ -1,8 +1,13 @@
-import { describe, expect, it } from 'vitest';
-import { CodeAction, CodeActionKind, CodeLens, EnvironmentVariableMutatorType, Range, TextEdit, Uri, createVscodeApi, serveHostCall, type HostBridge, type HostContext } from '../src/hosts/vscodeApi';
+import { beforeEach, describe, expect, it } from 'vitest';
+import { CodeAction, CodeActionKind, CodeLens, EnvironmentVariableMutatorType, Range, TextEdit, Uri, createVscodeApi, serveHostCall, setUriPlatform, type HostBridge, type HostContext } from '../src/hosts/vscodeApi';
 import { probeVscodeNamespace } from '../src/hosts/vscodeNamespaceProbe';
 import { escapeDataJsonAttributes } from '../src/features/extensions/host/webviews';
 import { applyContributions, defaultCustomEditorForFile, matchingCustomEditors, removeContributions } from '../src/features/extensions/contributions';
+
+// `Uri.fsPath` follows the host platform (VS Code's rule) and the fixture paths are POSIX:
+// the suite pins that spelling so the watcher's Uris read the same on every OS — the
+// default answers the native separators, and on Windows `\tmp\ws\…` failed the batch test.
+beforeEach(() => setUriPlatform('linux'));
 
 function makeApi() {
 	const requests: { method: string; args: unknown[] }[] = [];
@@ -406,6 +411,24 @@ describe('VS Code parity implementations for formerly degraded APIs', () => {
 		cfgSub.dispose();
 		adapterSub.dispose();
 		expect(logs.filter((l) => l.message.includes('unsupported API'))).toEqual([]);
+	});
+
+	it('a source control accepts the groups a provider assigns it', () => {
+		const { api } = makeApi();
+		type Group = { id: string; resourceStates: unknown[]; dispose: () => void };
+		const scm = api.scm as unknown as { createSourceControl: (id: string, label: string) => { resourceGroups: Group[]; createResourceGroup: (id: string, label: string) => Group; count: number; dispose: () => void } };
+		const sc = scm.createSourceControl('git', 'Git');
+		const changes = sc.createResourceGroup('changes', 'Changes');
+		const staged = sc.createResourceGroup('index', 'Staged');
+		changes.resourceStates = ['a.ts', 'b.ts'];
+		// The Git extension's own shape: the provider sets the groups it shows. An
+		// accessor with no setter threw on the assignment (strict code) or dropped it.
+		sc.resourceGroups = [changes];
+		expect(sc.resourceGroups.map((group) => group.id)).toEqual(['changes']);
+		expect(sc.count).toBe(2);
+		sc.resourceGroups = [staged, changes];
+		expect(sc.resourceGroups.map((group) => group.id).sort()).toEqual(['changes', 'index']);
+		sc.dispose();
 	});
 
 	it('implements tests, scm, chat, notebooks, pty terminal, updateWorkspaceFolders, saveAs, and language features without warnings', async () => {

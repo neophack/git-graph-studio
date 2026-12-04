@@ -830,6 +830,10 @@ describe("the three views, history and rules", () => {
 		await untilCards(4);
 		view.setViewMode('graphHorizontal');
 		await flush();
+		// The switch re-plans the drawing and the cards glide from their top-down spots to
+		// the column layout (MOVE_MS): read before they land and a card still stands on
+		// its path, not at its column.
+		await view.whenSettled();
 		const rootSpot = spot(cardOf('alpha'));
 		const rootW = Number(cardOf('alpha').querySelector('rect')!.getAttribute('width'));
 		const betaSpot = spot(cardOf('beta'));

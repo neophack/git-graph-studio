@@ -895,6 +895,87 @@ describe('the graph pages', () => {
 		expect(row.title).toContain(longDesc);
 	});
 
+	it('the MCP page switches the client snippet, filters and expands the catalogue, and filters the call log', async () => {
+		await modules();
+		backend.on('mcp_tools', () => [
+			{ name: 'symbol_lookup', description: 'Every declaration of exactly this symbol name' },
+			{ name: 'analysis_module_graph', description: 'The cross-file calls as module dependencies' }
+		]);
+		backend.on('mcp_log', () => [
+			{ time: 1760000095000, tool: 'symbol_lookup', ok: false, ms: 12, args: '{"name":"missing"}' },
+			{ time: 1760000000000, tool: '(start)', ok: true, ms: 0, args: '{"root":"D:\\repo"}' },
+			{ time: 1760000040000, tool: 'search_text', ok: true, ms: 40, args: '{"query":"x"}' }
+		]);
+		backend.on('claude_mcp_status', () => ({ registered: true, folder: 'D:\\repo', command: 'C:\\apps\\ggs.exe' }));
+		backend.on('kimi_mcp_status', () => ({ registered: false, folder: null, command: null }));
+		backend.on('antigravity_mcp_status', () => ({ registered: false, folder: null, command: null }));
+		const root = host();
+		createAnalysisPage('mcp', root);
+		await flush(8);
+		// One button per client, the picked one marked; VS Code reads its own key and
+		// names its file, and the others share the mcpServers shape.
+		const presets = (): HTMLButtonElement[] => [...root.querySelectorAll('.an-codebar')[0]!.querySelectorAll<HTMLButtonElement>('button')];
+		expect(presets().map((button) => button.textContent)).toEqual(['Claude Code / Desktop', 'Cursor', 'VS Code', 'Windsurf']);
+		expect(presets().map((button) => button.classList.contains('active'))).toEqual([true, false, false, false]);
+		presets()[2]!.click();
+		expect(presets().map((button) => button.classList.contains('active'))).toEqual([false, false, true, false]);
+		expect(texts('.an-code', root)[1]).toContain('"servers"');
+		expect(texts('.an-code', root)[1]).toContain('"type": "stdio"');
+		expect(texts('.an-code', root)[1]).not.toContain('"mcpServers"');
+		expect(texts('.an-codebar-label', root)[1]).toContain('.vscode/mcp.json');
+		presets()[1]!.click();
+		expect(texts('.an-code', root)[1]).toContain('"mcpServers"');
+		expect(texts('.an-codebar-label', root)[1]).toContain('~/.cursor/mcp.json');
+
+		// The catalogue filter narrows by name and by description whatever the case,
+		// names the count, and keeps the focus in the rebuilt input.
+		const filter = (): HTMLInputElement => root.querySelector('.mcp-tool-filter')!;
+		filter().value = 'LOOKUP';
+		filter().dispatchEvent(new Event('input', { bubbles: true }));
+		expect(texts('.an-row.an-mcp-tool .label', root)).toEqual(['symbol_lookup']);
+		expect(filter().value).toBe('LOOKUP');
+		expect(document.activeElement).toBe(filter());
+		expect(texts('.an-section', root)[4]).toContain('Tool catalogue (2)');
+		expect(texts('.an-section', root)[4]).toContain('1 shown');
+		filter().value = 'module dep';
+		filter().dispatchEvent(new Event('input', { bubbles: true }));
+		expect(texts('.an-row.an-mcp-tool .label', root)).toEqual(['analysis_module_graph']);
+		// A row expands into its tools/call shape and folds back; its copy action copies
+		// the tool's name and leaves the expansion alone.
+		root.querySelector<HTMLElement>('.an-row.an-mcp-tool')!.click();
+		expect(texts('.an-code', root).length).toBe(3);
+		expect(texts('.an-code', root)[2]).toContain('"method": "tools/call"');
+		expect(texts('.an-code', root)[2]).toContain('"name": "analysis_module_graph"');
+		root.querySelector<HTMLButtonElement>('.an-row.an-mcp-tool .actions button')!.click();
+		await flush();
+		expect(backend.clipboard.at(-1)).toBe('analysis_module_graph');
+		expect(texts('.an-code', root).length).toBe(3);
+		root.querySelector<HTMLElement>('.an-row.an-mcp-tool')!.click();
+		expect(texts('.an-code', root).length).toBe(2);
+
+		// The call log's latency and error summary runs over every entry; the filter
+		// keeps the failed calls alone.
+		const entryLabels = (): string[] => texts('.an-row.an-mcp-entry .label', root);
+		expect(entryLabels()).toEqual(['Registered in Claude — the analysis server rides every new session', 'symbol_lookup', '(start)', 'search_text']);
+		const summary = texts('.an-section', root).at(-1)!;
+		expect(summary).toContain('Recent calls (3)');
+		expect(summary).toContain('avg 17 ms');
+		expect(summary).toContain('max 40 ms');
+		expect(summary).toContain('1 error');
+		const bars = root.querySelectorAll('.an-codebar');
+		const logButtons = [...bars[bars.length - 1]!.querySelectorAll<HTMLButtonElement>('button')];
+		expect(logButtons.map((button) => button.textContent)).toEqual(['All (3)', 'Errors (1)']);
+		logButtons[1]!.click();
+		expect(entryLabels()).toEqual(['Registered in Claude — the analysis server rides every new session', 'symbol_lookup']);
+		// No failed call under the errors filter: the page says so in its own words, not
+		// the never-called-yet note.
+		backend.on('mcp_log', () => [{ time: 1760000040000, tool: 'search_text', ok: true, ms: 40, args: '{"query":"x"}' }]);
+		(root.querySelector('.an-header .action-btn') as HTMLButtonElement).click();
+		await flush(8);
+		expect(texts('.an-row.an-mcp-entry .label', root)).toEqual(['Registered in Claude — the analysis server rides every new session']);
+		expect(texts('.an-empty', root).join(' ')).toContain('No failed calls in the log.');
+	});
+
 	it('Module Analysis workspace symbol search locates the owning module and shows the matched symbol banner', async () => {
 		await modules();
 		backend.on('analysis_module_overview', () => overviewAnswer());

@@ -397,13 +397,20 @@ mod desktop {
             // The media viewer's streaming protocol (module 7): the file's bytes with HTTP
             // Range support, confined to the open workspace roots (media_command in
             // cmd_media.rs; Tauri spells a custom scheme http://ggsmedia.localhost/ on
-            // Windows, ggsmedia:// elsewhere — convertFileSrc handles both).
+            // Windows, ggsmedia:// elsewhere — convertFileSrc handles both). The page's
+            // origin is read here, on the thread that owns the webview: it is the one
+            // origin the answers license a CORS-mode read for (the frame capture).
             .register_asynchronous_uri_scheme_protocol("ggsmedia", |ctx, request, responder| {
                 use tauri::Manager as _;
+                let page_origin = ctx
+                    .app_handle()
+                    .get_webview(ctx.webview_label())
+                    .and_then(|webview| cmd_media::page_origin(&webview));
                 cmd_media::serve_media(
                     ctx.app_handle().state::<WorkspaceRoots>(),
                     request,
                     responder,
+                    page_origin,
                 );
             })
             .setup(|app| {

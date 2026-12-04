@@ -1,9 +1,10 @@
 // The media viewer a video or audio file opens in (module 7): the webview's own decoder
 // drives the picture, the app drives everything around it — a compact toolbar (play,
-// seek, mute, speed, loop), the file's container facts in an information panel (the
-// backend's header parsers answer format, duration, bitrate, codec, resolution, frame
-// rate, sample rate, channels — facts a playing element never spells), and an "open in
-// the system player" hand-off for every codec the webview build cannot decode.
+// seek, mute, speed, loop, an A-B loop the playhead returns inside), the file's container
+// facts in an information panel (the backend's header parsers answer format, duration,
+// bitrate, codec, resolution, frame rate, sample rate, channels — facts a playing element
+// never spells), a frame capture that lands the playhead's picture as a PNG, and an "open
+// in the system player" hand-off for every codec the webview build cannot decode.
 //
 // The bytes cross as the `ggsmedia://` protocol's Range windows, so playback streams and
 // seeks without ever holding a whole film in memory; where no protocol handler exists
@@ -28,6 +29,8 @@ export interface MediaViewOptions {
 const BASE64_CAP = 128 * 1024 * 1024;
 /** The seek steps the arrow keys and the back/forward doubles take, seconds. */
 const SEEK_STEP = 5;
+/** How long the frame capture's own element may take to load and seek. */
+const CAPTURE_TIMEOUT_MS = 15_000;
 const RATES = [0.5, 0.75, 1, 1.25, 1.5, 2];
 
 function remoteShell(): boolean {
@@ -84,6 +87,24 @@ function infoSection(title: string, rows: HTMLElement[]): HTMLElement {
 	section.append(el('div', 'media-info-title', [title]));
 	section.append(...rows);
 	return section;
+}
+
+/** One video frame as a PNG data URL. A canvas drawn from a cross-origin video the page
+ *  had no CORS licence for is tainted, and `toDataURL` throws — the caller reports it. */
+function framePng(video: HTMLVideoElement): string {
+	const canvas = document.createElement('canvas');
+	canvas.width = video.videoWidth;
+	canvas.height = video.videoHeight;
+	const context = canvas.getContext('2d');
+	if (!context) throw new Error(t('media.capture.noCanvas'));
+	context.drawImage(video, 0, 0, canvas.width, canvas.height);
+	return canvas.toDataURL('image/png');
+}
+
+/** Drop an element's source, so its decoder goes with it. */
+function releaseVideo(video: HTMLVideoElement): void {
+	video.removeAttribute('src');
+	video.load();
 }
 
 export class MediaView {
@@ -167,21 +188,21 @@ export class MediaView {
 
 		this.loopAButton = el('button', 'button secondary', ['A']) as HTMLButtonElement;
 		this.loopAButton.type = 'button';
-		this.loopAButton.title = 'Set A-B loop start ([)';
+		this.loopAButton.title = t('media.loopA');
 		this.loopAButton.addEventListener('click', () => this.setLoopA());
 
 		this.loopBButton = el('button', 'button secondary', ['B']) as HTMLButtonElement;
 		this.loopBButton.type = 'button';
-		this.loopBButton.title = 'Set A-B loop end (])';
+		this.loopBButton.title = t('media.loopB');
 		this.loopBButton.addEventListener('click', () => this.setLoopB());
 
-		this.loopClearButton = el('button', 'button secondary', ['×A-B']) as HTMLButtonElement;
+		this.loopClearButton = el('button', 'button secondary media-loop-clear', ['×A-B']) as HTMLButtonElement;
 		this.loopClearButton.type = 'button';
-		this.loopClearButton.title = 'Clear A-B loop (\\)';
+		this.loopClearButton.title = t('media.loopClear');
 		this.loopClearButton.hidden = true;
 		this.loopClearButton.addEventListener('click', () => this.clearAbLoop());
 
-		const snapshotButton = actionButton('device-camera', 'Capture video frame as PNG', () => this.captureFramePng());
+		const snapshotButton = actionButton('device-camera', t('media.capture'), () => void this.captureFramePng());
 		snapshotButton.hidden = !this.isVideo;
 
 		const sep = () => el('span', 'media-sep');
@@ -374,29 +395,94 @@ export class MediaView {
 		this.loopClearButton.hidden = this.loopA === null && this.loopB === null;
 	}
 
-	private captureFramePng(): void {
-		if (!this.isVideo || this.video.videoWidth === 0 || this.video.videoHeight === 0) {
-			notify('info', 'No decoded video frame available to capture');
+	/** The frame at the playhead, landed as a PNG download. The playing element serves
+	 *  when its source is same-origin (a blob URL). The protocol source is not —
+	 *  `ggsmedia.localhost` against the page's `tauri.localhost` — and a canvas drawn from
+	 *  a cross-origin video is tainted and cannot export: that capture decodes an element
+	 *  of its own over the same URL in CORS mode (the protocol answers the page's own
+	 *  origin), and draws that. Playback keeps its element and its plain source, so a
+	 *  webview whose custom-scheme handler refuses the CORS load still plays. */
+	private async captureFramePng(): Promise<void> {
+		const { videoWidth, videoHeight } = this.video;
+		if (!this.isVideo || videoWidth === 0 || videoHeight === 0) {
+			notify('info', t('media.capture.none'));
 			return;
 		}
+		const at = this.video.currentTime;
+		let capture: HTMLVideoElement | null = null;
 		try {
-			const canvas = document.createElement('canvas');
-			canvas.width = this.video.videoWidth;
-			canvas.height = this.video.videoHeight;
-			const ctx = canvas.getContext('2d');
-			if (!ctx) return;
-			ctx.drawImage(this.video, 0, 0, canvas.width, canvas.height);
-			const dataUrl = canvas.toDataURL('image/png');
-			const a = document.createElement('a');
+			if (this.usingProtocol) {
+				capture = await this.decodeFrame(at);
+				if (capture === null) throw new Error(t('media.capture.noSource'));
+			}
+			if (this.disposed) return;
+			const png = framePng(capture ?? this.video);
+			const anchor = document.createElement('a');
 			const stem = basename(this.path).replace(/\.[^.]+$/, '');
-			const ts = formatTime(this.video.currentTime).replace(/:/g, '-');
-			a.href = dataUrl;
-			a.download = `${stem}_${ts}.png`;
-			a.click();
-			notify('info', `Captured frame (${canvas.width}×${canvas.height}) as PNG`);
+			const stamp = formatTime(at).replace(/:/g, '-');
+			anchor.href = png;
+			anchor.download = `${stem}_${stamp}.png`;
+			anchor.click();
+			notify('info', tf('media.capture.done', videoWidth, videoHeight));
 		} catch (error) {
-			notify('error', `Frame capture failed: ${String(error)}`);
+			if (!this.disposed) notify('error', tf('media.capture.failed', error instanceof Error ? error.message : String(error)));
+		} finally {
+			if (capture) {
+				capture.remove();
+				releaseVideo(capture);
+			}
 		}
+	}
+
+	/** The frame `at` seconds in, decoded by an element of its own over the protocol URL
+	 *  in CORS mode, held in the stage so the webview decodes it. Null when the load, the
+	 *  seek or the timeout refused; an element that answers is the caller's to release. */
+	private decodeFrame(at: number): Promise<HTMLVideoElement | null> {
+		return new Promise((resolve) => {
+			const video = el('video', 'media-capture') as HTMLVideoElement;
+			video.crossOrigin = 'anonymous';
+			video.preload = 'auto';
+			video.muted = true;
+			video.playsInline = true;
+			this.stage.appendChild(video);
+			let settled = false;
+			let sought = false;
+			let timer = 0;
+			const finish = (decoded: boolean): void => {
+				if (settled) return;
+				settled = true;
+				window.clearTimeout(timer);
+				video.removeEventListener('loadeddata', onFrame);
+				video.removeEventListener('seeked', onFrame);
+				video.removeEventListener('error', onError);
+				if (decoded) {
+					resolve(video);
+					return;
+				}
+				video.remove();
+				releaseVideo(video);
+				resolve(null);
+			};
+			const onFrame = (): void => {
+				// The first frame stands decoded at 0; anywhere else is one seek away, and
+				// `seeked` brings this back with the frame in place — once: the frame that
+				// lands is not a request for another seek.
+				if (!sought && at > 0.01 && isFinite(video.duration) && at < video.duration) {
+					sought = true;
+					video.removeEventListener('loadeddata', onFrame);
+					video.currentTime = at;
+					return;
+				}
+				finish(true);
+			};
+			const onError = (): void => finish(false);
+			video.addEventListener('loadeddata', onFrame);
+			video.addEventListener('seeked', onFrame);
+			video.addEventListener('error', onError);
+			timer = window.setTimeout(() => finish(false), CAPTURE_TIMEOUT_MS);
+			video.src = this.video.currentSrc || this.video.src;
+			video.load();
+		});
 	}
 
 	/** The seek bar is under the pointer's hand: timeupdate may not fight it. */
@@ -496,29 +582,37 @@ export class MediaView {
 				infoRow(t('media.info.bits'), data.audio.bitsPerSample ? `${data.audio.bitsPerSample} bit` : '—')
 			]));
 		}
-		const copyAllBtn = el('button', 'button secondary', ['Copy All Metadata']) as HTMLButtonElement;
+		// Every fact of the panel as one text block, its labels in the display language.
+		const copyAllBtn = el('button', 'button secondary media-copy-all', [t('media.copyAll')]) as HTMLButtonElement;
 		copyAllBtn.type = 'button';
 		copyAllBtn.style.cssText = 'margin:8px 0 4px;width:100%;';
 		copyAllBtn.addEventListener('click', () => {
 			const lines = [
-				`File: ${name}`,
-				`Path: ${this.path}`,
-				`Format: ${data?.format ?? 'Unknown'}`,
-				`Duration: ${durationMs && durationMs > 0 ? formatTime(durationMs / 1000) : '—'}`,
-				`Size: ${size}`,
-				`Bitrate: ${formatBitrate(data?.bitrateBps)}`,
+				`${t('media.info.name')}: ${name}`,
+				`${t('media.info.path')}: ${this.path}`,
+				`${t('media.info.format')}: ${data?.format ?? t('media.info.unknownFormat')}`,
+				`${t('media.info.duration')}: ${durationMs && durationMs > 0 ? formatTime(durationMs / 1000) : '—'}`,
+				`${t('media.info.size')}: ${size}`,
+				`${t('media.info.bitrate')}: ${formatBitrate(data?.bitrateBps)}`
 			];
 			if (data?.video) {
-				lines.push(`Video Codec: ${data.video.codec ?? '—'}`);
-				lines.push(`Resolution: ${data.video.width && data.video.height ? `${data.video.width} × ${data.video.height}` : '—'}`);
-				lines.push(`Frame Rate: ${formatFps(data.video.fps)}`);
+				lines.push(
+					`${t('media.info.video')}:`,
+					`  ${t('media.info.codec')}: ${data.video.codec ?? '—'}`,
+					`  ${t('media.info.resolution')}: ${data.video.width && data.video.height ? `${data.video.width} × ${data.video.height}` : '—'}`,
+					`  ${t('media.info.frameRate')}: ${formatFps(data.video.fps)}`
+				);
 			}
 			if (data?.audio) {
-				lines.push(`Audio Codec: ${data.audio.codec ?? '—'}`);
-				lines.push(`Sample Rate: ${formatRate(data.audio.sampleRate)}`);
-				lines.push(`Channels: ${formatChannels(data.audio.channels)}`);
+				lines.push(
+					`${t('media.info.audio')}:`,
+					`  ${t('media.info.codec')}: ${data.audio.codec ?? '—'}`,
+					`  ${t('media.info.sampleRate')}: ${formatRate(data.audio.sampleRate)}`,
+					`  ${t('media.info.channels')}: ${formatChannels(data.audio.channels)}`
+				);
+				if (data.audio.bitsPerSample) lines.push(`  ${t('media.info.bits')}: ${data.audio.bitsPerSample} bit`);
 			}
-			void writeText(lines.join('\n')).then(() => notify('info', 'Copied media metadata'));
+			void writeText(lines.join('\n')).then(() => notify('info', t('media.metadataCopied')), () => undefined);
 		});
 		this.infoBody.replaceChildren(...sections, copyAllBtn);
 	}
@@ -529,7 +623,7 @@ export class MediaView {
 			{ label: this.video.muted ? t('media.unmute') : t('media.mute'), run: () => { this.video.muted = !this.video.muted; } },
 			{ label: t('media.loop'), run: () => { this.video.loop = !this.video.loop; this.loopButton.classList.toggle('active', this.video.loop); } }
 		];
-		if (this.isVideo) entries.push({ label: 'Capture Frame PNG', run: () => this.captureFramePng() });
+		if (this.isVideo) entries.push({ label: t('media.capture'), run: () => void this.captureFramePng() });
 		if (!remoteShell()) entries.push({ label: t('media.systemPlayer'), run: () => this.openInSystemPlayer() });
 		entries.push(
 			{ label: t('media.copyPath'), run: () => void writeText(this.path).then(() => notify('info', t('media.copied'))) },

@@ -43,21 +43,49 @@ function signalBitPositions(sig: DbcSignal, dlc: number): { byte: number; bit: n
 	return out;
 }
 
+/** The multiplexer group a signal serves: null for the switch (`M`) and an ordinary
+ *  signal, else the `mN` number — an `mNM` nested switch belongs to group N as well,
+ *  the way the backend's decoder reads the mark. */
+function multiplexGroup(sig: DbcSignal): number | null {
+	if (sig.multiplex === null || sig.multiplex === 'M') return null;
+	const group = /^m(\d+)M?$/.exec(sig.multiplex);
+	return group === null ? null : Number(group[1]);
+}
+
+/** The raw value a physical one packs to: `(physical − offset) / scale` rounded — a `×0`
+ *  factor reads as `×1` — a negative signed value in its two's complement, and an
+ *  unsigned one never below zero. */
+function rawValue(sig: DbcSignal, physical: number): number {
+	const scale = sig.scale === 0 ? 1 : sig.scale;
+	let raw = Math.round((physical - sig.offset) / scale);
+	if (sig.signed && raw < 0) {
+		raw = (1n << BigInt(sig.length)) + BigInt(raw) >= 0n
+			? Number((1n << BigInt(sig.length)) + BigInt(raw))
+			: 0;
+	}
+	return Math.max(0, raw);
+}
+
 /** Pack physical signal values into a CAN payload byte array (hex string). */
 function encodeFramePayload(m: DbcMessage, physicalValues: Map<string, number>): string {
 	const len = Math.max(1, Math.min(64, m.dlc || 8));
 	const bytes = new Uint8Array(len);
-	for (const sig of m.signals) {
+	const typed = (sig: DbcSignal): number | undefined => {
 		const phys = physicalValues.get(sig.name);
-		if (phys === undefined || !Number.isFinite(phys)) continue;
-		const scale = sig.scale === 0 ? 1 : sig.scale;
-		let raw = Math.round((phys - sig.offset) / scale);
-		if (sig.signed && raw < 0) {
-			raw = (1n << BigInt(sig.length)) + BigInt(raw) >= 0n
-				? Number((1n << BigInt(sig.length)) + BigInt(raw))
-				: 0;
-		}
-		const rawBig = BigInt(Math.max(0, raw));
+		return phys !== undefined && Number.isFinite(phys) ? phys : undefined;
+	};
+	// The multiplexer switch leads: a member of group N packs only while the switch reads
+	// N. The decoder shows that one group, and the other groups' members share its bits —
+	// packing them all would overwrite the selected group's values.
+	const switchSig = m.signals.find((sig) => sig.multiplex === 'M') ?? null;
+	const switchPhys = switchSig === null ? undefined : typed(switchSig);
+	const group = switchSig === null || switchPhys === undefined ? null : rawValue(switchSig, switchPhys);
+	for (const sig of m.signals) {
+		const phys = typed(sig);
+		if (phys === undefined) continue;
+		const member = multiplexGroup(sig);
+		if (member !== null && member !== group) continue;
+		const rawBig = BigInt(rawValue(sig, phys));
 		const positions = signalBitPositions(sig, len);
 		for (const p of positions) {
 			if (p.byte >= len) continue;
@@ -93,13 +121,14 @@ export class DbcView {
 		const live = el('span', 'can-live can-live-parsing', [el('span', 'can-live-dot'), this.liveText]);
 		this.search = el('input', 'dbc-search') as HTMLInputElement;
 		this.search.type = 'text';
-		this.search.placeholder = 'Search messages, IDs, ECUs, or signals…';
+		this.search.placeholder = t('dbc.search.hint');
 		this.search.setAttribute('aria-label', t('dbc.search'));
 		this.search.addEventListener('input', () => this.renderList());
 
 		this.ecuFilter = el('select', 'select') as HTMLSelectElement;
-		this.ecuFilter.title = 'Filter by transmitter ECU';
-		const allOpt = el('option', '', ['All ECUs']) as HTMLOptionElement;
+		this.ecuFilter.setAttribute('aria-label', t('dbc.ecu.filter'));
+		this.ecuFilter.title = t('dbc.ecu.filter');
+		const allOpt = el('option', '', [t('dbc.ecu.all')]) as HTMLOptionElement;
 		allOpt.value = '';
 		this.ecuFilter.appendChild(allOpt);
 		this.ecuFilter.addEventListener('change', () => this.renderList());
@@ -229,13 +258,13 @@ export class DbcView {
 				if (p.byte < numBytes) grid.set(`${p.byte}:${p.bit}`, { sig, color, bitIdx: p.pos });
 			}
 		});
-		const wrap = el('div', 'dbc-decode');
-		wrap.appendChild(el('div', 'dbc-decode-title', [`Bit Layout Matrix (${numBytes} bytes)`]));
+		const wrap = el('div', 'dbc-decode dbc-matrix');
+		wrap.appendChild(el('div', 'dbc-decode-title', [tf('dbc.matrix.title', numBytes)]));
 		const table = el('table');
 		table.style.cssText = 'width:100%;border-collapse:collapse;font-family:var(--vscode-editor-font-family,monospace);font-size:11px;margin-top:6px;';
 		const thead = el('thead');
 		const hr = el('tr');
-		hr.appendChild(el('th', '', ['Byte']));
+		hr.appendChild(el('th', '', [t('dbc.matrix.byte')]));
 		for (let bit = 7; bit >= 0; bit--) {
 			const th = el('th', '', [`b${bit}`]);
 			th.style.cssText = 'padding:2px 4px;border:1px solid var(--vscode-panel-border);text-align:center;';
@@ -256,7 +285,7 @@ export class DbcView {
 				if (cell) {
 					td.style.background = `${cell.color}33`;
 					td.style.borderColor = cell.color;
-					td.title = `${cell.sig.name} (bit ${cell.bitIdx}, ${cell.sig.littleEndian ? 'Intel' : 'Motorola'})`;
+					td.title = tf('dbc.matrix.cell', cell.sig.name, cell.bitIdx, cell.sig.littleEndian ? t('dbc.order.intel') : t('dbc.order.motorola'));
 				}
 				tr.appendChild(td);
 			}
@@ -352,24 +381,44 @@ export class DbcView {
 		]);
 		parts.push(el('div', 'dbc-decode', [el('div', 'dbc-decode-title', [t('dbc.decode.title')]), decodeBar, results]));
 
-		// Interactive CAN Frame Encoder
+		// The frame encoder: each signal's physical value, the packed hex beside them.
 		if (m.signals.length > 0) {
 			const values = new Map<string, number>();
 			const hexOut = el('code', 'an-code', [encodeFramePayload(m, values)]);
-			const refreshHex = () => { hexOut.textContent = encodeFramePayload(m, values); };
+			// A multiplexer's members answer the switch: only the selected group's are
+			// editable (and packed) — the other groups share their bits.
+			const switchSig = m.signals.find((s) => s.multiplex === 'M') ?? null;
+			const members: { control: HTMLInputElement | HTMLSelectElement; group: number }[] = [];
+			const syncMembers = (): void => {
+				const phys = switchSig === null ? undefined : values.get(switchSig.name);
+				const group = switchSig === null || phys === undefined || !Number.isFinite(phys) ? null : rawValue(switchSig, phys);
+				for (const member of members) member.control.disabled = member.group !== group;
+			};
+			const refreshHex = (): void => {
+				syncMembers();
+				hexOut.textContent = encodeFramePayload(m, values);
+			};
 			const encRows = m.signals.slice(0, 32).map((s) => {
-				let control: HTMLElement;
+				let control: HTMLInputElement | HTMLSelectElement;
 				if (s.values.length > 0) {
 					const sel = el('select', 'select') as HTMLSelectElement;
-					const none = el('option', '', ['0 (default)']) as HTMLOptionElement;
-					none.value = '0';
-					sel.appendChild(none);
+					// Unset packs nothing — the number inputs' own empty state.
+					const unset = el('option', '', [t('dbc.encode.unset')]) as HTMLOptionElement;
+					unset.value = '';
+					sel.appendChild(unset);
+					// VAL_ names raw values; the option carries the physical one, through the
+					// factor the encoder packs with.
+					const scale = s.scale === 0 ? 1 : s.scale;
 					for (const v of s.values) {
 						const opt = el('option', '', [`${v.value}: ${v.label}`]) as HTMLOptionElement;
-						opt.value = String(v.value * s.scale + s.offset);
+						opt.value = String(v.value * scale + s.offset);
 						sel.appendChild(opt);
 					}
-					sel.addEventListener('change', () => { values.set(s.name, Number(sel.value)); refreshHex(); });
+					sel.addEventListener('change', () => {
+						if (sel.value === '') values.delete(s.name);
+						else values.set(s.name, Number(sel.value));
+						refreshHex();
+					});
 					control = sel;
 				} else {
 					const inp = el('input', 'dbc-decode-id') as HTMLInputElement;
@@ -384,26 +433,28 @@ export class DbcView {
 					});
 					control = inp;
 				}
-				const r = el('div', 'dbc-decode-row', [
+				const group = multiplexGroup(s);
+				if (group !== null) members.push({ control, group });
+				return el('div', 'dbc-decode-row', [
 					el('span', 'dbc-cell dbc-d-name', [s.name]),
 					control,
 					el('span', 'dbc-cell', [s.unit || ''])
 				]);
-				return r;
 			});
-			const copyHexBtn = el('button', 'button secondary', [icon('copy'), ' Copy Hex']) as HTMLButtonElement;
+			refreshHex();
+			const copyHexBtn = el('button', 'button secondary', [icon('copy'), ` ${t('dbc.encode.copy')}`]) as HTMLButtonElement;
 			copyHexBtn.type = 'button';
 			copyHexBtn.addEventListener('click', () => {
-				void writeText(hexOut.textContent ?? '').then(() => notify('info', 'Encoded payload copied.'), () => undefined);
+				void writeText(hexOut.textContent ?? '').then(() => notify('info', t('dbc.encode.copied')), () => undefined);
 			});
-			const sendToDecodeBtn = el('button', 'button secondary', [icon('zap'), ' Decode This']) as HTMLButtonElement;
+			const sendToDecodeBtn = el('button', 'button secondary', [icon('zap'), ` ${t('dbc.encode.decode')}`]) as HTMLButtonElement;
 			sendToDecodeBtn.type = 'button';
 			sendToDecodeBtn.addEventListener('click', () => {
 				dataInput.value = hexOut.textContent ?? '';
 				void this.decode(idInput, dataInput, results);
 			});
 			const encBar = el('div', 'dbc-decode-bar', [hexOut, copyHexBtn, sendToDecodeBtn]);
-			parts.push(el('div', 'dbc-decode', [el('div', 'dbc-decode-title', ['Frame Encoder (Physical → Hex Payload)']), encBar, ...encRows]));
+			parts.push(el('div', 'dbc-decode dbc-encode', [el('div', 'dbc-decode-title', [t('dbc.encode.title')]), encBar, ...encRows]));
 		}
 
 		this.detail.replaceChildren(...parts);

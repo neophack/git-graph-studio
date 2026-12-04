@@ -253,7 +253,7 @@ pub(super) fn aes_cbc_crypt(
         if auto_padding {
             let pad = 16 - (data.len() % 16);
             data.resize(data.len() + pad, pad as u8);
-        } else if data.len() % 16 != 0 {
+        } else if !data.len().is_multiple_of(16) {
             return Err(error("wrong final block length"));
         }
         let mut prev = iv;
@@ -277,7 +277,7 @@ pub(super) fn aes_cbc_crypt(
         }
         array_buffer(data, context)
     } else {
-        if data.len() % 16 != 0 || (auto_padding && data.is_empty()) {
+        if !data.len().is_multiple_of(16) || (auto_padding && data.is_empty()) {
             return Err(error("wrong final block length"));
         }
         let mut prev = iv;

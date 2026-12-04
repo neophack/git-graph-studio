@@ -326,12 +326,16 @@ export function makeFs(host: ShimHost) {
 			stream.readable = true;
 			stream.path = path;
 			stream.destroyed = false;
-			let paused = false;
+			// A readable starts paused, as Node's does: nothing flows until a consumer asks —
+			// a `data` listener (a `pipe`'s, the async iterator's), or `resume()`. A stream
+			// that flowed on creation read the file into no listener for every
+			// create-then-await-then-listen shape.
+			let flowing = false;
 			let done = false;
 			let dataBytes: Uint8Array | null = null;
 			let offset = 0;
 			const pump = () => {
-				if (done || paused || !dataBytes) return;
+				if (done || !flowing || !dataBytes) return;
 				if (offset >= dataBytes.length) {
 					done = true;
 					stream.readable = false;
@@ -345,11 +349,28 @@ export function makeFs(host: ShimHost) {
 				stream.emit('data', encoding ? slice.toString(encoding) : slice);
 				setTimeout(pump, 0);
 			};
-			stream.pause = () => { paused = true; return stream; };
-			stream.resume = () => {
-				if (paused) { paused = false; setTimeout(pump, 0); }
+			const flow = () => {
+				if (done || flowing) return;
+				flowing = true;
+				setTimeout(pump, 0);
+			};
+			// `on` is `addListener` in this EventEmitter, so the worker is captured once,
+			// before the overrides below route every subscription through it.
+			const add = stream.addListener.bind(stream) as (event: string | symbol, listener: (...args: unknown[]) => unknown) => typeof stream;
+			const addOnce = stream.once.bind(stream) as typeof add;
+			const prepend = stream.prependListener.bind(stream) as typeof add;
+			const prependOnce = stream.prependOnceListener.bind(stream) as typeof add;
+			const subscribe = (attach: typeof add) => (event: string | symbol, listener: (...args: unknown[]) => unknown) => {
+				attach(event, listener);
+				if (event === 'data') flow();
 				return stream;
 			};
+			stream.on = stream.addListener = subscribe(add) as typeof stream.on;
+			stream.once = subscribe(addOnce) as typeof stream.once;
+			stream.prependListener = subscribe(prepend) as typeof stream.prependListener;
+			stream.prependOnceListener = subscribe(prependOnce) as typeof stream.prependOnceListener;
+			stream.pause = () => { flowing = false; return stream; };
+			stream.resume = () => { flow(); return stream; };
 			stream.destroy = (err?: Error) => {
 				if (!done) {
 					done = true;
@@ -393,18 +414,25 @@ export function makeFs(host: ShimHost) {
 						stream.emit('close');
 						return;
 					}
-					const full = raw instanceof Uint8Array ? raw : encoder.encode(String(raw ?? ''));
+					// A plain view over the bytes read: the window below is a native slice, never
+					// the Buffer class's own.
+					const full = raw instanceof Uint8Array ? new Uint8Array(raw.buffer, raw.byteOffset, raw.byteLength) : encoder.encode(String(raw ?? ''));
 					const stop = Number.isFinite(end) ? Math.min(full.length, end + 1) : full.length;
 					dataBytes = full.subarray(Math.min(start, full.length), Math.max(start, stop));
 					stream.emit('open', 0);
 					stream.emit('ready');
-					pump();
+					// A consumer that asked before the read landed is flowing already.
+					if (flowing) setTimeout(pump, 0);
 				});
 			});
 			return stream;
 		},
-		createWriteStream: (path: string, options?: string | { encoding?: string }) => {
-			const defaultEnc = typeof options === 'string' ? options : (options?.encoding ?? 'utf8');
+		createWriteStream: (path: string, options?: string | { encoding?: string; flags?: string }) => {
+			const opts = typeof options === 'string' ? { encoding: options } : (options ?? {});
+			const defaultEnc = opts.encoding ?? 'utf8';
+			// Node's flag string, read as the letters present: `w` (the default) truncates,
+			// `a` appends to what the file holds, `x` fails on an existing file.
+			const flags = String(opts.flags ?? 'w');
 			const stream = new EventEmitter() as EventEmitter & Record<string, unknown>;
 			const parts: Uint8Array[] = [];
 			let ended = false;
@@ -421,22 +449,47 @@ export function makeFs(host: ShimHost) {
 				if (typeof cb === 'function') queueMicrotask(() => cb(null));
 				return true;
 			};
+			const finish = (cb: (() => void) | undefined, prefix: Uint8Array) => {
+				const total = prefix.length + parts.reduce((n, p) => n + p.length, 0);
+				const merged = new Uint8Array(total);
+				merged.set(prefix, 0);
+				let at = prefix.length;
+				for (const p of parts) { merged.set(p, at); at += p.length; }
+				fs.writeFile(path, merged, (err: Error | null) => {
+					if (err) {
+						stream.emit('error', err);
+						cb?.();
+					} else { stream.emit('finish'); cb?.(); }
+					stream.emit('close');
+				});
+			};
+			const fail = (error: Error, cb: (() => void) | undefined) => {
+				stream.emit('error', error);
+				cb?.();
+				stream.emit('close');
+			};
 			stream.end = (chunk?: unknown, encOrCb?: string | (() => void), maybeCb?: () => void) => {
 				if (ended) return stream;
-				const cb = typeof chunk === 'function' ? chunk : typeof encOrCb === 'function' ? encOrCb : maybeCb;
+				const cb = (typeof chunk === 'function' ? chunk : typeof encOrCb === 'function' ? encOrCb : maybeCb) as (() => void) | undefined;
 				if (chunk !== undefined && chunk !== null && typeof chunk !== 'function') {
 					(stream.write as (c: unknown, e?: string) => void)(chunk, typeof encOrCb === 'string' ? encOrCb : undefined);
 				}
 				ended = true;
-				const total = parts.reduce((n, p) => n + p.length, 0);
-				const merged = new Uint8Array(total);
-				let at = 0;
-				for (const p of parts) { merged.set(p, at); at += p.length; }
-				fs.writeFile(path, merged, (err: Error | null) => {
-					if (err) stream.emit('error', err);
-					else { stream.emit('finish'); cb?.(); }
-					stream.emit('close');
-				});
+				const empty = new Uint8Array(0);
+				if (flags.includes('x')) {
+					// Exclusive creation: a file already there is Node's EEXIST, left as it was.
+					fs.stat(path, (error: Error | null) => {
+						if (!error) fail(fsError('EEXIST', `file already exists, open '${path}'`), cb);
+						else finish(cb, empty);
+					});
+				} else if (flags.includes('a')) {
+					fs.readFile(path, (error: Error | null, existing?: unknown) => {
+						const prefix = !error && existing instanceof Uint8Array ? new Uint8Array(existing.buffer, existing.byteOffset, existing.byteLength) : empty;
+						finish(cb, prefix);
+					});
+				} else {
+					finish(cb, empty);
+				}
 				return stream;
 			};
 			stream.destroy = () => { ended = true; stream.emit('close'); return stream; };
@@ -449,7 +502,7 @@ export function makeFs(host: ShimHost) {
 			const cb = typeof lenOrCb === 'function' ? lenOrCb : maybeCb ?? (() => undefined);
 			fs.readFile(path, (error: Error | null, raw?: unknown) => {
 				if (error) return cb(error);
-				const src = raw instanceof Uint8Array ? raw : encoder.encode(String(raw ?? ''));
+				const src = raw instanceof Uint8Array ? new Uint8Array(raw.buffer, raw.byteOffset, raw.byteLength) : encoder.encode(String(raw ?? ''));
 				const out = new Uint8Array(len);
 				out.set(src.subarray(0, Math.min(src.length, len)));
 				fs.writeFile(path, out, cb);

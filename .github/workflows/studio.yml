@@ -269,9 +269,14 @@ jobs:
 
       # rust-lld links the integration-test binary (it links the whole lib) markedly faster
       # than MSVC's link.exe; scoped to this job, the installer build keeps its linker.
-      # --timings feeds the P0 baseline (uploaded below).
+      # --timings feeds the P0 baseline (uploaded below). The shell is pinned to bash so a
+      # failed clippy aborts the step exactly as it does on the Linux/macOS legs — the
+      # PowerShell default ran on despite clippy's exit 101 (a failed native command does
+      # not stop a pwsh script), which let a lint regression pass this job "green" while
+      # the unix legs failed it (2026-12-04, the manual_is_multiple_of run).
       - name: Test and lint the app backend
         working-directory: src-tauri
+        shell: bash
         env:
           GGS_PERF_FILES: '20000'
           RUSTFLAGS: -Clinker=rust-lld

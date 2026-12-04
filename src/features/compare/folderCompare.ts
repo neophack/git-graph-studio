@@ -3,7 +3,7 @@
 // versions, and the sync actions (copy to the other side, delete) that flow through the same
 // filesystem commands the Explorer uses.
 
-import { copyInto, createFolder, type FileContents, deletePath, fileProbe, readFile, writeFile } from '../../platform/ipc/fs';
+import { copyInto, createFolder, type FileContents, deletePath, fileProbe, readFile, renamePath, writeFile } from '../../platform/ipc/fs';
 import { compareDirs } from '../../platform/ipc/search';
 import { scmDiff } from '../../platform/ipc/scm';
 import { writeText } from '@tauri-apps/plugin-clipboard-manager';
@@ -15,7 +15,7 @@ import { loadDiffView, loadHexCompare, loadTextEditor } from '../../platform/laz
 import type { HexCompareView } from '../viewers/types';
 
 import { tf } from '../../platform/i18n';
-import { confirmDialog, dirname, el, icon, joinPath, notify, showContextMenu, type MenuEntry } from '../../platform/ui/index';
+import { basename, confirmDialog, dirname, el, icon, joinPath, notify, showContextMenu, type MenuEntry } from '../../platform/ui/index';
 
 import type { DirDiffEntry } from '../../platform/ipc/search';
 export type { DirDiffEntry };
@@ -29,6 +29,16 @@ const STATUS_META: Record<DirDiffEntry['status'], { icon: string; title: string;
 
 const FC_RENDER_PAGE = 500;
 const FC_DEBOUNCE_THRESHOLD = 1000;
+
+/** Whether two absolute paths name the same file: separators apart (the backend joins
+ *  with the platform's own) and, on a Windows drive path, case apart. */
+function sameFile(a: string, b: string): boolean {
+	const spelled = (path: string): string => {
+		const slashed = path.replace(/\\/g, '/').replace(/\/+$/, '');
+		return /^[a-zA-Z]:\//.test(slashed) ? slashed.toLowerCase() : slashed;
+	};
+	return spelled(a) === spelled(b);
+}
 
 export class FolderCompareView {
 	private readonly pane: HTMLElement;
@@ -50,9 +60,6 @@ export class FolderCompareView {
 	 *  its DOM was wiped and its `fileDiff` slot reassigned, so its continuation must not
 	 *  attach to the detached element nor claim the slot (the stale check in `detail`). */
 	private detailLoad = 0;
-	/** Paths whose detail probes answered binary: the pair's copy entries disable (a binary
-	 *  copy could only warn), Delete stays. */
-	private binaryPaths = new Set<string>();
 	/** One comparison walk in flight, one queued: repeated Refresh clicks (or a sync action's
 	 *  refresh landing inside a run) never stack concurrent full two-tree walks on the
 	 *  backend — the platform's single-flight coalescer, as the SCM and Explorer use it. */
@@ -210,16 +217,52 @@ export class FolderCompareView {
 		}));
 	}
 
+	/** Copy one file over the other side's: a text file through the read and write that
+	 *  keep its encoding and line endings; anything else (a binary, a file the reader
+	 *  declines) through the no-clobber `copy_into`. */
 	private async copyOneFile(from: string, to: string): Promise<void> {
 		const parent = dirname(to);
 		if (parent !== '') await createFolder(parent).catch(() => undefined);
+		// The source has to be there: a pair the walk listed a moment ago can have lost
+		// its file since, and nothing below may touch the other side for a missing source.
+		await fileProbe(from);
 		const file = await readFile(from).catch(() => null);
 		if (file && file.contents !== null && !file.binary) {
 			await writeFile(to, file.contents, file.encoding, file.eol);
 			return;
 		}
-		await deletePath(to, true).catch(() => undefined);
-		await copyInto([from], parent || '.');
+		await this.replaceWithCopy(from, to, parent);
+	}
+
+	/** Put a copy of `from` at `to` through the no-clobber copier, whatever stands there.
+	 *  The other side's file is never deleted first: it moves aside under a temporary
+	 *  name, the copy lands where it stood, and a copy that failed — or that landed as a
+	 *  "(copy)" sibling because the name was retaken meanwhile — puts the old file back.
+	 *  The old file goes only once the new one stands in its place (2026-12-04: the
+	 *  delete-first form lost the only remaining copy whenever the source had gone or
+	 *  could not be read, and left a stray "(copy)" beside a destination it could not
+	 *  delete). */
+	private async replaceWithCopy(from: string, to: string, parent: string): Promise<void> {
+		let aside: string | null = null;
+		if (await fileProbe(to).catch(() => null) !== null) {
+			aside = joinPath(parent, `.${basename(to)}.ggs-old-${Date.now()}`);
+			// A rename refused here (the file is open elsewhere) leaves everything as it was.
+			await renamePath(to, aside);
+		}
+		try {
+			const [landed] = await copyInto([from], parent || '.');
+			if (landed === undefined || !sameFile(landed, to)) {
+				// Nothing of this copy stays behind — not under a "(copy)" name.
+				if (landed !== undefined) await deletePath(landed, true).catch(() => undefined);
+				throw new Error(tf('folderCompare.copy.landedAside', landed ?? basename(to)));
+			}
+		} catch (error) {
+			if (aside !== null && !(await renamePath(aside, to).then(() => true, () => false))) {
+				throw new Error(tf('folderCompare.copy.keptOld', String(error), aside));
+			}
+			throw error;
+		}
+		if (aside !== null) await deletePath(aside, true).catch(() => undefined);
 	}
 
 	private async syncAll(direction: 'lr' | 'rl'): Promise<void> {
@@ -285,7 +328,16 @@ export class FolderCompareView {
 				? Math.min(visible.length - 1, cur + 1)
 				: Math.max(0, cur <= 0 ? 0 : cur - 1);
 			this.selected = visible[next]!.path;
+			const fromTop = list.scrollTop;
 			this.render();
+			// The render rebuilt the body, and with it this list: the focus goes back to
+			// the new one, or the next arrow lands on the document and moves nothing.
+			const fresh = this.pane.querySelector<HTMLElement>('.fc-list');
+			if (fresh) {
+				fresh.scrollTop = fromTop;
+				fresh.focus();
+				fresh.querySelector('.fc-row.selected')?.scrollIntoView?.({ block: 'nearest' });
+			}
 		});
 		if (this.loading) {
 			list.appendChild(el('div', 'fc-empty', ['Comparing folders…']));
@@ -293,7 +345,10 @@ export class FolderCompareView {
 		}
 		const visible = this.visibleEntries();
 		if (visible.length === 0) {
-			list.appendChild(el('div', 'fc-empty', [this.filter === '' && this.hideSame && this.entries.length > 0 ? 'All files are identical' : 'No files']));
+			// "All identical" is the hide-same view's own emptiness; a status pill or a
+			// name filter that matches nothing says so.
+			const identical = this.filter === '' && this.statusFilter === 'all' && this.hideSame && this.entries.length > 0;
+			list.appendChild(el('div', 'fc-empty', [identical ? 'All files are identical' : 'No files']));
 			return list;
 		}
 		const limit = Math.min(visible.length, this.renderLimit);
@@ -387,9 +442,6 @@ export class FolderCompareView {
 			]);
 			if (stale()) return;
 			if (leftProbe?.binary || rightProbe?.binary) {
-				// Remembered for the context menu: a binary pair's Copy can only warn, so its
-				// entries disable once the pair is known binary (Delete stays).
-				this.binaryPaths.add(entry.path);
 				const { HexCompareView } = await loadHexCompare();
 				if (stale()) return;
 				const host = el('div', 'fc-file-diff');

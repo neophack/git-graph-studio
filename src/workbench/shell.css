@@ -3563,6 +3563,15 @@ body.zen .tabs-container {
 .csv-plot-host { flex: 1; min-height: 0; position: relative; }
 .csv-plot-host svg { position: absolute; inset: 0; width: 100%; height: 100%; }
 .csv-plot-tiphost { position: absolute; inset: 0; pointer-events: none; }
+/* The stats pane: a bar (the note naming what was covered, Refresh, Copy CSV) over the
+ * inspector kit's table (inspector.css `.emb-table`), the body scrolling under it. */
+.csv-stats-pane { display: flex; flex-direction: column; flex: 1; min-height: 0; }
+.csv-stats-pane[hidden] { display: none; }
+.csv-stats-body { flex: 1; min-height: 0; overflow: auto; padding: 12px 16px; }
+.csv-stats-bar { display: flex; align-items: center; gap: 8px; margin-bottom: 10px; font-size: 12px; }
+.csv-stats-note { margin-right: auto; color: var(--vscode-descriptionForeground, #999); }
+.csv-stats-body > .csv-stats-note { font-style: italic; }
+.csv-stats-bar .button { flex: none; height: 22px; padding: 0 10px; font-size: 12px; gap: 4px; }
 /* The narrow form: the toolbar's controls wrap, the picker bar keeps wrapping, the rows
  * grow to a finger's height under a coarse pointer (the view sets --csv-row-h). */
 .csv-view[data-compact] .csv-toolbar { flex-wrap: wrap; row-gap: 4px; }
@@ -3574,6 +3583,8 @@ body.zen .tabs-container {
 .media-preview { flex: 1; min-height: 0; display: flex; flex-direction: column; outline: none; }
 .media-stage { flex: 1; min-height: 0; position: relative; display: flex; align-items: center; justify-content: center; overflow: hidden; background: #1b1b1b; }
 .media-video { max-width: 100%; max-height: 100%; outline: none; }
+/* The frame capture's own element: in the document so the webview decodes its frames, never seen. */
+.media-capture { position: absolute; width: 1px; height: 1px; opacity: 0; pointer-events: none; }
 .media-art { display: flex; flex-direction: column; align-items: center; gap: 10px; color: var(--vscode-descriptionForeground, #999); user-select: none; }
 .media-art[hidden] { display: none; }
 .media-art-icon { font-size: 64px; height: 64px; width: 64px; }

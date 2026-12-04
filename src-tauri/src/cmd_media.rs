@@ -4,10 +4,17 @@
 //! streams and seeks instead of holding a whole film in memory. Every byte read is
 //! confined to the open workspace roots, the same discipline the extension pages' `ggs://`
 //! protocol keeps to the extensions home.
+//!
+//! The protocol also licenses CORS-mode reads, for the workbench page's own origin alone:
+//! the frame capture draws a video the page loads in CORS mode (the playing element's
+//! plain, no-CORS source would taint the canvas), and that element is cross-origin here —
+//! `ggsmedia.localhost` against the page's `tauri.localhost`. Every other origin (an
+//! extension page's frame, a foreign page) is refused as before.
 
 use ggs_base::workspace::WorkspaceRoots;
 use ggs_fs::media::{self, MediaInfo};
 use tauri::State;
+use tauri::http::{HeaderValue, Method, Response};
 
 /// A video or audio file's container facts for the media viewer's information panel.
 #[tauri::command]
@@ -210,17 +217,96 @@ fn media_response(
     builder.body(body).unwrap()
 }
 
+/// The `Origin` a request names, when it is the page's own — the spelling a browser puts
+/// in the header and [`origin_of`] spells for the webview's URL.
+fn own_origin<'a>(
+    request: &'a tauri::http::Request<Vec<u8>>,
+    page_origin: Option<&'a str>,
+) -> Option<&'a str> {
+    let origin = request.headers().get("origin").and_then(|value| value.to_str().ok())?;
+    (page_origin == Some(origin)).then_some(origin)
+}
+
+/// The CORS licence a read from the page needs: the allow-origin header naming that page
+/// alone, and `Vary`, so no cache hands the licensed answer to another origin. A request
+/// from any other origin adds nothing, and the webview refuses it as before.
+fn with_cors(mut response: Response<Vec<u8>>, origin: Option<&str>) -> Response<Vec<u8>> {
+    if let Some(value) = origin.and_then(|origin| HeaderValue::from_str(origin).ok()) {
+        let headers = response.headers_mut();
+        headers.insert("Access-Control-Allow-Origin", value);
+        headers.insert("Vary", HeaderValue::from_static("Origin"));
+    }
+    response
+}
+
+/// The answer to a CORS preflight (`OPTIONS`) — the runtimes that have not safelisted the
+/// media element's `Range` header send one before the first window. No byte is read: the
+/// page's own origin is allowed its ranging `GET` for a path under the open roots, and
+/// anything else (another origin, a path outside the roots, no path) is refused without
+/// a licence.
+fn preflight(path: Option<String>, roots: &[String], origin: Option<&str>) -> Response<Vec<u8>> {
+    let under_root = path.is_some_and(|path| under_a_root(&path, roots));
+    if origin.is_none() || !under_root {
+        return Response::builder().status(403u16).body(Vec::new()).unwrap();
+    }
+    let allowed = Response::builder()
+        .status(204u16)
+        .header("Access-Control-Allow-Methods", "GET, OPTIONS")
+        .header("Access-Control-Allow-Headers", "Range")
+        .header("Access-Control-Max-Age", "86400")
+        .body(Vec::new())
+        .unwrap();
+    with_cors(allowed, origin)
+}
+
+/// The protocol's whole answer: the CORS licence for the page's own read rides every
+/// status, and a preflight is answered before the body's work.
+fn protocol_response(
+    request: &tauri::http::Request<Vec<u8>>,
+    roots: &[String],
+    page_origin: Option<&str>,
+) -> Response<Vec<u8>> {
+    let cors = own_origin(request, page_origin);
+    if request.method() == Method::OPTIONS {
+        return preflight(request_path(request), roots, cors);
+    }
+    with_cors(media_response(request, roots), cors)
+}
+
 /// The `ggsmedia://` protocol handler lib.rs registers: the read runs off the main thread
-/// (a several-megabyte seek-and-read must not hold the webview's event thread).
+/// (a several-megabyte seek-and-read must not hold the webview's event thread). The page
+/// origin is read here, on the thread that owns the webview, and handed down as the one
+/// origin the answer licenses a CORS-mode read for.
 pub fn serve_media(
     roots: State<'_, WorkspaceRoots>,
     request: tauri::http::Request<Vec<u8>>,
     responder: tauri::UriSchemeResponder,
+    page_origin: Option<String>,
 ) {
     let roots = roots.inner().list();
     tauri::async_runtime::spawn(async move {
-        responder.respond(media_response(&request, &roots));
+        responder.respond(protocol_response(&request, &roots, page_origin.as_deref()));
     });
+}
+
+/// The origin a page URL spells, the way a browser puts it in the `Origin` header — and
+/// the way Tauri itself reads its page's origin for its own protocols: a `data:` page is
+/// opaque (`null`), a URL with a host is `scheme://host[:port]`. The URL standard would
+/// call `tauri://localhost` opaque too (a non-special scheme); the webview's page there
+/// sends `tauri://localhost`, so the host decides. None for a URL without a host.
+fn origin_of(url: &tauri::Url) -> Option<String> {
+    if url.scheme() == "data" {
+        return None;
+    }
+    let host = url.host_str()?;
+    let port = url.port().map(|port| format!(":{port}")).unwrap_or_default();
+    Some(format!("{}://{host}{port}", url.scheme()))
+}
+
+/// The origin of the page a webview shows ([`origin_of`] over its URL); None while the
+/// webview shows no page or an opaque one.
+pub fn page_origin<R: tauri::Runtime>(webview: &tauri::Webview<R>) -> Option<String> {
+    origin_of(&webview.url().ok()?)
 }
 
 #[cfg(test)]
@@ -347,6 +433,128 @@ mod media_command_tests {
         }
 
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_read_from_the_pages_own_origin_is_licensed_and_no_other_is() {
+        let dir = std::env::temp_dir().join(format!("ggs-media-cors-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("clip.bin");
+        std::fs::write(&file, (0..4096u32).map(|i| (i % 251) as u8).collect::<Vec<_>>()).unwrap();
+        let path = if cfg!(windows) {
+            file.to_str().unwrap().replace('/', "\\")
+        } else {
+            file.to_str().unwrap().to_string()
+        };
+        let open = roots(&[&path]);
+        let page = "http://tauri.localhost";
+        let get_for = |file: &str, origin: Option<&str>| {
+            let mut builder = tauri::http::Request::builder()
+                .uri(format!("http://ggsmedia.localhost/{}", url::encode(file)))
+                .header("Range", "bytes=0-99");
+            if let Some(origin) = origin {
+                builder = builder.header("Origin", origin);
+            }
+            builder.body(Vec::new()).unwrap()
+        };
+        let get = |origin: Option<&str>| get_for(&path, origin);
+
+        // The page's own CORS read carries the licence on its ranged answer.
+        let own = protocol_response(&get(Some(page)), &open, Some(page));
+        assert_eq!(own.status(), 206);
+        assert_eq!(own.headers()["Access-Control-Allow-Origin"], page);
+        assert_eq!(own.headers()["Vary"], "Origin");
+        assert_eq!(own.body().len(), 100);
+
+        // The playing element's plain (no-CORS) request adds nothing, and plays the same.
+        let plain = protocol_response(&get(None), &open, Some(page));
+        assert_eq!(plain.status(), 206);
+        assert_eq!(plain.body().len(), 100);
+        assert!(plain.headers().get("Access-Control-Allow-Origin").is_none());
+
+        // Another origin — an extension page's, a foreign site's, an opaque frame's
+        // `null` — is never licensed, and a webview not showing a page yet licenses
+        // nobody.
+        for other in ["http://ggsmedia.localhost", "null", "https://example.com"] {
+            let refused = protocol_response(&get(Some(other)), &open, Some(page));
+            assert_eq!(refused.status(), 206);
+            assert!(refused.headers().get("Access-Control-Allow-Origin").is_none(), "{other}");
+        }
+        let before_the_page = protocol_response(&get(Some(page)), &open, None);
+        assert!(before_the_page.headers().get("Access-Control-Allow-Origin").is_none());
+
+        // The licence rides the refusals (a CORS read must see their status, not a
+        // network error) and never widens them: the bytes stay on the disk.
+        let outside = protocol_response(&get(Some(page)), &roots(&["C:\\elsewhere"]), Some(page));
+        assert_eq!(outside.status(), 403);
+        assert_eq!(outside.headers()["Access-Control-Allow-Origin"], page);
+        assert!(!outside.body().is_empty());
+        assert_eq!(String::from_utf8_lossy(outside.body()), "outside the open folders");
+        // A file that is gone, under a root, answers 404 the same way.
+        let folder = dir.as_os_str().to_str().unwrap();
+        let missing = dir.join("no-such-clip.bin");
+        let gone = protocol_response(&get_for(missing.to_str().unwrap(), Some(page)), &roots(&[folder]), Some(page));
+        assert_eq!(gone.status(), 404);
+        assert_eq!(gone.headers()["Access-Control-Allow-Origin"], page);
+        // A path outside the roots is refused before anything is read, licence or not.
+        let foreign = protocol_response(&get_for("C:\\elsewhere\\clip.bin", Some(page)), &open, Some(page));
+        assert_eq!(foreign.status(), 403);
+
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_preflight_is_answered_for_the_pages_own_origin_under_the_roots_alone() {
+        let open = roots(&["C:\\repo"]);
+        let page = "http://tauri.localhost";
+        let preflight_for = |path: &str, origin: Option<&str>| {
+            let mut builder = tauri::http::Request::builder()
+                .method("OPTIONS")
+                .uri(format!("http://ggsmedia.localhost/{path}"))
+                .header("Access-Control-Request-Method", "GET")
+                .header("Access-Control-Request-Headers", "range");
+            if let Some(origin) = origin {
+                builder = builder.header("Origin", origin);
+            }
+            protocol_response(&builder.body(Vec::new()).unwrap(), &open, Some(page))
+        };
+        // The page's own, for a file under a root: allowed, with the ranging GET named and
+        // no body. The path names no file that exists — a preflight reads nothing.
+        let allowed = preflight_for("C%3A%5Crepo%5Cclip.mp4", Some(page));
+        assert_eq!(allowed.status(), 204);
+        assert!(allowed.body().is_empty());
+        assert_eq!(allowed.headers()["Access-Control-Allow-Origin"], page);
+        assert_eq!(allowed.headers()["Access-Control-Allow-Methods"], "GET, OPTIONS");
+        assert_eq!(allowed.headers()["Access-Control-Allow-Headers"], "Range");
+        // Another origin, a path outside the roots, a missing path and a missing Origin:
+        // refused, without a licence.
+        for refused in [
+            preflight_for("C%3A%5Crepo%5Cclip.mp4", Some("https://example.com")),
+            preflight_for("C%3A%5Celsewhere%5Cclip.mp4", Some(page)),
+            preflight_for("", Some(page)),
+            preflight_for("C%3A%5Crepo%5Cclip.mp4", None),
+        ] {
+            assert_eq!(refused.status(), 403);
+            assert!(refused.headers().get("Access-Control-Allow-Origin").is_none());
+        }
+    }
+
+    #[test]
+    fn the_page_origin_is_the_urls_own_origin() {
+        // Tauri's own spellings: the production page on Windows, the dev server's, and
+        // the non-special scheme the other platforms serve the page under — which the
+        // URL standard calls opaque, but whose page sends its host as the origin.
+        for (url, origin) in [
+            ("http://tauri.localhost/", Some("http://tauri.localhost")),
+            ("http://tauri.localhost/index.html#hash", Some("http://tauri.localhost")),
+            ("http://localhost:1420/", Some("http://localhost:1420")),
+            ("http://tauri.localhost:80/", Some("http://tauri.localhost")),
+            ("tauri://localhost/", Some("tauri://localhost")),
+            ("data:text/html,hi", None),
+            ("about:blank", None),
+        ] {
+            assert_eq!(origin_of(&tauri::Url::parse(url).unwrap()).as_deref(), origin, "{url}");
+        }
     }
 
     /// The percent spelling `convertFileSrc` produces (a minimal stand-in for the test).

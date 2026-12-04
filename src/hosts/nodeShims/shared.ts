@@ -222,7 +222,19 @@ export interface BufferFactory {
  *  static surface cannot extend Uint8Array's under strict types (Node's `from` signature
  *  is incompatible), so the export is the factory-typed binding below. */
 class BufferImpl extends Uint8Array {
-	constructor(sizeOrArray: number | ArrayLike<number> | ArrayBuffer | Uint8Array) {
+	constructor(
+		sizeOrArray: number | ArrayLike<number> | ArrayBuffer | ArrayBufferView,
+		byteOffset?: number,
+		length?: number
+	) {
+		// A view the typed-array machinery makes of this class — `super.subarray`, every
+		// `slice` beneath it — constructs it with the backing buffer and the window's
+		// offset and length. Dropped here before, so every slice was the whole buffer: a
+		// stream's chunk re-read the file, a truncate overran its target.
+		if (typeof sizeOrArray === 'object' && sizeOrArray !== null && byteOffset !== undefined) {
+			super(sizeOrArray as ArrayBuffer, byteOffset, length);
+			return;
+		}
 		// The union needs one settled type for `super`; every branch is a real Uint8Array
 		// constructor shape at runtime.
 		super(sizeOrArray as never);

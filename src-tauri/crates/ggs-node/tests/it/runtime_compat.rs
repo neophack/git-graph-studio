@@ -376,3 +376,55 @@ module.exports = { dispatch: async () => {
         json!(r#"{"1":"x","b":1,"a":2,"-3":true,"0.5":null}"#)
     );
 }
+
+#[test]
+fn truncate_lengths_refuse_what_node_refuses() {
+    // A NaN, fractional or negative length is Node's ERR_OUT_OF_RANGE; read as
+    // `Number(len) || 0` before, a NaN length emptied the file and `4.9` read as 4.
+    let tmp = tempfile::tempdir().unwrap();
+    let entry = make_package(
+        tmp.path(),
+        r#"
+const fs = require('fs');
+const path = require('path');
+module.exports = { dispatch: async () => {
+    const file = path.join(__dirname, 'len.txt');
+    fs.writeFileSync(file, '0123456789');
+    const facts = {};
+    for (const [name, len] of [['nan', NaN], ['fraction', 4.9], ['negative', -1]]) {
+        try { fs.truncateSync(file, len); facts[name] = 'accepted'; }
+        catch (error) { facts[name] = error.code; }
+        try { await fs.promises.truncate(file, len); facts[name + 'Promised'] = 'accepted'; }
+        catch (error) { facts[name + 'Promised'] = error.code; }
+    }
+    facts.afterRefusals = fs.readFileSync(file, 'utf8');
+    fs.truncateSync(file, 4);
+    facts.shrunk = fs.readFileSync(file, 'utf8');
+    fs.truncateSync(file);
+    facts.defaultEmpty = fs.readFileSync(file, 'utf8');
+    const fd = fs.openSync(file, 'w');
+    fs.writeSync(fd, 'abcdef');
+    fs.ftruncateSync(fd, 3);
+    facts.fdShrunk = fs.readFileSync(file, 'utf8');
+    fs.closeSync(fd);
+    return facts;
+} };
+"#,
+    );
+    let answers = serve(entry);
+    let result = answers[1].clone().expect("truncate lengths answer");
+    for fact in [
+        "nan",
+        "fraction",
+        "negative",
+        "nanPromised",
+        "fractionPromised",
+        "negativePromised",
+    ] {
+        assert_eq!(result[fact], json!("ERR_OUT_OF_RANGE"), "{fact}: {result}");
+    }
+    assert_eq!(result["afterRefusals"], json!("0123456789"));
+    assert_eq!(result["shrunk"], json!("0123"));
+    assert_eq!(result["defaultEmpty"], json!(""));
+    assert_eq!(result["fdShrunk"], json!("abc"));
+}

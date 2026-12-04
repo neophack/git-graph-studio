@@ -816,6 +816,17 @@ export function buildScm(): Record<string, unknown> {
 				},
 				set count(v: number | undefined) { explicitCount = v; },
 				get resourceGroups(): readonly Record<string, unknown>[] { return [...groups]; },
+				// `scm.resourceGroups = [group, …]` is how a provider sets its groups (the
+				// Git extension's own shape): the groups named replace the set. An accessor
+				// with no setter threw here — before the getter existed the assignment
+				// stored a plain property.
+				set resourceGroups(next: readonly Record<string, unknown>[] | undefined) {
+					const named = new Set<Record<string, unknown>>(Array.isArray(next) ? next : []);
+					for (const group of [...groups]) {
+						if (!named.has(group)) groups.delete(group);
+					}
+					for (const group of named) groups.add(group);
+				},
 				quickDiffProvider: undefined as unknown,
 				commitTemplate: undefined as string | undefined,
 				acceptInputCommand: undefined as unknown,

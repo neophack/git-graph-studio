@@ -1,6 +1,10 @@
-// The MCP Server page (module 16): multi-client setup snippets (Claude Code, Cursor,
-// VS Code, Windsurf), searchable tool catalogue with expandable descriptions/usage,
-// integration status, and filterable call logs with latency & error-rate analytics.
+// The MCP Server page (module 16): how to point an AI client at this repository's
+// `ggs --mcp` bridge — the command line and the stdio configuration snippet (one shape
+// per client: Claude Code / Desktop, Cursor, VS Code, Windsurf) with copy buttons, the
+// tool catalogue the bridge answers `tools/list` with (searchable, each row expanding
+// into its `tools/call` shape), the integrations' state, and the recent calls read back
+// from the JSONL log under ~/.ggs/logs/mcp.log — with their latency and error summary
+// and a filter down to the failed ones.
 
 import { antigravityMcpStatus, claudeMcpStatus, kimiMcpStatus, type ClaudeMcpStatus, type McpLogEntry, mcpLog, type McpToolInfo, mcpTools } from '../../platform/ipc/mcp';
 import { writeText } from '@tauri-apps/plugin-clipboard-manager';
@@ -46,12 +50,15 @@ function configSnippet(folder: string, preset: ClientPreset): string {
 	);
 }
 
-const PRESET_LABELS: Record<ClientPreset, { label: string; fileHint: string }> = {
-	claude: { label: 'Claude Code / Desktop', fileHint: '~/.claude.json / claude_desktop_config.json' },
-	cursor: { label: 'Cursor', fileHint: '~/.cursor/mcp.json' },
-	vscode: { label: 'VS Code', fileHint: '.vscode/mcp.json' },
-	windsurf: { label: 'Windsurf', fileHint: '~/.codeium/windsurf/mcp_config.json' }
+/** The configuration file each client reads its snippet from (a path, never translated). */
+const PRESET_FILES: Record<ClientPreset, string> = {
+	claude: '~/.claude.json / claude_desktop_config.json',
+	cursor: '~/.cursor/mcp.json',
+	vscode: '.vscode/mcp.json',
+	windsurf: '~/.codeium/windsurf/mcp_config.json'
 };
+
+const PRESETS: ClientPreset[] = ['claude', 'cursor', 'vscode', 'windsurf'];
 
 export class McpPage implements AnalysisPageView {
 	private tools: McpToolInfo[] = [];
@@ -182,8 +189,8 @@ export class McpPage implements AnalysisPageView {
 		const presetRow = el('div', 'an-codebar');
 		presetRow.style.gap = '6px';
 		presetRow.style.flexWrap = 'wrap';
-		for (const key of ['claude', 'cursor', 'vscode', 'windsurf'] as ClientPreset[]) {
-			const btn = el('button', 'button secondary' + (this.clientPreset === key ? ' active' : ''), [PRESET_LABELS[key].label]) as HTMLButtonElement;
+		for (const key of PRESETS) {
+			const btn = el('button', 'button secondary' + (this.clientPreset === key ? ' active' : ''), [t(`mcp.client.${key}`)]) as HTMLButtonElement;
 			btn.type = 'button';
 			btn.addEventListener('click', () => {
 				this.clientPreset = key;
@@ -201,7 +208,7 @@ export class McpPage implements AnalysisPageView {
 		this.body.append(command, el('code', 'an-code', [cmdText]));
 
 		const config = el('div', 'an-codebar', [
-			el('span', 'an-codebar-label', [`${t('mcp.setup.config')} (${PRESET_LABELS[this.clientPreset].fileHint})`]),
+			el('span', 'an-codebar-label', [`${t('mcp.setup.config')} (${PRESET_FILES[this.clientPreset]})`]),
 			el('div', 'actions', [this.copyButton(cfgText, t('mcp.copy'))])
 		]);
 		this.body.append(
@@ -220,17 +227,20 @@ export class McpPage implements AnalysisPageView {
 			: this.tools.filter((tool) => tool.name.toLowerCase().includes(q) || tool.description.toLowerCase().includes(q));
 
 		this.body.appendChild(el('div', 'an-section', [
-			q === '' ? tf('mcp.tools', this.tools.length) : `${tf('mcp.tools', this.tools.length)} (${filteredTools.length} shown)`
+			q === '' ? tf('mcp.tools', this.tools.length) : `${tf('mcp.tools', this.tools.length)} · ${tf('mcp.tools.shown', filteredTools.length)}`
 		]));
-		const searchInput = el('input', 'input') as HTMLInputElement;
+		// The filter re-renders the page per keystroke; the rebuilt input takes the focus
+		// back with the caret at its end, so typing continues.
+		const searchInput = el('input', 'input mcp-tool-filter') as HTMLInputElement;
 		searchInput.type = 'text';
-		searchInput.placeholder = 'Filter MCP tools by name or description…';
+		searchInput.placeholder = t('mcp.tools.filter');
+		searchInput.setAttribute('aria-label', t('mcp.tools.filter'));
 		searchInput.value = this.toolQuery;
 		searchInput.style.margin = '4px 8px';
 		searchInput.addEventListener('input', () => {
 			this.toolQuery = searchInput.value;
 			this.render();
-			const nextInput = this.body.querySelector('input.input') as HTMLInputElement | null;
+			const nextInput = this.body.querySelector<HTMLInputElement>('input.mcp-tool-filter');
 			if (nextInput) {
 				nextInput.focus();
 				nextInput.setSelectionRange(nextInput.value.length, nextInput.value.length);
@@ -250,7 +260,7 @@ export class McpPage implements AnalysisPageView {
 					el('span', 'label', [tool.name]),
 					el('span', 'description', [tool.description])
 				]),
-				el('div', 'actions', [this.copyButton(tool.name, `Copy ${tool.name}`)])
+				el('div', 'actions', [this.copyButton(tool.name, tf('mcp.tool.copy', tool.name))])
 			);
 			row.addEventListener('click', () => {
 				this.expandedTool = expanded ? null : tool.name;
@@ -265,28 +275,29 @@ export class McpPage implements AnalysisPageView {
 			}
 		}
 
-		// Call log analytics & filter
+		// The call log: its latency and error summary over every entry, and a filter down
+		// to the failed calls.
 		const errCount = this.log.filter((e) => !e.ok).length;
 		const avgMs = this.log.length > 0 ? Math.round(this.log.reduce((s, e) => s + e.ms, 0) / this.log.length) : 0;
 		const maxMs = this.log.length > 0 ? Math.max(...this.log.map((e) => e.ms)) : 0;
 		const shownLog = this.logFilter === 'errors' ? this.log.filter((e) => !e.ok) : this.log;
 
 		this.body.appendChild(el('div', 'an-section', [
-			`${tf('mcp.log', this.log.length)} · avg ${avgMs}ms · max ${maxMs}ms · ${errCount} error(s)`
+			`${tf('mcp.log', this.log.length)} · ${tf('mcp.log.stats', avgMs, maxMs, errCount)}`
 		]));
 		const logControls = el('div', 'an-codebar');
 		logControls.style.gap = '6px';
-		const allBtn = el('button', 'button secondary' + (this.logFilter === 'all' ? ' active' : ''), [`All (${this.log.length})`]) as HTMLButtonElement;
+		const allBtn = el('button', 'button secondary' + (this.logFilter === 'all' ? ' active' : ''), [tf('mcp.log.all', this.log.length)]) as HTMLButtonElement;
 		allBtn.type = 'button';
 		allBtn.addEventListener('click', () => { this.logFilter = 'all'; this.render(); });
-		const errBtn = el('button', 'button secondary' + (this.logFilter === 'errors' ? ' active' : ''), [`Errors (${errCount})`]) as HTMLButtonElement;
+		const errBtn = el('button', 'button secondary' + (this.logFilter === 'errors' ? ' active' : ''), [tf('mcp.log.errors', errCount)]) as HTMLButtonElement;
 		errBtn.type = 'button';
 		errBtn.addEventListener('click', () => { this.logFilter = 'errors'; this.render(); });
 		logControls.append(allBtn, errBtn);
 		this.body.appendChild(logControls);
 
 		if (shownLog.length === 0) {
-			this.body.appendChild(el('div', 'an-empty', [t('mcp.log.empty')]));
+			this.body.appendChild(el('div', 'an-empty', [this.logFilter === 'errors' ? t('mcp.log.noErrors') : t('mcp.log.empty')]));
 			return;
 		}
 		for (const entry of shownLog) {

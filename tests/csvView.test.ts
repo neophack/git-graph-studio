@@ -3,8 +3,14 @@
 // names the sniffed columns and marks the numeric ones, a header click sorts (the order
 // computes on the backend, rows keep their file numbering), the mode chips switch the
 // body to the plot (the numeric columns read back as decimated series over the chosen x
-// axis), and the Text button swaps the tab to the file's editable text form — the same
-// one-button journey a CAN trace takes.
+// axis), the Stats chip summarizes every column (the counts, the distinct tally and the
+// min/max/mean/sum over the numeric cells alone — under the backend's own number grammar,
+// refreshed once a walk that was still running finishes), and the Text button swaps the
+// tab to the file's editable text form — the same one-button journey a CAN trace takes.
+
+import { readFileSync } from 'node:fs';
+import { join, dirname } from 'node:path';
+import { fileURLToPath } from 'node:url';
 
 import { afterEach, describe, expect, it } from 'vitest';
 
@@ -12,14 +18,19 @@ import { EditorGroup } from '../src/features/editor';
 import { isCsvData } from '../src/platform/fileIcons';
 import { CsvView } from '../src/features/data';
 import type { CsvRowLine, CsvSeriesResult } from '../src/platform/ipc/csv';
+import { updateSetting } from '../src/platform/settings';
 import { backend } from './tauriMock';
 import { click, texts } from './helpers';
 
+const SRC = join(dirname(fileURLToPath(import.meta.url)), '..', 'src');
+
 // Each test opens its own view; without this they pile up in the shared #editorGroup and
-// every query would see the previous test's tables too.
+// every query would see the previous test's tables too. The language goes back to English
+// for the suites that follow.
 afterEach(() => {
 	document.getElementById('editorGroup')!.replaceChildren();
 	backend.reset();
+	updateSetting('locale', 'en');
 });
 
 /** Resolve once `ready` holds (polled), failing the test after `ms`. */
@@ -310,5 +321,146 @@ describe('the plot mode', () => {
 		click(document.querySelector('.csv-view .can-text')!);
 		expect(swapped).toBe(true);
 		view.dispose();
+	});
+});
+
+describe('the stats mode', () => {
+	/** A doc over the given columns and rows, served from the array. */
+	function mockStatsDoc(columns: { name: string; numeric: boolean }[], rows: CsvRowLine[]): void {
+		backend.on('csv_open', () => ({ docId: 31, totalBytes: 1000, delimiter: ',', hasHeader: true }));
+		backend.on('csv_count', () => ({ parsed: rows.length, done: true, error: null, columns }));
+		backend.on('csv_rows', ({ start, end }) => rows.slice(start as number, end as number));
+		backend.on('csv_close', () => undefined);
+	}
+
+	/** Open the Stats pane over a doc that is already mocked, once its table is drawn. */
+	async function openStats(path = 'C:\\data\\readings.csv'): Promise<CsvView> {
+		const view = new CsvView(path);
+		document.getElementById('editorGroup')!.appendChild(view.root);
+		await waitForReady(() => view.scroll.rowCount > 0);
+		click(document.querySelector('.csv-view .csv-mode-stats')!);
+		await waitForReady(() => document.querySelectorAll('.csv-stats-body tbody tr').length > 0);
+		return view;
+	}
+
+	const table = (): string[][] =>
+		Array.from(document.querySelectorAll('.csv-stats-body tbody tr')).map((tr) => Array.from(tr.querySelectorAll('td')).map((td) => td.textContent ?? ''));
+	const headers = (): string[] => texts('.csv-stats-body thead th');
+	const note = (): string => document.querySelector('.csv-stats-body .csv-stats-note')?.textContent ?? '';
+
+	it('the Stats chip summarizes every column: the counts, the distinct tally, and min/max/mean/sum over the numeric cells alone', async () => {
+		mockDoc();
+		const view = await openStats();
+		expect(texts('.csv-view .csv-mode-stats')).toEqual(['Stats']);
+		expect(headers()).toEqual(['Column', 'Type', 'Non-Empty', 'Empty', 'Distinct', 'Min', 'Max', 'Mean', 'Sum', 'Sample']);
+		// `speed` carries a text `NaN` (a non-empty cell, never a number) and `label` two
+		// empties; the text column has no min/max/mean/sum at all.
+		expect(table()).toEqual([
+			['time', 'Numeric', '6', '0', '6', '0', '0.5', '0.25', '1.5', '0'],
+			['speed', 'Numeric', '6', '0', '6', '12.5', '23.8', '18.34', '91.7', '12.5'],
+			['label', 'Text', '4', '2', '4', '—', '—', '—', '—', 'start']
+		]);
+		expect(note()).toBe('Exact statistics across all 6 rows · 3 columns');
+		view.dispose();
+	});
+
+	it('a text cell reads as a number under the backend grammar alone — 0x and inf spellings are text, an exponent is not', async () => {
+		mockStatsDoc(
+			[
+				{ name: 'code', numeric: false },
+				{ name: 'mixed', numeric: true },
+				{ name: 'ratio', numeric: false }
+			],
+			[
+				{ index: 0, cells: ['0x1F', '0x10', '1e3'] },
+				{ index: 1, cells: ['0x2A', '5', ' 12 '] },
+				{ index: 2, cells: ['', 'inf', '-.5e-1'] }
+			]
+		);
+		const view = await openStats('C:\\data\\codes.csv');
+		// `code` is text however its cells spell a hex number (`Number()` would take them);
+		// `mixed` counts its one decimal cell; `ratio` is numeric by every cell parsing.
+		expect(table()).toEqual([
+			['code', 'Text', '2', '1', '2', '—', '—', '—', '—', '0x1F'],
+			['mixed', 'Numeric', '3', '0', '3', '5', '5', '5', '5', '0x10'],
+			['ratio', 'Numeric', '3', '0', '3', '-0.05', '1000', '337.3167', '1011.95', '1e3']
+		]);
+		view.dispose();
+	});
+
+	it('opened mid-walk, the note says the statistics are over the rows parsed so far, and the table recomputes when the walk finishes', async () => {
+		const columns = COLUMNS;
+		let finished = false;
+		backend.on('csv_open', () => ({ docId: 41, totalBytes: 1000, delimiter: ',', hasHeader: true }));
+		backend.on('csv_count', () =>
+			finished
+				? { parsed: ROWS.length, done: true, error: null, bytes: 1000, totalBytes: 1000, columns }
+				: { parsed: 2, done: false, error: null, bytes: 400, totalBytes: 1000, columns }
+		);
+		backend.on('csv_rows', ({ start, end }) => ROWS.slice(start as number, end as number));
+		backend.on('csv_close', () => undefined);
+		const view = new CsvView('C:\\data\\walking.csv');
+		document.getElementById('editorGroup')!.appendChild(view.root);
+		await waitForReady(() => view.scroll.rowCount === 2);
+		click(document.querySelector('.csv-view .csv-mode-stats')!);
+		await waitForReady(() => document.querySelectorAll('.csv-stats-body tbody tr').length === 3);
+		// Over the two parsed rows alone — and the note never calls that exact.
+		expect(note()).toBe('Statistics over the 2 rows parsed so far · 3 columns — refreshed when the walk finishes');
+		expect(table()[2]).toEqual(['label', 'Text', '1', '1', '1', '—', '—', '—', '—', 'start']);
+		const fetched = backend.callsTo('csv_rows').length;
+		finished = true;
+		await waitForReady(() => note() === 'Exact statistics across all 6 rows · 3 columns');
+		expect(backend.callsTo('csv_rows').length).toBeGreaterThan(fetched);
+		expect(table()[2]).toEqual(['label', 'Text', '4', '2', '4', '—', '—', '—', '—', 'start']);
+		view.dispose();
+	});
+
+	it('Copy CSV quotes a field under RFC 4180 and writes the tallies as plain numbers', async () => {
+		const columns = [
+			{ name: 'note', numeric: false },
+			{ name: 'value', numeric: true }
+		];
+		const rows: CsvRowLine[] = Array.from({ length: 1001 }, (_, i) => ({ index: i, cells: [i === 0 ? 'a,b "q"\nline2' : i % 2 ? 'x,y' : 'plain', i] }));
+		mockStatsDoc(columns, rows);
+		const view = await openStats('C:\\data\\notes.csv');
+		expect(table()[0]).toEqual(['note', 'Text', '1,001', '0', '3', '—', '—', '—', '—', 'a,b "q"\nline2']);
+		expect(table()[1]).toEqual(['value', 'Numeric', '1,001', '0', '1,001', '0', '1000', '500', '500500', '0']);
+		click(document.querySelector('.csv-stats-body .csv-stats-copy')!);
+		await waitForReady(() => backend.clipboard.length > 0);
+		// The counts cross unquoted and without their thousands separators; the sample,
+		// carrying a comma, quotes and a line break, is quoted with its quotes doubled.
+		expect(backend.clipboard.at(-1)).toBe(
+			['Column,Type,Non-Empty,Empty,Distinct,Min,Max,Mean,Sum,Sample', 'note,Text,1001,0,3,—,—,—,—,"a,b ""q""\nline2"', 'value,Numeric,1001,0,1001,0,1000,500,500500,0'].join('\n')
+		);
+		view.dispose();
+	});
+
+	it('the chip, the headers and the note follow the display language', async () => {
+		updateSetting('locale', 'zh-cn');
+		mockDoc();
+		const view = await openStats();
+		expect(texts('.csv-view .csv-mode-stats')).toEqual(['统计']);
+		expect(headers()).toEqual(['列', '类型', '非空', '空值', '去重数', '最小', '最大', '平均', '求和', '示例']);
+		expect(table().map((row) => row[1])).toEqual(['数值', '数值', '文本']);
+		expect(note()).toBe('全部 6 行的精确统计 · 3 列');
+		view.dispose();
+	});
+
+	it("the statistics table's stylesheet rides the entry's own sheets, not a lazy view's", () => {
+		// The Stats pane borrows the inspector kit's `.emb-table` rules; a sheet only a
+		// lazy chunk imports (the Embedded inspector's) leaves the table unstyled in a
+		// window that never opened an embedded file.
+		const selectors = new Set<string>();
+		for (const sheet of ['platform/ui/inspector.css', 'workbench/shell.css']) {
+			const source = readFileSync(join(SRC, sheet), 'utf8').replace(/\/\*[\s\S]*?\*\//g, '');
+			for (const rule of source.matchAll(/([^{}]+)\{[^{}]*\}/g)) {
+				for (const selector of rule[1]!.split(',')) {
+					const trimmed = selector.trim();
+					if (trimmed && !trimmed.startsWith('@')) selectors.add(trimmed);
+				}
+			}
+		}
+		expect(selectors.has('.emb-table')).toBe(true);
+		expect(selectors.has('.emb-table th')).toBe(true);
 	});
 });

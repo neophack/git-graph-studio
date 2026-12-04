@@ -57,12 +57,10 @@ beforeEach(() => {
 });
 
 	describe('rendering the definition', () => {
-		it('shows the body through the end line, with the header naming kind and location', async () => {
+		it('shows the body through the end line', async () => {
 			const view = mountView();
 			view.setDefinition({ kind: 'function', name: 'total', path: 'src/math.c', line: 0, endLine: 4 });
 			await flush();
-			expect(texts('.def-name', view.element)).toEqual(['total']);
-			expect(view.element.querySelector('.def-kind')?.textContent).toBe('function');
 			// The whole file is the live view now, the symbol's own
 			// span marked as the selection.
 			expect(view.element.querySelector('.def-code')?.textContent).toBe(FILE_BODY);
@@ -126,7 +124,7 @@ beforeEach(() => {
 		doc.caretRangeFromPoint = () => caretAt(row, 4) as Range;
 		click(row);
 		await flush();
-		expect(view.element.querySelector('.def-name')?.textContent).toBe('after');
+		expect(view.headerInfo.textContent).toBe('Function in location math.c (src) at line 6 (3 lines)');
 		const chosen = [...view.element.querySelectorAll<HTMLElement>('.def-line.def-sel')];
 		expect(chosen.map((sel) => sel.dataset['line'])).toEqual(['5', '6', '7']);
 		doc.caretRangeFromPoint = undefined;
@@ -148,22 +146,10 @@ beforeEach(() => {
 		doc.caretRangeFromPoint = () => caretAt(row, 11) as Range;
 		click(row);
 		await flush();
-		expect(view.element.querySelector('.def-name')?.textContent).toBe('sum');
-		expect(view.element.querySelector('.def-location')?.textContent).toBe('math.c:3');
+		expect(view.headerInfo.textContent).toBe('Variable in location math.c (src) at line 3 (1 line)');
 		const chosen = [...view.element.querySelectorAll<HTMLElement>('.def-line.def-sel')];
 		expect(chosen.map((sel) => sel.dataset['line'])).toEqual(['2']);
 		doc.caretRangeFromPoint = undefined;
-		view.element.remove();
-	});
-
-	it('the location button jumps at the 1-based line', async () => {
-		const view = mountView();
-		const opens: string[] = [];
-		view.onOpenDefinition = (path, line) => opens.push(`${path}:${line}`);
-		view.setDefinition({ kind: 'function', name: 'total', path: 'src/math.c', line: 0, endLine: 4 });
-		await flush();
-		click(view.element.querySelector('.def-location'));
-		expect(opens).toEqual(['src/math.c:1']);
 		view.element.remove();
 	});
 
@@ -175,7 +161,7 @@ beforeEach(() => {
 		await flush();
 		// The menu stands anywhere on the page; its entry makes the same jump the
 		// location button makes (the wiring joins the repo root on its side).
-		rightClick(view.element.querySelector('.def-name')!);
+		rightClick(view.element.querySelector('.def-code')!);
 		click(menuItem('Sync the current position to the code page')!);
 		expect(opens).toEqual(['src/math.c:1']);
 		// A chain-browsed page syncs its new position: re-root on 'after' and sync again.
@@ -186,7 +172,7 @@ beforeEach(() => {
 		doc.caretRangeFromPoint = () => caretAt(row, 4) as Range;
 		click(row);
 		await flush();
-		rightClick(view.element.querySelector('.def-name')!);
+		rightClick(view.element.querySelector('.def-code')!);
 		click(menuItem('Sync the current position to the code page')!);
 		expect(opens).toEqual(['src/math.c:1', 'src/math.c:6']);
 		doc.caretRangeFromPoint = undefined;
@@ -348,7 +334,7 @@ describe('the workbench wiring', () => {
 		expect(page.isPinned()).toBe(true);
 		expect(workbench.panel.isVisible()).toBe(true);
 		expect(workbench.panel.activeView()).toBe('definition');
-		expect(page.element.querySelector('.def-name')?.textContent).toBe('total');
+		expect(page.headerInfo.textContent).toBe('Function in location math.c (src) at line 1 (5 lines)');
 		expect(document.querySelector('.panel-header-info .def-header-info')?.textContent)
 			.toBe('Function in location math.c (src) at line 1 (5 lines)');
 		// Switching away from the definition tab removes the location summary from the panel header.
@@ -360,7 +346,7 @@ describe('the workbench wiring', () => {
 		// No active editor view: had the activation's follow fired past the gate, its
 		// resolver would have cleared the page after its debounce — the subject stays.
 		await new Promise((resolve) => setTimeout(resolve, 200));
-		expect(page.element.querySelector('.def-name')?.textContent).toBe('total');
+		expect(page.headerInfo.textContent).toBe('Function in location math.c (src) at line 1 (5 lines)');
 		workbench.dispose();
 	});
 

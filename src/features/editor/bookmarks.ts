@@ -90,6 +90,11 @@ export function hasBookmark(path: string, line: number): boolean {
 	return (loadBookmarks()[path] ?? []).includes(line);
 }
 
+/** The listing's order: the path under the locale's collation, then the line. */
+function compareEntries(a: { path: string; line: number }, b: { path: string; line: number }): number {
+	return a.path.localeCompare(b.path) || a.line - b.line;
+}
+
 /** Every bookmark as a flat, sorted list (with optional labels). */
 export function listBookmarks(): BookmarkEntry[] {
 	const labels = loadLabels();
@@ -100,7 +105,7 @@ export function listBookmarks(): BookmarkEntry[] {
 			out.push(label ? { path, line, label } : { path, line });
 		}
 	}
-	return out.sort((a, b) => a.path.localeCompare(b.path) || a.line - b.line);
+	return out.sort(compareEntries);
 }
 
 /** Cyclic next bookmark line inside `path` after `currentLine` (wraps to first). */
@@ -128,14 +133,17 @@ export function stepWorkspaceBookmark(currentPath: string, currentLine: number, 
 	if (exact !== -1) {
 		return all[(exact + delta + all.length) % all.length]!;
 	}
+	// The walk scans the listing with the listing's own comparison. A plain `<` / `>` on
+	// the path strings ranks `README.md` before `assets/` where the collation ranks it
+	// after, and a list sorted one way and scanned the other answers the wrong neighbour.
+	const cursor = { path: currentPath, line: currentLine };
+	const after = all.findIndex((b) => compareEntries(b, cursor) > 0);
 	if (delta === 1) {
-		return all.find((b) => b.path > currentPath || (b.path === currentPath && b.line > currentLine)) ?? all[0]!;
+		return all[after === -1 ? 0 : after]!;
 	}
-	for (let i = all.length - 1; i >= 0; i--) {
-		const b = all[i]!;
-		if (b.path < currentPath || (b.path === currentPath && b.line < currentLine)) return b;
-	}
-	return all[all.length - 1]!;
+	// The last entry before the cursor; none before it (or the cursor past the end)
+	// wraps to the list's last.
+	return all[after <= 0 ? all.length - 1 : after - 1]!;
 }
 
 /** Keep bookmark line numbers aligned when lines are inserted or deleted at `atLine`. */

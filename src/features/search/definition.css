@@ -1,24 +1,10 @@
-/* The Definition panel page's own affordances — the header row, 9-volume metadata strip,
-   macro expansion banner, line-numbered code pane, and resting hints. */
+/* The Definition panel page's own affordances — the panel header's location summary,
+   9-volume metadata strip, macro expansion banner, line-numbered code pane, and resting
+   hints. */
 
 .def-panel { display: flex; flex-direction: column; min-height: 0; }
 .def-body { flex: 1; min-height: 0; overflow: auto; padding: 4px 10px 8px; }
 .def-hint { color: var(--vscode-descriptionForeground); padding: 8px 0; display: flex; align-items: center; gap: 6px; }
-.def-title { display: flex; align-items: center; gap: 8px; padding: 2px 0 4px; white-space: nowrap; }
-.def-title > .codicon { font-size: 14px; }
-.def-name { font-weight: 600; color: var(--vscode-sideBar-foreground); }
-.def-kind { color: var(--vscode-descriptionForeground); font-size: 11px; }
-.def-location {
-	margin-left: auto; background: none; border: none; padding: 0 4px; border-radius: 3px;
-	color: var(--vscode-descriptionForeground); font-size: 11px; flex: none; cursor: pointer;
-}
-.def-location:hover { color: var(--vscode-textLink-foreground); background: var(--vscode-toolbar-hoverBackground); }
-.def-copy-btn {
-	background: none; border: none; padding: 2px 4px; border-radius: 3px;
-	color: var(--vscode-descriptionForeground); cursor: pointer; display: inline-flex; align-items: center;
-}
-.def-copy-btn:hover { color: var(--vscode-sideBar-foreground); background: var(--vscode-toolbar-hoverBackground); }
-.def-copy-btn > .codicon { font-size: 12px; }
 .def-header-info {
 	background: none; border: none; padding: 2px 6px; border-radius: 3px;
 	color: var(--vscode-descriptionForeground); font-size: 12px; font-family: inherit;

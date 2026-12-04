@@ -5,12 +5,17 @@
 // multi-million-row export is browsable while it is still being parsed. Every cell that
 // parsed as a number renders (and sorts) as one; everything else keeps its original text.
 //
-// The toolbar's mode chips switch the body between the table and the plot. The plot reads
+// The toolbar's mode chips switch the body between the table, the plot and the column
+// statistics. The plot reads
 // the numeric columns back as decimated series (`csv_series`) — one x axis (a numeric
 // column, or the row's own position) under every selected column — and zooms: the wheel
 // drives the window, the refetch redraws the window at full resolution, the y axis
 // rescales to what it now shows. A header click sorts the table (the order computes and
 // memoizes on the backend; rows keep numbering in file order whatever the sort shows).
+// The statistics summarize the parsed rows' columns (non-empty, empty, distinct and — for
+// a numeric column — min/max/mean/sum) from the rows' window fetches, capped at a sample;
+// opened while the walk still runs they cover the rows parsed so far, say so, and compute
+// again once the walk finishes.
 //
 // "Text" swaps the tab to the file's plain text form, editable (the caller owns the
 // editor swap — the same swap a CAN trace's Text button drives, and the same one-button
@@ -42,12 +47,45 @@ const COL_WIDTH = 150;
 const NO_WIDTH = 64;
 /** Plot series refetch debounce after a zoom or pan settles. */
 const REFETCH_MS = 150;
+/** The rows the column statistics read at most — the sample a larger file is described by. */
+const STATS_SAMPLE = 5000;
+/** A sample longer than this is cut with an ellipsis in the statistics table. */
+const STATS_SAMPLE_TEXT = 32;
+/** The distinct tally stops counting past this many different values ("2000+"). */
+const STATS_DISTINCT_CAP = 2000;
 
 /** A numeric cell as the table prints it: the double the JSON delivered, at its
  *  shortest round-trip (`String`'s own choice); non-finite spellings (`NaN`, the
  *  exports' missing samples) verbatim. */
 function fmtCell(v: number): string {
 	return String(v);
+}
+
+/** A text cell's numeric reading under the backend's own grammar (`ggs-csv`'s
+ *  `parse_number`: the trimmed text as a plain decimal with an optional exponent) — never
+ *  a `0x…` or an `Infinity` spelling, which `Number()` would take as numbers. */
+function parseNumber(text: string): number | null {
+	const trimmed = text.trim();
+	return /^[+-]?(?:\d+\.?\d*|\.\d+)(?:[eE][+-]?\d+)?$/.test(trimmed) ? Number(trimmed) : null;
+}
+
+/** One CSV field under RFC 4180: quoted when it carries a delimiter, a quote or a line
+ *  break, its quotes doubled — the row gutter's copy and the statistics' export share it. */
+function csvField(text: string): string {
+	return /[",\r\n]/.test(text) ? `"${text.replace(/"/g, '""')}"` : text;
+}
+
+/** A statistic as the table prints it: four decimals, the extreme magnitudes in
+ *  scientific notation. */
+function fmtStat(n: number): string {
+	return Math.abs(n) >= 1e6 || (Math.abs(n) > 0 && Math.abs(n) < 1e-4) ? n.toExponential(4) : Number(n.toFixed(4)).toString();
+}
+
+/** A statistic as the CSV export writes it: the full double at fifteen significant
+ *  digits — the float noise of a sum gone (`1.5000000000000002` is `1.5`), a value beyond
+ *  the table's four decimals kept. */
+function exportStat(n: number): string {
+	return Number(n.toPrecision(15)).toString();
 }
 
 /** One `<option>` with its value — the X select's shared builder. */
@@ -97,6 +135,9 @@ export class CsvView {
 	private readonly statsPane: HTMLElement;
 	private readonly statsBody: HTMLElement;
 	private statsGen = 0;
+	/** The parsed count the statistics were last computed over — a final count that
+	 *  differs from it computes them again (a Stats pane opened mid-walk). */
+	private statsRows = -1;
 	private readonly xSelect: HTMLSelectElement;
 	private readonly yChips: HTMLElement;
 	private readonly plotReset: HTMLButtonElement;
@@ -153,12 +194,12 @@ export class CsvView {
 	constructor(private path: string, options: CsvViewOptions = {}) {
 		this.pathChip = el('span', 'can-path', [this.path]);
 		this.pathChip.title = this.path;
-		this.tableChip = el('button', 'button secondary csv-mode-chip', [icon('table'), ` ${t('csv.table')}`]) as HTMLButtonElement;
+		this.tableChip = el('button', 'button secondary csv-mode-chip csv-mode-table', [icon('table'), ` ${t('csv.table')}`]) as HTMLButtonElement;
 		this.tableChip.title = t('csv.table.title');
-		this.plotChip = el('button', 'button secondary csv-mode-chip', [icon('graph-line'), ` ${t('csv.plot')}`]) as HTMLButtonElement;
+		this.plotChip = el('button', 'button secondary csv-mode-chip csv-mode-plot', [icon('graph-line'), ` ${t('csv.plot')}`]) as HTMLButtonElement;
 		this.plotChip.title = t('csv.plot.title');
-		this.statsChip = el('button', 'button secondary csv-mode-chip', [icon('pulse'), ' Stats']) as HTMLButtonElement;
-		this.statsChip.title = 'Per-column statistics summary (min, max, mean, sum, distinct)';
+		this.statsChip = el('button', 'button secondary csv-mode-chip csv-mode-stats', [icon('pulse'), ` ${t('csv.stats')}`]) as HTMLButtonElement;
+		this.statsChip.title = t('csv.stats.title');
 		this.tableChip.addEventListener('click', () => this.setMode('table'));
 		this.plotChip.addEventListener('click', () => this.setMode('plot'));
 		this.statsChip.addEventListener('click', () => this.setMode('stats'));
@@ -215,9 +256,7 @@ export class CsvView {
 			this.plotHost
 		]);
 		this.statsBody = el('div', 'csv-stats-body');
-		this.statsBody.style.cssText = 'flex:1;min-height:0;overflow:auto;padding:12px 16px;';
 		this.statsPane = el('div', 'csv-stats-pane', [this.statsBody]);
-		this.statsPane.style.cssText = 'display:flex;flex-direction:column;flex:1;min-height:0;';
 		this.root = el('div', 'can-view csv-view', [toolbar, this.progress, this.tablePane, this.plotPane, this.statsPane]);
 		this.plotPane.hidden = true;
 		this.statsPane.hidden = true;
@@ -353,6 +392,9 @@ export class CsvView {
 			this.layout();
 		}
 		this.emptyHint.hidden = !(this.done && this.parsed === 0 && !this.failed);
+		// A Stats pane opened mid-walk covered the rows parsed so far: the walk's final
+		// count computes it again, over everything the file yielded.
+		if (count.done && this.mode === 'stats' && this.statsRows !== count.parsed) void this.computeStats();
 	}
 
 	private fail(text: string): void {
@@ -524,12 +566,7 @@ export class CsvView {
 		noCell.title = 'Click to copy row as CSV';
 		noCell.style.cursor = 'pointer';
 		noCell.addEventListener('click', () => {
-			const csvLine = line.cells
-				.map((v) => {
-					const s = typeof v === 'number' ? fmtCell(v) : v;
-					return s.includes(',') || s.includes('"') || s.includes('\n') ? `"${s.replace(/"/g, '""')}"` : s;
-				})
-				.join(',');
+			const csvLine = line.cells.map((v) => csvField(typeof v === 'number' ? fmtCell(v) : v)).join(',');
 			void writeText(csvLine).then(() => notify('info', `Copied row ${line.index + 1}`));
 		});
 		const cells: HTMLElement[] = [noCell];
@@ -551,17 +588,23 @@ export class CsvView {
 
 	/* ---------- column statistics summary ---------- */
 
+	/** Summarizes every column over the first `STATS_SAMPLE` parsed rows (the rows come
+	 *  back through the table's own window fetches, a cancelled run dropping on its
+	 *  generation). The note under the pane's head says what was covered: the rows parsed
+	 *  so far while the walk still runs, a sample past the cap, every row otherwise. */
 	private async computeStats(): Promise<void> {
 		const doc = this.doc;
 		if (!doc || this.disposed) return;
 		const gen = ++this.statsGen;
-		const sampleCap = Math.min(this.parsed, 5000);
-		if (sampleCap === 0 || this.columns.length === 0) {
-			this.statsBody.replaceChildren(el('div', 'csv-empty', ['No rows parsed yet.']));
+		const rows = this.parsed;
+		const sampleCap = Math.min(rows, STATS_SAMPLE);
+		this.statsRows = rows;
+		const colCount = this.columns.length;
+		if (sampleCap === 0 || colCount === 0) {
+			this.statsBody.replaceChildren(el('div', 'csv-stats-note', [t('csv.stats.none')]));
 			return;
 		}
-		this.statsBody.replaceChildren(el('div', 'csv-empty', [`Computing column statistics over ${sampleCap.toLocaleString()} rows…`]));
-		const colCount = this.columns.length;
+		this.statsBody.replaceChildren(el('div', 'csv-stats-note', [tf('csv.stats.computing', sampleCap.toLocaleString())]));
 		const acc = Array.from({ length: colCount }, (_, i) => ({
 			name: this.columnName(i),
 			numeric: this.columns[i]?.numeric === true,
@@ -591,10 +634,12 @@ export class CsvView {
 						s.nonEmpty++;
 						const str = typeof val === 'number' ? fmtCell(val) : String(val);
 						if (!s.sample) s.sample = str;
-						if (s.distinct.size < 2000) s.distinct.add(str);
+						if (s.distinct.size < STATS_DISTINCT_CAP) s.distinct.add(str);
 						else s.distinctCapped = true;
-						const num = typeof val === 'number' ? val : Number(val);
-						if (Number.isFinite(num) && str.trim() !== '') {
+						// A number the bridge delivered, or a text cell that reads as one
+						// under the backend's grammar — a hex spelling is text here too.
+						const num = typeof val === 'number' ? val : parseNumber(str);
+						if (num !== null && Number.isFinite(num)) {
 							s.numCount++;
 							if (num < s.min) s.min = num;
 							if (num > s.max) s.max = num;
@@ -610,45 +655,72 @@ export class CsvView {
 		}
 		if (gen !== this.statsGen || this.disposed) return;
 
-		const headers = ['Column', 'Type', 'Non-Empty', 'Empty', 'Distinct', 'Min', 'Max', 'Mean', 'Sum', 'Sample'];
+		const headers = (['col', 'col.type', 'col.nonEmpty', 'col.empty', 'col.distinct', 'col.min', 'col.max', 'col.mean', 'col.sum', 'col.sample'] as const).map((key) => t(`csv.stats.${key}`));
+		const none = '—';
+		// Each row twice: as the table prints it (the tallies grouped, the statistics at
+		// four decimals, the sample cut) and as the CSV export writes it (plain numbers,
+		// the statistics at full precision, the whole sample) — what a spreadsheet should
+		// parse never carries a grouping separator.
 		const dataRows = acc.map((s) => {
 			const hasNum = s.numCount > 0 && (s.numeric || s.numCount === s.nonEmpty);
-			const fmtNum = (n: number) => (Math.abs(n) >= 1e6 || (Math.abs(n) > 0 && Math.abs(n) < 1e-4) ? n.toExponential(4) : Number(n.toFixed(4)).toString());
-			return [
-				s.name,
-				hasNum ? 'Numeric' : 'Text',
-				s.nonEmpty.toLocaleString(),
-				s.empty.toLocaleString(),
-				s.distinctCapped ? '2000+' : s.distinct.size.toLocaleString(),
-				hasNum ? fmtNum(s.min) : '—',
-				hasNum ? fmtNum(s.max) : '—',
-				hasNum ? fmtNum(s.sum / s.numCount) : '—',
-				hasNum ? fmtNum(s.sum) : '—',
-				s.sample.length > 32 ? `${s.sample.slice(0, 32)}…` : s.sample || '—'
-			];
+			const stat = (value: number): [string, string] => (hasNum ? [fmtStat(value), exportStat(value)] : [none, none]);
+			const [min, minOut] = stat(s.min);
+			const [max, maxOut] = stat(s.max);
+			const [mean, meanOut] = stat(s.sum / s.numCount);
+			const [sum, sumOut] = stat(s.sum);
+			const distinctCount = s.distinctCapped ? `${STATS_DISTINCT_CAP}+` : String(s.distinct.size);
+			const distinct = s.distinctCapped ? distinctCount : s.distinct.size.toLocaleString();
+			return {
+				cells: [
+					s.name,
+					t(hasNum ? 'csv.stats.col.numeric' : 'csv.stats.col.text'),
+					s.nonEmpty.toLocaleString(),
+					s.empty.toLocaleString(),
+					distinct,
+					min,
+					max,
+					mean,
+					sum,
+					s.sample.length > STATS_SAMPLE_TEXT ? `${s.sample.slice(0, STATS_SAMPLE_TEXT)}…` : s.sample || none
+				],
+				exportCells: [
+					s.name,
+					t(hasNum ? 'csv.stats.col.numeric' : 'csv.stats.col.text'),
+					String(s.nonEmpty),
+					String(s.empty),
+					distinctCount,
+					minOut,
+					maxOut,
+					meanOut,
+					sumOut,
+					s.sample || none
+				]
+			};
 		});
 
-		const refreshBtn = el('button', 'button secondary', [icon('refresh'), ' Refresh']) as HTMLButtonElement;
+		const refreshBtn = el('button', 'button secondary', [icon('refresh'), ` ${t('csv.stats.refresh')}`]) as HTMLButtonElement;
 		refreshBtn.type = 'button';
 		refreshBtn.addEventListener('click', () => void this.computeStats());
-		const copyBtn = el('button', 'button secondary', [icon('copy'), ' Copy CSV']) as HTMLButtonElement;
+		const copyBtn = el('button', 'button secondary csv-stats-copy', [icon('copy'), ` ${t('csv.stats.copy')}`]) as HTMLButtonElement;
 		copyBtn.type = 'button';
 		copyBtn.addEventListener('click', () => {
-			const csv = [headers.join(','), ...dataRows.map((r) => r.map((c) => (c.includes(',') ? `"${c.replace(/"/g, '""')}"` : c)).join(','))].join('\n');
-			void writeText(csv).then(() => notify('info', 'Copied column statistics as CSV'));
+			const csv = [headers, ...dataRows.map((r) => r.exportCells)].map((r) => r.map(csvField).join(',')).join('\n');
+			void writeText(csv).then(() => notify('info', t('csv.stats.copied')));
 		});
-		const note = el('span', '', [
-			sampleCap < this.parsed
-				? `Sampled first ${sampleCap.toLocaleString()} of ${this.parsed.toLocaleString()} rows · ${colCount} columns`
-				: `Exact statistics across all ${sampleCap.toLocaleString()} rows · ${colCount} columns`
+		const note = el('span', 'csv-stats-note', [
+			!this.done
+				? tf('csv.stats.note.parsing', sampleCap.toLocaleString(), colCount.toLocaleString())
+				: sampleCap < rows
+					? tf('csv.stats.note.sampled', sampleCap.toLocaleString(), rows.toLocaleString(), colCount.toLocaleString())
+					: tf('csv.stats.note.exact', sampleCap.toLocaleString(), colCount.toLocaleString())
 		]);
-		const bar = el('div', '', [note, refreshBtn, copyBtn]);
-		bar.style.cssText = 'display:flex;align-items:center;gap:8px;margin-bottom:10px;font-size:12px;';
-		note.style.marginRight = 'auto';
+		const bar = el('div', 'csv-stats-bar', [note, refreshBtn, copyBtn]);
 
+		// The inspector kit's table (inspector.css `.emb-table`), inside the pane's
+		// scrolling body — the head sticks to its top.
 		const table = el('table', 'emb-table', [
 			el('thead', '', [el('tr', '', headers.map((h) => el('th', '', [h])))]),
-			el('tbody', '', dataRows.map((r) => el('tr', '', r.map((c) => el('td', '', [c])))))
+			el('tbody', '', dataRows.map((r) => el('tr', '', r.cells.map((c) => el('td', '', [c])))))
 		]);
 		const wrap = el('div', 'emb-table-wrap', [table]);
 		this.statsBody.replaceChildren(bar, wrap);

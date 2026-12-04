@@ -390,6 +390,67 @@
 	border-bottom: 1px solid var(--ins-border);
 }
 
+/* ---------- Data Tables ---------- */
+/* The inspectors' key/value table — the Embedded Formats Inspector's sections and the
+ * Data Table's Stats pane (csvView.ts) draw it. It lives in this entry-loaded sheet: a
+ * table only a lazy view's stylesheet described renders unstyled in a window that never
+ * opened that view's file. The head sticks to the top of the scrolling ancestor. */
+.emb-table-wrap {
+	flex-shrink: 0;
+	overflow-x: auto;
+	border: 1px solid var(--ins-border, rgba(128, 128, 128, 0.2));
+	border-radius: var(--ins-radius-md, 8px);
+	background: var(--ins-bg, #1e1e1e);
+}
+
+.emb-table-fill {
+	flex: 1 1 220px;
+	min-height: 200px;
+	overflow: auto;
+}
+
+.emb-table {
+	width: 100%;
+	border-collapse: collapse;
+	font-size: 12px;
+	font-family: var(--ins-mono, monospace);
+	font-variant-numeric: tabular-nums;
+}
+
+.emb-table th,
+.emb-table td {
+	text-align: left;
+	padding: 6px 10px;
+	border-bottom: 1px solid var(--ins-border-subtle, rgba(128, 128, 128, 0.14));
+	white-space: nowrap;
+}
+
+.emb-table th {
+	background: var(--ins-surface-1, #252526);
+	color: var(--ins-fg-muted, #999);
+	font-family: var(--vscode-font-family, inherit);
+	font-size: 10.5px;
+	font-weight: 600;
+	text-transform: uppercase;
+	letter-spacing: 0.04em;
+	position: sticky;
+	top: 0;
+	z-index: 2;
+	border-bottom: 1px solid var(--ins-border, rgba(128, 128, 128, 0.22));
+}
+
+.emb-table tbody tr:nth-child(even) {
+	background: color-mix(in srgb, var(--ins-fg, #ccc) 2%, transparent);
+}
+
+.emb-table tbody tr:hover {
+	background: var(--ins-surface-hover, rgba(128, 128, 128, 0.1));
+}
+
+.emb-table tbody tr:last-child td {
+	border-bottom: none;
+}
+
 /* ---------- CAN Trace (.blf/.asc) & Data Table (.csv/.tsv) Polish ---------- */
 .can-log-view:not([data-compact]) .can-section {
 	border-radius: var(--ins-radius-md);

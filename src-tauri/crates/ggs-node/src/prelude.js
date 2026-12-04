@@ -1430,6 +1430,17 @@ for (const name of ['dispose', 'asyncDispose']) {
 			throw withCode(error);
 		}
 	};
+	/* Every truncate's `len` is Node's: an integer of at least 0, anything else
+	 * ERR_OUT_OF_RANGE. Read as `Number(len) || 0` before, a NaN length emptied the file
+	 * and `4.9` read as 4 where Node refuses both. */
+	const truncateLength = (len) => {
+		if (typeof len !== 'number' || !Number.isInteger(len) || len < 0) {
+			const error = new RangeError(`The value of "len" is out of range. It must be an integer. Received ${String(len)}`);
+			error.code = 'ERR_OUT_OF_RANGE';
+			throw error;
+		}
+		return len;
+	};
 	/* A Stats object: the fields plus the predicate methods Node code calls. `{ bigint: true }`
 	 * answers the numeric fields as BigInts, as Node does; `dev` / `ino` are a constant pair
 	 * (std has no stable file identity on Windows), so a path's lstat and its open handle's
@@ -1550,7 +1561,7 @@ for (const name of ['dispose', 'asyncDispose']) {
 		linkSync: (existingPath, newPath) => raw.linkSync(existingPath, newPath),
 		realpathSync: (path) => raw.realpathSync(path),
 		readlinkSync: (path) => raw.readlinkSync(path),
-		truncateSync: (path, len = 0) => raw.truncateSync(path, Number(len) || 0),
+		truncateSync: (path, len = 0) => raw.truncateSync(path, truncateLength(len)),
 		utimesSync(path, atime, mtime) {
 			const millis = (value) => value instanceof Date ? value.getTime() : Number(value) * 1000;
 			raw.utimesSync(path, millis(atime), millis(mtime));
@@ -1746,7 +1757,7 @@ for (const name of ['dispose', 'asyncDispose']) {
 		return written;
 	});
 	fs.fstatSync = coded((fd, options) => fs.statSync(pathOf(fd), options));
-	fs.ftruncateSync = coded((fd, len = 0) => raw.truncateSync(pathOf(fd), Number(len) || 0));
+	fs.ftruncateSync = coded((fd, len = 0) => raw.truncateSync(pathOf(fd), truncateLength(len)));
 
 	/* createReadStream: an EventEmitter paging the file through ranged reads, one chunk per
 	 * macrotask, honouring start/end/highWaterMark, pause/resume and destroy. */
@@ -1968,7 +1979,7 @@ for (const name of ['dispose', 'asyncDispose']) {
 			return promised(() => fs.utimesSync(pathOf(this.fd), atime, mtime))();
 		}
 		truncate(length = 0) {
-			return promised(() => raw.truncateSync(pathOf(this.fd), Number(length) || 0))();
+			return promised(() => raw.truncateSync(pathOf(this.fd), truncateLength(length)))();
 		}
 		sync() {
 			return Promise.resolve();

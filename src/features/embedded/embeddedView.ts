@@ -229,7 +229,9 @@ export class EmbeddedView {
 			this.render();
 		} catch (error) {
 			if (this.disposed) return;
-			if (this.result) this.liveText.textContent = this.badgeFor(this.result);
+			// The diff already on screen stays: the badge names it, not the inspector
+			// badge of a view that is no longer what is shown.
+			this.liveText.textContent = this.diffState ? `Diff vs ${basename(this.diffState.targetPath)}` : this.result ? this.badgeFor(this.result) : '';
 			notify('error', `Compare failed: ${String(error)}`);
 		}
 	}
@@ -786,7 +788,9 @@ export class EmbeddedView {
 			update();
 		};
 
-		resetBtn.addEventListener('click', () => applyVal(BigInt(reg.resetValue >>> 0)));
+		// The reset value is the register's own width, 64 bits included — `>>> 0` kept
+		// only its low 32.
+		resetBtn.addEventListener('click', () => applyVal(BigInt(reg.resetValue)));
 
 		const update = () => {
 			this.svdDecodeInput = input.value;
@@ -797,17 +801,20 @@ export class EmbeddedView {
 				return;
 			}
 			binStrip.textContent = `BIN (${reg.size || 32}b): ${fmtBinary(val, reg.size || 32)}`;
+			const hexOf = (value: bigint): string => `0x${value.toString(16).toUpperCase()}`;
 			const rows = reg.fields.map((f) => {
-				const width = Math.max(1, Math.min(32, f.bitWidth));
-				const mask = (1n << BigInt(width)) - 1n;
+				// A field spans its own width, up to the register's 64 bits: clamped at
+				// 32 before, a wider field decoded only its low half.
+				const width = Math.max(1, Math.min(64, f.bitWidth));
+				const mask = width >= 64 ? (1n << 64n) - 1n : (1n << BigInt(width)) - 1n;
 				const shift = BigInt(f.bitOffset);
-				const fval = Number((val >> shift) & mask);
-				const msb = f.bitOffset + Math.max(0, width - 1);
+				const fval = (val >> shift) & mask;
+				const msb = f.bitOffset + width - 1;
 				const range = width <= 1 ? `[${f.bitOffset}]` : `[${msb}:${f.bitOffset}]`;
-				const matched = f.enums.find((e) => e.value === fval);
+				const matched = f.enums.find((e) => BigInt(e.value) === fval);
 
-				const writeField = (nextFieldVal: number) => {
-					const clamped = BigInt(nextFieldVal) & mask;
+				const writeField = (nextFieldVal: bigint) => {
+					const clamped = nextFieldVal & mask;
 					const cleared = val & ~(mask << shift);
 					applyVal(cleared | (clamped << shift));
 				};
@@ -818,41 +825,44 @@ export class EmbeddedView {
 					for (const en of f.enums) {
 						const opt = el('option', '', [`${en.name} (${en.value})`]) as HTMLOptionElement;
 						opt.value = String(en.value);
-						if (en.value === fval) opt.selected = true;
+						if (BigInt(en.value) === fval) opt.selected = true;
 						sel.appendChild(opt);
 					}
 					if (!matched) {
-						const customOpt = el('option', '', [`0x${fval.toString(16).toUpperCase()} (${fval})`]) as HTMLOptionElement;
-						customOpt.value = String(fval);
+						const customOpt = el('option', '', [`${hexOf(fval)} (${fval})`]) as HTMLOptionElement;
+						customOpt.value = fval.toString();
 						customOpt.selected = true;
 						sel.prepend(customOpt);
 					}
-					sel.addEventListener('change', () => writeField(Number(sel.value)));
+					sel.addEventListener('change', () => writeField(BigInt(sel.value)));
 					editor = sel;
 				} else if (width === 1) {
 					const chk = el('input', 'emb-svd-field-check') as HTMLInputElement;
 					chk.type = 'checkbox';
-					chk.checked = fval !== 0;
+					chk.checked = fval !== 0n;
 					chk.setAttribute('aria-label', f.name);
-					chk.addEventListener('change', () => writeField(chk.checked ? 1 : 0));
+					chk.addEventListener('change', () => writeField(chk.checked ? 1n : 0n));
 					editor = el('label', 'emb-svd-check-wrap', [chk, el('span', '', [fval ? '1' : '0'])]);
 				} else {
 					const numInput = el('input', 'dbc-search emb-svd-field-input') as HTMLInputElement;
 					numInput.type = 'text';
-					numInput.value = `0x${fval.toString(16).toUpperCase()}`;
-					numInput.title = `Range: 0..${Number(mask)} (hex or dec)`;
+					numInput.value = hexOf(fval);
+					numInput.title = `Range: 0..${hexOf(mask)} (hex or dec)`;
 					numInput.addEventListener('change', () => {
 						const rawField = numInput.value.trim();
-						const parsed = rawField.startsWith('0x') || rawField.startsWith('0X')
-							? parseInt(rawField, 16)
-							: parseInt(rawField, 10);
-						if (Number.isFinite(parsed) && parsed >= 0) writeField(parsed);
-						else numInput.value = `0x${fval.toString(16).toUpperCase()}`;
+						let parsed: bigint | null = null;
+						try {
+							parsed = BigInt(rawField);
+						} catch {
+							parsed = null;
+						}
+						if (parsed !== null && parsed >= 0n) writeField(parsed);
+						else numInput.value = hexOf(fval);
 					});
 					editor = numInput;
 				}
 
-				return [f.name, range, `0x${fval.toString(16).toUpperCase()} (${fval})`, editor, f.description];
+				return [f.name, range, `${hexOf(fval)} (${fval})`, editor, f.description];
 			});
 			outHost.replaceChildren(this.table(['Field', 'Bits', 'Value', 'Edit / Enum', 'Description'], rows));
 		};

@@ -25,7 +25,6 @@ import type { WsSymbol } from '../../platform/ipc/search';
 
 import { onLocaleChange, t, tf, type LocaleKey } from '../../platform/i18n';
 import { highlightLine, extOf, isCommentOrStringAt, offsetInLines, wordAt } from '../../platform/highlight';
-import { KIND_ICONS } from './contextView';
 import { actionButton, el, icon, showContextMenu, type MenuEntry } from '../../platform/ui/index';
 
 import './definition.css';
@@ -357,27 +356,6 @@ export class DefinitionView {
 		return Math.min(end, lines.length - 1);
 	}
 
-	/** The header row: the kind's icon and caption, the name, copy action, and the file:line button. */
-	private buildHeader(subject: DefinitionSubject): HTMLElement {
-		const copyBtn = el('button', 'def-copy-btn', [icon('copy')]) as HTMLButtonElement;
-		copyBtn.type = 'button';
-		copyBtn.title = t('analysis.modules.copyPath');
-		copyBtn.addEventListener('click', () => copyText(`${subject.path}:${subject.line + 1}`));
-
-		const location = el('button', 'def-location') as HTMLButtonElement;
-		location.type = 'button';
-		location.textContent = `${splitDirAndBase(subject.path).file}:${subject.line + 1}`;
-		location.title = t('symbols.context.open');
-		location.addEventListener('click', () => this.onOpenDefinition?.(subject.path, subject.line + 1));
-		return el('div', 'def-title', [
-			icon(KIND_ICONS[subject.kind] ?? 'symbol-variable'),
-			el('span', 'def-name', [subject.name]),
-			el('span', 'def-kind', [subject.kind]),
-			location,
-			copyBtn
-		]);
-	}
-
 	/** Patch the rich metadata strip (`.ggs_sym` metrics, `.ggs_xc`/`.ggs_xr` ref counts,
 	 *  multi-definition switcher, and macro expansion) in place without disturbing code scroll. */
 	private paintMetaBar(): void {
@@ -491,7 +469,6 @@ export class DefinitionView {
 		this.headerInfo.textContent = summary;
 		this.headerInfo.title = `${summary} — ${t('symbols.context.open')}`;
 		this.headerInfo.hidden = false;
-		this.body.appendChild(this.buildHeader(this.subject));
 		this.metaHost = el('div', 'def-meta-host');
 		this.metaHost.hidden = true;
 		this.body.appendChild(this.metaHost);
