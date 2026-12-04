@@ -1,13 +1,13 @@
 // A file's history: the commits that touched it, newest first, as VS Code's Timeline lists
-// them - hash, subject, author, relative date - each opening the diff of that commit's version
-// against its parent's. The commits come from the backend's own `git log --follow` over the
-// path, so the list survives without any engine: it is the Source Control module's read.
+// them - hash, subject, author, relative date - with commit search/filtering, compare-any-two
+// revisions, compare-with-working-tree, copy hash, and open-at-revision actions.
 
 import { fileLog, type HistoryEntry } from '../../platform/ipc/scm';
+import { writeText } from '@tauri-apps/plugin-clipboard-manager';
 
 import type { DiffRequest } from '../editor/types';
 import type { BlameLine } from './types';
-import { basename, el, icon, toPosix } from '../../platform/ui/index';
+import { basename, el, icon, notify, toPosix } from '../../platform/ui/index';
 
 
 /** The commits that touched `relativePath` (repo-relative, posix), newest first. A null
@@ -26,10 +26,15 @@ export function relativeDate(seconds: number, now = Date.now()): string {
 	return new Date(seconds * 1000).toLocaleDateString();
 }
 
-/** The history tab's contents: a list of commits for one file. */
+/** The history tab's contents: searchable list of commits for one file, with two-revision diffing. */
 export class FileHistoryView {
 	private readonly list: HTMLElement;
-	/** A row was clicked: the diff of the file at that commit against its parent. */
+	private readonly countBadge: HTMLElement;
+	private readonly compareBanner: HTMLElement;
+	private entries: HistoryEntry[] = [];
+	private filter = '';
+	private pinnedBase: HistoryEntry | null = null;
+	/** A row was clicked: the diff of the file at that commit against its parent (or pinned base). */
 	onOpenDiff: ((diff: DiffRequest) => void) | null = null;
 	/** The file at that commit, read-only. */
 	onOpenRevision: ((revision: string, path: string, title: string) => void) | null = null;
@@ -37,7 +42,31 @@ export class FileHistoryView {
 	constructor(container: HTMLElement, private readonly repo: string, private readonly path: string) {
 		container.classList.add('file-history');
 		const relative = toPosix(path);
-		container.appendChild(el('div', 'file-history-header', [icon('history'), el('span', 'label', [basename(relative)]), el('span', 'description', [relative])]));
+		this.countBadge = el('span', 'description', ['']);
+		const searchInput = el('input', 'input') as HTMLInputElement;
+		searchInput.type = 'text';
+		searchInput.placeholder = 'Filter by message, author, or hash…';
+		searchInput.spellcheck = false;
+		searchInput.addEventListener('input', () => {
+			this.filter = searchInput.value.trim().toLowerCase();
+			this.render();
+		});
+		searchInput.addEventListener('keydown', (e) => e.stopPropagation());
+		const refreshBtn = el('button', 'action-btn', [icon('refresh')]) as HTMLButtonElement;
+		refreshBtn.title = 'Refresh history';
+		refreshBtn.addEventListener('click', () => void this.load());
+		container.appendChild(el('div', 'file-history-header', [
+			icon('history'),
+			el('span', 'label', [basename(relative)]),
+			el('span', 'description', [relative]),
+			this.countBadge,
+			refreshBtn
+		]));
+		const filterBar = el('div', 'file-history-header', [searchInput]);
+		container.appendChild(filterBar);
+		this.compareBanner = el('div', 'file-history-header');
+		this.compareBanner.hidden = true;
+		container.appendChild(this.compareBanner);
 		this.list = el('div', 'file-history-list');
 		this.list.appendChild(el('div', 'file-history-empty', ['Loading history…']));
 		container.appendChild(this.list);
@@ -52,43 +81,119 @@ export class FileHistoryView {
 			this.list.replaceChildren(el('div', 'file-history-empty', [String(error)]));
 			return;
 		}
-		this.render(entries);
+		this.entries = entries;
+		this.render();
 	}
 
-	private render(entries: HistoryEntry[]): void {
+	private renderCompareBanner(): void {
+		if (!this.pinnedBase) {
+			this.compareBanner.hidden = true;
+			this.compareBanner.replaceChildren();
+			return;
+		}
+		this.compareBanner.hidden = false;
+		const clearBtn = el('button', 'action-btn', [icon('close')]) as HTMLButtonElement;
+		clearBtn.title = 'Cancel compare selection';
+		clearBtn.addEventListener('click', () => {
+			this.pinnedBase = null;
+			this.render();
+		});
+		this.compareBanner.replaceChildren(
+			icon('diff'),
+			el('span', 'label', [`Base: ${this.pinnedBase.hash.slice(0, 8)} — click another commit to compare`]),
+			clearBtn
+		);
+	}
+
+	private render(): void {
+		this.renderCompareBanner();
 		this.list.innerHTML = '';
-		if (entries.length === 0) {
-			this.list.appendChild(el('div', 'file-history-empty', ['No commits touch this file.']));
+		const filtered = this.filter === ''
+			? this.entries
+			: this.entries.filter((e) =>
+				e.message.toLowerCase().includes(this.filter) ||
+				e.author.toLowerCase().includes(this.filter) ||
+				e.hash.toLowerCase().includes(this.filter)
+			);
+		this.countBadge.textContent = this.entries.length === filtered.length
+			? `(${this.entries.length})`
+			: `(${filtered.length} / ${this.entries.length})`;
+		if (filtered.length === 0) {
+			this.list.appendChild(el('div', 'file-history-empty', [
+				this.entries.length === 0 ? 'No commits touch this file.' : 'No matching commits.'
+			]));
 			return;
 		}
 		const relative = toPosix(this.path);
-		// The revision sides read the file under the path it carried at that commit: a
-		// rename's earlier commits hold it at the old name, where the current path does
-		// not exist. An entry naming no path (an older backend) falls back to the path
-		// the history was opened for, and a parent missing from the list falls back to
-		// its child's.
 		const pathAt = (revision: string | undefined, fallback: string): string =>
-			entries.find((entry) => entry.hash === revision)?.path || fallback;
-		for (const entry of entries) {
-			const path = entry.path || relative;
+			this.entries.find((entry) => entry.hash === revision)?.path || fallback;
+
+		for (const entry of filtered) {
+			const entryPath = entry.path || relative;
 			const parent = entry.parents[0];
-			const row = el('div', 'row file-history-row', [
+			const isPinned = this.pinnedBase?.hash === entry.hash;
+			const copyBtn = el('button', 'action-btn', [icon('copy')]) as HTMLButtonElement;
+			copyBtn.title = `Copy commit hash (${entry.hash.slice(0, 8)})`;
+			copyBtn.addEventListener('click', (e) => {
+				e.stopPropagation();
+				void writeText(entry.hash).then(() => notify('info', `Copied ${entry.hash.slice(0, 8)}`), () => undefined);
+			});
+			const pinBtn = el('button', 'action-btn' + (isPinned ? ' active' : ''), [icon('git-compare')]) as HTMLButtonElement;
+			pinBtn.title = isPinned ? 'Unpin compare base' : 'Select as base commit for two-revision diff';
+			pinBtn.addEventListener('click', (e) => {
+				e.stopPropagation();
+				this.pinnedBase = isPinned ? null : entry;
+				this.render();
+			});
+			const worktreeBtn = el('button', 'action-btn', [icon('diff')]) as HTMLButtonElement;
+			worktreeBtn.title = 'Compare this revision with working tree';
+			worktreeBtn.addEventListener('click', (e) => {
+				e.stopPropagation();
+				this.onOpenDiff?.({
+					id: `history-wt:${entry.hash}:${entryPath}`,
+					title: `${basename(entryPath)} (${entry.hash.slice(0, 8)} ↔ Working Tree)`,
+					left: { revision: entry.hash, path: entryPath, label: entry.hash.slice(0, 8), exists: true },
+					right: { revision: '*', path: relative, label: 'Working Tree', exists: true }
+				});
+			});
+			const openRevBtn = el('button', 'action-btn', [icon('go-to-file')]) as HTMLButtonElement;
+			openRevBtn.title = 'Open file at this revision (read-only)';
+			openRevBtn.addEventListener('click', (e) => {
+				e.stopPropagation();
+				this.onOpenRevision?.(entry.hash, entryPath, `${basename(entryPath)} @ ${entry.hash.slice(0, 8)}`);
+			});
+
+			const row = el('div', 'row file-history-row' + (isPinned ? ' selected' : ''), [
 				el('span', 'file-history-hash', [entry.hash.slice(0, 8)]),
 				el('span', 'file-history-message', [entry.message]),
-				el('span', 'file-history-meta', [`${entry.author} · ${relativeDate(entry.date)}`])
+				el('span', 'file-history-meta', [`${entry.author} · ${relativeDate(entry.date)}`]),
+				el('span', 'actions', [pinBtn, worktreeBtn, openRevBtn, copyBtn])
 			]);
 			row.title = `${entry.hash}\n${entry.message}\n${entry.author}, ${new Date(entry.date * 1000).toLocaleString()}`;
 			row.addEventListener('click', () => {
+				if (this.pinnedBase && this.pinnedBase.hash !== entry.hash) {
+					const base = this.pinnedBase;
+					const basePath = base.path || relative;
+					this.pinnedBase = null;
+					this.render();
+					this.onOpenDiff?.({
+						id: `history-pair:${base.hash}:${entry.hash}:${entryPath}`,
+						title: `${basename(entryPath)} (${base.hash.slice(0, 8)} ↔ ${entry.hash.slice(0, 8)})`,
+						left: { revision: base.hash, path: basePath, label: base.hash.slice(0, 8), exists: true },
+						right: { revision: entry.hash, path: entryPath, label: entry.hash.slice(0, 8), exists: true }
+					});
+					return;
+				}
 				this.onOpenDiff?.({
-					id: `history:${entry.hash}:${path}`,
-					title: `${basename(path)} (${entry.hash.slice(0, 8)})`,
-					left: { revision: parent ?? entry.hash, path: parent ? pathAt(parent, path) : path, label: parent ? parent.slice(0, 8) : 'empty', exists: parent !== undefined },
-					right: { revision: entry.hash, path, label: entry.hash.slice(0, 8), exists: true }
+					id: `history:${entry.hash}:${entryPath}`,
+					title: `${basename(entryPath)} (${entry.hash.slice(0, 8)})`,
+					left: { revision: parent ?? entry.hash, path: parent ? pathAt(parent, entryPath) : entryPath, label: parent ? parent.slice(0, 8) : 'empty', exists: parent !== undefined },
+					right: { revision: entry.hash, path: entryPath, label: entry.hash.slice(0, 8), exists: true }
 				});
 			});
 			row.addEventListener('contextmenu', (event) => {
 				event.preventDefault();
-				this.onOpenRevision?.(entry.hash, path, `${basename(path)} @ ${entry.hash.slice(0, 8)}`);
+				this.onOpenRevision?.(entry.hash, entryPath, `${basename(entryPath)} @ ${entry.hash.slice(0, 8)}`);
 			});
 			this.list.appendChild(row);
 		}

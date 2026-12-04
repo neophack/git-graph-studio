@@ -58,7 +58,7 @@ export function parseConflicts(text: string): Conflict[] {
 	return conflicts;
 }
 
-export type ConflictChoice = 'ours' | 'theirs' | 'both';
+export type ConflictChoice = 'ours' | 'theirs' | 'both' | 'both-theirs-first' | 'base';
 
 
 /** The line the CodeMirror document range of a conflict maps to. */
@@ -69,20 +69,41 @@ function lineRange(view: EditorView, conflict: Conflict): { from: number; to: nu
 	return { from, to };
 }
 
+function replacementForConflict(view: EditorView, conflict: Conflict, choice: ConflictChoice): string {
+	const doc = view.state.doc;
+	const block = (from: number, to: number) => (from > to ? '' : view.state.sliceDoc(doc.line(from).from, doc.line(to).to));
+	const ours = block(conflict.start + 1, (conflict.baseSeparator ?? conflict.separator) - 1);
+	const theirs = block(conflict.separator + 1, conflict.end - 1);
+	if (choice === 'ours') return ours;
+	if (choice === 'theirs') return theirs;
+	if (choice === 'base') {
+		return conflict.baseSeparator !== null ? block(conflict.baseSeparator + 1, conflict.separator - 1) : ours;
+	}
+	if (choice === 'both-theirs-first') return [theirs, ours].filter((part) => part !== '').join('\n');
+	return [ours, theirs].filter((part) => part !== '').join('\n');
+}
+
 /** Apply a choice to a conflict in the editor: replace the whole block (markers included) with
  *  the chosen lines. Returns false when the block no longer matches (the file changed). */
 export function applyChoice(view: EditorView, conflict: Conflict, choice: ConflictChoice): boolean {
 	const doc = view.state.doc;
 	if (conflict.end > doc.lines) return false;
-	// A side the merge already resolved away has no lines — an empty replacement, never an
-	// inverted range (sliceDoc would throw on start > end).
-	const block = (from: number, to: number) => (from > to ? '' : view.state.sliceDoc(doc.line(from).from, doc.line(to).to));
-	const ours = block(conflict.start + 1, (conflict.baseSeparator ?? conflict.separator) - 1);
-	const theirs = block(conflict.separator + 1, conflict.end - 1);
-	const replacement = choice === 'ours' ? ours : choice === 'theirs' ? theirs : [ours, theirs].filter((part) => part !== '').join('\n');
+	const replacement = replacementForConflict(view, conflict, choice);
 	const { from, to } = lineRange(view, conflict);
 	view.dispatch({ changes: { from, to, insert: replacement } });
 	return true;
+}
+
+/** Resolve every conflict in the document in a single undoable transaction. */
+export function applyAllChoices(view: EditorView, choice: ConflictChoice): number {
+	const conflicts = parseConflicts(view.state.doc.toString());
+	if (conflicts.length === 0) return 0;
+	const changes = conflicts.map((conflict) => {
+		const { from, to } = lineRange(view, conflict);
+		return { from, to, insert: replacementForConflict(view, conflict, choice) };
+	});
+	view.dispatch({ changes });
+	return conflicts.length;
 }
 
 /** The conflict at (or around) a 1-based line, or null. */
@@ -95,12 +116,12 @@ export function conflictAt(conflicts: Conflict[], line: number): Conflict | null
  *  line as the document stands in that moment, so a widget whose conflict was resolved by a
  *  neighbouring action simply answers nothing. */
 class ConflictActionsWidget extends WidgetType {
-	constructor(readonly startLine: number) {
+	constructor(readonly startLine: number, readonly hasBase: boolean) {
 		super();
 	}
 
 	eq(other: ConflictActionsWidget): boolean {
-		return other.startLine === this.startLine;
+		return other.startLine === this.startLine && other.hasBase === this.hasBase;
 	}
 
 	toDOM(view: EditorView): HTMLElement {
@@ -108,8 +129,10 @@ class ConflictActionsWidget extends WidgetType {
 		const actions: [ConflictChoice, string][] = [
 			['ours', t('merge.acceptCurrent')],
 			['theirs', t('merge.acceptIncoming')],
-			['both', t('merge.acceptBoth')]
+			['both', t('merge.acceptBoth')],
+			['both-theirs-first', 'Accept Incoming + Current']
 		];
+		if (this.hasBase) actions.push(['base', 'Accept Base']);
 		for (const [choice, label] of actions) {
 			const button = el('button', 'cm-conflict-action', [label]);
 			// A press must not move the editor's own focus into the widget.
@@ -169,7 +192,7 @@ function conflictDecorationsOf(doc: Text): DecorationSet {
 	};
 	for (const conflict of conflicts) {
 		const anchor = line(conflict.start).from;
-		ranges.push({ from: anchor, to: anchor, value: Decoration.widget({ widget: new ConflictActionsWidget(conflict.start), side: -1, block: true }) });
+		ranges.push({ from: anchor, to: anchor, value: Decoration.widget({ widget: new ConflictActionsWidget(conflict.start, conflict.baseSeparator !== null), side: -1, block: true }) });
 		lineDeco(conflict.start, 'cm-conflict-head cm-conflict-ours-head');
 		const oursEnd = (conflict.baseSeparator ?? conflict.separator) - 1;
 		for (let n = conflict.start + 1; n <= oursEnd; n++) lineDeco(n, 'cm-conflict-ours');
@@ -303,16 +326,31 @@ export class MergeToolbar {
 			this.render();
 			this.revealActive();
 		};
-		this.bar.append(
+		const chooseAll = (choice: ConflictChoice) => {
+			if (!this.view) return;
+			if (applyAllChoices(this.view, choice) > 0) this.update();
+		};
+		const buttons: HTMLElement[] = [
 			icon('git-merge'),
 			this.count,
 			this.button('‹', t('merge.prev'), () => step(-1)),
 			this.button('›', t('merge.next'), () => step(1)),
 			this.button(t('merge.keepOurs'), t('merge.keepOursHint'), () => choose('ours')),
 			this.button(t('merge.keepTheirs'), t('merge.keepTheirsHint'), () => choose('theirs')),
-			this.button(t('merge.keepBoth'), t('merge.keepBothHint'), () => choose('both')),
-			this.button(t('merge.markResolved'), t('merge.markResolvedHint'), () => void this.markResolved())
-		);
+			this.button(t('merge.keepBoth'), t('merge.keepBothHint'), () => choose('both'))
+		];
+		if (active?.baseSeparator !== null && active !== null) {
+			buttons.push(this.button('Keep Base', 'Accept diff3 common ancestor base', () => choose('base')));
+		}
+		if (this.conflicts.length > 1) {
+			buttons.push(
+				this.button('All Current', 'Accept Current for all conflicts (undoable)', () => chooseAll('ours')),
+				this.button('All Incoming', 'Accept Incoming for all conflicts (undoable)', () => chooseAll('theirs')),
+				this.button('All Both', 'Accept Both for all conflicts (undoable)', () => chooseAll('both'))
+			);
+		}
+		buttons.push(this.button(t('merge.markResolved'), t('merge.markResolvedHint'), () => void this.markResolved()));
+		this.bar.append(...buttons);
 	}
 
 	/** Bring the active conflict's first marker line into the view: the selection lands on

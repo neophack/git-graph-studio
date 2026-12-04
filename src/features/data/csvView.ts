@@ -16,13 +16,14 @@
 // editor swap — the same swap a CAN trace's Text button drives, and the same one-button
 // journey back). Ctrl+F over the table is the text form's business.
 
+import { writeText } from '@tauri-apps/plugin-clipboard-manager';
 import { type CsvCellValue, type CsvCount, type CsvOpenResult, type CsvRowLine, type CsvSort, csvClose, csvCount, csvOpen, csvRows, csvSeries } from '../../platform/ipc/csv';
 import { attachPageKeys, attachWheel, type Disposable } from '../../scroll/input';
 import { ScrollModel } from '../../scroll/model';
 import { Scrollbar } from '../../scroll/scrollbar';
 import { attachTouchScroll, canCoarsePointer } from '../../scroll/touch';
 import { CsvPlot, plotSeriesCls } from './csvPlot';
-import { basename, el, icon } from '../../platform/ui/index';
+import { basename, el, icon, notify } from '../../platform/ui/index';
 import { t, tf } from '../../platform/i18n';
 
 /** Fixed row height keeps the scroll math allocation-free (shell.css `.csv-row`). */
@@ -81,16 +82,21 @@ export class CsvView {
 	private readonly progressFill: HTMLElement;
 	private readonly banner: HTMLElement;
 	private readonly pathChip: HTMLElement;
-	/** The mode chips — Table and Plot, a pressed state on the active one. */
+	/** The mode chips — Table, Plot, and Stats, a pressed state on the active one. */
 	private readonly tableChip: HTMLButtonElement;
 	private readonly plotChip: HTMLButtonElement;
+	private readonly statsChip: HTMLButtonElement;
 	private readonly textButton: HTMLButtonElement;
-	/** The table pane and its pieces; the plot pane lives beside it, shown by mode. */
+	/** The table pane and its pieces; the plot & stats panes live beside it, shown by mode. */
 	private readonly tablePane: HTMLElement;
 	private readonly emptyHint: HTMLElement;
 	private readonly headWrap: HTMLElement;
 	/** The plot pane and its controls. */
 	private readonly plotPane: HTMLElement;
+	/** The column statistics summary pane. */
+	private readonly statsPane: HTMLElement;
+	private readonly statsBody: HTMLElement;
+	private statsGen = 0;
 	private readonly xSelect: HTMLSelectElement;
 	private readonly yChips: HTMLElement;
 	private readonly plotReset: HTMLButtonElement;
@@ -129,8 +135,8 @@ export class CsvView {
 	private readonly pageKeys: Disposable;
 	private readonly touchScroll: Disposable;
 
-	/* plot state */
-	private mode: 'table' | 'plot' = 'table';
+	/* plot & stats state */
+	private mode: 'table' | 'plot' | 'stats' = 'table';
 	/** The x axis: `null` = the row's own position; else a numeric column index. */
 	private xCol: number | null = null;
 	/** The selected y columns, in pick order — the series' palette order. */
@@ -151,8 +157,11 @@ export class CsvView {
 		this.tableChip.title = t('csv.table.title');
 		this.plotChip = el('button', 'button secondary csv-mode-chip', [icon('graph-line'), ` ${t('csv.plot')}`]) as HTMLButtonElement;
 		this.plotChip.title = t('csv.plot.title');
+		this.statsChip = el('button', 'button secondary csv-mode-chip', [icon('pulse'), ' Stats']) as HTMLButtonElement;
+		this.statsChip.title = 'Per-column statistics summary (min, max, mean, sum, distinct)';
 		this.tableChip.addEventListener('click', () => this.setMode('table'));
 		this.plotChip.addEventListener('click', () => this.setMode('plot'));
+		this.statsChip.addEventListener('click', () => this.setMode('stats'));
 		this.textButton = el('button', 'button secondary can-text', [icon('edit'), ` ${t('csv.text')}`]) as HTMLButtonElement;
 		this.textButton.title = t('csv.text.title');
 		this.textButton.addEventListener('click', () => options.onEditText?.());
@@ -161,7 +170,7 @@ export class CsvView {
 		this.live = el('span', 'can-live can-live-parsing', [this.liveDot, this.liveText]);
 		this.progressFill = el('i');
 		this.progress = el('div', 'can-progress', [this.progressFill]);
-		const toolbar = el('div', 'hex-toolbar can-toolbar csv-toolbar', [this.pathChip, this.tableChip, this.plotChip, this.live, this.textButton]);
+		const toolbar = el('div', 'hex-toolbar can-toolbar csv-toolbar', [this.pathChip, this.tableChip, this.plotChip, this.statsChip, this.live, this.textButton]);
 		// The table pane: the header row (horizontally synced with the body's scroll) over
 		// the virtual-scroll viewport.
 		this.headWrap = el('div', 'csv-head-wrap');
@@ -205,8 +214,13 @@ export class CsvView {
 			this.plotHint,
 			this.plotHost
 		]);
-		this.root = el('div', 'can-view csv-view', [toolbar, this.progress, this.tablePane, this.plotPane]);
+		this.statsBody = el('div', 'csv-stats-body');
+		this.statsBody.style.cssText = 'flex:1;min-height:0;overflow:auto;padding:12px 16px;';
+		this.statsPane = el('div', 'csv-stats-pane', [this.statsBody]);
+		this.statsPane.style.cssText = 'display:flex;flex-direction:column;flex:1;min-height:0;';
+		this.root = el('div', 'can-view csv-view', [toolbar, this.progress, this.tablePane, this.plotPane, this.statsPane]);
 		this.plotPane.hidden = true;
+		this.statsPane.hidden = true;
 		this.root.addEventListener('keydown', (event) => {
 			// Ctrl+F has no table find: the text form is where the file's text is searched.
 			if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === 'f') {
@@ -235,15 +249,18 @@ export class CsvView {
 
 	/* ---------- modes ---------- */
 
-	private setMode(mode: 'table' | 'plot'): void {
+	private setMode(mode: 'table' | 'plot' | 'stats'): void {
 		if (this.mode === mode) return;
 		this.mode = mode;
 		this.syncModeChips();
 		this.tablePane.hidden = mode !== 'table';
 		this.plotPane.hidden = mode !== 'plot';
+		this.statsPane.hidden = mode !== 'stats';
 		if (mode === 'plot') {
 			this.mountPlot();
 			void this.fetchSeries();
+		} else if (mode === 'stats') {
+			void this.computeStats();
 		} else {
 			this.layout();
 		}
@@ -254,6 +271,8 @@ export class CsvView {
 		this.tableChip.setAttribute('aria-pressed', String(this.mode === 'table'));
 		this.plotChip.classList.toggle('can-chip-on', this.mode === 'plot');
 		this.plotChip.setAttribute('aria-pressed', String(this.mode === 'plot'));
+		this.statsChip.classList.toggle('can-chip-on', this.mode === 'stats');
+		this.statsChip.setAttribute('aria-pressed', String(this.mode === 'stats'));
 	}
 
 	private setLive(text: string): void {
@@ -501,7 +520,19 @@ export class CsvView {
 	}
 
 	private renderRow(index: number, line: CsvRowLine): HTMLElement {
-		const cells: HTMLElement[] = [el('span', 'csv-no csv-cell', [String(line.index + 1)])];
+		const noCell = el('span', 'csv-no csv-cell', [String(line.index + 1)]);
+		noCell.title = 'Click to copy row as CSV';
+		noCell.style.cursor = 'pointer';
+		noCell.addEventListener('click', () => {
+			const csvLine = line.cells
+				.map((v) => {
+					const s = typeof v === 'number' ? fmtCell(v) : v;
+					return s.includes(',') || s.includes('"') || s.includes('\n') ? `"${s.replace(/"/g, '""')}"` : s;
+				})
+				.join(',');
+			void writeText(csvLine).then(() => notify('info', `Copied row ${line.index + 1}`));
+		});
+		const cells: HTMLElement[] = [noCell];
 		line.cells.forEach((value, c) => cells.push(this.renderCell(value, this.columns[c]?.numeric === true)));
 		const row = el('div', 'csv-row', cells);
 		row.dataset.row = String(index);
@@ -511,8 +542,116 @@ export class CsvView {
 	private renderCell(value: CsvCellValue, numeric: boolean): HTMLElement {
 		const text = typeof value === 'number' ? fmtCell(value) : value;
 		const cell = el('span', 'csv-cell' + (numeric ? ' csv-cell-num' : ''), [text]);
-		if (text.length > 24) cell.title = text;
+		cell.title = text.length > 24 ? `${text} (double-click to copy)` : 'Double-click to copy';
+		cell.addEventListener('dblclick', () => {
+			void writeText(text).then(() => notify('info', 'Copied cell value'));
+		});
 		return cell;
+	}
+
+	/* ---------- column statistics summary ---------- */
+
+	private async computeStats(): Promise<void> {
+		const doc = this.doc;
+		if (!doc || this.disposed) return;
+		const gen = ++this.statsGen;
+		const sampleCap = Math.min(this.parsed, 5000);
+		if (sampleCap === 0 || this.columns.length === 0) {
+			this.statsBody.replaceChildren(el('div', 'csv-empty', ['No rows parsed yet.']));
+			return;
+		}
+		this.statsBody.replaceChildren(el('div', 'csv-empty', [`Computing column statistics over ${sampleCap.toLocaleString()} rows…`]));
+		const colCount = this.columns.length;
+		const acc = Array.from({ length: colCount }, (_, i) => ({
+			name: this.columnName(i),
+			numeric: this.columns[i]?.numeric === true,
+			nonEmpty: 0,
+			empty: 0,
+			numCount: 0,
+			min: Infinity,
+			max: -Infinity,
+			sum: 0,
+			distinct: new Set<string>(),
+			distinctCapped: false,
+			sample: ''
+		}));
+		try {
+			for (let start = 0; start < sampleCap; start += MAX_WINDOW) {
+				if (gen !== this.statsGen || this.disposed) return;
+				const end = Math.min(sampleCap, start + MAX_WINDOW);
+				const batch = await csvRows(doc.docId, start, end, null);
+				for (const row of batch) {
+					for (let c = 0; c < colCount; c++) {
+						const val = row.cells[c];
+						const s = acc[c]!;
+						if (val === undefined || val === null || val === '') {
+							s.empty++;
+							continue;
+						}
+						s.nonEmpty++;
+						const str = typeof val === 'number' ? fmtCell(val) : String(val);
+						if (!s.sample) s.sample = str;
+						if (s.distinct.size < 2000) s.distinct.add(str);
+						else s.distinctCapped = true;
+						const num = typeof val === 'number' ? val : Number(val);
+						if (Number.isFinite(num) && str.trim() !== '') {
+							s.numCount++;
+							if (num < s.min) s.min = num;
+							if (num > s.max) s.max = num;
+							s.sum += num;
+						}
+					}
+				}
+			}
+		} catch (error) {
+			if (gen !== this.statsGen || this.disposed) return;
+			this.statsBody.replaceChildren(el('div', 'can-error', [String(error)]));
+			return;
+		}
+		if (gen !== this.statsGen || this.disposed) return;
+
+		const headers = ['Column', 'Type', 'Non-Empty', 'Empty', 'Distinct', 'Min', 'Max', 'Mean', 'Sum', 'Sample'];
+		const dataRows = acc.map((s) => {
+			const hasNum = s.numCount > 0 && (s.numeric || s.numCount === s.nonEmpty);
+			const fmtNum = (n: number) => (Math.abs(n) >= 1e6 || (Math.abs(n) > 0 && Math.abs(n) < 1e-4) ? n.toExponential(4) : Number(n.toFixed(4)).toString());
+			return [
+				s.name,
+				hasNum ? 'Numeric' : 'Text',
+				s.nonEmpty.toLocaleString(),
+				s.empty.toLocaleString(),
+				s.distinctCapped ? '2000+' : s.distinct.size.toLocaleString(),
+				hasNum ? fmtNum(s.min) : '—',
+				hasNum ? fmtNum(s.max) : '—',
+				hasNum ? fmtNum(s.sum / s.numCount) : '—',
+				hasNum ? fmtNum(s.sum) : '—',
+				s.sample.length > 32 ? `${s.sample.slice(0, 32)}…` : s.sample || '—'
+			];
+		});
+
+		const refreshBtn = el('button', 'button secondary', [icon('refresh'), ' Refresh']) as HTMLButtonElement;
+		refreshBtn.type = 'button';
+		refreshBtn.addEventListener('click', () => void this.computeStats());
+		const copyBtn = el('button', 'button secondary', [icon('copy'), ' Copy CSV']) as HTMLButtonElement;
+		copyBtn.type = 'button';
+		copyBtn.addEventListener('click', () => {
+			const csv = [headers.join(','), ...dataRows.map((r) => r.map((c) => (c.includes(',') ? `"${c.replace(/"/g, '""')}"` : c)).join(','))].join('\n');
+			void writeText(csv).then(() => notify('info', 'Copied column statistics as CSV'));
+		});
+		const note = el('span', '', [
+			sampleCap < this.parsed
+				? `Sampled first ${sampleCap.toLocaleString()} of ${this.parsed.toLocaleString()} rows · ${colCount} columns`
+				: `Exact statistics across all ${sampleCap.toLocaleString()} rows · ${colCount} columns`
+		]);
+		const bar = el('div', '', [note, refreshBtn, copyBtn]);
+		bar.style.cssText = 'display:flex;align-items:center;gap:8px;margin-bottom:10px;font-size:12px;';
+		note.style.marginRight = 'auto';
+
+		const table = el('table', 'emb-table', [
+			el('thead', '', [el('tr', '', headers.map((h) => el('th', '', [h])))]),
+			el('tbody', '', dataRows.map((r) => el('tr', '', r.map((c) => el('td', '', [c])))))
+		]);
+		const wrap = el('div', 'emb-table-wrap', [table]);
+		this.statsBody.replaceChildren(bar, wrap);
 	}
 
 	/* ---------- the plot ---------- */

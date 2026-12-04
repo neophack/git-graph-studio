@@ -3,9 +3,10 @@
 // versions, and the sync actions (copy to the other side, delete) that flow through the same
 // filesystem commands the Explorer uses.
 
-import { createFolder, type FileContents, deletePath, fileProbe, readFile, writeFile } from '../../platform/ipc/fs';
+import { copyInto, createFolder, type FileContents, deletePath, fileProbe, readFile, writeFile } from '../../platform/ipc/fs';
 import { compareDirs } from '../../platform/ipc/search';
 import { scmDiff } from '../../platform/ipc/scm';
+import { writeText } from '@tauri-apps/plugin-clipboard-manager';
 import type { EditorView } from '@codemirror/view';
 import type { TextDiffView } from '../editor/types';
 
@@ -14,7 +15,7 @@ import { loadDiffView, loadHexCompare, loadTextEditor } from '../../platform/laz
 import type { HexCompareView } from '../viewers/types';
 
 import { tf } from '../../platform/i18n';
-import { basename, confirmDialog, dirname, el, icon, joinPath, notify, showContextMenu, type MenuEntry } from '../../platform/ui/index';
+import { confirmDialog, dirname, el, icon, joinPath, notify, showContextMenu, type MenuEntry } from '../../platform/ui/index';
 
 import type { DirDiffEntry } from '../../platform/ipc/search';
 export type { DirDiffEntry };
@@ -35,10 +36,12 @@ export class FolderCompareView {
 	private readonly right: string;
 	private entries: DirDiffEntry[] = [];
 	private filter = '';
+	private statusFilter: 'all' | DirDiffEntry['status'] = 'all';
 	private filterTimer: ReturnType<typeof setTimeout> | null = null;
 	private renderLimit = FC_RENDER_PAGE;
 	private hideSame = true;
 	private selected: string | null = null;
+	private summaryBar: HTMLElement | null = null;
 	private loading = false;
 	/** The currently shown file's diff: both texts (a text file), or the hex comparison of
 	 *  two binaries - whichever the chosen file asked for. */
@@ -96,7 +99,11 @@ export class FolderCompareView {
 	private visibleEntries(): DirDiffEntry[] {
 		const query = this.filter.toLowerCase();
 		return this.entries.filter((entry) => {
-			if (this.hideSame && entry.status === 'same') return false;
+			if (this.statusFilter !== 'all') {
+				if (entry.status !== this.statusFilter) return false;
+			} else if (this.hideSame && entry.status === 'same') {
+				return false;
+			}
 			return query === '' || entry.path.toLowerCase().includes(query);
 		});
 	}
@@ -117,7 +124,11 @@ export class FolderCompareView {
 		if (!this.headerElement) {
 			this.headerElement = this.header();
 			this.pane.appendChild(this.headerElement);
+			this.summaryBar = el('div', 'fc-controls');
+			this.summaryBar.style.cssText = 'padding:4px 10px;border-bottom:1px solid var(--vscode-panel-border);gap:6px;flex-wrap:wrap;';
+			this.pane.appendChild(this.summaryBar);
 		}
+		this.renderSummaryBar();
 		this.pane.querySelector(':scope > .fc-body')?.remove();
 		const body = el('div', 'fc-body');
 		body.appendChild(this.list());
@@ -158,13 +169,91 @@ export class FolderCompareView {
 			hideSame.classList.toggle('active', this.hideSame);
 			this.render();
 		});
+		const syncLR = el('button', 'action-btn', [icon('arrow-right')]) as HTMLButtonElement;
+		syncLR.title = 'Sync all differing & left-only files Left → Right';
+		syncLR.addEventListener('click', () => void this.syncAll('lr'));
+		const syncRL = el('button', 'action-btn', [icon('arrow-left')]) as HTMLButtonElement;
+		syncRL.title = 'Sync all differing & right-only files Right → Left';
+		syncRL.addEventListener('click', () => void this.syncAll('rl'));
+		const exportBtn = el('button', 'action-btn', [icon('copy')]) as HTMLButtonElement;
+		exportBtn.title = 'Copy comparison report (Markdown)';
+		exportBtn.addEventListener('click', () => void this.copyReport());
 		const refresh = el('button', 'action-btn', [icon('refresh')]);
 		refresh.title = 'Refresh comparison';
 		refresh.addEventListener('click', () => void this.refresh());
 		return el('div', 'fc-header', [
 			el('div', 'fc-sides', [side('left', this.left), el('span', 'fc-vs', ['↔']), side('right', this.right)]),
-			el('div', 'fc-controls', [filter, hideSame, refresh])
+			el('div', 'fc-controls', [filter, hideSame, syncLR, syncRL, exportBtn, refresh])
 		]);
+	}
+
+	private renderSummaryBar(): void {
+		if (!this.summaryBar) return;
+		const counts = { different: 0, leftOnly: 0, rightOnly: 0, same: 0 };
+		for (const e of this.entries) counts[e.status]++;
+		const pills: [typeof this.statusFilter, string, number][] = [
+			['all', 'All', this.entries.length],
+			['different', 'Different', counts.different],
+			['leftOnly', 'Left Only', counts.leftOnly],
+			['rightOnly', 'Right Only', counts.rightOnly],
+			['same', 'Identical', counts.same]
+		];
+		this.summaryBar.replaceChildren(...pills.map(([key, label, count]) => {
+			const btn = el('button', 'button secondary' + (this.statusFilter === key ? ' active' : ''), [`${label} (${count})`]) as HTMLButtonElement;
+			btn.type = 'button';
+			btn.addEventListener('click', () => {
+				this.statusFilter = key;
+				this.renderLimit = FC_RENDER_PAGE;
+				this.render();
+			});
+			return btn;
+		}));
+	}
+
+	private async copyOneFile(from: string, to: string): Promise<void> {
+		const parent = dirname(to);
+		if (parent !== '') await createFolder(parent).catch(() => undefined);
+		const file = await readFile(from).catch(() => null);
+		if (file && file.contents !== null && !file.binary) {
+			await writeFile(to, file.contents, file.encoding, file.eol);
+			return;
+		}
+		await deletePath(to, true).catch(() => undefined);
+		await copyInto([from], parent || '.');
+	}
+
+	private async syncAll(direction: 'lr' | 'rl'): Promise<void> {
+		const targets = this.visibleEntries().filter((e) =>
+			direction === 'lr' ? (e.status === 'leftOnly' || e.status === 'different') : (e.status === 'rightOnly' || e.status === 'different')
+		);
+		if (targets.length === 0) { notify('info', 'No files to sync in current view.'); return; }
+		const label = direction === 'lr' ? 'Left → Right' : 'Right → Left';
+		const ok = await confirmDialog(`Copy ${targets.length} file(s) ${label}?`, 'Sync');
+		if (!ok) return;
+		let copied = 0;
+		for (const entry of targets) {
+			const from = joinPath(direction === 'lr' ? this.left : this.right, entry.path);
+			const to = joinPath(direction === 'lr' ? this.right : this.left, entry.path);
+			try { await this.copyOneFile(from, to); copied++; } catch (err) { notify('error', `${entry.path}: ${String(err)}`); }
+		}
+		this.onFilesChanged?.();
+		notify('info', `Synced ${copied} / ${targets.length} file(s) ${label}.`);
+		await this.refresh();
+	}
+
+	private async copyReport(): Promise<void> {
+		const visible = this.visibleEntries();
+		const lines = [
+			'# Folder Comparison Report',
+			'- Left: ' + this.left,
+			'- Right: ' + this.right,
+			'- Entries shown: ' + visible.length + ' / ' + this.entries.length,
+			'',
+			'| Status | Path | Size |',
+			'| --- | --- | --- |',
+			...visible.map((e) => '| ' + e.status + ' | ' + e.path + ' | ' + sizes(e) + ' |')
+		];
+		await writeText(lines.join('\n')).then(() => notify('info', 'Comparison report copied to clipboard.'), () => undefined);
 	}
 
 	private renderEntryRow(entry: DirDiffEntry): HTMLElement {
@@ -186,6 +275,18 @@ export class FolderCompareView {
 	private list(): HTMLElement {
 		const list = el('div', 'fc-list');
 		list.tabIndex = 0;
+		list.addEventListener('keydown', (event) => {
+			if (event.key !== 'ArrowDown' && event.key !== 'ArrowUp') return;
+			const visible = this.visibleEntries();
+			if (visible.length === 0) return;
+			event.preventDefault();
+			const cur = visible.findIndex((e) => e.path === this.selected);
+			const next = event.key === 'ArrowDown'
+				? Math.min(visible.length - 1, cur + 1)
+				: Math.max(0, cur <= 0 ? 0 : cur - 1);
+			this.selected = visible[next]!.path;
+			this.render();
+		});
 		if (this.loading) {
 			list.appendChild(el('div', 'fc-empty', ['Comparing folders…']));
 			return list;
@@ -223,19 +324,7 @@ export class FolderCompareView {
 		const rightPath = joinPath(this.right, entry.path);
 		const copy = async (from: string, to: string) => {
 			try {
-				const file = await readFile(from);
-				if (file.contents === null || file.binary) {
-					notify('warning', `${basename(from)} is binary; only text files can be copied.`);
-					return;
-				}
-				// A file in a folder the other side lacks (`src/new/x.txt` left-only) needs
-				// that folder first: `write_file` refuses to write into a missing parent.
-				const parent = dirname(to);
-				if (parent !== '') await createFolder(parent).catch(() => undefined);
-				// Written back in the file's own encoding and line endings, as the editor
-				// saves: without them `write_file` defaults to UTF-8/LF and the "copy"
-				// transcodes - the pair still differs on the next refresh.
-				await writeFile(to, file.contents, file.encoding, file.eol);
+				await this.copyOneFile(from, to);
 				this.onFilesChanged?.();
 				await this.refresh();
 			} catch (error) {
@@ -254,11 +343,8 @@ export class FolderCompareView {
 			}
 		};
 		const entries: MenuEntry[] = [];
-		// A known-binary `different` pair's copy could only hit the warning in `copy` —
-		// its entries disable (Delete stays); an unknown pair keeps them until a probe says.
-		const binaryPair = entry.status === 'different' && this.binaryPaths.has(entry.path);
-		if (entry.status !== 'rightOnly') entries.push({ label: 'Copy Left → Right', disabled: entry.status === 'same' || binaryPair, run: () => void copy(leftPath, rightPath) });
-		if (entry.status !== 'leftOnly') entries.push({ label: 'Copy Right → Left', disabled: entry.status === 'same' || binaryPair, run: () => void copy(rightPath, leftPath) });
+		if (entry.status !== 'rightOnly') entries.push({ label: 'Copy Left → Right', disabled: entry.status === 'same', run: () => void copy(leftPath, rightPath) });
+		if (entry.status !== 'leftOnly') entries.push({ label: 'Copy Right → Left', disabled: entry.status === 'same', run: () => void copy(rightPath, leftPath) });
 		entries.push('separator');
 		if (entry.status !== 'rightOnly') entries.push({ label: 'Delete Left File', run: () => void remove(leftPath) });
 		if (entry.status !== 'leftOnly') entries.push({ label: 'Delete Right File', run: () => void remove(rightPath) });
