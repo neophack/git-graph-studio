@@ -159,6 +159,11 @@ pub fn register_natives(context: &mut Context) -> JsResult<()> {
             NativeFunction::from_fn_ptr(core::process_cwd),
         ),
         (
+            "__ggsProcessChdir",
+            1,
+            NativeFunction::from_fn_ptr(core::process_chdir),
+        ),
+        (
             "__ggsProcessNow",
             0,
             NativeFunction::from_fn_ptr(core::process_now),
@@ -280,6 +285,16 @@ pub fn register_natives(context: &mut Context) -> JsResult<()> {
             "__ggsAesGcmCtr",
             4,
             NativeFunction::from_fn_ptr(core::aes_gcm_ctr),
+        ),
+        (
+            "__ggsAesCbc",
+            5,
+            NativeFunction::from_fn_ptr(core::aes_cbc_crypt),
+        ),
+        (
+            "__ggsAesCtr",
+            4,
+            NativeFunction::from_fn_ptr(core::aes_ctr_crypt),
         ),
         (
             "__ggsBase64Encode",

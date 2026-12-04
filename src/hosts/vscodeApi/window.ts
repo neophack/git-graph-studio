@@ -440,11 +440,15 @@ export function buildWindow(s: ShimState) {
 				const terminal: Record<string, unknown> = {
 					get name() { return name; },
 					creationOptions: options ?? {},
-					processId: Promise.resolve(undefined),
+					processId: sessionReady.then((id) => (id === null ? undefined : id)),
 					exitStatus: undefined as { code: number; reason?: number } | undefined,
 					state: { isInteractedWith: false },
 					shellIntegration: undefined,
 					sendText: (text: string, addNewLine = true) => {
+						if (!(terminal.state as { isInteractedWith: boolean }).isInteractedWith) {
+							(terminal.state as { isInteractedWith: boolean }).isInteractedWith = true;
+							terminalStateChanged.fire(terminal);
+						}
 						if (pty) {
 							pty.handleInput?.(addNewLine !== false ? `${text}\r` : text);
 							return;

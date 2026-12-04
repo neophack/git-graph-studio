@@ -1,9 +1,10 @@
 // The Node `fs` builtin over the workspace-confined host bridge: dirent shaping,
-// path resolution and the callback/promise forms.
+// path resolution, streaming read/write and the callback/promise forms.
 
 import { Buffer, encoder, type ShimHost } from './shared';
 import { callThrowsFn } from './shared';
 import { bufferToBase64, decodeBase64ToBuffer } from './crypto';
+import { EventEmitter } from './events';
 
 export function extensionRelative(path: string, host: ShimHost): string | null {
 	const normalized = path.replace(/\\/g, '/').replace(/^\.\//, '');
@@ -315,8 +316,144 @@ export function makeFs(host: ShimHost) {
 			if (text === undefined) return void cb(fsError('ENOENT', `no such file or directory, copy '${from}'`));
 			void host.bridge.request('fs.op', ['write', to, undefined, bufferToBase64(text)]).then(() => cb(null), (error) => cb(error as Error));
 		},
-		createReadStream: () => {
-			throw new Error('fs.createReadStream is not supported by this extension host');
+		createReadStream: (path: string, options?: string | { start?: number; end?: number; highWaterMark?: number; encoding?: string }) => {
+			const opts = typeof options === 'string' ? { encoding: options } : (options ?? {});
+			const chunkSize = Math.max(1, Number(opts.highWaterMark) || 64 * 1024);
+			const start = Math.max(0, Number(opts.start) || 0);
+			const end = opts.end === undefined ? Infinity : Number(opts.end);
+			let encoding = opts.encoding;
+			const stream = new EventEmitter() as EventEmitter & Record<PropertyKey, unknown>;
+			stream.readable = true;
+			stream.path = path;
+			stream.destroyed = false;
+			let paused = false;
+			let done = false;
+			let dataBytes: Uint8Array | null = null;
+			let offset = 0;
+			const pump = () => {
+				if (done || paused || !dataBytes) return;
+				if (offset >= dataBytes.length) {
+					done = true;
+					stream.readable = false;
+					stream.emit('end');
+					stream.emit('close');
+					return;
+				}
+				const next = Math.min(offset + chunkSize, dataBytes.length);
+				const slice = new Buffer(dataBytes.subarray(offset, next));
+				offset = next;
+				stream.emit('data', encoding ? slice.toString(encoding) : slice);
+				setTimeout(pump, 0);
+			};
+			stream.pause = () => { paused = true; return stream; };
+			stream.resume = () => {
+				if (paused) { paused = false; setTimeout(pump, 0); }
+				return stream;
+			};
+			stream.destroy = (err?: Error) => {
+				if (!done) {
+					done = true;
+					stream.destroyed = true;
+					stream.readable = false;
+					if (err) stream.emit('error', err);
+					stream.emit('close');
+				}
+				return stream;
+			};
+			stream.close = stream.destroy;
+			stream.setEncoding = (enc: string) => { encoding = enc; return stream; };
+			stream.pipe = (dest: { write: (d: unknown) => void; end?: () => void }) => {
+				stream.on('data', (chunk: unknown) => dest.write(chunk));
+				stream.once('end', () => dest.end?.());
+				return dest;
+			};
+			stream[Symbol.asyncIterator] = async function* () {
+				const queue: unknown[] = [];
+				let ended = false;
+				let failure: unknown = null;
+				let wake: (() => void) | null = null;
+				const signal = () => { if (wake) { const w = wake; wake = null; w(); } };
+				stream.on('data', (c: unknown) => { queue.push(c); signal(); });
+				stream.once('end', () => { ended = true; signal(); });
+				stream.once('error', (e: unknown) => { failure = e; signal(); });
+				while (true) {
+					if (queue.length > 0) { yield queue.shift(); continue; }
+					if (failure !== null) throw failure;
+					if (ended) return;
+					await new Promise<void>((resolve) => { wake = resolve; });
+				}
+			};
+			queueMicrotask(() => {
+				if (done) return;
+				fs.readFile(path, (error: Error | null, raw?: unknown) => {
+					if (done) return;
+					if (error) {
+						done = true;
+						stream.emit('error', error);
+						stream.emit('close');
+						return;
+					}
+					const full = raw instanceof Uint8Array ? raw : encoder.encode(String(raw ?? ''));
+					const stop = Number.isFinite(end) ? Math.min(full.length, end + 1) : full.length;
+					dataBytes = full.subarray(Math.min(start, full.length), Math.max(start, stop));
+					stream.emit('open', 0);
+					stream.emit('ready');
+					pump();
+				});
+			});
+			return stream;
+		},
+		createWriteStream: (path: string, options?: string | { encoding?: string }) => {
+			const defaultEnc = typeof options === 'string' ? options : (options?.encoding ?? 'utf8');
+			const stream = new EventEmitter() as EventEmitter & Record<string, unknown>;
+			const parts: Uint8Array[] = [];
+			let ended = false;
+			stream.writable = true;
+			stream.path = path;
+			stream.bytesWritten = 0;
+			stream.write = (chunk: unknown, encOrCb?: string | ((err?: Error | null) => void), maybeCb?: (err?: Error | null) => void) => {
+				const cb = typeof encOrCb === 'function' ? encOrCb : maybeCb;
+				const bytes = typeof chunk === 'string'
+					? Buffer.from(chunk, typeof encOrCb === 'string' ? encOrCb : defaultEnc)
+					: chunk instanceof Uint8Array ? chunk : encoder.encode(String(chunk ?? ''));
+				parts.push(new Uint8Array(bytes));
+				stream.bytesWritten = (stream.bytesWritten as number) + bytes.length;
+				if (typeof cb === 'function') queueMicrotask(() => cb(null));
+				return true;
+			};
+			stream.end = (chunk?: unknown, encOrCb?: string | (() => void), maybeCb?: () => void) => {
+				if (ended) return stream;
+				const cb = typeof chunk === 'function' ? chunk : typeof encOrCb === 'function' ? encOrCb : maybeCb;
+				if (chunk !== undefined && chunk !== null && typeof chunk !== 'function') {
+					(stream.write as (c: unknown, e?: string) => void)(chunk, typeof encOrCb === 'string' ? encOrCb : undefined);
+				}
+				ended = true;
+				const total = parts.reduce((n, p) => n + p.length, 0);
+				const merged = new Uint8Array(total);
+				let at = 0;
+				for (const p of parts) { merged.set(p, at); at += p.length; }
+				fs.writeFile(path, merged, (err: Error | null) => {
+					if (err) stream.emit('error', err);
+					else { stream.emit('finish'); cb?.(); }
+					stream.emit('close');
+				});
+				return stream;
+			};
+			stream.destroy = () => { ended = true; stream.emit('close'); return stream; };
+			stream.close = stream.destroy;
+			queueMicrotask(() => { stream.emit('open', 0); stream.emit('ready'); });
+			return stream;
+		},
+		truncate: (path: string, lenOrCb?: number | ((error: Error | null) => void), maybeCb?: (error: Error | null) => void) => {
+			const len = typeof lenOrCb === 'number' ? Math.max(0, Math.floor(lenOrCb)) : 0;
+			const cb = typeof lenOrCb === 'function' ? lenOrCb : maybeCb ?? (() => undefined);
+			fs.readFile(path, (error: Error | null, raw?: unknown) => {
+				if (error) return cb(error);
+				const src = raw instanceof Uint8Array ? raw : encoder.encode(String(raw ?? ''));
+				const out = new Uint8Array(len);
+				out.set(src.subarray(0, Math.min(src.length, len)));
+				fs.writeFile(path, out, cb);
+			});
 		},
 		/** File descriptors need real file handles the sandboxed frame has not got: an `open`
 		 *  fails at call time with the reason (a binary viewer built on `fs.read` degrades,
@@ -377,7 +514,8 @@ export function makeFs(host: ShimHost) {
 		lstat: (path: string, _options?: unknown) => new Promise<unknown>((resolve, reject) => fs.stat(path, (error: Error | null, stats?: unknown) => (error ? reject(error) : resolve(stats)))),
 		readdir: (path: string, options?: string | { withFileTypes?: boolean }) => new Promise<unknown>((resolve, reject) => fs.readdir(path, options ?? {}, (error: Error | null, names?: unknown[]) => (error ? reject(error) : resolve(names)))),
 		mkdir: (path: string, _options?: unknown) => new Promise<void>((resolve, reject) => fs.mkdir(path, (error: Error | null) => (error ? reject(error) : resolve()))),
-		unlink: (path: string) => new Promise<void>((resolve, reject) => fs.unlink(path, (error) => (error ? reject(error) : resolve())))
+		unlink: (path: string) => new Promise<void>((resolve, reject) => fs.unlink(path, (error) => (error ? reject(error) : resolve()))),
+		truncate: (path: string, len = 0) => new Promise<void>((resolve, reject) => fs.truncate(path, len, (error: Error | null) => (error ? reject(error) : resolve())))
 	};
 	return fs;
 }

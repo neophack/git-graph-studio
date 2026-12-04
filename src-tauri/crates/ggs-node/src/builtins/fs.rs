@@ -110,6 +110,11 @@ pub(super) fn fs_module(context: &mut Context) -> JsResult<JsObject> {
             1,
             NativeFunction::from_fn_ptr(fs_watch_stop),
         ),
+        (
+            "truncateSync",
+            2,
+            NativeFunction::from_fn_ptr(fs_truncate_sync),
+        ),
     ];
     for (name, _length, function) in natives {
         module.set(
@@ -529,6 +534,28 @@ fn fs_readlink_sync(_this: &JsValue, args: &[JsValue], context: &mut Context) ->
     }
     let target = std::fs::read_link(&path).map_err(|e| io_error(&path, &e))?;
     Ok(text(target.display().to_string()))
+}
+
+/// `truncateSync(path, len)`: resizes an existing file to `len` bytes (truncating or
+/// zero-extending via `File::set_len`).
+fn fs_truncate_sync(_this: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
+    let path = string_arg(args, 0, context);
+    let len_val = args.get_or_undefined(1);
+    let len = if len_val.is_undefined() || len_val.is_null() {
+        0u64
+    } else {
+        let n = len_val.to_number(context)?;
+        if !n.is_finite() || n < 0.0 {
+            return Err(error("EINVAL: truncate length must be a non-negative integer"));
+        }
+        n as u64
+    };
+    let file = std::fs::OpenOptions::new()
+        .write(true)
+        .open(&path)
+        .map_err(|e| io_error(&path, &e))?;
+    file.set_len(len).map_err(|e| io_error(&path, &e))?;
+    Ok(JsValue::undefined())
 }
 
 /* ---------- off-thread fs.watch (keeps Boa's single JS thread completely idle) ---------- */

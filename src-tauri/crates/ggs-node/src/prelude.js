@@ -495,8 +495,15 @@ for (const name of ['dispose', 'asyncDispose']) {
 			Promise.resolve().then(() => fn(...args));
 		},
 		umask: () => 0o022,
-		chdir: () => {
-			throw new Error('process.chdir is not supported by the ggs-node runtime');
+		chdir: (dir) => {
+			if (typeof dir !== 'string' || dir.length === 0) throw new TypeError('process.chdir: directory must be a non-empty string');
+			try {
+				__ggsProcessChdir(dir);
+			} catch (err) {
+				const match = /^(E[A-Z]+): /.exec(String(err?.message ?? err));
+				if (match && err && typeof err === 'object') err.code = match[1];
+				throw err;
+			}
 		},
 		hrtime: {
 			bigint: () => BigInt(Math.round(__ggsProcessNow() * 1e6))
@@ -748,54 +755,76 @@ for (const name of ['dispose', 'asyncDispose']) {
 			try { key = pbkdf2Sync(password, salt, iterations, keylen, digest); } catch (error) { failure = error; }
 			setTimeout(() => callback(failure, key), 0);
 		};
-		const gcmBits = (algo) => {
-			const match = /^aes-(128|192|256)-gcm$/i.exec(String(algo));
-			return match ? Number(match[1]) : 0;
+		const parseCipher = (algo) => {
+			const match = /^aes-(128|192|256)-(gcm|cbc|ctr)$/i.exec(String(algo));
+			return match ? { bits: Number(match[1]), mode: match[2].toLowerCase() } : null;
 		};
 		const AUTH_FAILED = 'Unsupported state or unable to authenticate data';
 		const Cipher = class {
-			constructor(bits, key, iv, decrypt) {
+			constructor(bits, mode, key, iv, decrypt) {
 				this._key = copyOf(key);
 				if (this._key.length * 8 !== bits) throw new RangeError('Invalid key length');
 				this._iv = copyOf(iv);
-				if (this._iv.length !== 12) throw new Error('aes-gcm: only 12-byte IVs are supported by this runtime');
+				const expectedIv = mode === 'gcm' ? 12 : 16;
+				if (this._iv.length !== expectedIv) {
+					throw new Error(`aes-${mode}: requires a ${expectedIv}-byte IV`);
+				}
+				this._mode = mode;
 				this._decrypt = decrypt;
+				this._autoPadding = true;
 				this._offset = 0;
-				// The input so far: encrypt seals the plaintext at final for the tag,
-				// decrypt verifies the ciphertext against the tag it was given.
 				this._kept = [];
 				this._aad = new Uint8Array(0);
 				this._tag = null;
 				this._done = false;
 			}
 			setAAD(aad) {
-				if (this._done || this._offset > 0) throw new Error(AUTH_FAILED);
+				if (this._mode !== 'gcm' || this._done || this._offset > 0) throw new Error(AUTH_FAILED);
 				this._aad = copyOf(aad);
 				return this;
 			}
-			setAutoPadding() { return this; }
+			setAutoPadding(autoPadding = true) {
+				this._autoPadding = Boolean(autoPadding);
+				return this;
+			}
 			setAuthTag(tag) {
-				if (!this._decrypt || this._done) throw new Error('Invalid state for operation setAuthTag');
+				if (this._mode !== 'gcm' || !this._decrypt || this._done) throw new Error('Invalid state for operation setAuthTag');
 				this._tag = copyOf(tag);
 				return this;
 			}
 			getAuthTag() {
-				if (this._decrypt || !this._done) throw new Error('Invalid state for operation getAuthTag');
+				if (this._mode !== 'gcm' || this._decrypt || !this._done) throw new Error('Invalid state for operation getAuthTag');
 				return Buffer.from(this._tag);
 			}
 			update(data, inputEncoding, outputEncoding) {
 				if (this._done) throw new Error(AUTH_FAILED);
 				const input = copyOf(data, inputEncoding);
-				const output = Buffer.from(globalThis.__ggsAesGcmCtr(this._key, this._iv, this._offset, input));
-				this._offset += input.length;
+				if (this._mode === 'gcm') {
+					const output = Buffer.from(globalThis.__ggsAesGcmCtr(this._key, this._iv, this._offset, input));
+					this._offset += input.length;
+					this._kept.push(input);
+					return rendered(output, outputEncoding);
+				}
+				if (this._mode === 'ctr') {
+					const output = Buffer.from(globalThis.__ggsAesCtr(this._key, this._iv, this._offset, input));
+					this._offset += input.length;
+					return rendered(output, outputEncoding);
+				}
 				this._kept.push(input);
-				return rendered(output, outputEncoding);
+				return rendered(Buffer.alloc(0), outputEncoding);
 			}
 			final(outputEncoding) {
 				if (this._done) throw new Error(AUTH_FAILED);
 				this._done = true;
+				if (this._mode === 'ctr') {
+					return rendered(Buffer.alloc(0), outputEncoding);
+				}
 				const kept = Buffer.concat(this._kept);
 				this._kept = [];
+				if (this._mode === 'cbc') {
+					const out = Buffer.from(globalThis.__ggsAesCbc(this._key, this._iv, kept, this._decrypt, this._autoPadding));
+					return rendered(out, outputEncoding);
+				}
 				if (this._decrypt) {
 					if (!this._tag) throw new Error(AUTH_FAILED);
 					globalThis.__ggsAesGcmOpen(this._key, this._iv, kept, this._tag, this._aad);
@@ -807,15 +836,20 @@ for (const name of ['dispose', 'asyncDispose']) {
 			}
 		};
 		globalThis.crypto.createCipheriv = (algo, key, iv) => {
-			const bits = gcmBits(algo);
-			if (!bits) throw new Error('createCipheriv: only aes-128/192/256-gcm is supported by this runtime');
-			return new Cipher(bits, key, iv, false);
+			const spec = parseCipher(algo);
+			if (!spec) throw new Error(`createCipheriv: unsupported cipher '${algo}' (supported: aes-128/192/256-gcm/cbc/ctr)`);
+			return new Cipher(spec.bits, spec.mode, key, iv, false);
 		};
 		globalThis.crypto.createDecipheriv = (algo, key, iv) => {
-			const bits = gcmBits(algo);
-			if (!bits) throw new Error('createDecipheriv: only aes-128/192/256-gcm is supported by this runtime');
-			return new Cipher(bits, key, iv, true);
+			const spec = parseCipher(algo);
+			if (!spec) throw new Error(`createDecipheriv: unsupported cipher '${algo}' (supported: aes-128/192/256-gcm/cbc/ctr)`);
+			return new Cipher(spec.bits, spec.mode, key, iv, true);
 		};
+		globalThis.crypto.getCiphers = () => [
+			'aes-128-gcm', 'aes-192-gcm', 'aes-256-gcm',
+			'aes-128-cbc', 'aes-192-cbc', 'aes-256-cbc',
+			'aes-128-ctr', 'aes-192-ctr', 'aes-256-ctr'
+		];
 		globalThis.crypto.pbkdf2Sync = pbkdf2Sync;
 		globalThis.crypto.pbkdf2 = pbkdf2;
 	}
@@ -1516,6 +1550,7 @@ for (const name of ['dispose', 'asyncDispose']) {
 		linkSync: (existingPath, newPath) => raw.linkSync(existingPath, newPath),
 		realpathSync: (path) => raw.realpathSync(path),
 		readlinkSync: (path) => raw.readlinkSync(path),
+		truncateSync: (path, len = 0) => raw.truncateSync(path, Number(len) || 0),
 		utimesSync(path, atime, mtime) {
 			const millis = (value) => value instanceof Date ? value.getTime() : Number(value) * 1000;
 			raw.utimesSync(path, millis(atime), millis(mtime));
@@ -1711,6 +1746,7 @@ for (const name of ['dispose', 'asyncDispose']) {
 		return written;
 	});
 	fs.fstatSync = coded((fd, options) => fs.statSync(pathOf(fd), options));
+	fs.ftruncateSync = coded((fd, len = 0) => raw.truncateSync(pathOf(fd), Number(len) || 0));
 
 	/* createReadStream: an EventEmitter paging the file through ranged reads, one chunk per
 	 * macrotask, honouring start/end/highWaterMark, pause/resume and destroy. */
@@ -1829,7 +1865,7 @@ for (const name of ['dispose', 'asyncDispose']) {
 		queueMicrotask(() => callback(null, result));
 	};
 	for (const name of ['readFile', 'writeFile', 'appendFile', 'stat', 'lstat', 'fstat', 'readdir', 'mkdir',
-		'unlink', 'rename', 'copyFile', 'link', 'rm', 'rmdir', 'realpath', 'readlink', 'mkdtemp', 'access', 'open', 'close', 'utimes']) {
+		'unlink', 'rename', 'copyFile', 'link', 'rm', 'rmdir', 'realpath', 'readlink', 'mkdtemp', 'access', 'open', 'close', 'utimes', 'truncate', 'ftruncate']) {
 		fs[name] = callbackForm(fs[`${name}Sync`]);
 	}
 	fs.fsync = callbackForm(fs.fsyncSync);
@@ -1859,7 +1895,7 @@ for (const name of ['dispose', 'asyncDispose']) {
 	const promise = {};
 	/* Promise forms: a synchronous throw becomes the rejection, never an escape. */
 	const promised = (sync) => (...args) => new Promise((resolve) => resolve(sync(...args)));
-	for (const name of ['mkdir', 'stat', 'lstat', 'unlink', 'rename', 'link', 'realpath', 'readlink', 'mkdtemp', 'chmod']) {
+	for (const name of ['mkdir', 'stat', 'lstat', 'unlink', 'rename', 'link', 'realpath', 'readlink', 'mkdtemp', 'chmod', 'truncate']) {
 		promise[name] = promised(fs[`${name}Sync`]);
 	}
 	promise.readFile = promised(fs.readFileSync);
@@ -1931,11 +1967,8 @@ for (const name of ['dispose', 'asyncDispose']) {
 		utimes(atime, mtime) {
 			return promised(() => fs.utimesSync(pathOf(this.fd), atime, mtime))();
 		}
-		truncate(length) {
-			return promised(() => {
-				if (length) throw new Error('truncate to a non-zero length is not supported by the ggs-node runtime');
-				raw.writeFileSync(pathOf(this.fd), '', 'utf8');
-			})();
+		truncate(length = 0) {
+			return promised(() => raw.truncateSync(pathOf(this.fd), Number(length) || 0))();
 		}
 		sync() {
 			return Promise.resolve();
@@ -2777,7 +2810,22 @@ for (const name of ['dispose', 'asyncDispose']) {
 				copy._bytes = this._bytes.slice(from, Math.max(from, to));
 				return copy;
 			}
-			stream() { throw new Error('Blob.stream() is not supported by this runtime'); }
+			stream() {
+				const bytes = this._bytes;
+				let offset = 0;
+				const CHUNK = 65536;
+				return new globalThis.ReadableStream({
+					pull(controller) {
+						if (offset >= bytes.length) {
+							controller.close();
+							return;
+						}
+						const end = Math.min(offset + CHUNK, bytes.length);
+						controller.enqueue(bytes.slice(offset, end));
+						offset = end;
+					}
+				});
+			}
 		};
 		globalThis.File = class File extends globalThis.Blob {
 			constructor(parts, name, options = {}) {
@@ -3738,25 +3786,51 @@ for (const name of ['dispose', 'asyncDispose']) {
 	 * use constants (fs, os, crypto, zlib) carry their own. */
 	builtins.constants = {};
 
-	/* readline — line splitting over any readable emitter (a child's stdout above all). */
-	builtins.readline = {
+	/* readline — line splitting over any readable emitter with prompt, write, pause/resume & question. */
+	const makeReadline = (isPromises) => ({
 		createInterface(options) {
-			const input = options && options.input !== undefined ? options.input : options;
+			const opts = options && typeof options === 'object' && options.input !== undefined ? options : { input: options };
+			const input = opts.input;
+			const output = opts.output;
 			const rl = new EventEmitter();
 			let buffered = '';
 			let closed = false;
+			let paused = false;
+			let promptStr = typeof opts.prompt === 'string' ? opts.prompt : '> ';
+			const pendingLines = [];
+			rl.line = '';
+			rl.cursor = 0;
+			const emitLine = (line) => {
+				rl.line = '';
+				rl.cursor = 0;
+				rl.emit('line', line);
+			};
+			const flushLines = () => {
+				while (!paused && pendingLines.length > 0 && !closed) {
+					emitLine(pendingLines.shift());
+				}
+			};
 			const close = () => {
 				if (closed) return;
 				closed = true;
-				if (buffered.length > 0) rl.emit('line', buffered);
-				buffered = '';
+				if (buffered.length > 0) {
+					const tail = buffered;
+					buffered = '';
+					emitLine(tail);
+				}
 				rl.emit('close');
 			};
 			const onData = (chunk) => {
+				if (closed) return;
 				buffered += typeof chunk === 'string' ? chunk : Buffer.from(chunk).toString('utf8');
 				const [lines, rest] = __ggsSplitLines(buffered);
 				buffered = rest;
-				for (let i = 0; i < lines.length; i += 1) rl.emit('line', lines[i]);
+				rl.line = buffered;
+				rl.cursor = buffered.length;
+				for (let i = 0; i < lines.length; i += 1) {
+					if (paused) pendingLines.push(lines[i]);
+					else emitLine(lines[i]);
+				}
 			};
 			input && input.on && input.on('data', onData);
 			input && input.on && input.on('end', close);
@@ -3765,12 +3839,47 @@ for (const name of ['dispose', 'asyncDispose']) {
 				input && input.removeListener && input.removeListener('data', onData);
 				close();
 			};
-			rl.setPrompt = () => { };
-			rl.prompt = () => { };
-			rl.question = (_query, callback) => rl.once('line', callback);
-			rl.pause = () => rl;
-			rl.resume = () => rl;
-			rl.write = () => { };
+			rl.setPrompt = (prompt) => { promptStr = String(prompt ?? ''); };
+			rl.getPrompt = () => promptStr;
+			rl.prompt = () => {
+				if (paused) rl.resume();
+				if (output && typeof output.write === 'function' && promptStr) output.write(promptStr);
+			};
+			rl.question = (query, optionsOrCb, maybeCb) => {
+				const cb = typeof optionsOrCb === 'function' ? optionsOrCb : maybeCb;
+				if (output && typeof output.write === 'function' && query) output.write(String(query));
+				if (isPromises || typeof cb !== 'function') {
+					return new Promise((resolve) => rl.once('line', resolve));
+				}
+				rl.once('line', cb);
+			};
+			rl.pause = () => {
+				if (!paused) {
+					paused = true;
+					input && input.pause && input.pause();
+					rl.emit('pause');
+				}
+				return rl;
+			};
+			rl.resume = () => {
+				if (paused) {
+					paused = false;
+					input && input.resume && input.resume();
+					rl.emit('resume');
+					flushLines();
+				}
+				return rl;
+			};
+			rl.write = (data, key) => {
+				if (closed) return;
+				if (paused) rl.resume();
+				if (key && typeof key === 'object') {
+					if (key.ctrl && key.name === 'c') { rl.emit('SIGINT'); return; }
+					if (key.ctrl && key.name === 'd') { rl.close(); return; }
+					if (key.name === 'return' || key.name === 'enter') { onData('\n'); return; }
+				}
+				if (data !== undefined && data !== null) onData(String(data));
+			};
 			rl[Symbol.asyncIterator] = async function* () {
 				const lines = [];
 				let wake = null;
@@ -3799,8 +3908,9 @@ for (const name of ['dispose', 'asyncDispose']) {
 		cursorTo: () => true,
 		moveCursor: () => true,
 		emitKeypressEvents() { }
-	};
-	builtins['readline/promises'] = builtins.readline;
+	});
+	builtins.readline = makeReadline(false);
+	builtins['readline/promises'] = makeReadline(true);
 
 	/* stream — Readable / Writable / Duplex / Transform / PassThrough with the behaviour
 	 * packages lean on (the frame host's `nodeShims/stream.ts`, the same model): flowing

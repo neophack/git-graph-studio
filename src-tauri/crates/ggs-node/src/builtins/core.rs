@@ -224,6 +224,152 @@ pub(super) fn aes_gcm_ctr(
     array_buffer(data, context)
 }
 
+/// AES-128/192/256-CBC encrypt/decrypt — `(key, iv, data, decrypt, autoPadding) -> bytes`.
+/// Supports standard PKCS#7 padding (or raw block-aligned mode when `autoPadding` is false).
+pub(super) fn aes_cbc_crypt(
+    _this: &JsValue,
+    args: &[JsValue],
+    context: &mut Context,
+) -> JsResult<JsValue> {
+    use aes_gcm::aes::cipher::{BlockDecrypt, BlockEncrypt, KeyInit};
+    let key = bytes_arg(args.get_or_undefined(0), context)
+        .ok_or_else(|| error("aes-cbc: the key must be bytes"))?;
+    if !matches!(key.len(), 16 | 24 | 32) {
+        return Err(error("Invalid key length"));
+    }
+    let iv = bytes_arg(args.get_or_undefined(1), context)
+        .ok_or_else(|| error("aes-cbc: the iv must be bytes"))?;
+    let iv: [u8; 16] = iv
+        .try_into()
+        .map_err(|_| error("Invalid initialization vector"))?;
+    let mut data = bytes_arg(args.get_or_undefined(2), context).unwrap_or_default();
+    let decrypt = args.get_or_undefined(3).to_boolean();
+    let auto_padding = if args.get_or_undefined(4).is_undefined() {
+        true
+    } else {
+        args.get_or_undefined(4).to_boolean()
+    };
+    if !decrypt {
+        if auto_padding {
+            let pad = 16 - (data.len() % 16);
+            data.resize(data.len() + pad, pad as u8);
+        } else if data.len() % 16 != 0 {
+            return Err(error("wrong final block length"));
+        }
+        let mut prev = iv;
+        macro_rules! enc_cbc {
+            ($aes:ty) => {{
+                let aes = <$aes>::new_from_slice(&key).map_err(|_| error("Invalid key length"))?;
+                for chunk in data.chunks_exact_mut(16) {
+                    for i in 0..16 {
+                        chunk[i] ^= prev[i];
+                    }
+                    let block = aes_gcm::aes::Block::from_mut_slice(chunk);
+                    aes.encrypt_block(block);
+                    prev.copy_from_slice(chunk);
+                }
+            }};
+        }
+        match key.len() {
+            16 => enc_cbc!(aes_gcm::aes::Aes128),
+            24 => enc_cbc!(aes_gcm::aes::Aes192),
+            _ => enc_cbc!(aes_gcm::aes::Aes256),
+        }
+        array_buffer(data, context)
+    } else {
+        if data.len() % 16 != 0 || (auto_padding && data.is_empty()) {
+            return Err(error("wrong final block length"));
+        }
+        let mut prev = iv;
+        macro_rules! dec_cbc {
+            ($aes:ty) => {{
+                let aes = <$aes>::new_from_slice(&key).map_err(|_| error("Invalid key length"))?;
+                for chunk in data.chunks_exact_mut(16) {
+                    let mut ct = [0u8; 16];
+                    ct.copy_from_slice(chunk);
+                    let block = aes_gcm::aes::Block::from_mut_slice(chunk);
+                    aes.decrypt_block(block);
+                    for i in 0..16 {
+                        chunk[i] ^= prev[i];
+                    }
+                    prev = ct;
+                }
+            }};
+        }
+        match key.len() {
+            16 => dec_cbc!(aes_gcm::aes::Aes128),
+            24 => dec_cbc!(aes_gcm::aes::Aes192),
+            _ => dec_cbc!(aes_gcm::aes::Aes256),
+        }
+        if auto_padding {
+            let pad = *data.last().unwrap_or(&0) as usize;
+            if pad == 0 || pad > 16 || pad > data.len() {
+                return Err(error("bad decrypt"));
+            }
+            if !data[data.len() - pad..].iter().all(|&b| b as usize == pad) {
+                return Err(error("bad decrypt"));
+            }
+            data.truncate(data.len() - pad);
+        }
+        array_buffer(data, context)
+    }
+}
+
+/// AES-128/192/256-CTR stream cipher — `(key, iv, offset, data) -> bytes`.
+/// Uses standard 128-bit big-endian counter increment starting from `iv + floor(offset / 16)`.
+pub(super) fn aes_ctr_crypt(
+    _this: &JsValue,
+    args: &[JsValue],
+    context: &mut Context,
+) -> JsResult<JsValue> {
+    use aes_gcm::aes::cipher::{BlockEncrypt, KeyInit};
+    let key = bytes_arg(args.get_or_undefined(0), context)
+        .ok_or_else(|| error("aes-ctr: the key must be bytes"))?;
+    if !matches!(key.len(), 16 | 24 | 32) {
+        return Err(error("Invalid key length"));
+    }
+    let iv = bytes_arg(args.get_or_undefined(1), context)
+        .ok_or_else(|| error("aes-ctr: the iv must be bytes"))?;
+    let iv: [u8; 16] = iv
+        .try_into()
+        .map_err(|_| error("Invalid initialization vector"))?;
+    let offset = args.get_or_undefined(2).to_number(context)?;
+    if !(0.0..=(1u64 << 50) as f64).contains(&offset) || offset.fract() != 0.0 {
+        return Err(error("aes-ctr: bad stream offset"));
+    }
+    let offset = offset as u64;
+    let mut data = bytes_arg(args.get_or_undefined(3), context).unwrap_or_default();
+    let base_counter = u128::from_be_bytes(iv);
+    let mut counter = base_counter.wrapping_add((offset / 16) as u128);
+    let mut skip = (offset % 16) as usize;
+    let mut at = 0usize;
+    macro_rules! stream_ctr {
+        ($aes:ty) => {{
+            let aes = <$aes>::new_from_slice(&key).map_err(|_| error("Invalid key length"))?;
+            while at < data.len() {
+                let mut block = aes_gcm::aes::Block::default();
+                block.copy_from_slice(&counter.to_be_bytes());
+                aes.encrypt_block(&mut block);
+                for byte in &block[skip..] {
+                    if at == data.len() {
+                        break;
+                    }
+                    data[at] ^= byte;
+                    at += 1;
+                }
+                skip = 0;
+                counter = counter.wrapping_add(1);
+            }
+        }};
+    }
+    match key.len() {
+        16 => stream_ctr!(aes_gcm::aes::Aes128),
+        24 => stream_ctr!(aes_gcm::aes::Aes192),
+        _ => stream_ctr!(aes_gcm::aes::Aes256),
+    }
+    array_buffer(data, context)
+}
+
 /// Buffer's base64 / base64url rendering — `(bytes, url) → text`. The JS loop it replaces
 /// built the string a character at a time, quadratic on the interpreter's flat strings: a
 /// few hundred KB (a sealed RPC answer, an image) never finished.
@@ -724,6 +870,24 @@ pub(super) fn process_cwd(
         .map(|p| p.display().to_string())
         .unwrap_or_default();
     Ok(text(cwd))
+}
+
+pub(super) fn process_chdir(
+    _this: &JsValue,
+    args: &[JsValue],
+    context: &mut Context,
+) -> JsResult<JsValue> {
+    let dir = string_arg(args, 0, context);
+    std::env::set_current_dir(&dir).map_err(|e| {
+        let code = match e.kind() {
+            std::io::ErrorKind::NotFound => "ENOENT",
+            std::io::ErrorKind::PermissionDenied => "EACCES",
+            std::io::ErrorKind::NotADirectory => "ENOTDIR",
+            _ => "EIO",
+        };
+        error(format!("{code}: chdir '{dir}': {e}"))
+    })?;
+    Ok(JsValue::undefined())
 }
 
 pub(super) fn process_now(

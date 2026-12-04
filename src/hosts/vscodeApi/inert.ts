@@ -801,24 +801,34 @@ export function buildScm(): Record<string, unknown> {
 		},
 		createSourceControl: (id: string, label: string, rootUri?: Uri) => {
 			const groups = new Set<Record<string, unknown>>();
+			let explicitCount: number | undefined;
 			let disposed = false;
 			const sc: Record<string, unknown> = {
 				id,
 				label,
 				rootUri,
 				inputBox: { value: '', placeholder: '', enabled: true, visible: true, validateInput: undefined as unknown },
-				count: undefined as number | undefined,
+				get count(): number {
+					if (explicitCount !== undefined) return explicitCount;
+					let total = 0;
+					for (const g of groups) total += Array.isArray(g.resourceStates) ? g.resourceStates.length : 0;
+					return total;
+				},
+				set count(v: number | undefined) { explicitCount = v; },
+				get resourceGroups(): readonly Record<string, unknown>[] { return [...groups]; },
 				quickDiffProvider: undefined as unknown,
 				commitTemplate: undefined as string | undefined,
 				acceptInputCommand: undefined as unknown,
 				statusBarCommands: undefined as unknown,
 				actionButton: undefined as unknown,
 				createResourceGroup: (groupId: string, groupLabel: string) => {
+					let states: unknown[] = [];
 					const group: Record<string, unknown> = {
 						id: groupId,
 						label: groupLabel,
 						hideWhenEmpty: false,
-						resourceStates: [] as unknown[],
+						get resourceStates(): unknown[] { return states; },
+						set resourceStates(next: unknown[]) { states = Array.isArray(next) ? [...next] : []; },
 						dispose: () => {
 							groups.delete(group);
 						}
@@ -1092,37 +1102,50 @@ export function buildL10n(s?: ShimState): Record<string, unknown> {
 /* ---------- Comments API (`vscode.comments`) ---------- */
 
 export function buildComments(): Record<string, unknown> {
+	const controllers = new Map<string, Record<string, unknown>>();
+	const threadsChanged = new EventEmitter<{ added: readonly Record<string, unknown>[]; removed: readonly Record<string, unknown>[]; changed: readonly Record<string, unknown>[] }>();
 	return {
+		onDidChangeCommentThreads: threadsChanged.event,
 		createCommentController: (id: string, label: string) => {
 			const threads = new Set<Record<string, unknown>>();
-			return {
+			const controller: Record<string, unknown> = {
 				id,
 				label,
 				commentingRangeProvider: undefined as unknown,
 				options: {} as Record<string, unknown>,
 				reactionHandler: undefined as unknown,
+				get threads(): readonly Record<string, unknown>[] { return [...threads]; },
 				createCommentThread: (uri: Uri, range: Range, comments: unknown[]) => {
+					let currentComments = [...(comments ?? [])];
 					const thread: Record<string, unknown> = {
 						uri,
 						range,
-						comments: [...(comments ?? [])],
+						get comments(): unknown[] { return currentComments; },
+						set comments(next: unknown[]) {
+							currentComments = Array.isArray(next) ? [...next] : [];
+							threadsChanged.fire({ added: [], removed: [], changed: [thread] });
+						},
 						collapsibleState: 0,
 						canReply: true,
 						contextValue: undefined as string | undefined,
 						label: undefined as string | undefined,
 						state: undefined as unknown,
 						dispose: () => {
-							threads.delete(thread);
+							if (threads.delete(thread)) threadsChanged.fire({ added: [], removed: [thread], changed: [] });
 						}
 					};
 					threads.add(thread);
+					threadsChanged.fire({ added: [thread], removed: [], changed: [] });
 					return thread;
 				},
 				dispose: () => {
 					for (const thread of [...threads]) (thread.dispose as () => void)();
 					threads.clear();
+					controllers.delete(id);
 				}
 			};
+			controllers.set(id, controller);
+			return controller;
 		}
 	};
 }
