@@ -1,18 +1,16 @@
-// The device tree a `.dts` / `.dtsi` / `.dtb` opens in: the backend parsed the file
-// once (`devtree_open` — the magic picked blob or source, both answering the same node
-// tree), this view browses it — collapsible nodes, each property with its strings,
-// cells, bytes or phandle references spelled out, the memory reservations on top, and
-// a search box that keeps only the matching nodes (their ancestors included). "Text"
-// swaps the tab to the file's plain text form, editable (the caller owns the editor
-// swap — the same one-button journey a CAN trace takes; a `.dtb` has no text form and
-// shows no button).
+// The device tree a `.dts` / `.dtsi` / `.dtb` opens in: full-featured browser with
+// search auto-expansion, Expand/Collapse All, quick status/compatible filters, full
+// node path breadcrumbs with click-to-copy, property copy, and JSON export.
 
 import { type DevTreeOpenResult, type DevTreeNode, devtreeOpen } from '../../platform/ipc/devtree';
-import { basename, el, icon } from '../../platform/ui/index';
+import { writeText } from '@tauri-apps/plugin-clipboard-manager';
+import { basename, el, icon, notify } from '../../platform/ui/index';
 import { t, tf } from '../../platform/i18n';
 
 /** Nodes a subtree renders before the expansion stops and a cap names itself. */
 const MAX_RENDERED = 20000;
+
+type QuickFilter = 'all' | 'compatible' | 'okay' | 'disabled';
 
 export interface DevTreeViewOptions {
 	/** "Text" swaps this tab to the file's plain text form, editable (the caller owns
@@ -24,10 +22,13 @@ export class DevTreeView {
 	readonly root: HTMLElement;
 	private readonly liveText: HTMLElement;
 	private readonly search: HTMLInputElement;
+	private readonly filterBar: HTMLElement;
 	private readonly treeHost: HTMLElement;
 	private readonly reserveLine: HTMLElement;
 	private doc: DevTreeOpenResult | null = null;
 	private failed = false;
+	private quickFilter: QuickFilter = 'all';
+	private forceExpand: boolean | null = null;
 	private timer: number | null = null;
 	private disposed = false;
 
@@ -40,20 +41,83 @@ export class DevTreeView {
 		this.search.type = 'text';
 		this.search.placeholder = t('dt.search');
 		this.search.setAttribute('aria-label', t('dt.search'));
-		this.search.addEventListener('input', () => this.renderTree());
-		const toolbar = el('div', 'hex-toolbar can-toolbar', [pathChip, live, this.search]);
+		this.search.addEventListener('input', () => {
+			this.forceExpand = null;
+			this.renderTree();
+		});
+
+		const expandAllBtn = el('button', 'button secondary', [icon('expand-all')]) as HTMLButtonElement;
+		expandAllBtn.type = 'button';
+		expandAllBtn.title = 'Expand all nodes';
+		expandAllBtn.addEventListener('click', () => {
+			this.forceExpand = true;
+			this.renderTree();
+		});
+
+		const collapseAllBtn = el('button', 'button secondary', [icon('collapse-all')]) as HTMLButtonElement;
+		collapseAllBtn.type = 'button';
+		collapseAllBtn.title = 'Collapse all nodes';
+		collapseAllBtn.addEventListener('click', () => {
+			this.forceExpand = false;
+			this.renderTree();
+		});
+
+		const exportBtn = el('button', 'button secondary', [icon('export'), ' JSON']) as HTMLButtonElement;
+		exportBtn.type = 'button';
+		exportBtn.title = 'Copy parsed Device Tree as JSON';
+		exportBtn.addEventListener('click', () => {
+			if (!this.doc) return;
+			void writeText(JSON.stringify(this.doc, null, 2)).then(
+				() => notify('info', 'Device Tree JSON copied to clipboard.'),
+				() => undefined
+			);
+		});
+
+		const toolbar = el('div', 'hex-toolbar can-toolbar', [
+			pathChip,
+			live,
+			this.search,
+			expandAllBtn,
+			collapseAllBtn,
+			exportBtn
+		]);
 		if (options.onEditText) {
 			const textButton = el('button', 'button secondary can-text', [icon('edit'), ` ${t('dt.text')}`]) as HTMLButtonElement;
 			textButton.title = t('dt.text.title');
 			textButton.addEventListener('click', () => options.onEditText?.());
 			toolbar.appendChild(textButton);
 		}
+
+		this.filterBar = el('div', 'hex-toolbar');
+		this.filterBar.style.cssText = 'gap:6px;padding:4px 10px;border-bottom:1px solid var(--vscode-panel-border);';
+		this.renderFilterBar();
+
 		this.reserveLine = el('div', 'dt-reserve');
 		this.reserveLine.hidden = true;
 		this.treeHost = el('div', 'dt-tree');
 		const scroller = el('div', 'dt-scroll', [this.reserveLine, this.treeHost]);
-		this.root = el('div', 'can-view dt-view', [toolbar, scroller]);
+		this.root = el('div', 'can-view dt-view', [toolbar, this.filterBar, scroller]);
 		void this.load();
+	}
+
+	private renderFilterBar(): void {
+		const items: [QuickFilter, string][] = [
+			['all', 'All Nodes'],
+			['compatible', 'Has compatible'],
+			['okay', 'status = "okay"'],
+			['disabled', 'status = "disabled"']
+		];
+		this.filterBar.replaceChildren(...items.map(([key, label]) => {
+			const btn = el('button', 'button secondary' + (this.quickFilter === key ? ' active' : ''), [label]) as HTMLButtonElement;
+			btn.type = 'button';
+			btn.addEventListener('click', () => {
+				this.quickFilter = key;
+				this.forceExpand = key === 'all' ? null : true;
+				this.renderFilterBar();
+				this.renderTree();
+			});
+			return btn;
+		}));
 	}
 
 	private async load(): Promise<void> {
@@ -64,7 +128,7 @@ export class DevTreeView {
 			this.fail(tf('dt.openFailed', basename(this.path), String(error)));
 			return;
 		}
-		if (this.disposed) return; // no backend handle to release; the command keeps no state
+		if (this.disposed) return;
 		this.doc = doc;
 		this.liveText.parentElement?.classList.remove('can-live-parsing');
 		this.setLive(tf('dt.live.done', doc.format.toUpperCase(), doc.nodes.toLocaleString(), doc.properties.toLocaleString()));
@@ -91,49 +155,81 @@ export class DevTreeView {
 		this.treeHost.replaceChildren(el('div', 'can-error dbc-banner', [text]));
 	}
 
-	/** The whole tree, re-rendered on open and on every search keystroke — a device
-	 *  tree is small, and the filter prunes it before the DOM is built. */
+	private nodeMatchesQuickFilter(node: DevTreeNode): boolean {
+		if (this.quickFilter === 'all') return true;
+		if (this.quickFilter === 'compatible') {
+			return node.properties.some((p) => p.name === 'compatible');
+		}
+		const statusProp = node.properties.find((p) => p.name === 'status');
+		const statusText = statusProp?.values.map((v) => v.text).join(' ').toLowerCase() ?? '';
+		if (this.quickFilter === 'okay') return statusText === 'okay' || statusText === 'ok';
+		return statusText === 'disabled';
+	}
+
+	/** The whole tree, re-rendered on open, search, filter, or expand/collapse all. */
 	private renderTree(): void {
 		const doc = this.doc;
 		if (!doc || this.failed) return;
 		const query = this.search.value.trim().toLowerCase();
-		const rootEl = this.renderNode(doc.root, query, true, { rendered: 0 });
+		const rootEl = this.renderNode(doc.root, '', query, true, { rendered: 0 });
 		this.treeHost.replaceChildren(rootEl ?? el('div', 'dbc-capped', [t('dt.noMatch')]));
 	}
 
-	/** One node's row and its children — matching nodes stay, non-matching subtrees
-	 *  drop (a node with no properties and no matching descendants goes). */
-	private renderNode(node: DevTreeNode, query: string, isRoot: boolean, budget: { rendered: number }): HTMLElement | null {
+	private renderNode(node: DevTreeNode, parentPath: string, query: string, isRoot: boolean, budget: { rendered: number }): HTMLElement | null {
+		const fullPath = isRoot ? '/' : (parentPath === '/' ? `/${node.name}` : `${parentPath}/${node.name}`);
 		const childMatches: HTMLElement[] = [];
 		for (const child of node.children) {
 			if (budget.rendered > MAX_RENDERED) break;
-			const childEl = this.renderNode(child, query, false, budget);
+			const childEl = this.renderNode(child, fullPath, query, false, budget);
 			if (childEl) childMatches.push(childEl);
 		}
 		const keptProps = query === '' ? node.properties : node.properties.filter((p) => this.propMatches(p, query));
-		const selfMatch =
+		const queryMatch =
 			query === '' ||
 			node.name.toLowerCase().includes(query) ||
+			fullPath.toLowerCase().includes(query) ||
 			(node.label ?? '').toLowerCase().includes(query) ||
 			(node.unitAddress ?? '').toLowerCase().includes(query) ||
-			keptProps.length > 0 ||
-			childMatches.length > 0;
-		if (!selfMatch) {
-			// The caller drops this subtree whole.
-			return null;
-		}
+			keptProps.length > 0;
+		const filterMatch = this.nodeMatchesQuickFilter(node);
+		const selfMatch = (queryMatch && filterMatch) || childMatches.length > 0;
+		if (!selfMatch) return null;
+
 		const wrap = el('div', 'dt-node');
 		const titleBits: (string | HTMLElement)[] = [];
 		if (node.label) titleBits.push(el('span', 'dt-label', [`${node.label}: `]));
 		titleBits.push(el('span', 'dt-name', [isRoot ? `/${node.name === '/' ? '' : node.name}` : node.name]));
+
+		const compat = node.properties.find((p) => p.name === 'compatible')?.values[0]?.text;
+		if (compat) {
+			const badge = el('span', 'description', [`  [${compat}]`]);
+			badge.style.opacity = '0.75';
+			titleBits.push(badge);
+		}
+		const copyPathBtn = el('button', 'action-btn', [icon('copy')]) as HTMLButtonElement;
+		copyPathBtn.type = 'button';
+		copyPathBtn.title = `Copy path: ${fullPath}`;
+		copyPathBtn.style.marginLeft = '6px';
+		copyPathBtn.addEventListener('click', (e) => {
+			e.stopPropagation();
+			void writeText(fullPath).then(() => notify('info', `Copied ${fullPath}`), () => undefined);
+		});
+		titleBits.push(copyPathBtn);
+
 		const row = el('div', 'dt-node-row', titleBits);
+		row.title = fullPath;
+
+		const shouldExpand = this.forceExpand !== null
+			? this.forceExpand
+			: (isRoot || query !== '' || this.quickFilter !== 'all');
+
 		if (node.children.length > 0) {
-			const toggle = el('button', 'button secondary dt-toggle', [icon('chevron-right')]) as HTMLButtonElement;
+			const toggle = el('button', 'button secondary dt-toggle', [icon(shouldExpand ? 'chevron-down' : 'chevron-right')]) as HTMLButtonElement;
 			toggle.type = 'button';
 			toggle.title = t('dt.toggle');
-			toggle.setAttribute('aria-expanded', 'false');
+			toggle.setAttribute('aria-expanded', String(shouldExpand));
 			const childrenEl = el('div', 'dt-children', childMatches);
-			childrenEl.hidden = true;
+			childrenEl.hidden = !shouldExpand;
 			toggle.addEventListener('click', () => {
 				const open = childrenEl.hidden;
 				childrenEl.hidden = !open;
@@ -154,7 +250,12 @@ export class DevTreeView {
 					el('span', 'dt-prop-name', [p.name]),
 					el('span', 'dt-prop-value', [valueText === '' ? ';' : `= ${valueText};`])
 				]);
-				if (valueText.length > 80) prop.title = valueText;
+				prop.style.cursor = 'pointer';
+				prop.title = valueText ? `Click to copy: ${p.name} = ${valueText}` : `Click to copy: ${p.name}`;
+				prop.addEventListener('click', () => {
+					const text = valueText ? `${p.name} = ${valueText};` : `${p.name};`;
+					void writeText(text).then(() => notify('info', `Copied ${p.name}`), () => undefined);
+				});
 				props.appendChild(prop);
 			}
 			wrap.appendChild(props);

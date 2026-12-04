@@ -1,7 +1,6 @@
-// The MCP Server page (module 16): how to point an AI client at this repository's
-// `ggs --mcp` bridge — the command line and the stdio configuration snippet with copy
-// buttons, the tool catalogue the bridge answers `tools/list` with, and its recent
-// calls read back from the JSONL log under ~/.ggs/logs/mcp.log.
+// The MCP Server page (module 16): multi-client setup snippets (Claude Code, Cursor,
+// VS Code, Windsurf), searchable tool catalogue with expandable descriptions/usage,
+// integration status, and filterable call logs with latency & error-rate analytics.
 
 import { antigravityMcpStatus, claudeMcpStatus, kimiMcpStatus, type ClaudeMcpStatus, type McpLogEntry, mcpLog, type McpToolInfo, mcpTools } from '../../platform/ipc/mcp';
 import { writeText } from '@tauri-apps/plugin-clipboard-manager';
@@ -10,12 +9,29 @@ import { t, tf } from '../../platform/i18n';
 import { actionButton, el, icon } from '../../platform/ui/index';
 import type { AnalysisPageView } from '../analysis/types';
 
+type ClientPreset = 'claude' | 'cursor' | 'vscode' | 'windsurf';
+
 function commandSnippet(folder: string): string {
 	const quoted = /\s/.test(folder) ? `"${folder}"` : folder;
 	return `ggs --mcp ${quoted}`;
 }
 
-function configSnippet(folder: string): string {
+function configSnippet(folder: string, preset: ClientPreset): string {
+	if (preset === 'vscode') {
+		return JSON.stringify(
+			{
+				servers: {
+					ggs: {
+						type: 'stdio',
+						command: 'ggs',
+						args: ['--mcp', folder]
+					}
+				}
+			},
+			null,
+			2
+		);
+	}
 	return JSON.stringify(
 		{
 			mcpServers: {
@@ -30,6 +46,13 @@ function configSnippet(folder: string): string {
 	);
 }
 
+const PRESET_LABELS: Record<ClientPreset, { label: string; fileHint: string }> = {
+	claude: { label: 'Claude Code / Desktop', fileHint: '~/.claude.json / claude_desktop_config.json' },
+	cursor: { label: 'Cursor', fileHint: '~/.cursor/mcp.json' },
+	vscode: { label: 'VS Code', fileHint: '.vscode/mcp.json' },
+	windsurf: { label: 'Windsurf', fileHint: '~/.codeium/windsurf/mcp_config.json' }
+};
+
 export class McpPage implements AnalysisPageView {
 	private tools: McpToolInfo[] = [];
 	private log: McpLogEntry[] = [];
@@ -38,6 +61,10 @@ export class McpPage implements AnalysisPageView {
 	private antigravity: ClaudeMcpStatus | null = null;
 	private error: string | null = null;
 	private loading = true;
+	private clientPreset: ClientPreset = 'claude';
+	private toolQuery = '';
+	private expandedTool: string | null = null;
+	private logFilter: 'all' | 'errors' = 'all';
 	private readonly body: HTMLElement;
 
 	onOpen: ((path: string, line: number) => void) | null = null;
@@ -83,7 +110,6 @@ export class McpPage implements AnalysisPageView {
 		this.render();
 	}
 
-	/** A copy button with crisp temporary checkmark feedback on success. */
 	private copyButton(text: string, label: string): HTMLElement {
 		let resetTimer: ReturnType<typeof setTimeout> | null = null;
 		const button = actionButton('copy', label, () => {
@@ -150,20 +176,32 @@ export class McpPage implements AnalysisPageView {
 
 		const targetFolder = this.claude?.folder || this.kimi?.folder || this.antigravity?.folder || '/path/to/your/project';
 		const cmdText = commandSnippet(targetFolder);
-		const cfgText = configSnippet(targetFolder);
+		const cfgText = configSnippet(targetFolder, this.clientPreset);
 
 		this.body.appendChild(el('div', 'an-section', [t('mcp.setup')]));
+		const presetRow = el('div', 'an-codebar');
+		presetRow.style.gap = '6px';
+		presetRow.style.flexWrap = 'wrap';
+		for (const key of ['claude', 'cursor', 'vscode', 'windsurf'] as ClientPreset[]) {
+			const btn = el('button', 'button secondary' + (this.clientPreset === key ? ' active' : ''), [PRESET_LABELS[key].label]) as HTMLButtonElement;
+			btn.type = 'button';
+			btn.addEventListener('click', () => {
+				this.clientPreset = key;
+				this.render();
+			});
+			presetRow.appendChild(btn);
+		}
+		this.body.appendChild(presetRow);
+
 		const command = el('div', 'an-codebar', [
 			el('span', 'an-codebar-label', [t('mcp.setup.command')]),
 			el('div', 'actions', [this.copyButton(cmdText, t('mcp.copy'))])
 		]);
 		command.title = t('mcp.copy');
-		this.body.append(
-			command,
-			el('code', 'an-code', [cmdText])
-		);
+		this.body.append(command, el('code', 'an-code', [cmdText]));
+
 		const config = el('div', 'an-codebar', [
-			el('span', 'an-codebar-label', [t('mcp.setup.config')]),
+			el('span', 'an-codebar-label', [`${t('mcp.setup.config')} (${PRESET_LABELS[this.clientPreset].fileHint})`]),
 			el('div', 'actions', [this.copyButton(cfgText, t('mcp.copy'))])
 		]);
 		this.body.append(
@@ -176,26 +214,82 @@ export class McpPage implements AnalysisPageView {
 		this.renderIntegration('kimi', this.kimi);
 		this.renderIntegration('antigravity', this.antigravity);
 
-		this.body.appendChild(el('div', 'an-section', [tf('mcp.tools', this.tools.length)]));
-		for (const tool of this.tools) {
+		const q = this.toolQuery.trim().toLowerCase();
+		const filteredTools = q === ''
+			? this.tools
+			: this.tools.filter((tool) => tool.name.toLowerCase().includes(q) || tool.description.toLowerCase().includes(q));
+
+		this.body.appendChild(el('div', 'an-section', [
+			q === '' ? tf('mcp.tools', this.tools.length) : `${tf('mcp.tools', this.tools.length)} (${filteredTools.length} shown)`
+		]));
+		const searchInput = el('input', 'input') as HTMLInputElement;
+		searchInput.type = 'text';
+		searchInput.placeholder = 'Filter MCP tools by name or description…';
+		searchInput.value = this.toolQuery;
+		searchInput.style.margin = '4px 8px';
+		searchInput.addEventListener('input', () => {
+			this.toolQuery = searchInput.value;
+			this.render();
+			const nextInput = this.body.querySelector('input.input') as HTMLInputElement | null;
+			if (nextInput) {
+				nextInput.focus();
+				nextInput.setSelectionRange(nextInput.value.length, nextInput.value.length);
+			}
+		});
+		searchInput.addEventListener('keydown', (e) => e.stopPropagation());
+		this.body.appendChild(searchInput);
+
+		for (const tool of filteredTools) {
+			const expanded = this.expandedTool === tool.name;
 			const row = el('div', 'an-row an-mcp-tool');
+			row.style.cursor = 'pointer';
 			row.title = `${tool.name}\n${tool.description}`;
 			row.append(
-				icon('tools'),
+				icon(expanded ? 'chevron-down' : 'tools'),
 				el('div', 'an-mcp-stack', [
 					el('span', 'label', [tool.name]),
 					el('span', 'description', [tool.description])
-				])
+				]),
+				el('div', 'actions', [this.copyButton(tool.name, `Copy ${tool.name}`)])
 			);
+			row.addEventListener('click', () => {
+				this.expandedTool = expanded ? null : tool.name;
+				this.render();
+			});
 			this.body.appendChild(row);
+			if (expanded) {
+				const detail = el('code', 'an-code', [
+					JSON.stringify({ method: 'tools/call', params: { name: tool.name, arguments: {} } }, null, 2)
+				]);
+				this.body.appendChild(detail);
+			}
 		}
 
-		this.body.appendChild(el('div', 'an-section', [tf('mcp.log', this.log.length)]));
-		if (this.log.length === 0) {
+		// Call log analytics & filter
+		const errCount = this.log.filter((e) => !e.ok).length;
+		const avgMs = this.log.length > 0 ? Math.round(this.log.reduce((s, e) => s + e.ms, 0) / this.log.length) : 0;
+		const maxMs = this.log.length > 0 ? Math.max(...this.log.map((e) => e.ms)) : 0;
+		const shownLog = this.logFilter === 'errors' ? this.log.filter((e) => !e.ok) : this.log;
+
+		this.body.appendChild(el('div', 'an-section', [
+			`${tf('mcp.log', this.log.length)} · avg ${avgMs}ms · max ${maxMs}ms · ${errCount} error(s)`
+		]));
+		const logControls = el('div', 'an-codebar');
+		logControls.style.gap = '6px';
+		const allBtn = el('button', 'button secondary' + (this.logFilter === 'all' ? ' active' : ''), [`All (${this.log.length})`]) as HTMLButtonElement;
+		allBtn.type = 'button';
+		allBtn.addEventListener('click', () => { this.logFilter = 'all'; this.render(); });
+		const errBtn = el('button', 'button secondary' + (this.logFilter === 'errors' ? ' active' : ''), [`Errors (${errCount})`]) as HTMLButtonElement;
+		errBtn.type = 'button';
+		errBtn.addEventListener('click', () => { this.logFilter = 'errors'; this.render(); });
+		logControls.append(allBtn, errBtn);
+		this.body.appendChild(logControls);
+
+		if (shownLog.length === 0) {
 			this.body.appendChild(el('div', 'an-empty', [t('mcp.log.empty')]));
 			return;
 		}
-		for (const entry of this.log) {
+		for (const entry of shownLog) {
 			const when = McpPage.when(entry.time);
 			const dur = tf('mcp.ms', entry.ms);
 			const row = el('div', `an-row an-mcp-entry ${entry.ok ? '' : 'an-sev-error'}`);

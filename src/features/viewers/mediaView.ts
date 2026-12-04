@@ -99,6 +99,9 @@ export class MediaView {
 	private readonly timeLabel: HTMLElement;
 	private readonly seek: HTMLInputElement;
 	private readonly rateSelect: HTMLSelectElement;
+	private readonly loopAButton: HTMLButtonElement;
+	private readonly loopBButton: HTMLButtonElement;
+	private readonly loopClearButton: HTMLButtonElement;
 	private readonly info: HTMLElement;
 	private readonly infoBody: HTMLElement;
 	private readonly infoButton: HTMLButtonElement;
@@ -107,6 +110,8 @@ export class MediaView {
 	private infoData: MediaInfo | null = null;
 	private elementDuration: number | null = null;
 	private isVideo = false;
+	private loopA: number | null = null;
+	private loopB: number | null = null;
 	/** The source in use: the protocol URL, or a blob URL over one base64 read. */
 	private usingProtocol = false;
 	/** The decode-failure fallback already tried the byte read. */
@@ -148,7 +153,7 @@ export class MediaView {
 			const duration = this.video.duration;
 			if (isFinite(duration) && duration > 0) this.video.currentTime = (Number(this.seek.value) / 1000) * duration;
 		});
-		this.rateSelect = el('select', 'media-rate') as HTMLSelectElement;
+		this.rateSelect = el('select', 'select media-rate') as HTMLSelectElement;
 		this.rateSelect.setAttribute('aria-label', t('media.rate'));
 		for (const rate of RATES) {
 			const option = el('option', '', [`${rate}×`]) as HTMLOptionElement;
@@ -159,6 +164,25 @@ export class MediaView {
 		this.rateSelect.addEventListener('change', () => {
 			this.video.playbackRate = Number(this.rateSelect.value);
 		});
+
+		this.loopAButton = el('button', 'button secondary', ['A']) as HTMLButtonElement;
+		this.loopAButton.type = 'button';
+		this.loopAButton.title = 'Set A-B loop start ([)';
+		this.loopAButton.addEventListener('click', () => this.setLoopA());
+
+		this.loopBButton = el('button', 'button secondary', ['B']) as HTMLButtonElement;
+		this.loopBButton.type = 'button';
+		this.loopBButton.title = 'Set A-B loop end (])';
+		this.loopBButton.addEventListener('click', () => this.setLoopB());
+
+		this.loopClearButton = el('button', 'button secondary', ['×A-B']) as HTMLButtonElement;
+		this.loopClearButton.type = 'button';
+		this.loopClearButton.title = 'Clear A-B loop (\\)';
+		this.loopClearButton.hidden = true;
+		this.loopClearButton.addEventListener('click', () => this.clearAbLoop());
+
+		const snapshotButton = actionButton('device-camera', 'Capture video frame as PNG', () => this.captureFramePng());
+		snapshotButton.hidden = !this.isVideo;
 
 		const sep = () => el('span', 'media-sep');
 		const systemButton = actionButton('desktop-download', t('media.systemPlayer'), () => this.openInSystemPlayer());
@@ -172,9 +196,9 @@ export class MediaView {
 		this.infoButton = actionButton('info', t('media.info'), () => this.toggleInfo());
 		this.infoButton.classList.add('active');
 		this.toolbar = el('div', 'media-toolbar', [
-			el('span', 'media-group', [this.playButton, this.timeLabel, this.seek, this.muteButton, this.rateSelect, this.loopButton]),
+			el('span', 'media-group', [this.playButton, this.timeLabel, this.seek, this.muteButton, this.rateSelect, this.loopButton, this.loopAButton, this.loopBButton, this.loopClearButton]),
 			sep(),
-			el('span', 'media-group', [systemButton, copyButton, hexButton, this.infoButton])
+			el('span', 'media-group', [snapshotButton, systemButton, copyButton, hexButton, this.infoButton])
 		]);
 
 		this.infoBody = el('div', 'media-info-body');
@@ -301,11 +325,77 @@ export class MediaView {
 	}
 
 	private onTime(): void {
-		const current = this.video.currentTime;
+		let current = this.video.currentTime;
 		const duration = this.video.duration;
+		if (this.loopA !== null && this.loopB !== null && this.loopB > this.loopA && current >= this.loopB) {
+			this.video.currentTime = this.loopA;
+			current = this.loopA;
+		}
 		this.timeLabel.textContent = `${formatTime(current)} / ${formatTime(duration)}`;
 		if (isFinite(duration) && duration > 0 && !this.seekDragging) {
 			this.seek.value = String(Math.round((current / duration) * 1000));
+		}
+	}
+
+	private setLoopA(): void {
+		const cur = this.video.currentTime;
+		if (!isFinite(cur)) return;
+		this.loopA = cur;
+		if (this.loopB !== null && this.loopB <= this.loopA) {
+			this.loopB = null;
+		}
+		this.syncAbButtons();
+	}
+
+	private setLoopB(): void {
+		const cur = this.video.currentTime;
+		if (!isFinite(cur)) return;
+		if (this.loopA === null) this.loopA = 0;
+		if (cur < this.loopA) {
+			this.loopB = this.loopA;
+			this.loopA = cur;
+		} else {
+			this.loopB = cur;
+		}
+		this.syncAbButtons();
+	}
+
+	private clearAbLoop(): void {
+		this.loopA = null;
+		this.loopB = null;
+		this.syncAbButtons();
+	}
+
+	private syncAbButtons(): void {
+		this.loopAButton.textContent = this.loopA !== null ? `A ${formatTime(this.loopA)}` : 'A';
+		this.loopAButton.classList.toggle('active', this.loopA !== null);
+		this.loopBButton.textContent = this.loopB !== null ? `B ${formatTime(this.loopB)}` : 'B';
+		this.loopBButton.classList.toggle('active', this.loopB !== null);
+		this.loopClearButton.hidden = this.loopA === null && this.loopB === null;
+	}
+
+	private captureFramePng(): void {
+		if (!this.isVideo || this.video.videoWidth === 0 || this.video.videoHeight === 0) {
+			notify('info', 'No decoded video frame available to capture');
+			return;
+		}
+		try {
+			const canvas = document.createElement('canvas');
+			canvas.width = this.video.videoWidth;
+			canvas.height = this.video.videoHeight;
+			const ctx = canvas.getContext('2d');
+			if (!ctx) return;
+			ctx.drawImage(this.video, 0, 0, canvas.width, canvas.height);
+			const dataUrl = canvas.toDataURL('image/png');
+			const a = document.createElement('a');
+			const stem = basename(this.path).replace(/\.[^.]+$/, '');
+			const ts = formatTime(this.video.currentTime).replace(/:/g, '-');
+			a.href = dataUrl;
+			a.download = `${stem}_${ts}.png`;
+			a.click();
+			notify('info', `Captured frame (${canvas.width}×${canvas.height}) as PNG`);
+		} catch (error) {
+			notify('error', `Frame capture failed: ${String(error)}`);
 		}
 	}
 
@@ -406,7 +496,31 @@ export class MediaView {
 				infoRow(t('media.info.bits'), data.audio.bitsPerSample ? `${data.audio.bitsPerSample} bit` : '—')
 			]));
 		}
-		this.infoBody.replaceChildren(...sections);
+		const copyAllBtn = el('button', 'button secondary', ['Copy All Metadata']) as HTMLButtonElement;
+		copyAllBtn.type = 'button';
+		copyAllBtn.style.cssText = 'margin:8px 0 4px;width:100%;';
+		copyAllBtn.addEventListener('click', () => {
+			const lines = [
+				`File: ${name}`,
+				`Path: ${this.path}`,
+				`Format: ${data?.format ?? 'Unknown'}`,
+				`Duration: ${durationMs && durationMs > 0 ? formatTime(durationMs / 1000) : '—'}`,
+				`Size: ${size}`,
+				`Bitrate: ${formatBitrate(data?.bitrateBps)}`,
+			];
+			if (data?.video) {
+				lines.push(`Video Codec: ${data.video.codec ?? '—'}`);
+				lines.push(`Resolution: ${data.video.width && data.video.height ? `${data.video.width} × ${data.video.height}` : '—'}`);
+				lines.push(`Frame Rate: ${formatFps(data.video.fps)}`);
+			}
+			if (data?.audio) {
+				lines.push(`Audio Codec: ${data.audio.codec ?? '—'}`);
+				lines.push(`Sample Rate: ${formatRate(data.audio.sampleRate)}`);
+				lines.push(`Channels: ${formatChannels(data.audio.channels)}`);
+			}
+			void writeText(lines.join('\n')).then(() => notify('info', 'Copied media metadata'));
+		});
+		this.infoBody.replaceChildren(...sections, copyAllBtn);
 	}
 
 	private menuEntries(): MenuEntry[] {
@@ -415,6 +529,7 @@ export class MediaView {
 			{ label: this.video.muted ? t('media.unmute') : t('media.mute'), run: () => { this.video.muted = !this.video.muted; } },
 			{ label: t('media.loop'), run: () => { this.video.loop = !this.video.loop; this.loopButton.classList.toggle('active', this.video.loop); } }
 		];
+		if (this.isVideo) entries.push({ label: 'Capture Frame PNG', run: () => this.captureFramePng() });
 		if (!remoteShell()) entries.push({ label: t('media.systemPlayer'), run: () => this.openInSystemPlayer() });
 		entries.push(
 			{ label: t('media.copyPath'), run: () => void writeText(this.path).then(() => notify('info', t('media.copied'))) },
@@ -424,7 +539,7 @@ export class MediaView {
 		return entries;
 	}
 
-	/** The keyboard surface: space plays, the arrows step, M mutes, L loops, I the panel. */
+	/** The keyboard surface: space plays, the arrows step, M mutes, L loops, I the panel, [/]/\ for A-B loop. */
 	private onKey(event: KeyboardEvent): void {
 		const target = event.target as HTMLElement | null;
 		if (target && (target.tagName === 'INPUT' || target.tagName === 'SELECT') && target !== this.seek) return;
@@ -448,6 +563,15 @@ export class MediaView {
 				break;
 			case 'l':
 				this.loopButton.click();
+				break;
+			case '[':
+				this.setLoopA();
+				break;
+			case ']':
+				this.setLoopB();
+				break;
+			case '\\':
+				this.clearAbLoop();
 				break;
 			case 'i':
 				this.toggleInfo();

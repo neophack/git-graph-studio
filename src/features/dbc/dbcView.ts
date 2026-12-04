@@ -1,22 +1,75 @@
-// The CAN database a `.dbc` opens in: the backend parsed the whole file once
-// (`dbc_open` — messages, signals, value tables, comments), this view browses it — a
-// filtered message list on the left, the selected frame's signals and its value
-// tables on the right, and a Decode panel that feeds the crate's decoder a frame id
-// and payload bytes (`dbc_decode`) and reads the physical values back. "Text" swaps
-// the tab to the file's plain text form, editable (the caller owns the editor swap —
-// the same one-button journey a CAN trace takes).
+// The CAN database a `.dbc` opens in: full-featured CAN database explorer with
+// message + signal-name search, ECU transmitter filter, 8×8 bit-layout matrix
+// visualization, VAL_ enum table display, interactive CAN frame Encoder (physical →
+// hex payload), and Decoder (hex payload → physical values).
 
-import { type DbcMessage, type DbcOpenResult, dbcClose, dbcDecode, dbcOpen } from '../../platform/ipc/dbc';
-import { basename, el, icon } from '../../platform/ui/index';
+import { type DbcMessage, type DbcOpenResult, type DbcSignal, dbcClose, dbcDecode, dbcOpen } from '../../platform/ipc/dbc';
+import { writeText } from '@tauri-apps/plugin-clipboard-manager';
+import { basename, el, icon, notify } from '../../platform/ui/index';
 import { t, tf } from '../../platform/i18n';
 
-/** Messages the list renders before it stops and names the cap — a database past
- *  this many frames is browsed through the filter, not scrolled. */
 const MAX_RENDERED = 3000;
 
+const BIT_COLORS = [
+	'#4ea1f3', '#4ec9b0', '#dcdcaa', '#ce9178', '#c586c0', '#9cdcfe', '#b5cea8', '#f48771',
+	'#569cd6', '#d7ba7d', '#d16969', '#6a9955', '#3dc9b0', '#c8a2c8', '#e5c07b', '#61afef'
+];
+
+/** Compute the (byteIndex, bitInByte) bit positions occupied by a DBC signal. */
+function signalBitPositions(sig: DbcSignal, dlc: number): { byte: number; bit: number; pos: number }[] {
+	const out: { byte: number; bit: number; pos: number }[] = [];
+	const totalBits = Math.max(dlc, 8) * 8;
+	if (sig.littleEndian) {
+		for (let i = 0; i < sig.length; i++) {
+			const b = sig.startBit + i;
+			if (b >= 0 && b < totalBits) out.push({ byte: Math.floor(b / 8), bit: b % 8, pos: i });
+		}
+	} else {
+		// Motorola (MSB-first): startBit is the MSB; walk right within the byte then next byte MSB.
+		let byteIdx = Math.floor(sig.startBit / 8);
+		let bitIdx = sig.startBit % 8;
+		for (let i = 0; i < sig.length; i++) {
+			if (byteIdx >= 0 && byteIdx < Math.max(dlc, 8)) {
+				out.push({ byte: byteIdx, bit: bitIdx, pos: sig.length - 1 - i });
+			}
+			if (bitIdx === 0) {
+				byteIdx += 1;
+				bitIdx = 7;
+			} else {
+				bitIdx -= 1;
+			}
+		}
+	}
+	return out;
+}
+
+/** Pack physical signal values into a CAN payload byte array (hex string). */
+function encodeFramePayload(m: DbcMessage, physicalValues: Map<string, number>): string {
+	const len = Math.max(1, Math.min(64, m.dlc || 8));
+	const bytes = new Uint8Array(len);
+	for (const sig of m.signals) {
+		const phys = physicalValues.get(sig.name);
+		if (phys === undefined || !Number.isFinite(phys)) continue;
+		const scale = sig.scale === 0 ? 1 : sig.scale;
+		let raw = Math.round((phys - sig.offset) / scale);
+		if (sig.signed && raw < 0) {
+			raw = (1n << BigInt(sig.length)) + BigInt(raw) >= 0n
+				? Number((1n << BigInt(sig.length)) + BigInt(raw))
+				: 0;
+		}
+		const rawBig = BigInt(Math.max(0, raw));
+		const positions = signalBitPositions(sig, len);
+		for (const p of positions) {
+			if (p.byte >= len) continue;
+			const bitVal = Number((rawBig >> BigInt(p.pos)) & 1n);
+			if (bitVal) bytes[p.byte]! |= (1 << p.bit);
+			else bytes[p.byte]! &= ~(1 << p.bit);
+		}
+	}
+	return [...bytes].map((b) => b.toString(16).toUpperCase().padStart(2, '0')).join(' ');
+}
+
 export interface DbcViewOptions {
-	/** "Text" swaps this tab to the file's plain text form, editable (the caller owns
-	 *  the editor swap). */
 	onEditText?: () => void;
 }
 
@@ -24,6 +77,7 @@ export class DbcView {
 	readonly root: HTMLElement;
 	private readonly liveText: HTMLElement;
 	private readonly search: HTMLInputElement;
+	private readonly ecuFilter: HTMLSelectElement;
 	private readonly listBody: HTMLElement;
 	private readonly detail: HTMLElement;
 	private doc: DbcOpenResult | null = null;
@@ -39,10 +93,18 @@ export class DbcView {
 		const live = el('span', 'can-live can-live-parsing', [el('span', 'can-live-dot'), this.liveText]);
 		this.search = el('input', 'dbc-search') as HTMLInputElement;
 		this.search.type = 'text';
-		this.search.placeholder = t('dbc.search');
+		this.search.placeholder = 'Search messages, IDs, ECUs, or signals…';
 		this.search.setAttribute('aria-label', t('dbc.search'));
 		this.search.addEventListener('input', () => this.renderList());
-		const toolbar = el('div', 'hex-toolbar can-toolbar', [pathChip, live, this.search]);
+
+		this.ecuFilter = el('select', 'select') as HTMLSelectElement;
+		this.ecuFilter.title = 'Filter by transmitter ECU';
+		const allOpt = el('option', '', ['All ECUs']) as HTMLOptionElement;
+		allOpt.value = '';
+		this.ecuFilter.appendChild(allOpt);
+		this.ecuFilter.addEventListener('change', () => this.renderList());
+
+		const toolbar = el('div', 'hex-toolbar can-toolbar', [pathChip, live, this.search, this.ecuFilter]);
 		if (options.onEditText) {
 			const textButton = el('button', 'button secondary can-text', [icon('edit'), ` ${t('dbc.text')}`]) as HTMLButtonElement;
 			textButton.title = t('dbc.text.title');
@@ -78,6 +140,12 @@ export class DbcView {
 		this.doc = doc;
 		this.liveText.parentElement?.classList.remove('can-live-parsing');
 		this.setLive(tf('dbc.live.done', doc.messages.length.toLocaleString(), doc.nodes.length.toLocaleString()));
+		const transmitters = [...new Set(doc.messages.map((m) => m.transmitter).filter(Boolean))].sort();
+		for (const ecu of transmitters) {
+			const opt = el('option', '', [ecu]) as HTMLOptionElement;
+			opt.value = ecu;
+			this.ecuFilter.appendChild(opt);
+		}
 		this.renderList();
 	}
 
@@ -92,15 +160,25 @@ export class DbcView {
 		this.listBody.replaceChildren(el('div', 'can-error dbc-banner', [text]));
 	}
 
-	/** The filtered message list, re-rendered on open and on every search keystroke. */
 	private renderList(): void {
 		const doc = this.doc;
 		if (!doc || this.failed) return;
 		const query = this.search.value.trim().toLowerCase();
+		const ecu = this.ecuFilter.value;
 		const matches = doc.messages.filter((m) => {
+			if (ecu !== '' && m.transmitter !== ecu) return false;
 			if (query === '') return true;
 			const idHex = m.id.toString(16).toLowerCase();
-			return m.name.toLowerCase().includes(query) || idHex.includes(query.replace(/^0x/, '')) || String(m.id).includes(query);
+			if (
+				m.name.toLowerCase().includes(query) ||
+				idHex.includes(query.replace(/^0x/, '')) ||
+				String(m.id).includes(query) ||
+				m.transmitter.toLowerCase().includes(query) ||
+				(m.comment ?? '').toLowerCase().includes(query)
+			) {
+				return true;
+			}
+			return m.signals.some((s) => s.name.toLowerCase().includes(query) || (s.comment ?? '').toLowerCase().includes(query));
 		});
 		const rows: HTMLElement[] = [];
 		const shown = matches.slice(0, MAX_RENDERED);
@@ -142,7 +220,53 @@ export class DbcView {
 		this.renderList();
 	}
 
-	/** The selected frame's signals, value tables and comment — plus the decode panel. */
+	private renderBitMatrix(m: DbcMessage): HTMLElement {
+		const numBytes = Math.max(1, Math.min(8, m.dlc || 8));
+		const grid = new Map<string, { sig: DbcSignal; color: string; bitIdx: number }>();
+		m.signals.forEach((sig, idx) => {
+			const color = BIT_COLORS[idx % BIT_COLORS.length]!;
+			for (const p of signalBitPositions(sig, numBytes)) {
+				if (p.byte < numBytes) grid.set(`${p.byte}:${p.bit}`, { sig, color, bitIdx: p.pos });
+			}
+		});
+		const wrap = el('div', 'dbc-decode');
+		wrap.appendChild(el('div', 'dbc-decode-title', [`Bit Layout Matrix (${numBytes} bytes)`]));
+		const table = el('table');
+		table.style.cssText = 'width:100%;border-collapse:collapse;font-family:var(--vscode-editor-font-family,monospace);font-size:11px;margin-top:6px;';
+		const thead = el('thead');
+		const hr = el('tr');
+		hr.appendChild(el('th', '', ['Byte']));
+		for (let bit = 7; bit >= 0; bit--) {
+			const th = el('th', '', [`b${bit}`]);
+			th.style.cssText = 'padding:2px 4px;border:1px solid var(--vscode-panel-border);text-align:center;';
+			hr.appendChild(th);
+		}
+		thead.appendChild(hr);
+		table.appendChild(thead);
+		const tbody = el('tbody');
+		for (let b = 0; b < numBytes; b++) {
+			const tr = el('tr');
+			const lbl = el('td', '', [`B${b}`]);
+			lbl.style.cssText = 'padding:2px 6px;border:1px solid var(--vscode-panel-border);font-weight:600;text-align:center;';
+			tr.appendChild(lbl);
+			for (let bit = 7; bit >= 0; bit--) {
+				const cell = grid.get(`${b}:${bit}`);
+				const td = el('td', '', [cell ? cell.sig.name.slice(0, 8) : '·']);
+				td.style.cssText = 'padding:3px 4px;border:1px solid var(--vscode-panel-border);text-align:center;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;max-width:72px;';
+				if (cell) {
+					td.style.background = `${cell.color}33`;
+					td.style.borderColor = cell.color;
+					td.title = `${cell.sig.name} (bit ${cell.bitIdx}, ${cell.sig.littleEndian ? 'Intel' : 'Motorola'})`;
+				}
+				tr.appendChild(td);
+			}
+			tbody.appendChild(tr);
+		}
+		table.appendChild(tbody);
+		wrap.appendChild(table);
+		return wrap;
+	}
+
 	private renderDetail(): void {
 		const m = this.selected;
 		if (!m) {
@@ -157,7 +281,8 @@ export class DbcView {
 		]);
 		const parts: HTMLElement[] = [title];
 		if (m.comment) parts.push(el('div', 'dbc-comment', [m.comment]));
-		// The signal table.
+
+		// Signal table with color swatch + VAL_ enum annotations
 		const head = el('div', 'dbc-sig-head', [
 			el('span', 'dbc-hcell dbc-s-name', [t('dbc.sig.name')]),
 			el('span', 'dbc-hcell dbc-s-bits', [t('dbc.sig.bits')]),
@@ -167,13 +292,16 @@ export class DbcView {
 			el('span', 'dbc-hcell dbc-s-unit', [t('dbc.sig.unit')]),
 			el('span', 'dbc-hcell dbc-s-rx', [t('dbc.sig.rx')])
 		]);
-		const sigRows = m.signals.map((s) => {
+		const sigRows: HTMLElement[] = [];
+		m.signals.forEach((s, idx) => {
 			const order = s.littleEndian ? t('dbc.order.intel') : t('dbc.order.motorola');
 			const scale = s.offset === 0 ? `×${s.scale}` : `×${s.scale} ${s.offset >= 0 ? '+' : '−'} ${Math.abs(s.offset)}`;
 			const range = s.min === null && s.max === null ? '—' : `[${s.min ?? ''}|${s.max ?? ''}]`;
 			const mux = s.multiplex ? ` ${s.multiplex}` : '';
+			const swatch = el('span');
+			swatch.style.cssText = `display:inline-block;width:8px;height:8px;border-radius:2px;margin-right:6px;background:${BIT_COLORS[idx % BIT_COLORS.length]};`;
 			const row = el('div', 'dbc-sig-row', [
-				el('span', 'dbc-cell dbc-s-name', [s.name + mux]),
+				el('span', 'dbc-cell dbc-s-name', [swatch, s.name + mux]),
 				el('span', 'dbc-cell dbc-s-bits', [`${s.startBit}|${s.length}`]),
 				el('span', 'dbc-cell dbc-s-order', [order]),
 				el('span', 'dbc-cell dbc-s-scale', [scale + (s.signed ? ' ' + t('dbc.signed') : '')]),
@@ -182,10 +310,23 @@ export class DbcView {
 				el('span', 'dbc-cell dbc-s-rx', [s.receivers.join(', ') || '—'])
 			]);
 			if (s.comment) row.title = s.comment;
-			return row;
+			sigRows.push(row);
+			if (s.values.length > 0) {
+				const enumLine = el('div', 'dbc-comment', [
+					`${s.name} VAL_: ` + s.values.map((v) => `${v.value}=${v.label}`).join(' · ')
+				]);
+				enumLine.style.fontSize = '11px';
+				sigRows.push(enumLine);
+			}
 		});
 		parts.push(el('div', 'dbc-signals', [head, ...sigRows]));
-		// The decode panel.
+
+		// 8×8 Bit Layout Matrix
+		if (m.signals.length > 0 && m.dlc <= 8) {
+			parts.push(this.renderBitMatrix(m));
+		}
+
+		// Decode panel
 		const idInput = el('input', 'dbc-decode-id') as HTMLInputElement;
 		idInput.type = 'text';
 		idInput.placeholder = t('dbc.decode.idHint');
@@ -210,14 +351,67 @@ export class DbcView {
 			run
 		]);
 		parts.push(el('div', 'dbc-decode', [el('div', 'dbc-decode-title', [t('dbc.decode.title')]), decodeBar, results]));
+
+		// Interactive CAN Frame Encoder
+		if (m.signals.length > 0) {
+			const values = new Map<string, number>();
+			const hexOut = el('code', 'an-code', [encodeFramePayload(m, values)]);
+			const refreshHex = () => { hexOut.textContent = encodeFramePayload(m, values); };
+			const encRows = m.signals.slice(0, 32).map((s) => {
+				let control: HTMLElement;
+				if (s.values.length > 0) {
+					const sel = el('select', 'select') as HTMLSelectElement;
+					const none = el('option', '', ['0 (default)']) as HTMLOptionElement;
+					none.value = '0';
+					sel.appendChild(none);
+					for (const v of s.values) {
+						const opt = el('option', '', [`${v.value}: ${v.label}`]) as HTMLOptionElement;
+						opt.value = String(v.value * s.scale + s.offset);
+						sel.appendChild(opt);
+					}
+					sel.addEventListener('change', () => { values.set(s.name, Number(sel.value)); refreshHex(); });
+					control = sel;
+				} else {
+					const inp = el('input', 'dbc-decode-id') as HTMLInputElement;
+					inp.type = 'number';
+					inp.step = String(s.scale || 1);
+					inp.placeholder = s.unit ? `0 ${s.unit}` : '0';
+					inp.addEventListener('input', () => {
+						const n = Number(inp.value);
+						if (inp.value === '' || !Number.isFinite(n)) values.delete(s.name);
+						else values.set(s.name, n);
+						refreshHex();
+					});
+					control = inp;
+				}
+				const r = el('div', 'dbc-decode-row', [
+					el('span', 'dbc-cell dbc-d-name', [s.name]),
+					control,
+					el('span', 'dbc-cell', [s.unit || ''])
+				]);
+				return r;
+			});
+			const copyHexBtn = el('button', 'button secondary', [icon('copy'), ' Copy Hex']) as HTMLButtonElement;
+			copyHexBtn.type = 'button';
+			copyHexBtn.addEventListener('click', () => {
+				void writeText(hexOut.textContent ?? '').then(() => notify('info', 'Encoded payload copied.'), () => undefined);
+			});
+			const sendToDecodeBtn = el('button', 'button secondary', [icon('zap'), ' Decode This']) as HTMLButtonElement;
+			sendToDecodeBtn.type = 'button';
+			sendToDecodeBtn.addEventListener('click', () => {
+				dataInput.value = hexOut.textContent ?? '';
+				void this.decode(idInput, dataInput, results);
+			});
+			const encBar = el('div', 'dbc-decode-bar', [hexOut, copyHexBtn, sendToDecodeBtn]);
+			parts.push(el('div', 'dbc-decode', [el('div', 'dbc-decode-title', ['Frame Encoder (Physical → Hex Payload)']), encBar, ...encRows]));
+		}
+
 		this.detail.replaceChildren(...parts);
 	}
 
 	private async decode(idInput: HTMLInputElement, dataInput: HTMLInputElement, results: HTMLElement): Promise<void> {
 		const doc = this.doc;
 		if (!doc || this.disposed) return;
-		// The id field speaks hex first (a leading 0x, or any id carrying a hex
-		// letter); bare digits read decimal.
 		const raw = idInput.value.trim().toLowerCase();
 		const base = raw.startsWith('0x') || /[a-f]/.test(raw.replace(/^0x/, '')) ? 16 : 10;
 		const id = Number.parseInt(raw.replace(/^0x/, ''), base);
