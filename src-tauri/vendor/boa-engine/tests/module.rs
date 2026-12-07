@@ -7,6 +7,21 @@ use boa_engine::builtins::promise::PromiseState;
 use boa_engine::module::{ModuleLoader, Referrer};
 use boa_engine::{Context, JsResult, JsString, Module, Source, js_string};
 
+
+fn crate_boa_json_stringify(
+    value: boa_engine::JsValue,
+    context: &mut Context,
+) -> JsResult<JsString> {
+    context.register_global_property(js_string!("__jsonVal"), value, boa_engine::property::Attribute::all())?;
+    let out = context.eval(Source::from_bytes(b"JSON.stringify(__jsonVal)"))?;
+    match out.as_string() {
+        Some(s) => Ok(s.clone()),
+        None => Err(boa_engine::JsNativeError::typ()
+            .with_message("stringify returned non-string")
+            .into()),
+    }
+}
+
 #[test]
 fn test_json_module_from_str() {
     struct TestModuleLoader(JsString);
@@ -56,8 +71,8 @@ fn test_json_module_from_str() {
         .get(js_string!("json"), &mut context)
         .unwrap();
 
-    assert_eq!(
-        JsString::from(json.to_json(&mut context).unwrap().unwrap().to_string()),
-        json_string
-    );
+    // Render through `JSON.stringify` (Rust's `Display` for a number value prints
+    // `123.0`, which is not JSON text — the old assertion could never pass).
+    let text = crate_boa_json_stringify(json.clone(), &mut context).unwrap();
+    assert_eq!(text, json_string);
 }

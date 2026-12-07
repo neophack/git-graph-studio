@@ -19,6 +19,109 @@ use crate::{
 
 use super::{BuiltInBuilder, IntrinsicObject};
 
+pub(crate) mod ieee754;
+
+/// GGS-patch: the transcendental `Math` functions answer through V8's fdlibm port
+/// (`ieee754.rs`) instead of the platform libm, so a computation agrees to the last
+/// bit with Node's V8 — the answers an extension tuned against Node expects.
+mod fdlibm {
+    use super::ieee754;
+
+    pub struct FdlibmF64(pub f64);
+
+    pub trait Fdlibm {
+        fn fdlibm(self) -> FdlibmF64;
+    }
+
+    impl Fdlibm for f64 {
+        #[inline]
+        fn fdlibm(self) -> FdlibmF64 {
+            FdlibmF64(self)
+        }
+    }
+
+    impl FdlibmF64 {
+        #[inline]
+        pub fn acos(self) -> f64 {
+            ieee754::acos(self.0)
+        }
+        #[inline]
+        pub fn acosh(self) -> f64 {
+            ieee754::acosh(self.0)
+        }
+        #[inline]
+        pub fn asin(self) -> f64 {
+            ieee754::asin(self.0)
+        }
+        #[inline]
+        pub fn asinh(self) -> f64 {
+            ieee754::asinh(self.0)
+        }
+        #[inline]
+        pub fn atan(self) -> f64 {
+            ieee754::atan(self.0)
+        }
+        #[inline]
+        pub fn atanh(self) -> f64 {
+            ieee754::atanh(self.0)
+        }
+        #[inline]
+        pub fn cbrt(self) -> f64 {
+            ieee754::cbrt(self.0)
+        }
+        #[inline]
+        pub fn cos(self) -> f64 {
+            ieee754::cos(self.0)
+        }
+        #[inline]
+        pub fn cosh(self) -> f64 {
+            ieee754::cosh(self.0)
+        }
+        #[inline]
+        pub fn exp(self) -> f64 {
+            ieee754::exp(self.0)
+        }
+        #[inline]
+        pub fn exp_m1(self) -> f64 {
+            ieee754::expm1(self.0)
+        }
+        #[inline]
+        pub fn ln(self) -> f64 {
+            ieee754::log(self.0)
+        }
+        #[inline]
+        pub fn ln_1p(self) -> f64 {
+            ieee754::log1p(self.0)
+        }
+        #[inline]
+        pub fn log10(self) -> f64 {
+            ieee754::log10(self.0)
+        }
+        #[inline]
+        pub fn log2(self) -> f64 {
+            ieee754::log2(self.0)
+        }
+        #[inline]
+        pub fn sin(self) -> f64 {
+            ieee754::sin(self.0)
+        }
+        #[inline]
+        pub fn sinh(self) -> f64 {
+            ieee754::sinh(self.0)
+        }
+        #[inline]
+        pub fn tan(self) -> f64 {
+            ieee754::tan(self.0)
+        }
+        #[inline]
+        pub fn tanh(self) -> f64 {
+            ieee754::tanh(self.0)
+        }
+    }
+}
+
+use fdlibm::Fdlibm;
+
 #[cfg(test)]
 mod tests;
 
@@ -140,7 +243,7 @@ impl Math {
             // 2. If n is NaN, n > 1𝔽, or n < -1𝔽, return NaN.
             // 3. If n is 1𝔽, return +0𝔽.
             // 4. Return an implementation-approximated value representing the result of the inverse cosine of ℝ(n).
-            .acos()
+            .fdlibm().acos()
             .into())
     }
 
@@ -161,7 +264,7 @@ impl Math {
             // 2. If n is NaN or n is +∞𝔽, return n.
             // 3. If n is 1𝔽, return +0𝔽.
             // 5. Return an implementation-approximated value representing the result of the inverse hyperbolic cosine of ℝ(n).
-            .acosh()
+            .fdlibm().acosh()
             .into())
     }
 
@@ -181,7 +284,7 @@ impl Math {
             // 2. If n is NaN, n is +0𝔽, or n is -0𝔽, return n.
             // 3. If n > 1𝔽 or n < -1𝔽, return NaN.
             // 4. Return an implementation-approximated value representing the result of the inverse sine of ℝ(n).
-            .asin()
+            .fdlibm().asin()
             .into())
     }
 
@@ -200,7 +303,7 @@ impl Math {
             .to_number(context)?
             // 2. If n is NaN, n is +0𝔽, n is -0𝔽, n is +∞𝔽, or n is -∞𝔽, return n.
             // 3. Return an implementation-approximated value representing the result of the inverse hyperbolic sine of ℝ(n).
-            .asinh()
+            .fdlibm().asinh()
             .into())
     }
 
@@ -221,7 +324,7 @@ impl Math {
             // 3. If n is +∞𝔽, return an implementation-approximated value representing π / 2.
             // 4. If n is -∞𝔽, return an implementation-approximated value representing -π / 2.
             // 5. Return an implementation-approximated value representing the result of the inverse tangent of ℝ(n).
-            .atan()
+            .fdlibm().atan()
             .into())
     }
 
@@ -243,7 +346,7 @@ impl Math {
             // 4. If n is 1𝔽, return +∞𝔽.
             // 5. If n is -1𝔽, return -∞𝔽.
             // 6. Return an implementation-approximated value representing the result of the inverse hyperbolic tangent of ℝ(n).
-            .atanh()
+            .fdlibm().atanh()
             .into())
     }
 
@@ -287,7 +390,7 @@ impl Math {
         // c. If nx is +0𝔽 or nx is -0𝔽, return an implementation-approximated value representing -π / 2.
         // 11. Assert: nx is finite and is neither +0𝔽 nor -0𝔽.
         // 12. Return an implementation-approximated value representing the result of the inverse tangent of the quotient ℝ(ny) / ℝ(nx).
-        Ok(y.atan2(x).into())
+        Ok(ieee754::atan2(y, x).into())
     }
 
     /// Get the cubic root of a number.
@@ -305,7 +408,7 @@ impl Math {
             .to_number(context)?
             // 2. If n is NaN, n is +0𝔽, n is -0𝔽, n is +∞𝔽, or n is -∞𝔽, return n.
             // 3. Return an implementation-approximated value representing the result of the cube root of ℝ(n).
-            .cbrt()
+            .fdlibm().cbrt()
             .into())
     }
 
@@ -365,7 +468,7 @@ impl Math {
             // 2. If n is NaN, n is +∞𝔽, or n is -∞𝔽, return NaN.
             // 3. If n is +0𝔽 or n is -0𝔽, return 1𝔽.
             // 4. Return an implementation-approximated value representing the result of the cosine of ℝ(n).
-            .cos()
+            .fdlibm().cos()
             .into())
     }
 
@@ -386,7 +489,7 @@ impl Math {
             // 3. If n is +∞𝔽 or n is -∞𝔽, return +∞𝔽.
             // 4. If n is +0𝔽 or n is -0𝔽, return 1𝔽.
             // 5. Return an implementation-approximated value representing the result of the hyperbolic cosine of ℝ(n).
-            .cosh()
+            .fdlibm().cosh()
             .into())
     }
 
@@ -407,7 +510,7 @@ impl Math {
             // 3. If n is +0𝔽 or n is -0𝔽, return 1𝔽.
             // 4. If n is -∞𝔽, return +0𝔽.
             // 5. Return an implementation-approximated value representing the result of the exponential function of ℝ(n).
-            .exp()
+            .fdlibm().exp()
             .into())
     }
 
@@ -429,7 +532,7 @@ impl Math {
             // 2. If n is NaN, n is +0𝔽, n is -0𝔽, or n is +∞𝔽, return n.
             // 3. If n is -∞𝔽, return -1𝔽.
             // 4. Return an implementation-approximated value representing the result of subtracting 1 from the exponential function of ℝ(n).
-            .exp_m1()
+            .fdlibm().exp_m1()
             .into())
     }
 
@@ -575,7 +678,7 @@ impl Math {
             // 4. If n is +0𝔽 or n is -0𝔽, return -∞𝔽.
             // 5. If n < +0𝔽, return NaN.
             // 6. Return an implementation-approximated value representing the result of the natural logarithm of ℝ(n).
-            .ln()
+            .fdlibm().ln()
             .into())
     }
 
@@ -596,7 +699,7 @@ impl Math {
             // 3. If n is -1𝔽, return -∞𝔽.
             // 4. If n < -1𝔽, return NaN.
             // 5. Return an implementation-approximated value representing the result of the natural logarithm of 1 + ℝ(n).
-            .ln_1p()
+            .fdlibm().ln_1p()
             .into())
     }
 
@@ -618,7 +721,7 @@ impl Math {
             // 4. If n is +0𝔽 or n is -0𝔽, return -∞𝔽.
             // 5. If n < +0𝔽, return NaN.
             // 6. Return an implementation-approximated value representing the result of the base 10 logarithm of ℝ(n).
-            .log10()
+            .fdlibm().log10()
             .into())
     }
 
@@ -640,7 +743,7 @@ impl Math {
             // 4. If n is +0𝔽 or n is -0𝔽, return -∞𝔽.
             // 5. If n < +0𝔽, return NaN.
             // 6. Return an implementation-approximated value representing the result of the base 2 logarithm of ℝ(n).
-            .log2()
+            .fdlibm().log2()
             .into())
     }
 
@@ -759,7 +862,9 @@ impl Math {
             return Ok(f64::NAN.into());
         }
 
-        Ok(x.powf(y).into())
+        // GGS-patch: V8 answers Math.pow straight through its fdlibm pow, whose own
+        // special cases are the spec's (NaN, ±∞, ±1, odd-integer signs included).
+        Ok(ieee754::pow(x, y).into())
     }
 
     /// Generate a random floating-point number between `0` and `1`.
@@ -840,7 +945,7 @@ impl Math {
             // 2. If n is NaN, n is +0𝔽, or n is -0𝔽, return n.
             // 3. If n is +∞𝔽 or n is -∞𝔽, return NaN.
             // 4. Return an implementation-approximated value representing the result of the sine of ℝ(n).
-            .sin()
+            .fdlibm().sin()
             .into())
     }
 
@@ -859,7 +964,7 @@ impl Math {
             .to_number(context)?
             // 2. If n is NaN, n is +0𝔽, n is -0𝔽, n is +∞𝔽, or n is -∞𝔽, return n.
             // 3. Return an implementation-approximated value representing the result of the hyperbolic sine of ℝ(n).
-            .sinh()
+            .fdlibm().sinh()
             .into())
     }
 
@@ -899,7 +1004,7 @@ impl Math {
             // 2. If n is NaN, n is +0𝔽, or n is -0𝔽, return n.
             // 3. If n is +∞𝔽, or n is -∞𝔽, return NaN.
             // 4. Return an implementation-approximated value representing the result of the tangent of ℝ(n).
-            .tan()
+            .fdlibm().tan()
             .into())
     }
 
@@ -920,7 +1025,7 @@ impl Math {
             // 3. If n is +∞𝔽, return 1𝔽.
             // 4. If n is -∞𝔽, return -1𝔽.
             // 5. Return an implementation-approximated value representing the result of the hyperbolic tangent of ℝ(n).
-            .tanh()
+            .fdlibm().tanh()
             .into())
     }
 

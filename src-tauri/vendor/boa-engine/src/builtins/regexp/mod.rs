@@ -1452,6 +1452,104 @@ impl RegExp {
             false
         };
 
+        // GGS-patch: fast path for an unmodified intrinsic `RegExp` replacing with a
+        // literal string (no `$` patterns). The spec loop below runs `RegExpExec` per
+        // match and every hit allocates a full match array (index plus 0..n capture
+        // properties) — tens of thousands of objects for a global replace over a big
+        // document. When `rx` is an intrinsic `RegExp` whose `exec` is the unmodified
+        // `RegExp.prototype.exec`, scan with the compiled matcher directly and
+        // assemble the output in one buffer; anything else (a callable replacement, a
+        // `$` pattern, a patched `exec`) takes the spec loop.
+        let literal_replace = matches!(
+            &replace_value,
+            CallableOrString::ReplaceValue(text) if !text.iter().any(|c| c == 0x24)
+        ) && rx.is::<RegExp>()
+            && rx
+                .get(js_string!("exec"), context)?
+                .as_object()
+                .and_then(|o| {
+                    o.downcast_ref::<crate::native_function::NativeFunctionObject>()
+                        .map(|n| n.f.is_fn_ptr(Self::exec))
+                })
+                .unwrap_or(false);
+        if literal_replace {
+            let replace_text = match &replace_value {
+                CallableOrString::ReplaceValue(text) => text.clone(),
+                _ => unreachable!("checked above"),
+            };
+            let rx_regexp = rx.downcast_ref::<RegExp>().expect("checked above").clone();
+            let sticky = flags.contains(b'y');
+            // A sticky non-global exec anchors at `lastIndex`; every other shape
+            // matches from 0 (global reset it in step 9b, plain non-global ignores it).
+            let mut pos: u64 = if sticky && !global {
+                rx.get(js_string!("lastIndex"), context)?.to_length(context)?
+            } else {
+                0
+            };
+            let latin1_u16: Option<Vec<u16>> = match s.as_str().variant() {
+                JsStrVariant::Latin1(_) => Some(s.to_vec()),
+                JsStrVariant::Utf16(_) => None,
+            };
+            let slice: &[u16] = match (&latin1_u16, s.as_str().variant()) {
+                (Some(buf), _) => buf.as_slice(),
+                (None, JsStrVariant::Utf16(v)) => v,
+                (None, JsStrVariant::Latin1(_)) => unreachable!(),
+            };
+            let mut out: Vec<u16> = Vec::with_capacity(length_s);
+            let mut last_end: u64 = 0;
+            let mut matched_any = false;
+            loop {
+                let found = if full_unicode {
+                    rx_regexp
+                        .matcher
+                        .find_from_utf16(slice, pos as usize)
+                        .next()
+                } else {
+                    rx_regexp
+                        .matcher
+                        .find_from_ucs2(slice, pos as usize)
+                        .next()
+                };
+                let Some(m) = found else {
+                    break;
+                };
+                let start_m = m.start() as u64;
+                if sticky && start_m != pos {
+                    break;
+                }
+                let end_m = (m.end() as u64).min(length_s as u64);
+                out.extend(s.get_expect(last_end as usize..start_m as usize).iter());
+                out.extend(replace_text.iter());
+                last_end = end_m;
+                matched_any = true;
+                pos = if end_m == start_m {
+                    advance_string_index(&s, start_m, full_unicode)
+                } else {
+                    end_m
+                };
+                if !global || pos > length_s as u64 {
+                    break;
+                }
+            }
+            out.extend(s.get_expect(last_end as usize..length_s).iter());
+            let final_index = if !matched_any {
+                0
+            } else if global {
+                pos
+            } else if sticky {
+                last_end
+            } else {
+                0
+            };
+            rx.set(
+                js_string!("lastIndex"),
+                JsValue::new(final_index),
+                true,
+                context,
+            )?;
+            return Ok(JsString::from(&out[..]).into());
+        }
+
         // 10. Let results be a new empty List.
         let mut results = Vec::new();
 

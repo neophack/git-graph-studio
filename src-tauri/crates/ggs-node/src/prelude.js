@@ -419,7 +419,14 @@ for (const name of ['dispose', 'asyncDispose']) {
 				if (event === 'error') throw args[0] instanceof Error ? args[0] : new Error(`Unhandled error. (${String(args[0])})`);
 				return false;
 			}
-			for (const [wrapped] of [...list]) wrapped.apply(this, args);
+			/* GGS-patch (2026-12-07): snapshot the wrapped callables once - the old walk
+			 * spread the list into pairs and destructured per element, two allocations
+			 * and an iterator per emit, and hot emitters (kimi's response pump) paid it
+			 * on every tick. A `once` wrapper still removes its entry mid-emit; the
+			 * snapshot keeps that walk stable exactly like node's copied handler array. */
+			const snapshot = new Array(list.length);
+			for (let i = 0; i < list.length; i++) snapshot[i] = list[i][0];
+			for (let i = 0; i < snapshot.length; i++) snapshot[i].apply(this, args);
 			return true;
 		},
 		listenerCount(event) {

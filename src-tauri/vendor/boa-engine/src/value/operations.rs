@@ -214,22 +214,26 @@ impl JsValue {
             (JsVariant::Integer32(x), JsVariant::Integer32(y)) => u32::try_from(y)
                 .ok()
                 .and_then(|y| x.checked_pow(y))
-                .map_or_else(|| Self::new(f64::from(x).powi(y)), Self::new),
+                .map_or_else(|| Self::new(crate::builtins::math::ieee754::pow(f64::from(x), f64::from(y))), Self::new),
             (JsVariant::Float64(x), JsVariant::Float64(y)) => {
                 if x.abs() == 1.0 && y.is_infinite() {
                     Self::nan()
                 } else {
-                    Self::new(x.powf(y))
+                    // GGS-patch: V8 answers `**` through its fdlibm pow, so the
+                    // last-bit answers match Node's exactly (powf differs).
+                    Self::new(crate::builtins::math::ieee754::pow(x, y))
                 }
             }
             (JsVariant::Integer32(x), JsVariant::Float64(y)) => {
                 if x.wrapping_abs() == 1 && y.is_infinite() {
                     Self::nan()
                 } else {
-                    Self::new(f64::from(x).powf(y))
+                    Self::new(crate::builtins::math::ieee754::pow(f64::from(x), y))
                 }
             }
-            (JsVariant::Float64(x), JsVariant::Integer32(y)) => Self::new(x.powi(y)),
+            (JsVariant::Float64(x), JsVariant::Integer32(y)) => {
+                Self::new(crate::builtins::math::ieee754::pow(x, f64::from(y)))
+            }
             (JsVariant::BigInt(a), JsVariant::BigInt(b)) => Self::new(JsBigInt::pow(&a, &b)?),
 
             // Slow path:
@@ -238,7 +242,7 @@ impl JsValue {
                     if a.abs() == 1.0 && b.is_infinite() {
                         Self::nan()
                     } else {
-                        Self::new(a.powf(b))
+                        Self::new(crate::builtins::math::ieee754::pow(a, b))
                     }
                 }
                 (Numeric::BigInt(ref a), Numeric::BigInt(ref b)) => Self::new(JsBigInt::pow(a, b)?),

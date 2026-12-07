@@ -142,7 +142,30 @@ fn path_resolve(_this: &JsValue, args: &[JsValue], context: &mut Context) -> JsR
             std::iter::once(cwd).chain(parts).collect()
         }
     };
-    Ok(text(normalize_lexical(&join_parts(&parts))))
+    let resolved = text(normalize_lexical(&join_parts(&parts)));
+    // GGS-patch fix (2026-12-07): node's win32 resolve gives a rootless-absolute result
+    // the working directory's drive — `/x` under a `D:\w` cwd answers `D:\x`. The
+    // lexical normalizer kept the bare root, so every relative resolution anchored on a
+    // `/absolute` base answered without its drive letter (a plugin resolving against
+    // git's `/c/...` spellings saw a path the OS could not open).
+    let s = resolved.as_string().map(|s| s.to_std_string_escaped()).unwrap_or_default();
+    let bytes = s.as_bytes();
+    if bytes.first() == Some(&b'\\')
+        && bytes.get(1) != Some(&b'\\')
+        && bytes.get(1) != Some(&b':')
+    {
+        if let Ok(cwd) = std::env::current_dir() {
+            let cwd = cwd.display().to_string();
+            let cwd_bytes = cwd.as_bytes();
+            if cwd_bytes.len() >= 2
+                && cwd_bytes[1] == b':'
+                && (cwd_bytes[0] as char).is_ascii_alphabetic()
+            {
+                return Ok(text(format!("{}{}", &cwd[..2], s)));
+            }
+        }
+    }
+    Ok(resolved)
 }
 
 fn path_normalize(_this: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {

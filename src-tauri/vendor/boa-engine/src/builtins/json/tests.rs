@@ -476,5 +476,18 @@ fn json_stringify_fast_writer_clean_chains() {
             const b = new Bare(); b.x = undefined; b.y = function () {};
             JSON.stringify({ w: b }) === '{"w":{}}'
         "#}),
+        // A plain object's own callable `toJSON` must run too — the fast writer's
+        // entry gate checks only the standard prototypes, so these reached it and
+        // serialized as `{}` (fixed 2026-12-07).
+        TestAction::assert(indoc! {r#"
+            JSON.stringify({ toJSON: () => 'X' }) === '"X"'
+        "#}),
+        TestAction::assert(indoc! {r#"
+            JSON.stringify({ nested: { toJSON: () => 5, ignored: 1 } }) === '{"nested":5}'
+        "#}),
+        // A plain non-callable own `toJSON` is inert per the spec — the fast path keeps it.
+        TestAction::assert(indoc! {r#"
+            JSON.stringify({ toJSON: 42, a: 1 }) === '{"toJSON":42,"a":1}'
+        "#}),
     ]);
 }

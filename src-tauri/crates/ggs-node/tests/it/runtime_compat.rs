@@ -344,6 +344,40 @@ module.exports = { dispatch: () => ({
 }
 
 #[test]
+fn resolve_anchors_rootless_absolute_paths_on_the_cwd_drive() {
+    // Node's win32 resolve gives `/x` the working directory's drive. Resolving against
+    // git's `/c/...`-style bases used to answer without the drive letter - a path the
+    // OS could not open (2026-12-07, the js_bench path-ops consistency mismatch).
+    let tmp = tempfile::tempdir().unwrap();
+    let entry = make_package(
+        tmp.path(),
+        r#"
+const path = require('path');
+module.exports = { dispatch: () => ({
+    anchored: path.resolve('/home/user/proj', '../sibling/x.txt'),
+    joinStaysBare: path.join('/a', 'b'),
+}) };
+"#,
+    );
+    let answers = serve(entry);
+    let result = answers[1].clone().expect("path.resolve answers");
+    let anchored = result["anchored"].as_str().unwrap().to_owned();
+    let cwd = std::env::current_dir().unwrap().display().to_string();
+    let drive = cwd.get(..2).filter(|head| head.ends_with(':')).map(|head| head.to_owned());
+    if let Some(drive) = drive {
+        assert!(
+            anchored.starts_with(&drive),
+            "resolve answers under the cwd drive: {anchored}"
+        );
+    }
+    assert!(
+        anchored.replace('/', "\\").ends_with("\\home\\user\\sibling\\x.txt"),
+        "{anchored}"
+    );
+    assert_eq!(result["joinStaysBare"], json!("\\a\\b"));
+}
+
+#[test]
 fn file_handle_write_file_honors_append_mode() {
     let tmp = tempfile::tempdir().unwrap();
     let entry = make_package(

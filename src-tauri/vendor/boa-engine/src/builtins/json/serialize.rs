@@ -161,6 +161,27 @@ impl Writer {
             return Outcome::Fallback;
         }
 
+        // GGS-patch fix (2026-12-07): an own callable `toJSON` must run before the
+        // value serializes (the spec's SerializeJSONProperty step 2); the direct-
+        // reading writer cannot call it, and the entry gate only checks the standard
+        // prototypes — `{ toJSON() {...} }` reached this writer and serialized as
+        // `{}`. An own accessor named `toJSON` falls back too (its getter may answer
+        // a callable). A plain non-callable own `toJSON` is inert per the spec, so
+        // the fast path keeps it.
+        let own_to_json = object
+            .borrow()
+            .properties()
+            .get(&PropertyKey::from(JsString::from("toJSON")))
+            .map(|descriptor| {
+                descriptor
+                    .value()
+                    .map_or(true, |value| value.is_callable())
+            })
+            .unwrap_or(false);
+        if own_to_json {
+            return Outcome::Fallback;
+        }
+
         let prototype = object.prototype();
         if prototype.as_ref() == Some(&self.array_proto) {
             return self.array(&object, context);

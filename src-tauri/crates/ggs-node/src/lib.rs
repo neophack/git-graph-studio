@@ -20,7 +20,7 @@
 //! 3. `module.exports.dispatch` / `.request` of the entry module.
 
 pub mod alloc;
-mod builtins;
+pub mod builtins;
 mod esm;
 mod napi_host;
 mod native;
@@ -559,6 +559,51 @@ pub(crate) fn byte_block(bytes: Vec<u8>) -> boa_engine::builtins::array_buffer::
 /// A property key from a plain string — Boa's keys are interned `JsString`s.
 pub(crate) fn key(name: &str) -> boa_engine::property::PropertyKey {
     boa_engine::JsString::from(name).into()
+}
+
+/* ---------- the driver seam (the js_bench example; no protocol loop) ---------- */
+
+/// Install a runtime state on the calling thread so the `__ggs*` natives work without
+/// the protocol loop — the seam the `js_bench` plugin-technology benches run through.
+/// Call once per thread, before any runtime work; pair with
+/// [`install_driver_runtime`].
+#[doc(hidden)]
+pub fn init_driver_state() {
+    // The pump's sends land on a dropped receiver: nothing wakes a loop, because this
+    // thread IS the loop — timers drain through [`driver_take_due_timers`].
+    let (tx, _rx) = mpsc::channel::<Job>();
+    let wake: Arc<(Mutex<bool>, Condvar)> = Arc::new((Mutex::new(false), Condvar::new()));
+    let pump = Pump {
+        queue: Mutex::new(tx),
+        wake,
+    };
+    let package_root = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+    STATE.with(|slot| *slot.borrow_mut() = Some(State::new(pump, package_root)));
+    alloc::enable_thread_cache();
+}
+
+/// The runtime a package's code sees, minus the protocol: the natives, the two require
+/// natives, and the prelude (`Buffer`, `console`, `process`, timers, `events`,
+/// `stream`, `zlib`, `crypto` over the ggs-codec natives, `URL`, ...). The `js_bench`
+/// plugin-technology benches evaluate through this, so the code under measurement is
+/// the code an extension actually runs.
+#[doc(hidden)]
+pub fn install_driver_runtime(context: &mut Context) -> Result<(), String> {
+    builtins::register_natives(context).map_err(|e| e.to_string())?;
+    require::register_natives(context).map_err(|e| e.to_string())?;
+    // The production prelude path: bytecode-cached like any bundle.
+    require::evaluate_cached_script("prelude", PRELUDE, context)
+        .map_err(|e| format!("the prelude failed: {e}"))
+        .map(|_| ())
+}
+
+/// The timers that fell due — the run loop's step 2, exposed so a driver can drain the
+/// runtime's timer heap without the protocol loop. The driver pattern:
+/// `run_jobs()` → [`driver_take_due_timers`] (call each) → `run_jobs()` → repeat until
+/// none fall due.
+#[doc(hidden)]
+pub fn driver_take_due_timers() -> Vec<(JsValue, Vec<JsValue>)> {
+    with_state(|state| state.take_due_timers(Instant::now()))
 }
 
 /// A JS string value from a plain Rust string.

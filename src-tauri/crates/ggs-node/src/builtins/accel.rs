@@ -4,7 +4,7 @@
 //! - `__ggsParseSse(chunk)`: zero-copy Server-Sent Events (SSE) frame parser returning `[events[], remainder]`
 
 use boa_engine::object::builtins::JsArray;
-use boa_engine::{Context, JsObject, JsResult, JsValue};
+use boa_engine::{Context, JsArgs, JsObject, JsResult, JsValue};
 
 use super::support::string_arg;
 use crate::{key, text};
@@ -363,9 +363,30 @@ pub(super) fn parse_sse(
     args: &[JsValue],
     context: &mut Context,
 ) -> JsResult<JsValue> {
-    let input = string_arg(args, 0, context);
+    // GGS-patch (2026-12-07): scan the string's own code units. The old path converted
+    // every chunk to a UTF-8 `String` first (`to_std_string_escaped`), and a multi-mega-
+    // byte Latin-1 SSE stream paid the whole transcoding before a byte of parsing ran.
+    let input = args.get_or_undefined(0).to_string(context)?;
+    let owned_utf8: Option<Vec<u8>> = match input.as_str().variant() {
+        boa_engine::string::JsStrVariant::Latin1(_) => None,
+        _ => Some(input.to_std_string_escaped().into_bytes()),
+    };
+    let bytes: &[u8] = match (&owned_utf8, input.as_str().variant()) {
+        (None, boa_engine::string::JsStrVariant::Latin1(raw)) => raw,
+        (Some(converted), _) => converted.as_slice(),
+        (None, _) => unreachable!("stored the conversion above"),
+    };
+
+    // A field's value as a `JsString` from the stream's own bytes (Latin-1 passes
+    // through 1:1; ASCII is identical in both encodings).
+    let unit_string = |slice: &[u8]| -> boa_engine::JsString {
+        match std::str::from_utf8(slice) {
+            Ok(s) => boa_engine::JsString::from(s),
+            Err(_) => boa_engine::JsString::from(boa_engine::string::JsStr::latin1(slice)),
+        }
+    };
+
     let events = JsArray::new(context);
-    let bytes = input.as_bytes();
     let mut frame_start = 0usize;
     let mut i = 0usize;
     while i < bytes.len() {
@@ -382,30 +403,32 @@ pub(super) fn parse_sse(
             0
         };
         if sep_len > 0 {
-            let block = &input[frame_start..i];
-            let mut event_name: Option<&str> = None;
-            let mut id: Option<&str> = None;
+            let block = &bytes[frame_start..i];
+            let mut event_name: Option<boa_engine::JsString> = None;
+            let mut id: Option<boa_engine::JsString> = None;
             let mut retry: Option<i64> = None;
-            let mut data_lines: Vec<&str> = Vec::new();
-            for raw_line in block.split('\n') {
-                let line = raw_line.strip_suffix('\r').unwrap_or(raw_line);
-                if line.is_empty() || line.starts_with(':') {
+            let mut data_lines: Vec<&[u8]> = Vec::new();
+            for raw_line in block.split(|&b| b == b'\n') {
+                let line = raw_line.strip_suffix(b"\r").unwrap_or(raw_line);
+                if line.is_empty() || line.first() == Some(&b':') {
                     continue;
                 }
-                let (field, val) = match line.find(':') {
+                let (field, val) = match line.iter().position(|&b| b == b':') {
                     Some(colon) => {
                         let v = &line[colon + 1..];
-                        (&line[..colon], v.strip_prefix(' ').unwrap_or(v))
+                        (&line[..colon], v.strip_prefix(b" ").unwrap_or(v))
                     }
-                    None => (line, ""),
+                    None => (line, &[] as &[u8]),
                 };
                 match field {
-                    "data" => data_lines.push(val),
-                    "event" => event_name = Some(val),
-                    "id" => id = Some(val),
-                    "retry" => {
-                        if let Ok(ms) = val.parse::<i64>() {
-                            retry = Some(ms);
+                    b"data" => data_lines.push(val),
+                    b"event" => event_name = Some(unit_string(val)),
+                    b"id" => id = Some(unit_string(val)),
+                    b"retry" => {
+                        if let Ok(text) = std::str::from_utf8(val) {
+                            if let Ok(ms) = text.parse::<i64>() {
+                                retry = Some(ms);
+                            }
                         }
                     }
                     _ => {}
@@ -415,13 +438,22 @@ pub(super) fn parse_sse(
                 let ev = JsObject::with_object_proto(context.intrinsics());
                 ev.set(
                     key("event"),
-                    text(event_name.unwrap_or("message")),
+                    JsValue::from(
+                        event_name.unwrap_or_else(|| boa_engine::JsString::from("message")),
+                    ),
                     false,
                     context,
                 )?;
-                ev.set(key("data"), text(data_lines.join("\n")), false, context)?;
+                let mut joined = Vec::with_capacity(bytes.len());
+                for (n, line) in data_lines.iter().enumerate() {
+                    if n > 0 {
+                        joined.push(b'\n');
+                    }
+                    joined.extend_from_slice(line);
+                }
+                ev.set(key("data"), JsValue::from(unit_string(&joined)), false, context)?;
                 if let Some(id_val) = id {
-                    ev.set(key("id"), text(id_val), false, context)?;
+                    ev.set(key("id"), JsValue::from(id_val), false, context)?;
                 }
                 if let Some(r_val) = retry {
                     ev.set(key("retry"), JsValue::from(r_val as f64), false, context)?;
@@ -436,6 +468,6 @@ pub(super) fn parse_sse(
     }
     let out = JsArray::new(context);
     out.push(events, context)?;
-    out.push(text(&input[frame_start..]), context)?;
+    out.push(JsValue::from(unit_string(&bytes[frame_start..])), context)?;
     Ok(out.into())
 }
