@@ -1,6 +1,6 @@
 # Git Graph Studio
 
-**Git Graph Studio (`ggs`)** is a cross-platform desktop engineering workbench built with **Tauri 2, Rust, TypeScript, Vite, and CodeMirror 6**. It combines a VS Code-style shell and Git workflow with Source Insight-style persistent symbol navigation, static code analysis, embedded/automotive/binary file inspectors, an OS sandbox, remote browser access, a pure-Rust extension host, and a **45-tool Model Context Protocol (MCP) server** for AI coding assistants.
+**Git Graph Studio (`ggs`)** is a cross-platform desktop engineering workbench built with **Tauri 2, Rust, TypeScript, Vite, and CodeMirror 6**. It combines a VS Code-style shell and Git workflow with persistent symbol navigation, static code analysis, embedded/automotive/binary file inspectors, an OS sandbox, remote browser access, a pure-Rust extension host, and a **45-tool Model Context Protocol (MCP) server** for AI coding assistants.
 
 ## Contents
 
@@ -37,7 +37,7 @@
 Powered by a nine-volume persistent symbol index (`~/.ggs/index/`) and **Tree-sitter** grammars for **9 languages** (Rust, Python, Go, JavaScript, TypeScript, Java, C, C++, and C#, each gated by a Cargo feature):
 
 - **Navigation & Search**: Go-to-Definition (with disambiguation lists), occurrence-narrowed Find References, Quick Open (`@` file symbols, `#` workspace symbols), Call Tree, and PCRE/literal Workspace Search with comment/string filtering.
-- **Source Insight-Style Tool Windows**:
+- **Symbol Tool Windows**:
   - **Symbol Window & Relation Graph**: Active file imports, symbol outline, enclosing function locals/parameters, and an interactive box-and-arrow **Relation Graph** canvas supporting 13 relation directions (callers, callees, references, inheritance, members, containment) with drag, pan, zoom, ring expansion (`+`), and double-click re-rooting.
   - **Definition & References Panels**: Click-driven definition preview (full function/struct/enum/macro spans with pin support) and file-grouped reference inspector with collapsible function-body context folding.
   - **Symbol Hover**: Optional inline documentation popups (toggled via **Settings → Editor → Symbol Hover** or **View → Toggle Symbol Hover**).

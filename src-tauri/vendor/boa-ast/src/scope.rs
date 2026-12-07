@@ -109,6 +109,14 @@ pub(crate) struct Inner {
     // each inserts here in the same step; keep it that way.
     indices: RefCell<rustc_hash::FxHashMap<JsString, usize>>,
     function: bool,
+    // GGS-fix: this scope belongs to an ARROW function — its `this` is lexical, so the
+    // scope never carries a real `this` binding for the runtime environment. The
+    // `this`-escape walk must skip these scopes when choosing where a nested arrow's
+    // `this` lands (kimi-code's `toSummaries` shape: a method's `const toS = (items) =>
+    // items.flatMap((i) => this.m(i))` set the escape on the MIDDLE arrow's scope, the
+    // method never pushed its function environment, and every `this` under it resolved
+    // to undefined, 2026-12-05).
+    arrow_scope: Cell<bool>,
     // Has the `this` been accessed/escaped outside the function environment boundry.
     this_escaped: Cell<bool>,
 }
@@ -136,6 +144,7 @@ impl Scope {
                 bindings: RefCell::default(),
                 indices: RefCell::default(),
                 function: true,
+                arrow_scope: Cell::new(false),
                 this_escaped: Cell::new(false),
             }),
         }
@@ -153,6 +162,7 @@ impl Scope {
                 bindings: RefCell::default(),
                 indices: RefCell::default(),
                 function,
+                arrow_scope: Cell::new(false),
                 this_escaped: Cell::new(false),
             }),
         }
@@ -250,6 +260,7 @@ impl Scope {
                 bindings: RefCell::default(),
                 indices: RefCell::default(),
                 function,
+                arrow_scope: Cell::new(false),
                 this_escaped: Cell::new(false),
             }),
         }
@@ -409,13 +420,29 @@ impl Scope {
         }
     }
 
+    /// Marks this scope as an arrow function's scope: its `this` is lexical.
+    pub(crate) fn mark_arrow_scope(&self) {
+        self.inner.arrow_scope.set(true);
+    }
+
+    /// Check if this scope belongs to an arrow function (a lexical `this`).
+    pub(crate) fn is_arrow_scope(&self) -> bool {
+        self.inner.arrow_scope.get()
+    }
+
     /// Escape enclosing function environment's `this`.
+    ///
+    /// GGS-fix: the walk must land on the nearest function scope that actually carries a
+    /// runtime `this` — an ARROW scope's environment stores `ThisBindingStatus::Lexical`
+    /// (none), so skipping arrow scopes is what lets a `this` written inside an
+    /// arrow-inside-arrow escape to the METHOD's scope; the old walk stopped on the
+    /// middle arrow and the method never pushed its function environment.
     pub fn escape_this_in_enclosing_function_scope(&self) {
         let mut current = self;
         let mut crossed_function_border = false;
 
         loop {
-            if crossed_function_border && current.is_function() {
+            if crossed_function_border && current.is_function() && !current.is_arrow_scope() {
                 current.inner.this_escaped.set(true);
                 return;
             }

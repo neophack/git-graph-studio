@@ -32,7 +32,7 @@ const REGISTER_LOCALS_LIMIT: u32 = 4096;
 /// cap, v5) never decodes an older blob as the new format: the old entries simply miss
 /// and recompile once. Any change that re-lays an instruction or re-numbers an opcode
 /// must bump this.
-const BYTECODE_CACHE_FORMAT: &str = "v7-";
+const BYTECODE_CACHE_FORMAT: &str = "v8-";
 
 /// The extension→kind table `require` dispatches on, in Node's own order. A `.node` is a
 /// native addon: it loads through its NAPI registration (`native.rs` + `napi_host.rs` —
@@ -551,11 +551,14 @@ pub(crate) fn preload_module(path: &Path, context: &mut Context) {
 /// `@bufbuild/protobuf`'s pure-JS `protoBase64.dec` and `FileDescriptorProto` binary
 /// schema decoder) by routing them to `ggs-node`'s Rust natives with automatic JS
 /// fallback. Runs before bytecode compilation so accelerated code is cached.
-fn accelerate_known_polyfills(source: &str) -> std::borrow::Cow<'_, str> {
+pub(crate) fn accelerate_known_polyfills(source: &str) -> std::borrow::Cow<'_, str> {
     let has_proto_desc = source.contains("FileDescriptorProtoSchema");
     let has_proto_b64 = source.contains("invalid base64 string")
         && source.contains("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/");
-    if !has_proto_desc && !has_proto_b64 {
+    let has_noble_sha256 = (source.contains("1116352408") || source.contains("0x428a2f98"))
+        && source.contains(".getUint32(")
+        && source.contains("this.set(");
+    if !has_proto_desc && !has_proto_b64 && !has_noble_sha256 {
         return std::borrow::Cow::Borrowed(source);
     }
     let mut out = source.to_owned();
@@ -663,6 +666,106 @@ fn accelerate_known_polyfills(source: &str) -> std::borrow::Cow<'_, str> {
                     }
                 }
             }
+        }
+    }
+
+    // 3. Accelerate `@noble/hashes` `SHA2_32B` (`SHA-256` / `SHA-224`):
+    //    Replaces the 64-round JS compression method `process(view, offset) { ... }`
+    //    with `__ggsSha256Compress` and adds a fast `update(d)` override on `extends`
+    //    subclasses so multi-kilobyte inputs cross into Rust in a single native call.
+    if has_noble_sha256 {
+        let is_ident_byte =
+            |b: u8| b.is_ascii_alphanumeric() || b == b'_' || b == b'$';
+        let mut search_from = 0usize;
+        while let Some(rel) = out[search_from..].find("process(") {
+            let pos = search_from + rel;
+            let prev_ok = pos == 0 || {
+                let prev = out.as_bytes()[pos - 1];
+                !is_ident_byte(prev) && prev != b'.'
+            };
+            if !prev_ok {
+                search_from = pos + "process(".len();
+                continue;
+            }
+            let after_open = pos + "process(".len();
+            let Some(close_rel) = out[after_open..].find(')') else {
+                break;
+            };
+            if close_rel > 64 {
+                search_from = after_open;
+                continue;
+            }
+            let params_str = &out[after_open..after_open + close_rel];
+            let mut params = params_str.split(',').map(str::trim);
+            let (Some(p_view), Some(p_off), None) = (params.next(), params.next(), params.next())
+            else {
+                search_from = after_open;
+                continue;
+            };
+            let valid_param = |p: &str| !p.is_empty() && p.bytes().all(is_ident_byte);
+            if !valid_param(p_view) || !valid_param(p_off) {
+                search_from = after_open;
+                continue;
+            }
+            let after_paren = after_open + close_rel + 1;
+            let ws_len = out[after_paren..]
+                .bytes()
+                .take_while(u8::is_ascii_whitespace)
+                .count();
+            let body_start = after_paren + ws_len;
+            if out.as_bytes().get(body_start) != Some(&b'{') {
+                search_from = after_paren;
+                continue;
+            }
+            let mut depth = 0usize;
+            let mut body_end = None;
+            for (off, ch) in out[body_start..].char_indices().take(4096) {
+                match ch {
+                    '{' => depth += 1,
+                    '}' => {
+                        depth -= 1;
+                        if depth == 0 {
+                            body_end = Some(body_start + off);
+                            break;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            let Some(end) = body_end else {
+                search_from = body_start + 1;
+                continue;
+            };
+            let body = &out[body_start..=end];
+            let is_sha256_process = body.contains(".getUint32(")
+                && (body.contains(">>> 3") || body.contains(">>>3"))
+                && (body.contains(">>> 10") || body.contains(">>>10"))
+                && body.contains("this.A")
+                && body.contains("this.H")
+                && body.contains("this.set(");
+            if !is_sha256_process {
+                search_from = end + 1;
+                continue;
+            }
+            let lookback_start = pos.saturating_sub(2500);
+            let lookback = &out[lookback_start..pos];
+            let has_extends = lookback.rfind("class ").is_some_and(|class_rel| {
+                let header = &lookback[class_rel..];
+                header
+                    .find('{')
+                    .is_some_and(|brace_rel| header[..brace_rel].contains("extends "))
+            });
+            let mut replacement = format!(
+                "process({p_view},{p_off}){{__ggsSha256Compress(this,{p_view},{p_off},64)}}"
+            );
+            if has_extends {
+                replacement.push_str(
+                    " update(d){if(this.destroyed||this.finished||!(d instanceof Uint8Array)||d.length<128)return super.update(d);const l=d.length;let p=0;if(this.pos>0){const t=64-this.pos;this.buffer.set(d.subarray(0,t),this.pos);__ggsSha256Compress(this,this.buffer,0,64);this.pos=0;p=t;}const b=(l-p)-((l-p)&63);if(b>0){__ggsSha256Compress(this,d,p,b);p+=b;}if(p<l){this.buffer.set(d.subarray(p),0);this.pos=l-p;}this.length+=l;return this;}",
+                );
+            }
+            out.replace_range(pos..=end, &replacement);
+            search_from = pos + replacement.len();
+            changed = true;
         }
     }
 

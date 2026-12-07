@@ -197,6 +197,10 @@ pub fn install_missing_bundled(app: &tauri::AppHandle) -> Vec<Result<String, Str
     let Ok(dir) = extensions_dir(app) else {
         return Vec::new();
     };
+    // The boot pass's leftover sweep runs before anything installs: the husk a held
+    // uninstall left (and every `.retired-*` copy) goes away at this boot instead of
+    // answering nothing forever.
+    ggs_ext::store::sweep_remnants(&dir);
     let packages: Vec<PathBuf> = bundled_vsix_packages_in(&bundled_roots(app));
     install_missing_bundled_in(&dir, &packages)
 }
@@ -214,6 +218,7 @@ pub fn install_missing_bundled_headless() -> Vec<Result<String, String>> {
     let Ok(dir) = extensions_home_dir() else {
         return Vec::new();
     };
+    ggs_ext::store::sweep_remnants(&dir);
     install_missing_bundled_at(&dir, &bundled_roots_beside_exe())
 }
 

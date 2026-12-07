@@ -897,7 +897,7 @@ describe("the visited roots' history and the category rules", () => {
 
 	it('the root category names the opening type, and a manual pick rides within the category', async () => {
 		const view = mountView();
-		// A function root opens under Calls and Callers (Source Insight-style).
+		// A function root opens under Calls and Callers.
 		view.setRoot({ ...ROOT });
 		await flush();
 		expect(backend.callsTo('symbol_relation_children').at(-1)!['direction']).toBe('callsAndCallers');

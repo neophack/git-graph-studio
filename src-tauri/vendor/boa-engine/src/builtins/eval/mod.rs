@@ -14,7 +14,6 @@ use crate::{
     builtins::{BuiltInObject, function::OrdinaryFunction},
     bytecompiler::{ByteCompiler, eval_declaration_instantiation_context},
     context::intrinsics::Intrinsics,
-    environments::Environment,
     error::JsNativeError,
     js_string,
     object::JsObject,
@@ -93,7 +92,7 @@ impl Eval {
         #[derive(Debug)]
         enum EnvStackAction {
             Truncate(usize),
-            Restore(Vec<Environment>),
+            Restore(crate::environments::EnvVec),
         }
 
         // 1. Assert: If direct is false, then strictCaller is also false.

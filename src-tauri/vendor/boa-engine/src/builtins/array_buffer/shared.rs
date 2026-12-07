@@ -75,7 +75,7 @@ impl SharedArrayBuffer {
     }
 
     /// Gets the inner bytes of this `SharedArrayBuffer`.
-    pub(crate) fn bytes(&self, ordering: Ordering) -> &[AtomicU8] {
+    pub fn bytes(&self, ordering: Ordering) -> &[AtomicU8] {
         &self.data.buffer[..self.len(ordering)]
     }
 

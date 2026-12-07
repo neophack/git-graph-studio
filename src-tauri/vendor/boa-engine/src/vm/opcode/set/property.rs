@@ -4,8 +4,12 @@ use crate::value::JsVariant;
 use crate::vm::opcode::VaryingOperand;
 use crate::{
     Context, JsNativeError, JsResult,
-    builtins::function::set_function_name,
-    object::{internal_methods::InternalMethodPropertyContext, shape::slot::SlotAttributes},
+    builtins::{function::set_function_name, typed_array::TypedArray},
+    object::{
+        JsObject,
+        internal_methods::InternalMethodPropertyContext,
+        shape::slot::SlotAttributes,
+    },
     property::{PropertyDescriptor, PropertyKey},
     vm::opcode::Operation,
 };
@@ -129,10 +133,37 @@ impl SetPropertyByValue {
         ),
         context: &mut Context,
     ) -> JsResult<()> {
+        // GGS-patch: fast path for non-negative integer writes on dense `Array` and
+        // `TypedArray` when `object === receiver` before `to_property_key`.
+        let key_val = context.vm.get_register(key.into());
+        let obj_val = context.vm.get_register(object.into());
+        let recv_val = context.vm.get_register(receiver.into());
+        if let Some(index) = key_val.as_i32().filter(|&i| i >= 0)
+            && let Some(obj) = obj_val.as_object()
+            && let Some(recv) = recv_val.as_object()
+            && JsObject::equals(&obj, &recv)
+        {
+            let value_ref = context.vm.get_register(value.into());
+            if obj.is_array() {
+                let mut object_borrowed = obj.borrow_mut();
+                if object_borrowed.extensible
+                    && object_borrowed
+                        .properties_mut()
+                        .set_dense_property(index as u32, value_ref)
+                {
+                    return Ok(());
+                }
+            } else if let Some(ta) = obj.downcast_ref::<TypedArray>()
+                && ta.set_element_fast(index as usize, value_ref)
+            {
+                return Ok(());
+            }
+        }
+
         let value = context.vm.get_register(value.into()).clone();
-        let key = context.vm.get_register(key.into()).clone();
-        let receiver = context.vm.get_register(receiver.into()).clone();
-        let object = context.vm.get_register(object.into()).clone();
+        let key = key_val.clone();
+        let receiver = recv_val.clone();
+        let object = obj_val.clone();
         let object = object.to_object(context)?;
 
         let key = key.to_property_key(context)?;

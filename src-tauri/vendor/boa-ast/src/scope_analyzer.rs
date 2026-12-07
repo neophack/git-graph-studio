@@ -1245,9 +1245,20 @@ impl BindingCollectorVisitor<'_> {
             let name = name.to_js_string(self.interner);
             scope.create_immutable_binding(name, strict);
             *name_scope = Some(scope.clone());
-            Scope::new(scope, true)
+            let function_scope = Scope::new(scope, true);
+            // GGS-fix: an arrow's scope carries a lexical `this` — mark it, so the
+            // `this`-escape walk skips it and lands on the enclosing non-arrow function
+            // scope (the method that actually owns the runtime `this`).
+            if arrow {
+                function_scope.mark_arrow_scope();
+            }
+            function_scope
         } else {
-            Scope::new(self.scope.clone(), true)
+            let function_scope = Scope::new(self.scope.clone(), true);
+            if arrow {
+                function_scope.mark_arrow_scope();
+            }
+            function_scope
         };
 
         let function_scopes = function_declaration_instantiation(

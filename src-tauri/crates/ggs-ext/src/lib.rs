@@ -57,8 +57,8 @@ pub use store::{
     bundled_offer, bundled_packages_in, bundled_vsix_packages_in, find_installed,
     host_platform_key, install_from_vsix_into, install_missing_bundled_in, installed_dir,
     list_installed, process_backed_ids, refresh_bundled_installs_in, repair_exec_bits,
-    uninstall, BackendDecl, BUNDLED_FORMAT, BundledPackage, ExtInfo, ExtStoragePaths,
-    StudioExtMeta, StudioManifest,
+    sweep_remnants, uninstall, BackendDecl, BUNDLED_FORMAT, BundledPackage, ExtInfo,
+    ExtStoragePaths, StudioExtMeta, StudioManifest,
 };
 pub use vsix::{compare_versions, read_vsix_manifest, resolve_node_binaries, safe_join, VsixManifest};
 pub use webview::{

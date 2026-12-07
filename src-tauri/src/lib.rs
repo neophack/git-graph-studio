@@ -494,6 +494,11 @@ mod desktop {
                     }
                 });
 
+                // The terminal's first open must not pay ConPTY's cold start (the first
+                // openpty in the process initializes conhost): warm it here, off every
+                // critical path, so the first shell spawn is the cheap warm one.
+                pty::prewarm_pty_system();
+
                 // "Install means run" (plan §8.2): every installed package that declares a
                 // backend comes up with the app, without waiting for its first command, and
                 // the whole set is told the app's open folders — a backend that keeps

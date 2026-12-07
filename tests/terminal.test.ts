@@ -166,6 +166,54 @@ describe('the terminal page mirrors the instance\'s terminals (§8.6 #5)', () =>
 		expect(view.sessionCount()).toBe(2);
 	});
 
+	it('the shell is writable while the spawn is still in flight — the CPR answer survives a slow first spawn', async () => {
+		// The first-open hang (2026-12-05): ConPTY's very first output is a cursor-position
+		// query (`ESC[6n` — conhost's own, every shell's) and conhost passes NO shell output
+		// through until the terminal answers it (`ESC[r;cR`, riding onData → pty_write).
+		// With the input wiring hung on `await pty_create`, a slow first spawn dropped the
+		// answer and the shell sat blocked forever behind a terminal that never printed a
+		// prompt. The wiring is up before the spawn is issued — typing (the query's answer
+		// included) reaches the session even while pty_create is still pending.
+		let release: (() => void) | null = null;
+		const gate = new Promise<void>((resolve) => {
+			release = resolve;
+		});
+		backend.on('pty_create', async ({ id }) => {
+			await gate;
+			pty.sessions.push({ id: id as number, name: 'git-bash' });
+			backend.emit('studio://pty-sessions-changed', undefined);
+			return 'git-bash';
+		});
+		const view = new TerminalView();
+		const shown = view.shown();
+		await flush(); // the wiring is up; the spawn is still gated
+		terms()[0]!.type('\x1b[1;1R');
+		expect(backend.callsTo('pty_write')).toContainEqual({ id: expect.any(Number), data: '\x1b[1;1R' });
+		release?.();
+		await shown;
+		expect(view.sessionCount()).toBe(1);
+	});
+
+	it('a fresh terminal stays silent until the shell itself speaks — no placeholder line', () => {
+		const view = new TerminalView();
+		void view.shown();
+		return flush().then(() => {
+			expect(writtenOf(0)).toBe('');
+		});
+	});
+
+	it('a refused spawn is told in the view — the error in red, an exited row', async () => {
+		// The spawn refusal keeps its exited row and its red text — a first open that
+		// cannot come up still says why, never a silent blank.
+		backend.on('pty_create', () => {
+			throw new Error('Could not start the shell: refused');
+		});
+		const view = new TerminalView();
+		await view.shown();
+		expect(writtenOf(0)).toContain('Could not start the shell: refused');
+		expect(rowLabels(view)).toEqual(['shell (exited)']);
+	});
+
 	it('a shell opened for a folder spawns IN it — the cwd rides pty_create, not a cd line', async () => {
 		// The Explorer's "Open in Integrated Terminal": the shell's own working directory
 		// is the folder, the way VS Code's terminal opens — no `cd` typed into a shell

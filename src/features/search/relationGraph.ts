@@ -1592,7 +1592,7 @@ export class RelationGraphView {
 		let canvasH = 240;
 
 		if (visible.length > 0) {
-			// Bi-directional Calls & Callers layout (Source Insight style): when a function
+			// Bi-directional Calls & Callers layout: when a function
 			// has BOTH callers and callees, callers sit upstream (layers -1, -2, ...) and
 			// callees sit downstream (layers +1, +2, ...) with the root centered at layer 0.
 			let splitCallers = false;

@@ -268,8 +268,29 @@ for (const name of ['dispose', 'asyncDispose']) {
 		}
 	}
 	const supportedLocalesOf = (locales) => (locales === undefined ? [] : [].concat(locales).map(String));
-	for (const ctor of [Segmenter, DateTimeFormat, NumberFormat, Collator, PluralRules]) ctor.supportedLocalesOf = supportedLocalesOf;
-	globalThis.Intl = { Segmenter, DateTimeFormat, NumberFormat, Collator, PluralRules, getCanonicalLocales: supportedLocalesOf };
+	// ECMA-402 §11/12/10: DateTimeFormat, NumberFormat, and Collator construct an instance
+	// when invoked as plain functions without `new`; Segmenter and PluralRules require `new`.
+	const callableCtor = (Cls) => {
+		function Wrapper(locale, options) {
+			return new Cls(locale, options);
+		}
+		Wrapper.prototype = Cls.prototype;
+		Cls.prototype.constructor = Wrapper;
+		Wrapper.supportedLocalesOf = supportedLocalesOf;
+		return Wrapper;
+	};
+	const DateTimeFormatCtor = callableCtor(DateTimeFormat);
+	const NumberFormatCtor = callableCtor(NumberFormat);
+	const CollatorCtor = callableCtor(Collator);
+	for (const ctor of [Segmenter, PluralRules]) ctor.supportedLocalesOf = supportedLocalesOf;
+	globalThis.Intl = {
+		Segmenter,
+		DateTimeFormat: DateTimeFormatCtor,
+		NumberFormat: NumberFormatCtor,
+		Collator: CollatorCtor,
+		PluralRules,
+		getCanonicalLocales: supportedLocalesOf
+	};
 })();
 
 /* ---------- util: format, inspect, promisify, inherits ---------- */
@@ -507,6 +528,25 @@ for (const name of ['dispose', 'asyncDispose']) {
 		},
 		hrtime: {
 			bigint: () => BigInt(Math.round(__ggsProcessNow() * 1e6))
+		},
+		/* Node's process.kill: signal 0 probes liveness (true when the pid exists, an
+		 * ESRCH-coded error when it does not), a named signal terminates. The engines
+		 * this runtime hosts re-verify their lock files' holders through it (kimi-code's
+		 * minidb `db.lock`) — without it every liveness answer read as "alive", every
+		 * shard write failed, and the session index never persisted (2026-12-05). */
+		kill(pid, signal = 'SIGTERM') {
+			const [ok, code] = __ggsProcessKill(pid, String(signal));
+			if (!ok) {
+				const message = code === 'ESRCH' ? 'kill ESRCH: No such process'
+					: code === 'EPERM' ? 'kill EPERM: Operation not permitted'
+					: `kill ${code}: Unknown error`;
+				const error = new Error(message);
+				error.code = code;
+				error.errno = code === 'ESRCH' ? -3 : code === 'EPERM' ? -1 : 0;
+				error.syscall = 'kill';
+				throw error;
+			}
+			return true;
 		},
 		stdout: { write: (chunk) => { console.log(String(chunk)); return true; }, isTTY: false },
 		stderr: { write: (chunk) => { console.error(String(chunk)); return true; }, isTTY: false },
@@ -1442,9 +1482,14 @@ for (const name of ['dispose', 'asyncDispose']) {
 		return len;
 	};
 	/* A Stats object: the fields plus the predicate methods Node code calls. `{ bigint: true }`
-	 * answers the numeric fields as BigInts, as Node does; `dev` / `ino` are a constant pair
-	 * (std has no stable file identity on Windows), so a path's lstat and its open handle's
-	 * stat compare equal - the identity check claude-code's transcript probe makes. */
+	 * answers the numeric fields as BigInts, as Node does. `dev` / `ino` carry the file's
+	 * real identity (Windows: the volume serial + NTFS file index; Unix: stat's own pair),
+	 * so a path's lstat and its open handle's stat compare equal — the identity check
+	 * claude-code's transcript probe makes — while two DIFFERENT files never do (the
+	 * constant 0 both once answered made kimi-code's minidb treat every file as every
+	 * other: its recovery anchors and WAL marks decide by `dev:ino`, and a wedged anchor
+	 * stalled a chat mid-send). A filesystem that cannot answer the index falls back to 0
+	 * exactly as before. */
 	class GgsStats {
 		constructor(raw, asBigInt) {
 			const kind = raw.kind;
@@ -1453,7 +1498,8 @@ for (const name of ['dispose', 'asyncDispose']) {
 			this._ctimeMs = raw.ctimeMs;
 			this._birthtimeMs = raw.birthtimeMs;
 			if (asBigInt) {
-				this.dev = 0n; this.ino = 0n; this.nlink = 1n; this.uid = 0n; this.gid = 0n;
+				this.dev = BigInt(Math.trunc(raw.dev ?? 0)); this.ino = BigInt(Math.trunc(raw.ino ?? 0));
+				this.nlink = 1n; this.uid = 0n; this.gid = 0n;
 				this.size = BigInt(Math.trunc(raw.size));
 				this.mtimeMs = BigInt(Math.trunc(raw.mtimeMs));
 				this.ctimeMs = BigInt(Math.trunc(raw.ctimeMs));
@@ -1461,7 +1507,7 @@ for (const name of ['dispose', 'asyncDispose']) {
 				this.atimeMs = this.mtimeMs;
 				this.mode = BigInt(kind === 'dir' ? 0o40755 : kind === 'symlink' ? 0o120777 : 0o100644);
 			} else {
-				this.dev = 0; this.ino = 0; this.nlink = 1; this.uid = 0; this.gid = 0;
+				this.dev = raw.dev ?? 0; this.ino = raw.ino ?? 0; this.nlink = 1; this.uid = 0; this.gid = 0;
 				this.size = raw.size;
 				this.mtimeMs = raw.mtimeMs;
 				this.ctimeMs = raw.ctimeMs;
@@ -1861,6 +1907,50 @@ for (const name of ['dispose', 'asyncDispose']) {
 		setTimeout(pump, 0);
 		return stream;
 	};
+
+	/* GGS-patch: the stream CONSTRUCTORS as named exports — Kimi Code 0.11's checksum
+	 * chunk imports `{ ReadStream, fstatSync, lstatSync }` from 'node:fs' and asks
+	 * `body instanceof ReadStream`, and an ESM named import is an export check over this
+	 * surface's own keys, so a missing class was a module load failure ("could not find
+	 * export 'ReadStream'" — the activation the whole plugin lost), not a missing
+	 * feature. The classes are what the two factories above build: every stream they
+	 * return answers `instanceof` against its class, and `new fs.ReadStream(path,
+	 * options)` / `new fs.WriteStream(path, options)` build working streams the way the
+	 * factories do (Node's own shape). FileReadStream / FileWriteStream are Node's legacy
+	 * aliases of the same two. */
+	const withStreamClass = (stream, ctor) => {
+		// The class's prototype adopts the built stream's base (Writable for the write
+		// side, whose stream module assembles later in the prelude than this block runs),
+		// so an instance keeps its whole EventEmitter / Readable / Writable surface under
+		// the new identity.
+		const base = Object.getPrototypeOf(stream);
+		if (Object.getPrototypeOf(ctor.prototype) !== base) {
+			Object.setPrototypeOf(ctor.prototype, base);
+		}
+		Object.setPrototypeOf(stream, ctor.prototype);
+		return stream;
+	};
+	const buildReadStream = fs.createReadStream;
+	class ReadStream extends globalThis.EventEmitter {
+		constructor(path, options) {
+			super();
+			// A constructor may return an object in place of the `this` it built: the
+			// factory's pump rides out under the class's identity.
+			return withStreamClass(buildReadStream(path, options), ReadStream);
+		}
+	}
+	fs.ReadStream = ReadStream;
+	fs.createReadStream = (path, options) => new ReadStream(path, options);
+	const buildWriteStream = fs.createWriteStream;
+	class WriteStream {
+		constructor(path, options) {
+			return withStreamClass(buildWriteStream(path, options), WriteStream);
+		}
+	}
+	fs.WriteStream = WriteStream;
+	fs.createWriteStream = (path, options) => new WriteStream(path, options);
+	fs.FileReadStream = ReadStream;
+	fs.FileWriteStream = WriteStream;
 
 	/* The callback forms: the sync call, answered on a microtask as (error, result), the
 	 * way Node's own callback API reports. */

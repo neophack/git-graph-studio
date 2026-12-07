@@ -71,6 +71,31 @@ impl StringIterator {
         )
     }
 
+    /// GGS-patch: advance the iterator directly without invoking JS `String.prototype.substring`,
+    /// returning a zero-alloc static Latin1 `JsString` for U+0000..=U+00FF code points.
+    #[inline]
+    pub(crate) fn step_value(&mut self) -> Option<JsString> {
+        let len = self.string.len();
+        let position = self.next_index;
+        if position >= len {
+            self.string = js_string!();
+            return None;
+        }
+        let code_point = self.string.code_point_at(position);
+        self.next_index = position + code_point.code_unit_count();
+        if let Some(ch) = code_point.as_char()
+            && let Ok(byte) = u8::try_from(ch as u32)
+        {
+            return Some(JsString::from_latin1_byte(byte));
+        }
+        let sub = self
+            .string
+            .as_str()
+            .get(position..self.next_index)
+            .expect("code point slice must be in bounds");
+        Some(JsString::from(sub))
+    }
+
     /// `StringIterator.prototype.next( )`
     pub(crate) fn next(this: &JsValue, _: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
         let object = this.as_object();
@@ -79,31 +104,17 @@ impl StringIterator {
             .and_then(JsObject::downcast_mut::<Self>)
             .ok_or_else(|| JsNativeError::typ().with_message("`this` is not an ArrayIterator"))?;
 
-        if string_iterator.string.is_empty() {
-            return Ok(create_iter_result_object(
+        match string_iterator.step_value() {
+            Some(result_string) => Ok(create_iter_result_object(
+                result_string.into(),
+                false,
+                context,
+            )),
+            None => Ok(create_iter_result_object(
                 JsValue::undefined(),
                 true,
                 context,
-            ));
+            )),
         }
-        let native_string = &string_iterator.string;
-        let len = native_string.len();
-        let position = string_iterator.next_index;
-        if position >= len {
-            string_iterator.string = js_string!();
-            return Ok(create_iter_result_object(
-                JsValue::undefined(),
-                true,
-                context,
-            ));
-        }
-        let code_point = native_string.code_point_at(position);
-        string_iterator.next_index += code_point.code_unit_count();
-        let result_string = crate::builtins::string::String::substring(
-            &string_iterator.string.clone().into(),
-            &[position.into(), string_iterator.next_index.into()],
-            context,
-        )?;
-        Ok(create_iter_result_object(result_string, false, context))
     }
 }

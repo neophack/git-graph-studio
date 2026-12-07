@@ -395,8 +395,67 @@ fn fs_stat(_this: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult
             .map(|d| d.as_secs_f64() * 1000.0)
             .unwrap_or(0.0)
     };
+    // `dev` / `ino`: the file's real identity. Node answers NTFS file indexes and volume
+    // serials there (the old constant 0 made every file compare equal to every other —
+    // kimi-code's minidb recovery anchors, lock fingerprints and WAL marks decide by
+    // `dev:ino`, so two different files read as "the same file" and its query store wedged
+    // a chat mid-send). Unix metadata carries both natively; Windows asks the handle the
+    // path opens (`windows_by_handle`'s MetadataExt accessors are unstable, so the pair
+    // comes off a metadata-only CreateFileW). Same-path lstat/stat still compares equal,
+    // as before — the constant-0 pair's one property, which a real identity keeps.
+    #[cfg(target_os = "windows")]
+    let (dev, ino) = {
+        use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
+        use windows_sys::Win32::Storage::FileSystem::{
+            CreateFileW, GetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION,
+            FILE_FLAG_BACKUP_SEMANTICS, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
+            OPEN_EXISTING,
+        };
+        let wide: Vec<u16> = path.encode_utf16().chain(std::iter::once(0)).collect();
+        let identity = |handle: std::os::windows::io::RawHandle| {
+            let mut info: BY_HANDLE_FILE_INFORMATION = unsafe { std::mem::zeroed() };
+            if unsafe { GetFileInformationByHandle(handle, &mut info) } == 0 {
+                (0u64, 0u64)
+            } else {
+                (
+                    info.dwVolumeSerialNumber as u64,
+                    ((info.nFileIndexHigh as u64) << 32) | info.nFileIndexLow as u64,
+                )
+            }
+        };
+        let handle = unsafe {
+            CreateFileW(
+                wide.as_ptr(),
+                0,
+                FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                std::ptr::null(),
+                OPEN_EXISTING,
+                FILE_FLAG_BACKUP_SEMANTICS,
+                std::ptr::null_mut(),
+            )
+        };
+        let opened = !handle.is_null() && handle != INVALID_HANDLE_VALUE;
+        let pair = if opened {
+            identity(handle)
+        } else {
+            // A path the handle cannot serve (a race with a delete, mostly): stat's own
+            // size and times still answer; only the identity falls back.
+            (0u64, 0u64)
+        };
+        if opened {
+            unsafe { CloseHandle(handle) };
+        }
+        pair
+    };
+    #[cfg(not(target_os = "windows"))]
+    let (dev, ino) = {
+        use std::os::unix::fs::MetadataExt;
+        (metadata.dev(), metadata.ino())
+    };
     let stat = json!({
         "kind": kind,
+        "dev": dev,
+        "ino": ino,
         "size": metadata.len(),
         "mtimeMs": millis(metadata.modified().ok()),
         "ctimeMs": millis(metadata.created().ok()),

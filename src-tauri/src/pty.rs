@@ -278,9 +278,15 @@ fn refuse_live_replacement(existing: Option<&mut PtySession>, id: u32) -> Result
 /// a Settings change reaches the next terminal without a restart. `shell_path` names an
 /// explicit executable (an extension's `createTerminal({ shellPath })`) and wins over
 /// the setting; `shell_args` replaces the per-shell default arguments with the caller's.
+/// Spawn a terminal's shell. Everything from the pty open to the reader threads runs on
+/// the blocking pool (`spawn_blocking`), never the caller's thread: a synchronous Tauri
+/// command executes ON the main thread, and the FIRST spawn of a session — ConPTY's cold
+/// initialization, the shell executable's first-execution scan — is exactly the slow one.
+/// Run there, it froze the whole window for as long as the spawn took, and the terminal's
+/// first open looked like a panel that never loads (the owner's 2026-12-05 report).
 #[tauri::command]
 #[allow(clippy::too_many_arguments)]
-pub fn pty_create(
+pub async fn pty_create(
     app: TauriAppHandle,
     webview: tauri::Webview,
     request: tauri::ipc::Request<'_>,
@@ -315,7 +321,27 @@ pub fn pty_create(
         std::path::Path::new(&cwd),
         false,
     )?;
+    tauri::async_runtime::spawn_blocking(move || {
+        pty_create_spawn(app, id, cols, rows, shell, cwd, env, shell_path, shell_args)
+    })
+    .await
+    .map_err(|e| format!("Could not start the shell: {e}"))?
+}
 
+/// The spawn half of [`pty_create`], off the main thread: the pty open, the shell
+/// process, the session's insert and its reader threads.
+#[allow(clippy::too_many_arguments)]
+fn pty_create_spawn(
+    app: TauriAppHandle,
+    id: u32,
+    cols: u16,
+    rows: u16,
+    shell: Option<String>,
+    cwd: String,
+    env: Option<Vec<PtyEnvMutator>>,
+    shell_path: Option<String>,
+    shell_args: Option<Vec<String>>,
+) -> Result<String, String> {
     let state = app.state::<Mutex<PtyState>>();
     // The gate, before anything is spawned: a refused create must not leak a pty or a
     // shell. The check repeats under the insert lock below — the gap between here and
@@ -474,6 +500,24 @@ pub fn pty_create(
         }
     });
     Ok(shell_name)
+}
+
+/// Warm the PTY stack once per run, off the window's thread: the first `openpty` in a
+/// process initializes the ConPTY infrastructure (conhost's image and its first
+/// process), and paid at the user's first terminal click it is the difference between a
+/// terminal that is up in a blink and one that sits blank for seconds. The throwaway
+/// pair is dropped at once — its conhost exits with it — the warm-up stays. Called from
+/// the composition root's setup, beside the other off-thread boot work.
+pub fn prewarm_pty_system() {
+    std::thread::spawn(|| {
+        let pair = native_pty_system().openpty(PtySize {
+            rows: 2,
+            cols: 16,
+            pixel_width: 0,
+            pixel_height: 0,
+        });
+        drop(pair); // an Err is the platform's answer — the first create reports it in the view
+    });
 }
 
 /// Whether generation `gen` may still speak for `id` — its output events and its death.
@@ -1228,6 +1272,25 @@ mod tests {
                 assert_eq!(name, system, "{choice} must open the system shell");
             }
         }
+    }
+
+    #[test]
+    fn the_prewarm_warms_without_costing_the_pty_system_itself() {
+        // The boot prewarm's contract: the throwaway pair is created and dropped off
+        // thread (the ConPTY cold start is paid there, not at the user's first click),
+        // and the pty system still answers a real openpty afterwards. Calling it twice
+        // is harmless — a second warm-up is just another warm-up.
+        super::prewarm_pty_system();
+        super::prewarm_pty_system();
+        let pair = portable_pty::native_pty_system()
+            .openpty(portable_pty::PtySize {
+                rows: 2,
+                cols: 16,
+                pixel_width: 0,
+                pixel_height: 0,
+            })
+            .expect("the pty system answers after the prewarm");
+        drop(pair);
     }
 
     #[test]

@@ -169,6 +169,11 @@ pub fn register_natives(context: &mut Context) -> JsResult<()> {
             NativeFunction::from_fn_ptr(core::process_now),
         ),
         (
+            "__ggsProcessKill",
+            2,
+            NativeFunction::from_fn_ptr(core::process_kill),
+        ),
+        (
             "__ggsSetTimeout",
             4,
             NativeFunction::from_fn_ptr(core::set_timeout),
@@ -236,6 +241,11 @@ pub fn register_natives(context: &mut Context) -> JsResult<()> {
             NativeFunction::from_fn_ptr(net::dns_lookup),
         ),
         ("__ggsPbkdf2", 5, NativeFunction::from_fn_ptr(core::pbkdf2)),
+        (
+            "__ggsSha256Compress",
+            4,
+            NativeFunction::from_fn_ptr(core::sha256_compress),
+        ),
         (
             "__ggsHmacSha256Hex",
             2,

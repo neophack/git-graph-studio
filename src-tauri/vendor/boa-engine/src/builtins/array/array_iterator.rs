@@ -91,6 +91,22 @@ impl ArrayIterator {
         array_iterator.into()
     }
 
+    /// GGS-patch: fast step for dense `Array` value iterators without allocating `{value, done}` objects.
+    /// Returns `None` to fall back to `ArrayIterator::next` on holes, sparse arrays, or end-of-array.
+    #[inline]
+    pub(crate) fn try_fast_step_value(&mut self) -> Option<Option<JsValue>> {
+        if self.done {
+            return Some(None);
+        }
+        if !matches!(self.kind, PropertyNameKind::Value) || !self.array.is_array() {
+            return None;
+        }
+        let index = u32::try_from(self.next_index).ok()?;
+        let val = self.array.borrow().properties().get_dense_property(index)?;
+        self.next_index += 1;
+        Some(Some(val))
+    }
+
     /// %ArrayIteratorPrototype%.next( )
     ///
     /// Gets the next result in the array.

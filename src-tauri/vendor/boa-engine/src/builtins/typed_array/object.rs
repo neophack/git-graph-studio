@@ -4,7 +4,7 @@ use std::sync::atomic::Ordering;
 
 use crate::{
     Context, JsNativeError, JsResult, JsString, JsValue,
-    builtins::array_buffer::BufferObject,
+    builtins::{array_buffer::BufferObject, number::f64_to_int32},
     object::{
         JsData, JsObject,
         internal_methods::{
@@ -14,11 +14,12 @@ use crate::{
         },
     },
     property::{PropertyDescriptor, PropertyKey},
+    value::JsVariant,
 };
 use boa_gc::{Finalize, Trace};
 use boa_macros::js_str;
 
-use super::{TypedArrayKind, is_valid_integer_index};
+use super::{ClampedU8, TypedArrayElement, TypedArrayKind, is_valid_integer_index};
 
 /// A `TypedArray` object is an exotic object that performs special handling of integer
 /// index property keys.
@@ -254,6 +255,94 @@ impl TypedArray {
 
         // 9. Return true.
         Some(index as u64)
+    }
+
+    /// GGS-patch: fast VM read of a non-negative integer index without `PropertyKey` or
+    /// `f64` conversion. Out-of-bounds or detached reads always yield `undefined`.
+    #[inline]
+    pub(crate) fn get_element_fast(&self, index: usize) -> JsValue {
+        let buffer = self.viewed_array_buffer.as_buffer();
+        let Some(buffer) = buffer.bytes(Ordering::Relaxed) else {
+            return JsValue::undefined();
+        };
+        let buf_len = buffer.len();
+        if self.is_out_of_bounds(buf_len) || (index as u64) >= self.array_length(buf_len) {
+            return JsValue::undefined();
+        }
+        let byte_index = (index * self.kind.element_size() as usize) + self.byte_offset as usize;
+        // SAFETY: `index < array_length(buf_len)` and `!is_out_of_bounds(buf_len)` guarantee
+        // `byte_index + element_size <= buf_len`.
+        let value = unsafe {
+            buffer
+                .subslice(byte_index..)
+                .get_value(self.kind, Ordering::Relaxed)
+        };
+        value.into()
+    }
+
+    /// GGS-patch: fast VM write of a non-negative integer index for numeric primitive values
+    /// without `PropertyKey` or `ToNumber` overhead. Returns `false` when slow-path coercion
+    /// (BigInt, Float16, Float64 -> Uint8Clamped, non-numeric objects) is required — and for
+    /// a detached buffer or an out-of-bounds index too: the spec's `IntegerIndexedElementSet`
+    /// (and `typed_array_set_element` below it) runs the `ToNumber` conversion BEFORE the
+    /// index validation, so a discarded out-of-bounds write still costs the value's
+    /// `valueOf` call; only the slow path converts (verified against Node, 2026-12-07).
+    #[inline]
+    pub(crate) fn set_element_fast(&self, index: usize, value: &JsValue) -> bool {
+        let elem = match value.variant() {
+            JsVariant::Integer32(n) => match self.kind {
+                TypedArrayKind::Int8 => TypedArrayElement::Int8(n as i8),
+                TypedArrayKind::Uint8 => TypedArrayElement::Uint8(n as u8),
+                TypedArrayKind::Uint8Clamped => {
+                    TypedArrayElement::Uint8Clamped(ClampedU8(n.clamp(0, 255) as u8))
+                }
+                TypedArrayKind::Int16 => TypedArrayElement::Int16(n as i16),
+                TypedArrayKind::Uint16 => TypedArrayElement::Uint16(n as u16),
+                TypedArrayKind::Int32 => TypedArrayElement::Int32(n),
+                TypedArrayKind::Uint32 => TypedArrayElement::Uint32(n as u32),
+                TypedArrayKind::Float32 => TypedArrayElement::Float32(n as f32),
+                TypedArrayKind::Float64 => TypedArrayElement::Float64(f64::from(n)),
+                TypedArrayKind::BigInt64 | TypedArrayKind::BigUint64 => return false,
+                #[cfg(feature = "float16")]
+                TypedArrayKind::Float16 => return false,
+            },
+            JsVariant::Float64(f) => match self.kind {
+                TypedArrayKind::Int8 => TypedArrayElement::Int8(f64_to_int32(f) as i8),
+                TypedArrayKind::Uint8 => TypedArrayElement::Uint8(f64_to_int32(f) as u8),
+                TypedArrayKind::Uint8Clamped => return false,
+                TypedArrayKind::Int16 => TypedArrayElement::Int16(f64_to_int32(f) as i16),
+                TypedArrayKind::Uint16 => TypedArrayElement::Uint16(f64_to_int32(f) as u16),
+                TypedArrayKind::Int32 => TypedArrayElement::Int32(f64_to_int32(f)),
+                TypedArrayKind::Uint32 => TypedArrayElement::Uint32(f64_to_int32(f) as u32),
+                TypedArrayKind::Float32 => TypedArrayElement::Float32(f as f32),
+                TypedArrayKind::Float64 => TypedArrayElement::Float64(f),
+                TypedArrayKind::BigInt64 | TypedArrayKind::BigUint64 => return false,
+                #[cfg(feature = "float16")]
+                TypedArrayKind::Float16 => return false,
+            },
+            _ => return false,
+        };
+
+        let mut buffer = self.viewed_array_buffer.as_buffer_mut();
+        let Some(mut buffer) = buffer.bytes(Ordering::Relaxed) else {
+            // Detached: the write is discarded, but only after the slow path's ToNumber.
+            return false;
+        };
+        let buf_len = buffer.len();
+        if self.is_out_of_bounds(buf_len) || (index as u64) >= self.array_length(buf_len) {
+            // Out of bounds: the write is discarded, but only after the slow path's
+            // ToNumber — the value's conversion side effect is observable.
+            return false;
+        }
+        let byte_index = (index * self.kind.element_size() as usize) + self.byte_offset as usize;
+        // SAFETY: `index < array_length(buf_len)` and `!is_out_of_bounds(buf_len)` guarantee
+        // `byte_index + element_size <= buf_len`.
+        unsafe {
+            buffer
+                .subslice_mut(byte_index..)
+                .set_value(elem, Ordering::Relaxed);
+        }
+        true
     }
 }
 

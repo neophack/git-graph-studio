@@ -977,6 +977,9 @@ describe('the extension host UI surfaces (status bar, output, webview tabs)', ()
 		// Its own storage (localStorage) works; forms submit (Claude Code's Send), and
 		// OAuth extensions may open their sign-in popup (Antigravity).
 		expect(frame.getAttribute('sandbox')).toBe('allow-scripts allow-same-origin allow-forms allow-popups allow-popups-to-escape-sandbox');
+		// The focus grant: WebView2 refuses a document's script-driven focus without it
+		// (kimi-code's chat input focuses itself from a setTimeout — 2026-12-05).
+		expect(frame.getAttribute('allow')).toBe('focus-without-user-activation *');
 		expect(frame.getAttribute('srcdoc')).toContain('acquireVsCodeApi');
 		expect(frame.getAttribute('srcdoc')).toContain('<body>hi</body>');
 		// A later setHtml reloads the document, as VS Code's webviews do (the first paint's
@@ -2250,6 +2253,8 @@ describe('the extension host UI surfaces (status bar, output, webview tabs)', ()
 		const dispose = host.mountWebviewView('acme.chat', 'acme.demo', section);
 		expect(record.pending).toEqual([{ state: 'initial' }]); // the mount alone does not deliver
 		const frame = section.querySelector('iframe')!;
+		// The section frame carries the same focus grant a tab's panel frame does.
+		expect(frame.getAttribute('allow')).toBe('focus-without-user-activation *');
 		const posted: unknown[] = [];
 		vi.spyOn(frame.contentWindow!, 'postMessage').mockImplementation(((message: unknown) => { posted.push(message); }) as never);
 		frame.dispatchEvent(new Event('load'));

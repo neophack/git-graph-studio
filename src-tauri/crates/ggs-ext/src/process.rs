@@ -1475,6 +1475,25 @@ fn resolve_command(ext_dir: &Path, command: &str) -> Result<PathBuf, String> {
     ))
 }
 
+/// The working directory a backend process spawns with: the extensions home (the
+/// install directory's parent), never the install directory itself. A process whose
+/// cwd sits inside its own version directory holds a handle on it — on Windows a
+/// directory that is any process's cwd cannot be renamed or deleted until the last
+/// holder exits, which is how uninstalls used to leave the files gone but the empty
+/// directory stuck behind (2026-12-04, the owner's report). Every path a package
+/// needs is resolved against its own directory explicitly (`resolve_command`, the
+/// page assets, the entry), so nothing reads through the cwd; children a backend
+/// spawns (an agent's helper processes, console hosts) inherit this cwd and hold
+/// the home — which is never removed — rather than the directory an uninstall or
+/// an upgrade replaces. Tests point `ext_dir` at fixture directories whose parent
+/// is the fixture root; a directory without a parent keeps itself.
+fn backend_cwd(ext_dir: &Path) -> PathBuf {
+    ext_dir
+        .parent()
+        .map(|home| home.to_path_buf())
+        .unwrap_or_else(|| ext_dir.to_path_buf())
+}
+
 /// Spawn one per-extension preloaded `node --v8-pool-size=2 node-host.cjs --preload <dir> <entry>`
 /// process so module loading finishes ahead of `initialize`.
 fn spawn_preloaded_node(
@@ -1487,7 +1506,7 @@ fn spawn_preloaded_node(
 ) -> Option<StandbyNode> {
     let mut command = Command::new(node);
     command
-        .current_dir(ext_dir)
+        .current_dir(backend_cwd(ext_dir))
         .env("GGS_INSTANCE_ID", instance_id())
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -1627,7 +1646,7 @@ fn spawn_preloaded_ggs_node(
 ) -> Option<StandbyNode> {
     let mut command = Command::new(sidecar);
     command
-        .current_dir(ext_dir)
+        .current_dir(backend_cwd(ext_dir))
         .env("GGS_INSTANCE_ID", instance_id())
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -1688,7 +1707,7 @@ fn spawn_direct_child(
         };
     let mut command = Command::new(&effective_program);
     command
-        .current_dir(ext_dir)
+        .current_dir(backend_cwd(ext_dir))
         .env("GGS_INSTANCE_ID", instance_id())
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -2007,6 +2026,20 @@ mod tests {
             assert!(exit_reason(&exit_status(0xC00000FD)).contains("stack overflow"));
             assert!(exit_reason(&exit_status(0xFFFFFFFF)).contains("0xffffffff"));
         }
+    }
+
+    /// A backend spawns with the extensions home as its cwd, never its own install
+    /// directory: a process whose cwd sits inside the directory an uninstall replaces
+    /// held it against rename and delete on Windows (2026-12-04, the owner's report of
+    /// the husk left behind). A directory without a parent keeps itself.
+    #[test]
+    fn the_backend_cwd_is_the_extensions_home() {
+        let home = tempfile::tempdir().unwrap();
+        let install = home.path().join("acme.demo-1.0.0");
+        std::fs::create_dir_all(&install).unwrap();
+        assert_eq!(backend_cwd(&install), home.path().to_path_buf());
+        assert_ne!(backend_cwd(&install), install);
+        assert_eq!(backend_cwd(Path::new("/")), Path::new("/"));
     }
 
     fn make_reader(pending: &PendingMap) -> ReaderState {

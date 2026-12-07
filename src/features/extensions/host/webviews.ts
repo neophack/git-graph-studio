@@ -450,6 +450,15 @@ function hasOneTimeBootstrapToken(html: string): boolean {
  *  the desktop: a lazy chunk, so the first paint carries none of it; '' when it failed to
  *  load (the document is then staged without it and its remote copy cannot follow it). */
 let mirrorAgentSource: Promise<string> | null = null;
+/** The container policy every webview frame is born with. WebView2 refuses a document's
+ *  script-driven focus until the embedder grants the permission policy
+ *  (`focus-without-user-activation`): kimi-code's chat focuses its input from a
+ *  setTimeout and the refusal logged exactly there (2026-12-05, the owner's report) —
+ *  the caret never lands. Same-origin srcdoc documents are refused like cross-origin
+ *  ones, and the explicit `*` source list is load-bearing: an about:srcdoc frame has no
+ *  src origin for a bare directive's default to match. The loopback-staged frames swap
+ *  this for the wider set below. */
+const FRAME_FOCUS_POLICY = 'focus-without-user-activation *';
 /** The container policy of a loopback-staged webview frame. Chromium (WebView2) bars a frame
  *  that is cross-origin to its parent from moving focus by script until a real click landed
  *  in it, and the mirror's replayed press into the nested agent page is exactly that; the
@@ -721,6 +730,8 @@ export const webviewsMethods: ThisType<ExtensionHost> = {
 		// throws SecurityError on the localStorage access every real webview app makes
 		// (claude-code's React shell died on exactly that).
 		frame.setAttribute('sandbox', 'allow-scripts allow-same-origin allow-forms allow-popups allow-popups-to-escape-sandbox');
+		// The focus grant every page focuses by script under (FRAME_FOCUS_POLICY).
+		frame.setAttribute('allow', FRAME_FOCUS_POLICY);
 		// Insert first, load through loadFrameDoc: a detached frame (or one inside a pane
 		// still being assembled offscreen) drops a srcdoc navigation silently.
 		container.appendChild(frame);
@@ -760,6 +771,8 @@ export const webviewsMethods: ThisType<ExtensionHost> = {
 		frame.title = `${extId}: ${viewId}`;
 		// allow-same-origin: same storage posture as the webview panels.
 		frame.setAttribute('sandbox', 'allow-scripts allow-same-origin allow-forms allow-popups allow-popups-to-escape-sandbox');
+		// The focus grant every page focuses by script under (FRAME_FOCUS_POLICY).
+		frame.setAttribute('allow', FRAME_FOCUS_POLICY);
 		// Insert first, load through loadFrameDoc — the same detached-subtree drop.
 		container.appendChild(frame);
 		record.frame = frame;

@@ -165,6 +165,12 @@ fn load_path(path: &Path, context: &mut Context) -> JsResult<Module> {
                 JsNativeError::error().with_message(format!("{}: {error}", path.display())),
             )
         })?;
+        let raw_str = std::str::from_utf8(&bytes).map_err(|error| {
+            JsError::from_native(
+                JsNativeError::error().with_message(format!("{}: {error}", path.display())),
+            )
+        })?;
+        let accelerated = crate::require::accelerate_known_polyfills(raw_str);
         // GGS-patch: try the ESM bytecode cache first (unless reloading after a degradation
         // via FORCE_ESCAPING). On hit, skips 100% of parsing, scope analysis, and bytecode
         // compilation of multi-megabyte ESM bundles (e.g. Kimi Code's 9.34 MB entry).
@@ -172,8 +178,7 @@ fn load_path(path: &Path, context: &mut Context) -> JsResult<Module> {
             read_esm_bytecode_cache(&bytes).and_then(|blob_bytes| {
                 let blob: boa_engine::vm::bytecode_cache::EsmCacheBlob =
                     bincode::deserialize(&blob_bytes).ok()?;
-                let source_str = std::str::from_utf8(&bytes).ok()?;
-                Module::from_cached(blob, source_str, Some(path.to_path_buf()), None, context)
+                Module::from_cached(blob, &accelerated, Some(path.to_path_buf()), None, context)
             })
         } else {
             None
@@ -194,14 +199,15 @@ fn load_path(path: &Path, context: &mut Context) -> JsResult<Module> {
             // `link`, which reloads the graph through FORCE_ESCAPING. What this parse guards
             // is its own scope analysis: an error or a panic there degrades to the
             // all-escaping parse rather than failing the import.
+            let acc_bytes = accelerated.as_bytes();
             let parsed = if FORCE_ESCAPING.with(Cell::get) {
-                parse_esm(&bytes, path, true, context)
+                parse_esm(acc_bytes, path, true, context)
             } else {
                 match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    parse_esm(&bytes, path, false, context)
+                    parse_esm(acc_bytes, path, false, context)
                 })) {
                     Ok(Ok(parsed)) => Ok(parsed),
-                    Ok(Err(error)) => parse_esm(&bytes, path, true, context).map_err(|_| error),
+                    Ok(Err(error)) => parse_esm(acc_bytes, path, true, context).map_err(|_| error),
                     Err(_panic) => {
                         with_state(|state| {
                             state.log(
@@ -212,7 +218,7 @@ fn load_path(path: &Path, context: &mut Context) -> JsResult<Module> {
                                 ),
                             );
                         });
-                        parse_esm(&bytes, path, true, context)
+                        parse_esm(acc_bytes, path, true, context)
                     }
                 }
             };
@@ -348,7 +354,7 @@ fn synthetic(value: JsValue, path: Option<PathBuf>, context: &mut Context) -> Js
 /// Persistent marker noting that an ESM module's source hash previously degraded from
 /// register-local compilation to all-escaping (e.g. Kimi Code's 9.3 MB entry), so
 /// subsequent `ggs-node` starts skip the doomed first parse+compile+panic pass.
-const ESM_BYTECODE_CACHE_FORMAT: &str = "esm-v1-";
+const ESM_BYTECODE_CACHE_FORMAT: &str = "esm-v2-";
 
 fn esm_cache_root() -> Option<PathBuf> {
     if std::env::var("GGS_BYTECODE_CACHE").as_deref() == Ok("off") {

@@ -51,6 +51,16 @@ base64 = { workspace = true }
 # The module bytecode cache (require): the compiled tree crosses as bincode.
 bincode = { workspace = true }
 serde_json.workspace = true
+# process.kill's Windows surface (OpenProcess / TerminateProcess): the lock files the
+# hosted engines re-verify through `process.kill(pid, 0)` need real liveness answers.
+[target.'cfg(windows)'.dependencies]
+# process.kill's Windows surface (OpenProcess / TerminateProcess): the lock files the
+# hosted engines re-verify through `process.kill(pid, 0)` need real liveness answers —
+# and stat's dev/ino identity (fs.rs) rides the same FileSystem module CreateFileW serves.
+windows-sys = { workspace = true, features = ["Win32_System_Threading", "Win32_Foundation", "Win32_Storage_FileSystem"] }
+# The same call on the other platforms.
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
 
 [dev-dependencies]
 tempfile.workspace = true

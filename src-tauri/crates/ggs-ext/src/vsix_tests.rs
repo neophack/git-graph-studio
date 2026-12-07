@@ -469,3 +469,102 @@
         assert_eq!(env.eol, if cfg!(windows) { "\r\n" } else { "\n" });
         assert!(!env.homedir.is_empty());
     }
+
+    /// The uninstall leaves nothing behind on an unheld directory: the version directory
+    /// goes and no `.retired-*` copy waits beside it (2026-12-04: the old direct delete
+    /// emptied the directory and failed on the directory itself, leaving a husk).
+    #[test]
+    fn uninstall_removes_the_directory_whole() {
+        let tmp = tempfile::tempdir().unwrap();
+        let exts = tmp.path().join("extensions");
+        std::fs::create_dir_all(&exts).unwrap();
+        let vsix = make_vsix(tmp.path(), "demo", "acme", "1.0.0");
+        install_from_vsix_into(&exts, &vsix, false).unwrap();
+
+        uninstall(&exts, "acme.demo").unwrap();
+        assert!(!exts.join("acme.demo-1.0.0").exists());
+        let leftovers: Vec<String> = std::fs::read_dir(&exts)
+            .unwrap()
+            .flatten()
+            .filter_map(|e| e.file_name().into_string().ok())
+            .filter(|n| n.starts_with(".retired-"))
+            .collect();
+        assert!(leftovers.is_empty(), "no renamed-aside copy stays: {leftovers:?}");
+    }
+
+    /// A directory some process keeps as its cwd refuses the rename, so the uninstall
+    /// guts the manifest files instead — the extension leaves the listing at once (the
+    /// user's uninstall stands) and the bytes wait for `sweep_remnants`, which deletes
+    /// them once the holder is gone. The exact shape of the 2026-12-04 report: a backend
+    /// (here, a parked cmd holding the cwd) kept the empty directory stuck forever.
+    #[cfg(windows)]
+    #[test]
+    fn uninstall_of_a_cwd_held_directory_takes_the_extension_and_the_next_boot_sweeps_the_bytes() {
+        let tmp = tempfile::tempdir().unwrap();
+        let exts = tmp.path().join("extensions");
+        std::fs::create_dir_all(&exts).unwrap();
+        let vsix = make_vsix(tmp.path(), "demo", "acme", "1.0.0");
+        install_from_vsix_into(&exts, &vsix, false).unwrap();
+        let install = exts.join("acme.demo-1.0.0");
+
+        // The holder: a process whose cwd is the install directory (what a backend
+        // spawned inside it used to be).
+        let mut holder = std::process::Command::new("cmd")
+            .args(["/C", "ping -n 60 127.0.0.1 > nul"])
+            .current_dir(&install)
+            .stdin(std::process::Stdio::null())
+            .spawn()
+            .expect("spawn the cwd holder");
+        // The holder's cwd handle takes a moment to exist.
+        std::thread::sleep(std::time::Duration::from_millis(300));
+
+        uninstall(&exts, "acme.demo").unwrap();
+        // The extension is gone from the listing at once...
+        assert!(list_installed(&exts).unwrap().is_empty());
+        // ...while its bytes wait for the sweep (only the manifest files were gutted).
+        assert!(install.exists(), "the held directory itself waits for the sweep");
+        assert!(
+            install.join("out").join("extension.js").is_file(),
+            "the entry bundle waits for the sweep"
+        );
+
+        // The holder exits (its whole tree — the cwd-holding handle belongs to the
+        // children cmd spawned too); the next boot's sweep deletes the husk.
+        let _ = std::process::Command::new("taskkill")
+            .args(["/T", "/F", "/PID", &holder.id().to_string()])
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status();
+        let _ = holder.wait();
+        sweep_remnants(&exts);
+        assert!(!install.exists(), "the sweep deletes the husk once unheld");
+    }
+
+    /// The boot sweep deletes the renamed-aside copies and the manifest-gutted husks,
+    /// never a directory that still reads as an extension, and never the marker files.
+    #[test]
+    fn sweep_remnants_deletes_retired_copies_and_husks_only() {
+        let tmp = tempfile::tempdir().unwrap();
+        let exts = tmp.path().join("extensions");
+        std::fs::create_dir_all(&exts).unwrap();
+
+        let vsix = make_vsix(tmp.path(), "demo", "acme", "1.0.0");
+        install_from_vsix_into(&exts, &vsix, false).unwrap(); // the live install
+
+        let retired = exts.join(format!(".retired-acme.old-1.0.0-{}", std::process::id()));
+        std::fs::create_dir_all(retired.join("out")).unwrap();
+        std::fs::write(retired.join("out").join("extension.js"), b"old").unwrap();
+
+        let husk = exts.join("acme.husk-2.0.0");
+        std::fs::create_dir_all(&husk).unwrap();
+        std::fs::write(husk.join("out.txt"), b"manifest gutted away").unwrap();
+
+        let marker = exts.join(".bundled-dismissed-acme.demo");
+        std::fs::write(&marker, b"uninstalled\n").unwrap();
+
+        sweep_remnants(&exts);
+        assert!(!retired.exists());
+        assert!(!husk.exists());
+        assert!(exts.join("acme.demo-1.0.0").join("package.json").is_file());
+        assert!(marker.is_file(), "the dismissal marker file survives");
+    }

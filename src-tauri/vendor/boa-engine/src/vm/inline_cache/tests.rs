@@ -331,7 +331,10 @@ fn set_property_by_name_set_inline_cache_on_property_load() -> JsResult<()> {
     let (function, code) = get_codeblock(&function).unwrap();
 
     assert_eq!(code.ic.len(), 1);
-    assert_eq!(code.ic[0].shape.borrow().clone(), WeakShape::None);
+    assert!(
+        code.ic[0].shapes.borrow().iter().all(|s| s.is_none()),
+        "the cache starts empty"
+    );
 
     let o = ObjectInitializer::new(context)
         .property(js_string!("test"), 0, Attribute::all())
@@ -340,7 +343,15 @@ fn set_property_by_name_set_inline_cache_on_property_load() -> JsResult<()> {
 
     function.call(&JsValue::undefined(), &[o.clone().into()], context)?;
 
-    assert_eq!(code.ic[0].shape.borrow().clone(), WeakShape::from(&o_shape));
+    assert!(
+        code
+            .ic[0]
+            .shapes
+            .borrow()
+            .iter()
+            .any(|s| s.as_ref() == Some(&WeakShape::from(&o_shape))),
+        "the access caches the object's shape"
+    );
 
     Ok(())
 }
@@ -352,7 +363,10 @@ fn get_property_by_name_set_inline_cache_on_property_load() -> JsResult<()> {
     let (function, code) = get_codeblock(&function).unwrap();
 
     assert_eq!(code.ic.len(), 1);
-    assert_eq!(code.ic[0].shape.borrow().clone(), WeakShape::None);
+    assert!(
+        code.ic[0].shapes.borrow().iter().all(|s| s.is_none()),
+        "the cache starts empty"
+    );
 
     let o = ObjectInitializer::new(context)
         .property(js_string!("test"), 0, Attribute::all())
@@ -361,7 +375,15 @@ fn get_property_by_name_set_inline_cache_on_property_load() -> JsResult<()> {
 
     function.call(&JsValue::undefined(), &[o.clone().into()], context)?;
 
-    assert_eq!(code.ic[0].shape.borrow().clone(), WeakShape::from(&o_shape));
+    assert!(
+        code
+            .ic[0]
+            .shapes
+            .borrow()
+            .iter()
+            .any(|s| s.as_ref() == Some(&WeakShape::from(&o_shape))),
+        "the access caches the object's shape"
+    );
 
     Ok(())
 }

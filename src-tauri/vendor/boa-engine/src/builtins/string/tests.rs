@@ -916,3 +916,96 @@ fn from_code_point() {
         ),
     ]);
 }
+
+#[test]
+fn primitive_string_ic_and_fast_iterators_and_typed_arrays() {
+    run_test_actions([
+        // Primitive string `.length`, prototype methods, numeric index, and custom getter on String.prototype.
+        TestAction::run(indoc! {r#"
+            const s = "a\uD83D\uDE00b";
+            // The strict directive matters: a SLOPPY getter's `this` is the boxed
+            // String object (OrdinaryCallBindThis converts primitive receivers —
+            // Node: "object"), while a strict getter keeps the primitive ("string").
+            Object.defineProperty(String.prototype, "__testTag", {
+                get() { "use strict"; return typeof this + ":" + this.length; },
+                configurable: true,
+            });
+            Object.defineProperty(String.prototype, "__testTagSloppy", {
+                get() { return typeof this + ":" + this.length; },
+                configurable: true,
+            });
+            let loopChars = [];
+            for (const ch of "a\u00FF\u4E2D\uD83D\uDE00") loopChars.push(ch);
+
+            // Monkey-patched StringIterator.prototype.next must take the slow path.
+            const origStrNext = Object.getPrototypeOf(""[Symbol.iterator]()).next;
+            let patchedChars = [];
+            Object.getPrototypeOf(""[Symbol.iterator]()).next = function() {
+                const r = origStrNext.call(this);
+                return r.done ? r : { value: r.value + "!", done: false };
+            };
+            try {
+                for (const ch of "xy") patchedChars.push(ch);
+            } finally {
+                Object.getPrototypeOf(""[Symbol.iterator]()).next = origStrNext;
+            }
+
+            // Dense, sparse, shrunk-mid-loop, and monkey-patched ArrayIterator.
+            let denseSum = 0;
+            for (const v of [10, 20, 30]) denseSum += v;
+            let sparseVals = [];
+            for (const v of [1, , 3]) sparseVals.push(v === undefined ? "U" : String(v));
+            const shrinkArr = [1, 2, 3, 4];
+            let shrunkVals = [];
+            for (const v of shrinkArr) {
+                shrunkVals.push(v);
+                if (v === 2) shrinkArr.length = 2;
+            }
+
+            // TypedArray fast get/set + OOB + negative index + non-numeric coercion.
+            const u8 = new Uint8Array([1, 2, 3]);
+            u8[1] = 260;
+            u8[5] = 99;
+            u8[-1] = 77;
+            const i32 = new Int32Array(3);
+            i32[0] = -123456;
+            i32[1] = { valueOf() { return 42; } };
+            const f64 = new Float64Array(2);
+            f64[0] = 3.5;
+            const u8c = new Uint8ClampedArray(2);
+            u8c[0] = 300;
+            u8c[1] = 2.6;
+
+            // A discarded out-of-bounds write still costs the value's ToNumber: the spec
+            // converts before the index validation, so the fast write path must bail to
+            // the slow path for detached buffers and out-of-bounds indexes.
+            const oobTa = new Uint8Array(2);
+            let oobCoercions = 0;
+            oobTa[9] = { valueOf() { oobCoercions += 1; return 3; } };
+        "#}),
+        TestAction::assert_eq("s.length", 4),
+        TestAction::assert_eq("s.codePointAt(1)", 0x1F600),
+        TestAction::assert_eq("s.slice(1, 3)", js_string!("\u{1F600}")),
+        TestAction::assert_eq("s['0']", js_string!("a")),
+        TestAction::assert_eq("s.__testTag", js_string!("string:4")),
+        TestAction::assert_eq("s.__testTagSloppy", js_string!("object:4")),
+        TestAction::assert_eq(
+            "loopChars.join('|')",
+            js_string!("a|\u{00FF}|\u{4E2D}|\u{1F600}"),
+        ),
+        TestAction::assert_eq("patchedChars.join(',')", js_string!("x!,y!")),
+        TestAction::assert_eq("denseSum", 60),
+        TestAction::assert_eq("sparseVals.join(',')", js_string!("1,U,3")),
+        TestAction::assert_eq("shrunkVals.join(',')", js_string!("1,2")),
+        TestAction::assert_eq("u8[1]", 4),
+        TestAction::assert_eq("u8[5]", JsValue::undefined()),
+        TestAction::assert_eq("u8[-1]", JsValue::undefined()),
+        TestAction::assert_eq("i32[0]", -123456),
+        TestAction::assert_eq("i32[1]", 42),
+        TestAction::assert_eq("f64[0]", 3.5),
+        TestAction::assert_eq("u8c[0]", 255),
+        TestAction::assert_eq("u8c[1]", 3),
+        TestAction::assert_eq("oobCoercions", 1),
+        TestAction::run("delete String.prototype.__testTag; delete String.prototype.__testTagSloppy;"),
+    ]);
+}

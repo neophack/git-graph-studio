@@ -982,7 +982,21 @@ without a restart.
 - Backend: `src-tauri/src/pty.rs` (`pty_create` refuses to replace a session whose child
   still runs — an id collision costs an error the frontend surfaces, never a killed shell;
   the replace path stays for a session whose child already exited, the half-dead entry its
-  reader still holds)
+  reader still holds; the whole spawn — the pty open, the shell process, the insert, the
+  reader threads — runs in `spawn_blocking`, never the main thread, because a synchronous
+  command executes ON it and the first spawn of a session is the slow one;
+  `prewarm_pty_system` opens and drops a throwaway pair at boot so the first click pays
+  only the warm spawn; and the frontend wires the input path (`onData` → `pty_write`)
+  BEFORE the spawn is issued, because ConPTY's very first output is a cursor-position
+  query (`ESC[6n` — conhost's own, every shell's) and conhost passes no shell output
+  through until the terminal answers it — an answer channel wired only after `pty_create`
+  returned dropped the reply on a slow first spawn and the shell sat blocked forever
+  behind a terminal that never printed a prompt (2026-12-05, the owner's first-open
+  report, proven with a standalone spawn repro: answering the query unblocks the prompt
+  in ~640 ms, ignoring it stalls the ConPTY past 15 s); one undebounced `pty_resize`
+  after the spawn converges a fit that landed mid-flight; wiring failures of the view
+  itself (the xterm chunk, a listener's registration) surface as a toast, never a
+  silent blank panel)
 - Tests: `tests/terminal.test.ts` (the session sync: the planner's rules, adoption on
   `shown()` — tail replayed, output live, input shared, never a private spawn — the
   mirror on `pty-sessions-changed`, retirement of a PC-killed terminal, the shared
@@ -1032,7 +1046,16 @@ the FIFO job queue being the gate), and whose own N-API host (`node_runtime/napi
 there: when the extension's activation `require`s the engine `git-graph.node`, it registers
 into Boa and serves the reads (an integration test and the live check assert the ggs-node
 process carries it). A main-only package with no native binaries installs no backend at
-all — the sandboxed frame host owns it. The real-Node extension host (`node node-host.cjs <extension-dir> <entry>`,
+all — the sandboxed frame host owns it. `process.kill` answers with Node's semantics
+(2026-12-05: `__ggsProcessKill` — signal `0` probes liveness through a real handle open,
+`ESRCH` for a dead pid, `EPERM` for an unopenable one, a named signal terminates): kimi-code's
+minidb re-verifies every `db.lock` holder through it, and when the probe threw a bare
+TypeError each lock read as dead — competing processes took each other's shards over, the
+interleaved writes failed with "partial writes possible" every minute, the session index
+never persisted, and the poisoned query store the chat session opens killed the backend's
+JS thread outright (a hard stack overflow the per-call native guard never sees — pure Rust
+recursion). The poisoned store was deleted; the regression test pins the probe's ESRCH
+shape. The real-Node extension host (`node node-host.cjs <extension-dir> <entry>`,
 VS Code's own architecture, where `.node` NAPI addons, ESM, workers and `node_modules`
 behave natively) is the Settings dialog's `extensionHost: "System Node.js"` pick
 (`GGS_REAL_NODE=1` still forces it, `GGS_USE_BOA=1` still forces the sidecar, and a
@@ -1082,7 +1105,15 @@ client drops every host message whose origin is not the page's own (its `uUn` ga
 bare synthetic MessageEvent's `""` killed them all (2026-11-21, the dead chat panel); the
 stamped value is `window.origin`, never `location.origin` — an about:srcdoc URL's own
 origin is `"null"` while the document inherits the workbench's — and `source` is the real
-`window.parent`, which Antigravity's nested-agent ready/RPC gate requires),
+`window.parent`, which Antigravity's nested-agent ready/RPC gate requires; every webview
+frame — panel tab and side bar view section alike — is born with
+`allow="focus-without-user-activation *"` (`FRAME_FOCUS_POLICY`): WebView2 refuses a
+document's script-driven focus until the embedder grants the permission policy, and
+kimi-code's chat focuses its input from a setTimeout, whose refusal logged exactly there
+and left the caret never landing (2026-12-05; the explicit `*` source list is load-bearing
+— an about:srcdoc frame has no src origin for a bare directive's default to match; the
+loopback-staged frames swap it for the wider set with the clipboard the nested agent's
+page asks for)),
 persisted `globalState`/`workspaceState` mementos, and `env.clipboard`; VS Code's
 own built-in commands (`vscode.diff` / `vscode.open` over a registered text-document content
 provider's scheme — the host asks the registering frame for the text and opens the diff
@@ -1135,7 +1166,18 @@ backend at once, and the first command remains the lazy fallback.
 Multiple app instances are independent — each spawns and owns only its own backends
 (`GGS_INSTANCE_ID` marks the owner), every backend this instance spawned is stopped on
 exit, and an uninstall stops the backend before removing its directory (a directory another
-window's backend still holds refuses with a close-that-window hint). A completed uninstall
+window's backend still holds refuses with a close-that-window hint). Since 2026-12-04 the
+uninstall never leaves a husk the listing still serves (the owner's report: a backend whose
+spawn cwd sat inside its own install directory — and the children it spawned, an agent's
+helper swarm, a console host — held the directory against every delete, so the files went
+and the empty directory stuck behind): backends now spawn with the extensions HOME as their
+cwd, never the install directory (`backend_cwd`); the uninstall renames the directory aside
+first (a rename needs no handle on the files inside, so a running exe never blocks it) and
+deletes the renamed copy, and when even the rename is refused (a directory that is some
+process's cwd) it guts the manifest files instead — the extension leaves the listing at
+once, its bytes wait under the same name for the boot pass's `sweep_remnants` (runs ahead
+of every first-launch install, GUI and headless), which also deletes the `.retired-*`
+copies past uninstalls and upgrades. A completed uninstall
 stays uninstalled: the boot pass brings only *installed* packages current — a bundled build
 newer than an install upgrades it forward-only (the install hides the Extensions view's
 bundled offer, so this is the id's only update channel), and the same version unpacked

@@ -925,7 +925,7 @@ export class Workbench {
 	 *  Window keeps, over its own subject (never the context view's). */
 	definitionTimer: number | null = null;
 
-	/** Source Insight-style Relation Window cursor follow: resolves the identifier under
+	/** The Relation Window's cursor follow: resolves the identifier under
 	 *  the cursor (member, local variable, global variable, function, struct, macro) when
 	 *  the Relation pane is visible and unpinned, falling back to the covering symbol. */
 	relationTimer: number | null = null;
@@ -1213,8 +1213,8 @@ export class Workbench {
 		}
 		if (generation !== this.relationGeneration || !this.symbolWindow.isRelationLive()) return;
 		if (defs.length === 0) {
-			// Source Insight behavior: even if a variable, field, or external macro is not
-			// in the declaration table, still query its referencing functions by name.
+			// Even if a variable, field, or external macro is not in the declaration
+			// table, still query its referencing functions by name.
 			this.symbolWindow.setLiveRoot({ kind: 'variable', name, path: relPath, line: line0 });
 			return;
 		}

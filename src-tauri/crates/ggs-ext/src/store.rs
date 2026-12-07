@@ -594,19 +594,13 @@ fn replace_install(
     result
 }
 
-/// Move an install directory out of the listing's way and delete it, whole: the rename
-/// either takes the directory untouched or refuses (Windows: a running binary inside),
-/// so a held directory is never gutted by a partial delete. Best-effort and silent —
-/// the callers' next attempt is simply the next boot. The dot-name keeps the leftover
-/// out of the version listing while it waits for its delete.
+/// Move an install directory out of the listing's way and delete it, whole: the same
+/// rename-aside removal an uninstall runs (`retire_now`). Best-effort and silent —
+/// the callers' next attempt is simply the next boot, whose `sweep_remnants` deletes
+/// whatever a holder kept standing. The dot-name keeps the leftover out of the version
+/// listing while it waits for its delete.
 fn retire_stale(stale: &Path) {
-    let Some(name) = stale.file_name().and_then(|n| n.to_str()) else {
-        return;
-    };
-    let aside = stale.with_file_name(format!(".retired-{name}-{}", std::process::id()));
-    if std::fs::rename(stale, &aside).is_ok() {
-        let _ = std::fs::remove_dir_all(&aside);
-    }
+    let _ = retire_now(stale);
 }
 
 /// An extension's own storage directories — VS Code's `globalStorageUri`, `storageUri`
@@ -906,9 +900,99 @@ pub fn uninstall(dir: &Path, ext_id: &str) -> Result<(), String> {
                 "{ext_id} is built into Git Graph Studio and cannot be uninstalled"
             ));
         }
-        remove_dir_all_retrying(&path).map_err(|e| removal_error(&path, &e))?;
+        if let Err(e) = retire_now(&path) {
+            // The rename lost to a holder and `retire_now` gutted the manifest files:
+            // when the listing no longer reads the directory the uninstall stands —
+            // the bytes simply wait under the same name for the boot pass's sweep.
+            if read_manifest(&path).is_none() {
+                continue;
+            }
+            return Err(removal_error(&path, &e));
+        }
     }
     Ok(())
+}
+
+/// The uninstall and sweep removal: rename the install directory aside first, then
+/// delete the renamed copy. The rename needs no handle on the files inside — a running
+/// backend exe (another window's, a login-started daemon's) never blocks it — and it
+/// either takes the directory whole or refuses it, so a held directory is never gutted
+/// by a partial delete. A directory that is some process's cwd refuses even the rename
+/// (the direct `remove_dir_all` this replaces used to empty the directory and then fail
+/// on the directory itself, leaving a husk the listing still served — 2026-12-04, the
+/// owner's report); there the manifest files delete instead — files take no cwd lock —
+/// so the extension leaves the listing while its bytes wait for `sweep_remnants` at the
+/// next boot, by which time the holder has always exited. The renamed copy's delete is
+/// best-effort for the same reason.
+fn retire_now(stale: &Path) -> Result<(), std::io::Error> {
+    let Some(name) = stale.file_name().and_then(|n| n.to_str()) else {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "unnamed install directory",
+        ));
+    };
+    let aside = stale.with_file_name(format!(".retired-{name}-{}", std::process::id()));
+    // A previous attempt's copy of ours may still sit under the name (its delete once
+    // lost to the same holder); clear it so the rename lands.
+    let _ = std::fs::remove_dir_all(&aside);
+    let mut attempt = 0;
+    loop {
+        match std::fs::rename(stale, &aside) {
+            Ok(()) => {
+                let _ = remove_dir_all_retrying(&aside);
+                return Ok(());
+            }
+            Err(_) if attempt < 8 => {
+                attempt += 1;
+                std::thread::sleep(std::time::Duration::from_millis(250));
+            }
+            Err(e) => {
+                unmark_husk(stale);
+                return Err(e);
+            }
+        }
+    }
+}
+
+/// Delete the files that mark a directory as an installed extension, best-effort:
+/// without `package.json` the listing reads it as a leftover and serves nothing from
+/// it (`read_manifest`, the listing's own criterion), without `manifest.json` no
+/// capabilities surface, and without `studio-ext.json` it is no install at all
+/// (`install_meta` — also `sweep_remnants`' husk criterion). For a directory a
+/// cwd-holder keeps standing this is what makes the uninstall take effect anyway.
+fn unmark_husk(install: &Path) {
+    for marker in ["package.json", "manifest.json", "studio-ext.json"] {
+        let _ = std::fs::remove_file(install.join(marker));
+    }
+}
+
+/// The boot pass's leftover sweep: the renamed-aside copies past uninstalls and
+/// upgrades (`.retired-*` — a holder's delete always lost to it, never to time) and
+/// the husks whose manifest an uninstall gutted while a cwd kept the directory itself.
+/// Whatever a holder still keeps waits whole for the next boot; dot-named scratch
+/// directories of a concurrent install (`.refresh-*`) are its own process's cleanup.
+/// Best-effort and silent.
+pub fn sweep_remnants(dir: &Path) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if !path.is_dir() {
+            continue;
+        }
+        let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        if name.starts_with(".retired-") {
+            let _ = remove_dir_all_retrying(&path);
+        } else if !name.starts_with('.') && install_meta(&path).is_none() {
+            // A named directory that no longer reads as an extension: an uninstall's
+            // husk or a partial install's remains — the extension home keeps no other
+            // kind of named directory.
+            let _ = remove_dir_all_retrying(&path);
+        }
+    }
 }
 
 /// The remove error, with the multi-instance hint when the directory is held: another GGS

@@ -17,13 +17,211 @@ pub(crate) use self::{
     private::PrivateEnvironment,
 };
 
+const ENV_INLINE_CAP: usize = 4;
+
+/// GGS-patch: small inline-4 container for `EnvironmentStack` so cloning
+/// `function.environments` on call/return avoids heap allocation for depth <= 4.
+#[derive(Clone, Debug)]
+pub(crate) enum EnvVec {
+    Inline {
+        len: u8,
+        items: [Option<Environment>; ENV_INLINE_CAP],
+    },
+    Heap(Vec<Environment>),
+}
+
+impl Default for EnvVec {
+    #[inline]
+    fn default() -> Self {
+        Self::Inline {
+            len: 0,
+            items: [None, None, None, None],
+        }
+    }
+}
+
+impl Finalize for EnvVec {}
+
+// SAFETY: Every live `Environment` stored in `Inline` (indices `0..len`) or `Heap`
+// is traced.
+unsafe impl Trace for EnvVec {
+    boa_gc::custom_trace!(this, mark, {
+        match this {
+            Self::Inline { len, items } => {
+                for item in &items[..usize::from(*len)] {
+                    mark(item);
+                }
+            }
+            Self::Heap(vec) => mark(vec),
+        }
+    });
+}
+
+enum EnvIter<'a> {
+    Inline(&'a [Option<Environment>]),
+    Heap(std::slice::Iter<'a, Environment>),
+}
+
+impl<'a> Iterator for EnvIter<'a> {
+    type Item = &'a Environment;
+
+    #[inline]
+    fn next(&mut self) -> Option<Self::Item> {
+        match self {
+            Self::Inline(items) => {
+                let (first, rest) = items.split_first()?;
+                *items = rest;
+                first.as_ref()
+            }
+            Self::Heap(iter) => iter.next(),
+        }
+    }
+}
+
+impl DoubleEndedIterator for EnvIter<'_> {
+    #[inline]
+    fn next_back(&mut self) -> Option<Self::Item> {
+        match self {
+            Self::Inline(items) => {
+                let (last, rest) = items.split_last()?;
+                *items = rest;
+                last.as_ref()
+            }
+            Self::Heap(iter) => iter.next_back(),
+        }
+    }
+}
+
+impl EnvVec {
+    #[inline]
+    fn len(&self) -> usize {
+        match self {
+            Self::Inline { len, .. } => usize::from(*len),
+            Self::Heap(vec) => vec.len(),
+        }
+    }
+
+    #[inline]
+    fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    #[inline]
+    fn push(&mut self, env: Environment) {
+        match self {
+            Self::Inline { len, items } => {
+                let idx = usize::from(*len);
+                if idx < ENV_INLINE_CAP {
+                    items[idx] = Some(env);
+                    *len += 1;
+                } else {
+                    let mut vec = Vec::with_capacity(ENV_INLINE_CAP + 4);
+                    for item in items.iter_mut() {
+                        if let Some(e) = item.take() {
+                            vec.push(e);
+                        }
+                    }
+                    vec.push(env);
+                    *self = Self::Heap(vec);
+                }
+            }
+            Self::Heap(vec) => vec.push(env),
+        }
+    }
+
+    #[inline]
+    fn pop(&mut self) -> Option<Environment> {
+        match self {
+            Self::Inline { len, items } => {
+                if *len == 0 {
+                    None
+                } else {
+                    *len -= 1;
+                    items[usize::from(*len)].take()
+                }
+            }
+            Self::Heap(vec) => vec.pop(),
+        }
+    }
+
+    #[inline]
+    fn truncate(&mut self, new_len: usize) {
+        match self {
+            Self::Inline { len, items } => {
+                while usize::from(*len) > new_len {
+                    *len -= 1;
+                    items[usize::from(*len)] = None;
+                }
+            }
+            Self::Heap(vec) => vec.truncate(new_len),
+        }
+    }
+
+    #[inline]
+    fn last(&self) -> Option<&Environment> {
+        match self {
+            Self::Inline { len, items } => {
+                if *len == 0 {
+                    None
+                } else {
+                    items[usize::from(*len - 1)].as_ref()
+                }
+            }
+            Self::Heap(vec) => vec.last(),
+        }
+    }
+
+    #[inline]
+    fn get(&self, index: usize) -> Option<&Environment> {
+        match self {
+            Self::Inline { len, items } => {
+                if index < usize::from(*len) {
+                    items[index].as_ref()
+                } else {
+                    None
+                }
+            }
+            Self::Heap(vec) => vec.get(index),
+        }
+    }
+
+    #[inline]
+    fn iter(&self) -> EnvIter<'_> {
+        match self {
+            Self::Inline { len, items } => EnvIter::Inline(&items[..usize::from(*len)]),
+            Self::Heap(vec) => EnvIter::Heap(vec.iter()),
+        }
+    }
+
+    fn extend(&mut self, other: Self) {
+        if self.is_empty() {
+            *self = other;
+            return;
+        }
+        match other {
+            Self::Inline { len, mut items } => {
+                for item in &mut items[..usize::from(len)] {
+                    if let Some(env) = item.take() {
+                        self.push(env);
+                    }
+                }
+            }
+            Self::Heap(vec) => {
+                for env in vec {
+                    self.push(env);
+                }
+            }
+        }
+    }
+}
+
 /// The environment stack holds all environments at runtime.
 ///
 /// Environments themselves are garbage collected,
 /// because they must be preserved for function calls.
 #[derive(Clone, Debug, Trace, Finalize)]
 pub(crate) struct EnvironmentStack {
-    stack: Vec<Environment>,
+    stack: EnvVec,
     global: Gc<DeclarativeEnvironment>,
     private_stack: Vec<Gc<PrivateEnvironment>>,
 }
@@ -53,7 +251,7 @@ impl EnvironmentStack {
             DeclarativeEnvironmentKind::Global(_)
         ));
         Self {
-            stack: Vec::new(),
+            stack: EnvVec::default(),
             global,
             private_stack: Vec::new(),
         }
@@ -89,8 +287,8 @@ impl EnvironmentStack {
     }
 
     /// Pop all current environments except the global environment.
-    pub(crate) fn pop_to_global(&mut self) -> Vec<Environment> {
-        let mut envs = Vec::new();
+    pub(crate) fn pop_to_global(&mut self) -> EnvVec {
+        let mut envs = EnvVec::default();
         std::mem::swap(&mut envs, &mut self.stack);
         envs
     }
@@ -106,7 +304,7 @@ impl EnvironmentStack {
     }
 
     /// Extend the current environment stack with the given environments.
-    pub(crate) fn extend(&mut self, other: Vec<Environment>) {
+    pub(crate) fn extend(&mut self, other: EnvVec) {
         self.stack.extend(other);
     }
 

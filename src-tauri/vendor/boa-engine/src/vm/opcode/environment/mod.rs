@@ -1,7 +1,7 @@
 use super::VaryingOperand;
 use crate::{
     Context, JsResult, JsValue,
-    builtins::function::OrdinaryFunction,
+    builtins::function::{OrdinaryFunction, ThisMode},
     error::JsNativeError,
     object::internal_methods::InternalMethodPropertyContext,
     vm::{CallFrameFlags, opcode::Operation},
@@ -17,7 +17,15 @@ pub(crate) struct This;
 impl This {
     #[inline(always)]
     pub(super) fn operation(dst: VaryingOperand, context: &mut Context) -> JsResult<()> {
-        if context.vm.frame().has_this_value_cached() {
+        // GGS-fix: a LEXICAL (arrow) frame never owns a `this` slot of its own — its
+        // `this_index` arithmetic (rp - argument_count - THIS_POSITION) can land on a
+        // foreign frame's stack slot when the arrow is entered through a native callback
+        // (kimi-code's `Array.prototype.flatMap`/`map` callbacks read a stale undefined
+        // there, 2026-12-05), so lexical frames bypass the per-frame cache entirely and
+        // resolve through the environment chain every time — exactly the spec's
+        // GetThisBinding. Non-lexical frames keep the cache.
+        let lexical = context.vm.frame().code_block().this_mode == ThisMode::Lexical;
+        if !lexical && context.vm.frame().has_this_value_cached() {
             let this = context.vm.stack.get_this(context.vm.frame());
             context.vm.set_register(dst.into(), this);
             return Ok(());
@@ -28,8 +36,10 @@ impl This {
             .environments
             .get_this_binding()?
             .unwrap_or(context.realm().global_this().clone().into());
-        context.vm.frame_mut().flags |= CallFrameFlags::THIS_VALUE_CACHED;
-        context.vm.stack.set_this(&context.vm.frame, this.clone());
+        if !lexical {
+            context.vm.frame_mut().flags |= CallFrameFlags::THIS_VALUE_CACHED;
+            context.vm.stack.set_this(&context.vm.frame, this.clone());
+        }
         context.vm.set_register(dst.into(), this);
         Ok(())
     }

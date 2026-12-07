@@ -211,14 +211,19 @@ export class TerminalView {
 
 	/** The view became visible: mirror the instance's terminals first — a remote session
 	 *  adopts the PC's instead of spawning a private shell beside them — and only an
-	 *  instance with none running gets a fresh one. */
+	 *  instance with none running gets a fresh one. Never rejects: the panel's show() fires
+	 *  this void-ed, and a first open that cannot come up must say why, not vanish. */
 	async shown(): Promise<void> {
 		this.visible = true;
-		await this.syncSessions();
-		if (this.sessions.length === 0) {
-			await this.spawnIfEmpty();
-		} else {
-			this.activate(this.active ?? this.sessions[0]!);
+		try {
+			await this.syncSessions();
+			if (this.sessions.length === 0) {
+				await this.spawnIfEmpty();
+			} else {
+				this.activate(this.active ?? this.sessions[0]!);
+			}
+		} catch (error) {
+			notify('error', String(error));
 		}
 	}
 
@@ -348,7 +353,14 @@ export class TerminalView {
 		term.loadAddon(search);
 		const element = el('div', 'terminal-instance');
 		this.host.appendChild(element);
-		term.open(element);
+		try {
+			term.open(element);
+		} catch (error) {
+			// A mount that refused leaves no orphan instance behind — a stray sibling
+			// element would stay visible under whichever session activate() unhides next.
+			element.remove();
+			throw error;
+		}
 		// VS Code's terminal clipboard keys: Ctrl+Shift+C copies the selection, Ctrl+Shift+V
 		// pastes, and Ctrl+C copies too while text is selected (the interrupt goes to the
 		// shell only with nothing selected). Ctrl+Insert / Shift+Insert are VS Code's other
@@ -552,25 +564,54 @@ export class TerminalView {
 	}
 
 	private async createNow(cwd?: string, options: ExtTerminalOptions = {}): Promise<number | null> {
-		const { term, fit, search, links, element } = await this.makeTerm();
-		const id = await this.nextFreeId();
-		const row = el('div', 'row');
-		const session: Session = { id, name: 'shell', term, fit, search, links, element, row, exited: false, unlisten: [], outputUnlisten: null, attached: false };
-		this.sessions.push(session);
-		this.activate(session);
-		fit.fit();
+		// The wiring before the spawn can fail on its own (the xterm lazy chunk, an event
+		// listener's registration): a rejection here used to surface nowhere — the panel
+		// stood open on a blank terminal and the create promise simply vanished (the
+		// first-open "nothing loads, nothing says why" report). Everything up to the spawn
+		// is surfaced: the toast, the error in the view, the half-built session torn down.
+		let wiring: { term: Terminal; session: Session; id: number } | null = null;
+		let pushed: Session | null = null;
+		try {
+			const { term, fit, search, links, element } = await this.makeTerm();
+			const id = await this.nextFreeId();
+			const row = el('div', 'row');
+			const session: Session = { id, name: 'shell', term, fit, search, links, element, row, exited: false, unlisten: [], outputUnlisten: null, attached: false };
+			pushed = session;
+			this.sessions.push(session);
+			this.activate(session);
+			fit.fit();
 
-		// The lifetime listeners go up BEFORE the shell starts: its first prompt arrives
-		// within milliseconds of the spawn and would otherwise be lost. The output listener
-		// rides the page-follow instead (subscribeOutput) — its first take is here, before
-		// the spawn, for exactly the same reason.
-		await this.wireLifetime(session);
-		await this.subscribeOutput(session, false).then(() => {
-			// A session spawned while the page is away (§6.6) starts without its output
-			// subscription: the next return takes it with the tail catch-up.
-			if (!this.follow.shouldSubscribeNew()) this.dropOutput(session);
-		});
+			// The lifetime listeners go up BEFORE the shell starts: its first prompt arrives
+			// within milliseconds of the spawn and would otherwise be lost. The input path is
+			// wired here too — BEFORE the spawn, never after pty_create resolves: ConPTY's
+			// very first output is a cursor-position query (`ESC[6n` — conhost's own, the
+			// shell's included), and conhost passes NO shell output through until the
+			// terminal answers it (`ESC[r;cR` — xterm's, riding onData → pty_write). Wired
+			// only after pty_create returned, the first open (a slow, cold ConPTY) lost that
+			// race, the answer dropped and the shell sat blocked forever behind a terminal
+			// that never printed a prompt — the owner's 2026-12-05 first-open report. The
+			// output listener rides the page-follow instead (subscribeOutput) — its first
+			// take is here, before the spawn, for exactly the same reason.
+			await this.wireLifetime(session);
+			this.wireShared(session);
+			await this.subscribeOutput(session, false).then(() => {
+				// A session spawned while the page is away (§6.6) starts without its output
+				// subscription: the next return takes it with the tail catch-up.
+				if (!this.follow.shouldSubscribeNew()) this.dropOutput(session);
+			});
+			wiring = { term, session, id };
+		} catch (error) {
+			// A session already pushed but unwired leaves no ghost row: its own teardown
+			// (term, element, listeners) runs with it — `remove` never fires for a completed
+			// wiring, that failure shape is the spawn's own below.
+			if (pushed && !wiring) void this.remove(pushed);
+			notify('error', String(error));
+			return null;
+		}
+		const { term, session, id } = wiring;
 
+		const spawnCols = term.cols;
+		const spawnRows = term.rows;
 		let shellName: string;
 		try {
 			// The Terminal Shell setting rides every creation, so a Settings change reaches
@@ -580,8 +621,8 @@ export class TerminalView {
 			const env = [...(this.provideEnv?.() ?? []), ...(options.env ?? [])];
 			shellName = await ptyCreate(
 				id,
-				term.cols,
-				term.rows,
+				spawnCols,
+				spawnRows,
 				settings.terminalShell,
 				cwd,
 				env.length > 0 ? env : undefined,
@@ -596,7 +637,13 @@ export class TerminalView {
 			return null;
 		}
 		session.name = options.name || shellName;
-		this.wireShared(session);
+		// A fit that landed while the spawn was in flight (the activate rAF, the first
+		// open's cold window) resized the term before the backend held the session — that
+		// pty_resize was refused and the geometry stayed at the spawn's. Only a real
+		// mid-flight drift syncs here; same-size calls would be the backend's no-op anyway.
+		if (term.cols !== spawnCols || term.rows !== spawnRows) {
+			void ptyResize(session.id, term.cols, term.rows).catch(() => undefined);
+		}
 		this.renderList();
 		term.focus();
 		return id;

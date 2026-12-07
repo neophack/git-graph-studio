@@ -371,6 +371,13 @@ impl IteratorResult {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FastIteratorKind {
+    None,
+    String,
+    Array,
+}
+
 /// Iterator Record
 ///
 /// An Iterator Record is a Record value used to encapsulate an
@@ -397,8 +404,15 @@ pub struct IteratorRecord {
     /// Whether the iterator has been closed.
     done: bool,
 
-    /// The result of the last call to `next`.
-    last_result: IteratorResult,
+    /// The result of the last call to `next` (slow path or materialized on demand).
+    last_result: Option<IteratorResult>,
+
+    /// GGS-patch: unboxed value produced by the fast path without allocating `{value, done}`.
+    fast_value: JsValue,
+
+    /// GGS-patch: intrinsic iterator kind verified against unmodified `next` pointer.
+    #[unsafe_ignore_trace]
+    fast_kind: FastIteratorKind,
 }
 
 impl IteratorRecord {
@@ -406,13 +420,34 @@ impl IteratorRecord {
     #[inline]
     #[must_use]
     pub fn new(iterator: JsObject, next_method: JsValue) -> Self {
+        let fast_kind = if let Some(next_obj) = next_method.as_object()
+            && let Some(native) = next_obj.downcast_ref::<crate::native_function::NativeFunctionObject>()
+        {
+            if iterator.is::<crate::builtins::string::StringIterator>()
+                && native
+                    .f
+                    .is_fn_ptr(crate::builtins::string::StringIterator::next)
+            {
+                FastIteratorKind::String
+            } else if iterator.is::<crate::builtins::array::ArrayIterator>()
+                && native
+                    .f
+                    .is_fn_ptr(crate::builtins::array::ArrayIterator::next)
+            {
+                FastIteratorKind::Array
+            } else {
+                FastIteratorKind::None
+            }
+        } else {
+            FastIteratorKind::None
+        };
         Self {
             iterator,
             next_method,
             done: false,
-            last_result: IteratorResult {
-                object: JsObject::with_null_proto(),
-            },
+            last_result: None,
+            fast_value: JsValue::undefined(),
+            fast_kind,
         }
     }
 
@@ -426,9 +461,18 @@ impl IteratorRecord {
         &self.next_method
     }
 
-    /// Gets the last result object of the iterator record.
-    pub(crate) const fn last_result(&self) -> &IteratorResult {
-        &self.last_result
+    /// Gets the last result object of the iterator record, materializing it on demand
+    /// if the previous step ran on the fast path.
+    pub(crate) fn last_result_object(&mut self, context: &mut Context) -> JsObject {
+        if let Some(ref last_result) = self.last_result {
+            return last_result.object().clone();
+        }
+        let obj = create_iter_result_object(self.fast_value.clone(), self.done, context);
+        let result =
+            IteratorResult::from_value(obj).expect("create_iter_result_object returns an object");
+        let ret = result.object().clone();
+        self.last_result = Some(result);
+        ret
     }
 
     /// Runs `f`, setting the `done` field of this `IteratorRecord` to `true` if `f` returns
@@ -446,7 +490,13 @@ impl IteratorRecord {
 
     /// Gets the current value of the `IteratorRecord`.
     pub(crate) fn value(&mut self, context: &mut Context) -> JsResult<JsValue> {
-        self.set_done_on_err(|iter| iter.last_result.value(context))
+        self.set_done_on_err(|iter| {
+            if let Some(ref last_result) = iter.last_result {
+                last_result.value(context)
+            } else {
+                Ok(iter.fast_value.clone())
+            }
+        })
     }
 
     /// Get the `[[Done]]` field of the `IteratorRecord`.
@@ -469,8 +519,8 @@ impl IteratorRecord {
             // 2. Let done be ? IteratorComplete(result).
             // 3. If done is true, return false.
             iter.done = result.complete(context)?;
-
-            iter.last_result = result;
+            iter.fast_value = JsValue::undefined();
+            iter.last_result = Some(result);
 
             Ok(())
         })
@@ -527,6 +577,53 @@ impl IteratorRecord {
     ///
     /// [spec]: https://tc39.es/ecma262/#sec-iteratorstep
     pub(crate) fn step(&mut self, context: &mut Context) -> JsResult<bool> {
+        match self.fast_kind {
+            FastIteratorKind::String => {
+                if let Some(mut si) = self
+                    .iterator
+                    .downcast_mut::<crate::builtins::string::StringIterator>()
+                {
+                    match si.step_value() {
+                        Some(s) => {
+                            self.done = false;
+                            self.fast_value = s.into();
+                            self.last_result = None;
+                            return Ok(false);
+                        }
+                        None => {
+                            self.done = true;
+                            self.fast_value = JsValue::undefined();
+                            self.last_result = None;
+                            return Ok(true);
+                        }
+                    }
+                }
+            }
+            FastIteratorKind::Array => {
+                if let Some(mut ai) = self
+                    .iterator
+                    .downcast_mut::<crate::builtins::array::ArrayIterator>()
+                    && let Some(step) = ai.try_fast_step_value()
+                {
+                    match step {
+                        Some(val) => {
+                            self.done = false;
+                            self.fast_value = val;
+                            self.last_result = None;
+                            return Ok(false);
+                        }
+                        None => {
+                            self.done = true;
+                            self.fast_value = JsValue::undefined();
+                            self.last_result = None;
+                            return Ok(true);
+                        }
+                    }
+                }
+            }
+            FastIteratorKind::None => {}
+        }
+
         self.set_done_on_err(|iter| {
             // 1. Let result be ? IteratorNext(iteratorRecord).
             let result = iter.next(None, context)?;
@@ -540,8 +637,8 @@ impl IteratorRecord {
             //     a. Set iteratorRecord.[[Done]] to true.
             //     b. Return done.
             iter.done = result.complete(context)?;
-
-            iter.last_result = result;
+            iter.fast_value = JsValue::undefined();
+            iter.last_result = Some(result);
 
             // 6. Return result.
             Ok(iter.done)

@@ -3,8 +3,8 @@
 
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use boa_engine::object::builtins::JsArrayBuffer;
-use boa_engine::{Context, JsArgs, JsError, JsNativeError, JsResult, JsValue};
+use boa_engine::object::builtins::{JsArrayBuffer, JsDataView, JsSharedArrayBuffer, JsTypedArray};
+use boa_engine::{Context, JsArgs, JsError, JsNativeError, JsObject, JsResult, JsValue};
 use serde_json::{json, Value};
 
 use super::support::*;
@@ -813,6 +813,113 @@ pub(super) fn digest_hex(
     Ok(text(hex))
 }
 
+fn read_u32_field(obj: &JsObject, name: &str, context: &mut Context) -> JsResult<u32> {
+    let val = obj.get(key(name), context)?;
+    if let Some(i) = val.as_i32() {
+        return Ok(i as u32);
+    }
+    val.to_u32(context)
+}
+
+fn read_u32_or_usize_arg(args: &[JsValue], at: usize, context: &mut Context) -> JsResult<usize> {
+    let val = args.get_or_undefined(at);
+    if let Some(i) = val.as_i32() {
+        if i >= 0 {
+            return Ok(i as usize);
+        }
+    }
+    Ok(val.to_u32(context)? as usize)
+}
+
+/// Native accelerator for `@noble/hashes` `SHA2_32B` (`SHA-256` / `SHA-224`) compression:
+/// `__ggsSha256Compress(stateObj, viewOrBytes, offset, byteLen)`.
+/// Reads `A..H` from `stateObj`, runs `ggs_codec::hash::sha256_compress` across every
+/// full 64-byte block in `[offset .. offset + byteLen)` of `viewOrBytes` without copying,
+/// and writes `A..H` back as signed `i32` values (matching `@noble/hashes`' `| 0` words).
+pub(super) fn sha256_compress(
+    _this: &JsValue,
+    args: &[JsValue],
+    context: &mut Context,
+) -> JsResult<JsValue> {
+    let state_obj = args
+        .get_or_undefined(0)
+        .as_object()
+        .ok_or_else(|| error("sha256Compress needs state object"))?;
+    let view_obj = args
+        .get_or_undefined(1)
+        .as_object()
+        .ok_or_else(|| error("sha256Compress needs TypedArray or DataView"))?;
+    let offset = read_u32_or_usize_arg(args, 2, context)?;
+    let byte_len = read_u32_or_usize_arg(args, 3, context)?;
+
+    const FIELDS: [&str; 8] = ["A", "B", "C", "D", "E", "F", "G", "H"];
+    let mut state = [0u32; 8];
+    for (slot, name) in state.iter_mut().zip(FIELDS) {
+        *slot = read_u32_field(&state_obj, name, context)?;
+    }
+
+    let (buf_val, view_offset, view_len) = if let Ok(typed) = JsTypedArray::from_object(view_obj.clone())
+    {
+        let buf = typed.buffer(context)?;
+        let off = typed.byte_offset(context)?;
+        let len = typed.byte_length(context)?;
+        (buf, off, len)
+    } else if let Ok(dv) = JsDataView::from_object(view_obj.clone()) {
+        let buf = dv.buffer(context)?;
+        let off = dv.byte_offset(context)? as usize;
+        let len = dv.byte_length(context)? as usize;
+        (buf, off, len)
+    } else {
+        return Err(error("sha256Compress needs TypedArray or DataView"));
+    };
+
+    let end = offset
+        .checked_add(byte_len)
+        .filter(|&e| e <= view_len)
+        .ok_or_else(|| error("sha256Compress offset/length out of bounds"))?;
+    let abs_start = view_offset
+        .checked_add(offset)
+        .ok_or_else(|| error("sha256Compress offset overflow"))?;
+    let abs_end = view_offset
+        .checked_add(end)
+        .ok_or_else(|| error("sha256Compress end overflow"))?;
+
+    let buf_obj = buf_val
+        .as_object()
+        .ok_or_else(|| error("sha256Compress missing backing buffer"))?;
+    if let Ok(ab) = JsArrayBuffer::from_object(buf_obj.clone()) {
+        let data = ab
+            .data()
+            .ok_or_else(|| error("sha256Compress: ArrayBuffer is detached"))?;
+        let slice = data
+            .get(abs_start..abs_end)
+            .ok_or_else(|| error("sha256Compress buffer slice out of bounds"))?;
+        for chunk in slice.chunks_exact(64) {
+            ggs_codec::hash::sha256_compress(&mut state, chunk);
+        }
+    } else if let Ok(sab) = JsSharedArrayBuffer::from_object(buf_obj) {
+        let inner = sab.inner();
+        let atomic_slice = inner
+            .bytes(std::sync::atomic::Ordering::Relaxed)
+            .get(abs_start..abs_end)
+            .ok_or_else(|| error("sha256Compress shared buffer slice out of bounds"))?;
+        let mut block = [0u8; 64];
+        for chunk in atomic_slice.chunks_exact(64) {
+            for (dst, src) in block.iter_mut().zip(chunk) {
+                *dst = src.load(std::sync::atomic::Ordering::Relaxed);
+            }
+            ggs_codec::hash::sha256_compress(&mut state, &block);
+        }
+    } else {
+        return Err(error("sha256Compress unsupported buffer"));
+    }
+
+    for (val, name) in state.iter().zip(FIELDS) {
+        state_obj.set(key(name), JsValue::from(*val as i32), false, context)?;
+    }
+    Ok(JsValue::undefined())
+}
+
 pub(super) fn emit_log(
     _this: &JsValue,
     args: &[JsValue],
@@ -888,6 +995,101 @@ pub(super) fn process_chdir(
         error(format!("{code}: chdir '{dir}': {e}"))
     })?;
     Ok(JsValue::undefined())
+}
+
+/// `process.kill(pid, signal)` — Node's semantics, which every lock file this runtime
+/// hosts checks: signal `0` probes liveness (true when the process exists, an `ESRCH`
+/// error when it does not), a real signal terminates the process. Kimi Code's minidb
+/// shard locks (`db.lock`) re-verify their holder this way on every open — without the
+/// call answering, an unknown liveness reads as "alive", every write batch failed with
+/// "partial writes possible", and the session index never persisted again (the chat
+/// dead-ending on the poisoned store, 2026-12-05). Answers `[ok, code]` — the prelude
+/// shapes the Node error.
+pub(super) fn process_kill(
+    _this: &JsValue,
+    args: &[JsValue],
+    context: &mut Context,
+) -> JsResult<JsValue> {
+    let pid = args
+        .first()
+        .and_then(|v| v.as_number())
+        .map(|n| n as i64)
+        .unwrap_or(0);
+    let signal = match args.get(1) {
+        Some(v) if !v.is_undefined() && !v.is_null() => match v.as_string() {
+            Some(s) => s.to_std_string_escaped(),
+            None => v.to_string(context).map(|s| s.to_std_string_escaped())?,
+        },
+        _ => String::from("SIGTERM"),
+    };
+
+    #[cfg(target_os = "windows")]
+    {
+        use windows_sys::Win32::Foundation::{CloseHandle, GetLastError, ERROR_INVALID_PARAMETER};
+        use windows_sys::Win32::System::Threading::{OpenProcess, TerminateProcess};
+        const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x1000;
+        const PROCESS_TERMINATE: u32 = 0x0001;
+        let probe_only = signal == "0";
+        if !probe_only && signal != "SIGTERM" && signal != "SIGKILL" && signal != "SIGINT" {
+            return answer(false, "EINVAL", context);
+        }
+        let wants_terminate = !probe_only;
+        let access = if wants_terminate {
+            PROCESS_TERMINATE | PROCESS_QUERY_LIMITED_INFORMATION
+        } else {
+            PROCESS_QUERY_LIMITED_INFORMATION
+        };
+        let handle = unsafe { OpenProcess(access, 0, pid.unsigned_abs() as u32) };
+        if handle.is_null() {
+            let code = if unsafe { GetLastError() } == ERROR_INVALID_PARAMETER {
+                "ESRCH"
+            } else {
+                "EPERM"
+            };
+            return answer(false, code, context);
+        }
+        if wants_terminate {
+            // Fire-and-forget, the way a signal is: the request crossed, not a wait.
+            unsafe { TerminateProcess(handle, 1) };
+        }
+        unsafe { CloseHandle(handle) };
+        answer(true, "", context)
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    {
+        let unix_signal = match signal.as_str() {
+            "0" => 0,
+            "SIGINT" => libc::SIGINT,
+            "SIGTERM" => libc::SIGTERM,
+            "SIGKILL" => libc::SIGKILL,
+            _ => return answer(false, "EINVAL", context),
+        };
+        let target = if pid < 0 { -pid } else { pid };
+        // SAFETY: `kill` is signal-safe by contract; its only failure modes are the
+        // errnos this maps onto Node's error codes.
+        let result = unsafe { libc::kill(target, unix_signal) };
+        if result == 0 {
+            answer(true, "", context)
+        } else {
+            let code = match std::io::Error::last_os_error().raw_os_error() {
+                Some(libc::ESRCH) => "ESRCH",
+                Some(libc::EPERM) => "EPERM",
+                Some(libc::EINVAL) => "EINVAL",
+                _ => "EIO",
+            };
+            answer(false, code, context)
+        }
+    }
+}
+
+/// The `[ok, code]` pair the prelude's `process.kill` turns into Node's own result or
+/// error shape.
+fn answer(ok: bool, code: &str, context: &mut Context) -> JsResult<JsValue> {
+    let pair = boa_engine::object::builtins::JsArray::new(context);
+    pair.push(JsValue::from(ok), context)?;
+    pair.push(text(code), context)?;
+    Ok(pair.into())
 }
 
 pub(super) fn process_now(
