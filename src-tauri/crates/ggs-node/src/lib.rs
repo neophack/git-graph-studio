@@ -1297,6 +1297,47 @@ fn is_frame_program_source(source: &str) -> bool {
         || source.contains("from 'vscode'")
 }
 
+fn package_declares_vscode_engine(package_json_path: &Path) -> bool {
+    let Ok(text) = std::fs::read_to_string(package_json_path) else {
+        return false;
+    };
+    let Ok(pkg) = serde_json::from_str::<Value>(text.trim_start_matches('\u{feff}')) else {
+        return false;
+    };
+    pkg.get("engines")
+        .and_then(|engines| engines.get("vscode"))
+        .and_then(Value::as_str)
+        .is_some_and(|version| !version.trim().is_empty())
+}
+
+/// Detect whether `resolved` is a VS Code extension entry (frame program): either the
+/// entry source references `vscode` directly, or the extension's `package.json` declares
+/// `engines.vscode` (covering thin loader wrappers like Claude Code's `start.js` that
+/// delegate to `extension.js` via `vm.Script` / `require`).
+fn is_frame_program_entry(resolved: &Path, package_root: &Path) -> bool {
+    if resolved.extension().and_then(|e| e.to_str()) == Some("node") {
+        return false;
+    }
+    if std::fs::read_to_string(resolved)
+        .map(|source| is_frame_program_source(&source))
+        .unwrap_or(false)
+    {
+        return true;
+    }
+    let mut dir = resolved.parent();
+    for _ in 0..6 {
+        let Some(current) = dir else {
+            break;
+        };
+        let candidate = current.join("package.json");
+        if candidate.is_file() {
+            return package_declares_vscode_engine(&candidate);
+        }
+        dir = current.parent();
+    }
+    package_declares_vscode_engine(&package_root.join("package.json"))
+}
+
 fn preload_vscode_shim(context: &mut Context) {
     if with_state(|state| state.vscode_shim_loaded) {
         return;
@@ -1403,9 +1444,7 @@ fn bootstrap_mode(context: &mut Context, mode: &LaunchMode) -> Result<(), String
             with_state(|state| state.package_root = ext_dir.clone());
             preload_vscode_shim(context);
             let resolved = resolve_entry(entry);
-            let frame_program = std::fs::read_to_string(&resolved)
-                .map(|source| is_frame_program_source(&source))
-                .unwrap_or(false);
+            let frame_program = is_frame_program_entry(&resolved, ext_dir);
             if frame_program {
                 with_state(|state| {
                     state.frame_program = true;
@@ -1425,9 +1464,8 @@ fn bootstrap_mode(context: &mut Context, mode: &LaunchMode) -> Result<(), String
         }
         LaunchMode::Direct(entry) => {
             let resolved = resolve_entry(entry);
-            let frame_program = std::fs::read_to_string(&resolved)
-                .map(|source| is_frame_program_source(&source))
-                .unwrap_or(false);
+            let package_root = with_state(|state| state.package_root.clone());
+            let frame_program = is_frame_program_entry(&resolved, &package_root);
             if frame_program {
                 with_state(|state| {
                     state.frame_program = true;
@@ -1518,9 +1556,8 @@ fn handle_request(
             }
             if let Some(entry_override) = params.get("entryOverride").and_then(Value::as_str) {
                 let resolved = resolve_entry(Path::new(entry_override));
-                let is_frame = std::fs::read_to_string(&resolved)
-                    .map(|source| is_frame_program_source(&source))
-                    .unwrap_or(false);
+                let package_root = with_state(|state| state.package_root.clone());
+                let is_frame = is_frame_program_entry(&resolved, &package_root);
                 if is_frame {
                     with_state(|state| {
                         state.frame_program = true;
@@ -2572,5 +2609,38 @@ mod tests {
         assert!(is_frame_program_source("import * as vscode from 'vscode';"));
         assert!(is_frame_program_source("import * as vscode from \"vscode\";"));
         assert!(!is_frame_program_source("const fs = require('fs');"));
+    }
+
+    #[test]
+    fn frame_program_detection_recognizes_wrapper_entry_via_engines_vscode() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ext = tmp.path().join("ext");
+        std::fs::create_dir_all(&ext).unwrap();
+        // Wrapper entry like Claude Code 2.1.339's start.js: no literal `vscode` reference.
+        let start = ext.join("start.js");
+        std::fs::write(&start, "module.exports = require('./extension.js');").unwrap();
+        std::fs::write(
+            ext.join("package.json"),
+            r#"{"name":"claude-code","main":"./start.js","engines":{"vscode":"^1.94.0"}}"#,
+        )
+        .unwrap();
+        assert!(is_frame_program_entry(&start, &ext));
+
+        // A native .node entry must never be treated as a JS frame program.
+        let native = ext.join("addon.node");
+        std::fs::write(&native, b"binary").unwrap();
+        assert!(!is_frame_program_entry(&native, &ext));
+
+        // A plain Node package without `engines.vscode` stays a non-frame entry.
+        let plain = tmp.path().join("plain");
+        std::fs::create_dir_all(&plain).unwrap();
+        let plain_entry = plain.join("index.js");
+        std::fs::write(&plain_entry, "const fs = require('fs');").unwrap();
+        std::fs::write(
+            plain.join("package.json"),
+            r#"{"name":"plain","main":"./index.js","engines":{"node":">=18"}}"#,
+        )
+        .unwrap();
+        assert!(!is_frame_program_entry(&plain_entry, &plain));
     }
 }
