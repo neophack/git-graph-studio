@@ -265,10 +265,8 @@ pub(super) fn ev_emit(this: &JsValue, args: &[JsValue], context: &mut Context) -
             Ok(JsValue::from(true))
         }
         Dispatch::Small(arr, len) => {
-            for slot in arr.into_iter().take(len) {
-                if let Some(cb) = slot {
-                    cb.call(this, call_args, context)?;
-                }
+            for cb in arr.into_iter().take(len).flatten() {
+                cb.call(this, call_args, context)?;
             }
             Ok(JsValue::from(true))
         }

@@ -543,7 +543,7 @@ impl NativeUrlSearchParams {
         }
     }
 
-    fn from_this<'a>(this: &'a JsValue) -> JsResult<boa_engine::object::JsObject> {
+    fn from_this(this: &JsValue) -> JsResult<boa_engine::object::JsObject> {
         this.as_object()
             .filter(|o| o.is::<Self>())
             .ok_or_else(|| JsNativeError::typ().with_message("Illegal invocation on URLSearchParams").into())
@@ -1333,12 +1333,13 @@ impl Class for NativeUrl {
     }
 
     fn init(class: &mut ClassBuilder<'_>) -> JsResult<()> {
+        /// One accessor's function pointer — getter, and optionally setter.
+        type UrlFn = fn(&JsValue, &[JsValue], &mut Context) -> JsResult<JsValue>;
         let attr = Attribute::CONFIGURABLE | Attribute::ENUMERABLE;
-        let mk = |f: fn(&JsValue, &[JsValue], &mut Context) -> JsResult<JsValue>,
-                  class: &mut ClassBuilder<'_>| {
+        let mk = |f: UrlFn, class: &mut ClassBuilder<'_>| {
             NativeFunction::from_fn_ptr(f).to_js_function(class.context().realm())
         };
-        let props: &[(&str, fn(&JsValue, &[JsValue], &mut Context) -> JsResult<JsValue>, Option<fn(&JsValue, &[JsValue], &mut Context) -> JsResult<JsValue>>)] = &[
+        let props: &[(&str, UrlFn, Option<UrlFn>)] = &[
             ("protocol", Self::get_protocol, Some(Self::set_protocol)),
             ("username", Self::get_username, Some(Self::set_username)),
             ("password", Self::get_password, Some(Self::set_password)),

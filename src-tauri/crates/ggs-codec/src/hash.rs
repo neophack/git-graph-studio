@@ -21,9 +21,9 @@ pub fn md5(data: &[u8]) -> String {
     #[inline(always)]
     fn compress(state: &mut [u32; 4], chunk: &[u8; 64]) {
         let mut w = [0u32; 16];
-        for i in 0..16 {
+        for (i, slot) in w.iter_mut().enumerate() {
             let o = i * 4;
-            w[i] = u32::from_le_bytes([chunk[o], chunk[o + 1], chunk[o + 2], chunk[o + 3]]);
+            *slot = u32::from_le_bytes([chunk[o], chunk[o + 1], chunk[o + 2], chunk[o + 3]]);
         }
         let [mut a, mut b, mut c, mut d] = *state;
         macro_rules! r1 {
