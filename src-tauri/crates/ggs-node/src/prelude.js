@@ -1576,6 +1576,71 @@ for (const name of ['dispose', 'asyncDispose']) {
 		if (!entry.append && !explicit) entry.position += written;
 		return written;
 	});
+	/* Vectored I/O (`writevSync` / `readvSync`): Node's gather-write / scatter-read over
+	 * an Array of ArrayBufferViews. Kimi Code's minidb WAL group-commits every batch
+	 * through `FileHandle.writev` — without it the synchronous TypeError inside `run()`
+	 * raced `this.inflight = run()`, leaving `this.inflight` stuck on a resolved promise
+	 * and spinning `wal.flush()` forever on close. */
+	const validateBufferViews = (buffers) => {
+		if (!Array.isArray(buffers)) {
+			throw Object.assign(new TypeError('The "buffers" argument must be an instance of Array.'), { code: 'ERR_INVALID_ARG_TYPE' });
+		}
+		for (let i = 0; i < buffers.length; i += 1) {
+			if (!ArrayBuffer.isView(buffers[i])) {
+				throw Object.assign(new TypeError('The "buffers" argument must be an instance of Array of ArrayBufferView.'), { code: 'ERR_INVALID_ARG_TYPE' });
+			}
+		}
+	};
+	fs.writevSync = coded((fd, buffers, position) => {
+		const entry = descriptorOf(fd);
+		if (!entry.writable) throw Object.assign(new Error('EBADF: bad file descriptor, writev'), { code: 'EBADF' });
+		validateBufferViews(buffers);
+		if (buffers.length === 0) return 0;
+		let bytes;
+		if (buffers.length === 1) {
+			const b = buffers[0];
+			bytes = new Uint8Array(b.buffer, b.byteOffset, b.byteLength);
+		} else {
+			let total = 0;
+			for (let i = 0; i < buffers.length; i += 1) total += buffers[i].byteLength;
+			bytes = new Uint8Array(total);
+			let off = 0;
+			for (let i = 0; i < buffers.length; i += 1) {
+				const b = buffers[i];
+				bytes.set(new Uint8Array(b.buffer, b.byteOffset, b.byteLength), off);
+				off += b.byteLength;
+			}
+		}
+		if (bytes.length === 0) return 0;
+		const explicit = typeof position === 'number' || typeof position === 'bigint';
+		const target = entry.append ? null : explicit ? Number(position) : entry.position;
+		const written = raw.writeRangeBytes(entry.path, bytes, target);
+		if (!entry.append && !explicit) entry.position += written;
+		return written;
+	});
+	fs.readvSync = coded((fd, buffers, position) => {
+		const entry = descriptorOf(fd);
+		if (!entry.readable) throw Object.assign(new Error('EBADF: bad file descriptor, readv'), { code: 'EBADF' });
+		validateBufferViews(buffers);
+		if (buffers.length === 0) return 0;
+		let total = 0;
+		for (let i = 0; i < buffers.length; i += 1) total += buffers[i].byteLength;
+		if (total === 0) return 0;
+		const explicit = typeof position === 'number' || typeof position === 'bigint';
+		const from = explicit ? Number(position) : entry.position;
+		const bytes = new Uint8Array(raw.readRangeBytes(entry.path, from, total));
+		let off = 0;
+		for (let i = 0; i < buffers.length && off < bytes.length; i += 1) {
+			const b = buffers[i];
+			const take = Math.min(b.byteLength, bytes.length - off);
+			if (take > 0) {
+				new Uint8Array(b.buffer, b.byteOffset, b.byteLength).set(bytes.subarray(off, off + take), 0);
+				off += take;
+			}
+		}
+		if (!explicit) entry.position = from + bytes.length;
+		return bytes.length;
+	});
 	fs.fstatSync = coded((fd, options) => fs.statSync(pathOf(fd), options));
 	fs.ftruncateSync = coded((fd, len = 0) => raw.truncateSync(pathOf(fd), truncateLength(len)));
 
@@ -1763,6 +1828,26 @@ for (const name of ['dispose', 'asyncDispose']) {
 			queueMicrotask(() => callback(error, 0, data));
 		}
 	};
+	fs.writev = (fd, buffers, position, callback) => {
+		if (typeof position === 'function') { callback = position; position = null; }
+		const done = typeof callback === 'function' ? callback : () => { };
+		try {
+			const count = fs.writevSync(fd, buffers, position);
+			queueMicrotask(() => done(null, count, buffers));
+		} catch (error) {
+			queueMicrotask(() => done(error, 0, buffers));
+		}
+	};
+	fs.readv = (fd, buffers, position, callback) => {
+		if (typeof position === 'function') { callback = position; position = null; }
+		const done = typeof callback === 'function' ? callback : () => { };
+		try {
+			const count = fs.readvSync(fd, buffers, position);
+			queueMicrotask(() => done(null, count, buffers));
+		} catch (error) {
+			queueMicrotask(() => done(error, 0, buffers));
+		}
+	};
 	fs.exists = (path, callback) => {
 		const present = raw.existsSync(path);
 		queueMicrotask(() => callback(present));
@@ -1810,6 +1895,12 @@ for (const name of ['dispose', 'asyncDispose']) {
 		}
 		write(data, ...rest) {
 			return promised(() => ({ bytesWritten: fs.writeSync(this.fd, data, ...rest), buffer: data }))();
+		}
+		writev(buffers, position) {
+			return promised(() => ({ bytesWritten: fs.writevSync(this.fd, buffers, position), buffers }))();
+		}
+		readv(buffers, position) {
+			return promised(() => ({ bytesRead: fs.readvSync(this.fd, buffers, position), buffers }))();
 		}
 		readFile(options) {
 			return promised(() => fs.readFileSync(pathOf(this.fd), options))();

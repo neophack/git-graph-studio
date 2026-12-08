@@ -4134,3 +4134,116 @@ ggs.onRequest(async () => {
     assert_eq!(res["wasClean"], json!(true), "{res}");
     assert_eq!(res["readyState"], json!(3), "{res}");
 }
+
+#[test]
+fn fs_writev_and_readv_cover_sync_callback_and_filehandle() {
+    let tmp = tempfile::tempdir().unwrap();
+    let entry = make_package(
+        tmp.path(),
+        &[(
+            "main.js",
+            r#"
+const fs = require('node:fs');
+const fsp = require('node:fs/promises');
+const path = require('node:path');
+
+ggs.onRequest(async (_cmd, args) => {
+    const dir = args[0];
+
+    // 1. FileHandle.writev in append mode (Kimi Code minidb WAL group-commit pattern),
+    //    including sliced subarrays with non-zero byteOffset and FileHandle.readv scatter.
+    const walPath = path.join(dir, 'db.wal');
+    const fh = await fsp.open(walPath, 'a+');
+    const frameA = Buffer.from('__FRAME1__').subarray(2, 8); // "FRAME1"
+    const frameB = Buffer.from('::FRAME2');
+    const w1 = await fh.writev([frameA, frameB]);
+    const w2 = await fh.writev([Buffer.from('::END')]);
+    const wEmpty = await fh.writev([]);
+    const rBuf1 = Buffer.alloc(6);
+    const rBuf2 = Buffer.alloc(13);
+    const rRes = await fh.readv([rBuf1, rBuf2], 0);
+    await fh.close();
+
+    // 2. Sync writevSync / readvSync with implicit cursor and explicit position.
+    const syncPath = path.join(dir, 'sync.bin');
+    const fd = fs.openSync(syncPath, 'w+');
+    const sw1 = fs.writevSync(fd, [Buffer.from('hello '), Buffer.from('world')]);
+    const sw2 = fs.writevSync(fd, [Buffer.from('!')]);
+    const swPos = fs.writevSync(fd, [Buffer.from('GGS')], 6);
+    const sr1 = Buffer.alloc(6);
+    const sr2 = Buffer.alloc(6);
+    const srBytes = fs.readvSync(fd, [sr1, sr2], 0);
+    fs.closeSync(fd);
+
+    // 3. Callback forms fs.writev / fs.readv.
+    const cbPath = path.join(dir, 'cb.bin');
+    const cbfd = fs.openSync(cbPath, 'w+');
+    const cbWritten = await new Promise((resolve, reject) => {
+        fs.writev(cbfd, [Buffer.from('ab'), Buffer.from('cde')], (err, n) => (err ? reject(err) : resolve(n)));
+    });
+    const cbA = Buffer.alloc(2);
+    const cbB = Buffer.alloc(3);
+    const cbRead = await new Promise((resolve, reject) => {
+        fs.readv(cbfd, [cbA, cbB], 0, (err, n) => (err ? reject(err) : resolve(n)));
+    });
+    fs.closeSync(cbfd);
+
+    // 4. Invalid argument rejection on FileHandle.writev.
+    let badArgCode = null;
+    const fhErr = await fsp.open(cbPath, 'a+');
+    try {
+        await fhErr.writev('not-an-array');
+    } catch (e) {
+        badArgCode = e.code;
+    } finally {
+        await fhErr.close();
+    }
+
+    return {
+        walText: fs.readFileSync(walPath, 'utf8'),
+        w1Bytes: w1.bytesWritten,
+        w2Bytes: w2.bytesWritten,
+        wEmptyBytes: wEmpty.bytesWritten,
+        rBytes: rRes.bytesRead,
+        rParts: [rBuf1.toString('utf8'), rBuf2.toString('utf8')],
+        syncText: fs.readFileSync(syncPath, 'utf8'),
+        sw1,
+        sw2,
+        swPos,
+        srBytes,
+        srParts: [sr1.toString('utf8'), sr2.toString('utf8')],
+        cbWritten,
+        cbRead,
+        cbParts: [cbA.toString('utf8'), cbB.toString('utf8')],
+        badArgCode,
+    };
+});
+"#,
+        )],
+    )
+    .join("main.js");
+    let answers = serve(
+        entry,
+        &[
+            initialize(),
+            run_command("test", json!([tmp.path().display().to_string()])),
+        ],
+    );
+    let res = answers[1].as_ref().expect("writev/readv test answered");
+    assert_eq!(res["walText"], json!("FRAME1::FRAME2::END"), "{res}");
+    assert_eq!(res["w1Bytes"], json!(14), "{res}");
+    assert_eq!(res["w2Bytes"], json!(5), "{res}");
+    assert_eq!(res["wEmptyBytes"], json!(0), "{res}");
+    assert_eq!(res["rBytes"], json!(19), "{res}");
+    assert_eq!(res["rParts"], json!(["FRAME1", "::FRAME2::END"]), "{res}");
+    assert_eq!(res["syncText"], json!("hello GGSld!"), "{res}");
+    assert_eq!(res["sw1"], json!(11), "{res}");
+    assert_eq!(res["sw2"], json!(1), "{res}");
+    assert_eq!(res["swPos"], json!(3), "{res}");
+    assert_eq!(res["srBytes"], json!(12), "{res}");
+    assert_eq!(res["srParts"], json!(["hello ", "GGSld!"]), "{res}");
+    assert_eq!(res["cbWritten"], json!(5), "{res}");
+    assert_eq!(res["cbRead"], json!(5), "{res}");
+    assert_eq!(res["cbParts"], json!(["ab", "cde"]), "{res}");
+    assert_eq!(res["badArgCode"], json!("ERR_INVALID_ARG_TYPE"), "{res}");
+}
