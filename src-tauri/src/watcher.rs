@@ -240,9 +240,12 @@ impl FolderWatcher {
         on_change: impl Fn(FsChange) + Send + 'static,
         on_degrade: impl Fn(WatcherStatus) + Send + 'static,
     ) -> Result<FolderWatcher, String> {
+        const RAW_QUEUE_CAP: usize = 8192;
         let cell = std::sync::Arc::new(StatusCell::new(root));
         let degrade_cell = std::sync::Arc::clone(&cell);
-        let (raw_tx, raw_rx) = mpsc::channel::<(PathBuf, notify::EventKind)>();
+        let overflowed = std::sync::Arc::new(AtomicBool::new(false));
+        let overflowed_tx = std::sync::Arc::clone(&overflowed);
+        let (raw_tx, raw_rx) = mpsc::sync_channel::<(PathBuf, notify::EventKind)>(RAW_QUEUE_CAP);
         let (stop, stopped) = mpsc::channel::<()>();
         let mut watcher =
             notify::recommended_watcher(move |result: notify::Result<notify::Event>| {
@@ -253,7 +256,10 @@ impl FolderWatcher {
                             return;
                         }
                         for path in event.paths {
-                            let _ = raw_tx.send((path, event.kind));
+                            if let Err(mpsc::TrySendError::Full(_)) = raw_tx.try_send((path, event.kind)) {
+                                overflowed_tx.store(true, Ordering::Relaxed);
+                                break;
+                            }
                         }
                     }
                     Err(error) => {
@@ -287,6 +293,7 @@ impl FolderWatcher {
                     &root_label,
                     &raw_rx,
                     &stopped,
+                    Some(&overflowed),
                     DEBOUNCE,
                     MAX_WINDOW,
                     on_change,
@@ -328,6 +335,7 @@ fn debounce_loop(
     root_label: &str,
     raw: &mpsc::Receiver<(PathBuf, notify::EventKind)>,
     stopped: &mpsc::Receiver<()>,
+    overflowed: Option<&AtomicBool>,
     quiet_window: Duration,
     max_window: Duration,
     on_change: impl Fn(FsChange),
@@ -357,9 +365,19 @@ fn debounce_loop(
         let mut quiet_since = Instant::now();
         let burst_started = Instant::now();
         loop {
+            if stopped.try_recv().is_ok() {
+                return;
+            }
+            let remaining_max = max_window.saturating_sub(burst_started.elapsed());
+            if remaining_max.is_zero() {
+                break;
+            }
             let wait = quiet_window
                 .saturating_sub(quiet_since.elapsed())
-                .min(max_window.saturating_sub(burst_started.elapsed()));
+                .min(remaining_max);
+            if wait.is_zero() {
+                break;
+            }
             match raw.recv_timeout(wait) {
                 Ok(event) => {
                     fold(&mut batch, &event);
@@ -368,6 +386,9 @@ fn debounce_loop(
                 Err(mpsc::RecvTimeoutError::Timeout) => break,
                 Err(mpsc::RecvTimeoutError::Disconnected) => return,
             }
+        }
+        if overflowed.is_some_and(|flag| flag.swap(false, Ordering::Relaxed)) {
+            batch.truncated = true;
         }
         if !batch.paths.is_empty()
             || !batch.created.is_empty()
@@ -553,6 +574,7 @@ mod tests {
                 "repo",
                 &raw_rx,
                 &stop_rx,
+                None,
                 Duration::from_millis(20),
                 Duration::from_millis(200),
                 move |batch| {
@@ -691,6 +713,7 @@ mod tests {
                 "sustained",
                 &raw_rx,
                 &stop_rx,
+                None,
                 // The production windows (DEBOUNCE, MAX_WINDOW) scale up for the test's
                 // pace: against a 50 ms writer cadence the 100 ms quiet window expired on
                 // the first scheduler hiccup CI load produces (a macOS runner once split
@@ -749,5 +772,44 @@ mod tests {
         let status = cell.snapshot();
         assert!(!status.running);
         assert_eq!(status.error.as_deref(), Some("buffer overflow"));
+    }
+
+    #[test]
+    fn a_prequeued_event_storm_still_flushes_at_max_window() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().to_path_buf();
+        let (raw_tx, raw_rx) = mpsc::channel();
+        let (stop_tx, stop_rx) = mpsc::channel();
+        let (batch_tx, batch_rx) = mpsc::channel();
+        // Pre-queue a dense storm of events so recv_timeout(Duration::ZERO) would always
+        // return Ok if max_window were not checked explicitly before recv_timeout.
+        for i in 0..5000 {
+            raw_tx
+                .send((root.join(format!("storm_{i}.txt")), MOD_KIND))
+                .unwrap();
+        }
+        let watched = root.clone();
+        let watcher = std::thread::spawn(move || {
+            debounce_loop(
+                &watched,
+                None,
+                "storm",
+                &raw_rx,
+                &stop_rx,
+                None,
+                Duration::from_millis(20),
+                Duration::from_millis(50),
+                move |batch| {
+                    let _ = batch_tx.send(batch);
+                },
+            )
+        });
+        let batch = batch_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("the prequeued storm flushed at max_window");
+        assert!(batch.truncated || !batch.paths.is_empty());
+        stop_tx.send(()).ok();
+        drop(raw_tx);
+        let _ = watcher.join();
     }
 }

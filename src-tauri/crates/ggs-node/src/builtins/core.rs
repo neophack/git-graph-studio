@@ -1324,12 +1324,19 @@ pub(super) fn set_timeout(
     args: &[JsValue],
     context: &mut Context,
 ) -> JsResult<JsValue> {
+    const MAX_TIMER_MS: f64 = 2_147_483_647.0;
     let function = args
         .get_or_undefined(0)
         .as_callable()
         .ok_or_else(|| error("setTimeout needs a function"))?;
-    let millis = args.get_or_undefined(1).as_number().unwrap_or(0.0).max(0.0);
+    let raw = args.get_or_undefined(1).as_number().unwrap_or(0.0);
     let repeat = args.get_or_undefined(2).as_boolean().unwrap_or(false);
+    let min_ms = if repeat { 1.0 } else { 0.0 };
+    let millis = if !raw.is_finite() || raw < min_ms || raw > MAX_TIMER_MS {
+        min_ms
+    } else {
+        raw
+    };
     let call_args = value_array_arg(args, 3, context);
     let id = with_state(|state| {
         state.add_timer(function.into(), millis, repeat.then_some(millis), call_args)

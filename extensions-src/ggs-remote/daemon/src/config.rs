@@ -107,7 +107,7 @@ impl Config {
     }
 
     /// The LAN listener's port and protocol as an admin-config patch (the pair page's card;
-    /// `ggs config` builds the same one): only what differs from now. `http` is the `none`
+    /// `ggs-config` builds the same one): only what differs from now. `http` is the `none`
     /// mode; `https` keeps a mode that already is https (a custom certificate stays) and
     /// turns `none` into the self-signed CA.
     pub fn listener_patch(

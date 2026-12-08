@@ -33,7 +33,7 @@ function explicitlySet(config, key) {
 }
 
 // The daemon's own config is authoritative for every setting the user never set: a LAN port
-// fixed from `ggs config` or from the page must not be reset to the declared default by an
+// fixed from `ggs-config` or from the page must not be reset to the declared default by an
 // unrelated settings change. A change event pushes exactly the keys it changed (a key reset
 // to its default pushes the default); otherwise only the explicitly set ones go.
 function configPatch(event) {

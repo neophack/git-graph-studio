@@ -524,8 +524,12 @@ for (const name of ['dispose', 'asyncDispose']) {
 		}
 	}
 	const timerId = (value) => value instanceof GgsTimer ? value.id : Number(value);
-	globalThis.setTimeout = (fn, ms, ...args) => new GgsTimer(__ggsSetTimeout(fn, Number(ms) || 0, false, args));
-	globalThis.setInterval = (fn, ms, ...args) => new GgsTimer(__ggsSetTimeout(fn, Number(ms) || 1, true, args));
+	const normalizeDelay = (ms, min) => {
+		const n = Number(ms);
+		return Number.isFinite(n) && n >= min ? n : min;
+	};
+	globalThis.setTimeout = (fn, ms, ...args) => new GgsTimer(__ggsSetTimeout(fn, normalizeDelay(ms, 0), false, args));
+	globalThis.setInterval = (fn, ms, ...args) => new GgsTimer(__ggsSetTimeout(fn, normalizeDelay(ms, 1), true, args));
 	globalThis.clearTimeout = (id) => { if (id !== undefined && id !== null) __ggsClearTimeout(timerId(id)); };
 	globalThis.clearInterval = globalThis.clearTimeout;
 	globalThis.setImmediate = (fn, ...args) => new GgsTimer(__ggsSetTimeout(fn, 0, false, args));
@@ -3280,7 +3284,14 @@ for (const name of ['dispose', 'asyncDispose']) {
 		get MessagePort() { return globalThis.MessagePort; }
 	};
 	(() => {
+		const MAX_PERF_ENTRIES = 1000;
 		const perfEntries = [];
+		const pushPerfEntry = (entry) => {
+			if (perfEntries.length >= MAX_PERF_ENTRIES) {
+				perfEntries.splice(0, perfEntries.length - MAX_PERF_ENTRIES + 1);
+			}
+			perfEntries.push(entry);
+		};
 		const observers = new Set();
 		const notifyObservers = (entry) => {
 			for (const obs of [...observers]) {
@@ -3298,7 +3309,7 @@ for (const name of ['dispose', 'asyncDispose']) {
 		perf.mark = (name, options = {}) => {
 			const startTime = typeof options?.startTime === 'number' ? options.startTime : perf.now();
 			const entry = { name: String(name), entryType: 'mark', startTime, duration: 0, detail: options?.detail ?? null };
-			perfEntries.push(entry);
+			pushPerfEntry(entry);
 			notifyObservers(entry);
 			return entry;
 		};
@@ -3323,7 +3334,7 @@ for (const name of ['dispose', 'asyncDispose']) {
 				if (endMark !== undefined) endTime = findMark(endMark);
 			}
 			const entry = { name: String(name), entryType: 'measure', startTime, duration: endTime - startTime, detail };
-			perfEntries.push(entry);
+			pushPerfEntry(entry);
 			notifyObservers(entry);
 			return entry;
 		};
@@ -3345,7 +3356,7 @@ for (const name of ['dispose', 'asyncDispose']) {
 			try { return fn.apply(this, args); }
 			finally {
 				const entry = { name: fn.name || 'anonymous', entryType: 'function', startTime: t0, duration: perf.now() - t0 };
-				perfEntries.push(entry);
+				pushPerfEntry(entry);
 				notifyObservers(entry);
 			}
 		};
@@ -5432,22 +5443,51 @@ for (const name of ['dispose', 'asyncDispose']) {
 				return transform.readable;
 			}
 			tee() {
-				const chunks = [];
 				const reader = this.getReader();
-				const branch = () => {
-					let at = 0;
-					return new ReadableStream({
-						pull: async (controller) => {
-							while (at >= chunks.length) {
-								const { value, done } = await reader.read();
-								if (done) return controller.close();
-								chunks.push(value);
-							}
-							controller.enqueue(chunks[at++]);
+				const queues = [[], []];
+				const heads = [0, 0];
+				const canceled = [false, false];
+				let reading = null;
+				let closed = false;
+				const pullSource = () => {
+					if (reading) return reading;
+					reading = reader.read().then(({ value, done }) => {
+						reading = null;
+						if (done) {
+							closed = true;
+							return;
 						}
+						if (!canceled[0]) queues[0].push(value);
+						if (!canceled[1]) queues[1].push(value);
+					}, (err) => {
+						reading = null;
+						throw err;
 					});
+					return reading;
 				};
-				return [branch(), branch()];
+				const branch = (idx) => new ReadableStream({
+					pull: async (controller) => {
+						while (heads[idx] >= queues[idx].length) {
+							if (closed) return controller.close();
+							await pullSource();
+						}
+						const value = queues[idx][heads[idx]];
+						queues[idx][heads[idx]] = undefined;
+						heads[idx]++;
+						if (heads[idx] >= 64 && heads[idx] * 2 >= queues[idx].length) {
+							queues[idx] = queues[idx].slice(heads[idx]);
+							heads[idx] = 0;
+						}
+						controller.enqueue(value);
+					},
+					cancel: (reason) => {
+						canceled[idx] = true;
+						queues[idx].length = 0;
+						heads[idx] = 0;
+						if (canceled[0] && canceled[1]) return reader.cancel(reason);
+					}
+				});
+				return [branch(0), branch(1)];
 			}
 			static from(iterable) {
 				const iterator = (iterable[Symbol.asyncIterator] ?? iterable[Symbol.iterator]).call(iterable);

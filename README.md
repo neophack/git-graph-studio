@@ -97,7 +97,7 @@ Use Git Graph Studio from a phone, tablet, or another computer via the **`ggs-re
 
 - Low-memory background tray daemon speaking HTTPS + binary WebSocket (`ggs-remote/1`), with login autostart and mDNS discovery.
 - Supports self-signed local CA, custom PEM certificates, plain HTTP behind a loopback reverse proxy/tunnel, or remote traversal via a self-hosted `ggs-remote-hub` relay.
-- Headless CLI configuration via `ggs config` / `ggs-config` (see [Remote Access CLI & Docker Setup](#remote-access-cli--docker-setup)).
+- Headless CLI configuration via `ggs-config` (see [Remote Access CLI & Docker Setup](#remote-access-cli--docker-setup)).
 
 ---
 
@@ -234,7 +234,8 @@ ggs --compare <left> <right>          # Open text diff (or hex compare for binar
 ggs --hex <file>                      # Open file in the Hex Viewer
 ggs --hex-compare <left> <right>      # Open address-aligned Hex Comparison
 ggs --folder-compare <left> <right>   # Open two folders in Folder Compare
-ggs config [flags]                    # Configure Remote Access headlessly (alias: ggs-config)
+ggs-config [flags]                    # Configure Remote Access headlessly (the binary beside ggs)
+ggs --install-bundled                 # Install bundled extension packages headless (no window)
 ggs --mcp [path]                      # Serve repository over MCP (stdio)
 ggs --measure <path>                  # Run headless performance probes (JSON on stdout)
 ggs --help, ggs -h                    # Print all launch forms
@@ -251,9 +252,9 @@ ggs --help, ggs -h                    # Print all launch forms
 
 ## Remote Access CLI & Docker Setup
 
-### Headless Configuration (`ggs config` / `ggs-config`)
+### Headless Configuration (`ggs-config`)
 
-Configure Remote Access from SSH or a container without opening a GUI window. `ggs config` automatically installs bundled extensions (including `ggs-remote`), starts the background daemon, and registers login autostart:
+Configure Remote Access from SSH or a container without opening a GUI window. `ggs-config` automatically installs bundled extensions (including `ggs-remote`), starts the background daemon, and registers login autostart:
 
 ```sh
 ggs-config                                                      # Interactive setup
@@ -279,7 +280,7 @@ Daemon configuration lives in `~/.ggs/remote/config.json` (or `$GGS_HOME/remote/
 
 ### Running Headless in Docker
 
-An adaptable starting point for headless Linux containers (remote windows still require a virtual display such as `Xvfb` started before `ggs config`):
+An adaptable starting point for headless Linux containers (remote windows still require a virtual display such as `Xvfb` started before `ggs-config`):
 
 ```dockerfile
 FROM ubuntu:22.04
@@ -305,11 +306,11 @@ ENTRYPOINT ["bash", "/entrypoint.sh"]
 set -e
 Xvfb :99 -screen 0 1280x900x24 &
 export DISPLAY=:99
-ggs config --password "${GGS_PASSWORD:-}" --port "" --scheme "" \
+ggs-config --password "${GGS_PASSWORD:-}" --port "" --scheme "" \
   --server "${GGS_HUB:-}" --join-key "${GGS_JOIN_KEY:-}"
 while sleep 20; do
   "$GGS_HOME/remote/bin/ggs-remote" status >/dev/null 2>&1 \
-    || ggs config --password "" --port "" --scheme "" --server "" --join-key ""
+    || ggs-config --password "" --port "" --scheme "" --server "" --join-key ""
 done
 ```
 

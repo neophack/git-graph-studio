@@ -168,7 +168,7 @@
 			{},
 			el('label', {}, label),
 			form,
-			el('p', { class: 'muted' }, L('Devices on this network reach the PC on this port. Changing it signs nothing out, but open LAN pages reconnect and the LAN links and QR codes change with it. Also settable from a terminal: ggs config --port <n>.', '同一网络的设备通过此端口访问这台 PC。修改不会注销设备，但已打开的局域网页面会重新连接，局域网链接和二维码随之改变。也可在终端设置：ggs config --port <端口>。'))
+			el('p', { class: 'muted' }, L('Devices on this network reach the PC on this port. Changing it signs nothing out, but open LAN pages reconnect and the LAN links and QR codes change with it. Also settable from a terminal: ggs-config --port <n>.', '同一网络的设备通过此端口访问这台 PC。修改不会注销设备，但已打开的局域网页面会重新连接，局域网链接和二维码随之改变。也可在终端设置：ggs-config --port <端口>。'))
 		);
 	}
 

@@ -3236,7 +3236,7 @@ optimize the traffic toward the minimum —
   installs and starts it (`install --ggs-exe`), sets the access password through the
   loopback admin API (the value on a stdin pipe, never an argv a process listing could
   show; the prompt does not echo), sets the LAN listener's fixed port and protocol
-  (2026-10-23, the owner's direction: LAN mode must support a custom port / `ggs config` can
+  (2026-10-23, the owner's direction: LAN mode must support a custom port / `ggs-config` can
   pin a fixed port / can choose http or https — one `admin/config` patch, then a wait for the rebind
   that reports a port another program holds), optionally connects
   a relay (`hub/connect`), and prints the links (`print-link`; flags `--password` /
@@ -3246,19 +3246,21 @@ optimize the traffic toward the minimum —
   watchdog re-running the command never hangs on a new question). 2026-10-24, the
   owner's direction (run the remote right after install, no UI launch needed / start at boot /
   plain http may bind
-  0.0.0.0): the `ggs config` spelling first runs the bundled-extension install the GUI
-  boot pass performs, headless (`cmd_ext::install_missing_bundled_headless` — no
+  0.0.0.0): the configurator first runs the bundled-extension install the GUI
+  boot pass performs, headless — `ggs --install-bundled` (lib.rs's run dispatch, over
+  `cmd_ext::install_missing_bundled_headless` — no
   AppHandle, the store `~/.ggs/extensions`, the bundled roots resolved beside the
-  executable the same way this crate finds the VSIX), so a fresh machine or a container
+  executable the same way this crate finds the VSIX), which the `ggs-config` binary
+  drives beside itself before configuring, so a fresh machine or a container
   never opens a desktop once for the `ggs-remote` VSIX to exist: the daemon installs,
-  starts and registers its login autostart inside the same command (the bare
-  `ggs-config` sidecar keeps the extract-from-VSIX path — it cannot reach the app-side
-  install); the login start itself names the stable copy in `~/.ggs/remote/bin`
+  starts and registers its login autostart inside the same command (no app binary
+  beside this one, or a failed install, keeps the extract-from-VSIX path — the store
+  install is best-effort, never blocking the configuration); the login start itself names the stable copy in `~/.ggs/remote/bin`
   (`autostart.rs`'s `login_start_binary`, 2026-11-19), never the extension directory the
   CLI was spawned from — a login-started daemon holding a version's extension directory
   blocked every bundled upgrade of it on Windows (the boot-console report of that day);
   `find_daemon` carries the installed extension's directory alongside the
-  running copy too, so every `ggs config` re-records it and the daemon's retirement
+  running copy too, so every `ggs-config` re-run re-records it and the daemon's retirement
   check never goes stale on a box where no window's activation refreshes the path; and
   `bind` is honoured in every TLS mode — the daemon's `effective_bind` no longer narrows
   `tls: none` to 127.0.0.1 (a container's `-p` publishing and a cleartext LAN bind work
@@ -3272,8 +3274,11 @@ optimize the traffic toward the minimum —
   effective bind accepts on (`tls::link_hosts`), and the extension pushes only the
   `ggsRemote.*` settings the user set (a change event: the keys it changed) — a declared
   default never resets a port fixed from the CLI or the page. Reached as the `ggs-config` binary the installer carries
-  beside `ggs` (`src-tauri/crates/ggs-config/src/main.rs`) and as the `ggs config` subcommand
-  (lib.rs's run dispatches either spelling). This one module is the sanctioned exception
+  beside `ggs` (`src-tauri/crates/ggs-config/src/main.rs`; 2026-12-08, the owner's
+  direction: the `ggs config` subcommand spelling retired — the bare word read as the
+  folder a plain `ggs <path>` launch opens, and the branch pre-empted that launch for
+  every folder named `config`; the app's Cargo.toml dependency on the crate's lib went
+  with it). This one module is the sanctioned exception
   to the module's naming seam (below): it names the daemon it drives.
 - **The app side** (`src/remote/` + `remote.html` + `relay.html` + `vite.remote.config.ts` +
   `src-tauri/src/remote_host.rs` + `capabilities/remote-relay.json`): the same frontend with

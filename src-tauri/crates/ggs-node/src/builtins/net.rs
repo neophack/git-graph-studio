@@ -267,12 +267,14 @@ pub(super) fn listen(_: &JsValue, args: &[JsValue], context: &mut Context) -> Js
                 }
                 Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
                 Err(e) => {
-                    // Transient accept failures (a peer resetting mid-handshake) are
-                    // Node's to ignore too; the listener stays up.
+                    // Transient accept failures (a peer resetting mid-handshake or fd
+                    // exhaustion like EMFILE/ENFILE) keep the listener up; back off so a
+                    // persistent EMFILE never pegs CPU at 100%.
                     if stop.load(Ordering::SeqCst) {
                         break;
                     }
                     let _ = e;
+                    std::thread::sleep(Duration::from_millis(50));
                 }
             }
         }

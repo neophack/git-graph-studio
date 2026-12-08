@@ -455,15 +455,29 @@ impl State {
         interval: Option<f64>,
         args: Vec<JsValue>,
     ) -> u64 {
+        const MAX_TIMER_MS: f64 = 2_147_483_647.0;
         self.next_timer_id += 1;
         let id = self.next_timer_id;
-        let at = Instant::now() + Duration::from_secs_f64(millis / 1000.0);
+        let delay_ms = if millis.is_finite() && millis > 0.0 {
+            millis.min(MAX_TIMER_MS)
+        } else {
+            0.0
+        };
+        let at = Instant::now() + Duration::from_secs_f64(delay_ms / 1000.0);
+        let interval_dur = interval.map(|ms| {
+            let clamped = if ms.is_finite() && ms >= 1.0 {
+                ms.min(MAX_TIMER_MS)
+            } else {
+                1.0
+            };
+            Duration::from_secs_f64(clamped / 1000.0).max(Duration::from_millis(1))
+        });
         self.timers.insert(
             id,
             Timer {
                 id,
                 at,
-                interval: interval.map(|ms| Duration::from_secs_f64(ms / 1000.0)),
+                interval: interval_dur,
                 callable,
                 args,
             },
@@ -488,7 +502,7 @@ impl State {
         None
     }
 
-    /// The due timers, intervals rescheduled in place; the rest stay.
+    /// The due timers, intervals rescheduled in place in O(1); the rest stay.
     fn take_due_timers(&mut self, now: Instant) -> Vec<(JsValue, Vec<JsValue>)> {
         let mut due = Vec::new();
         while let Some(&Reverse((at, id))) = self.timer_heap.peek() {
@@ -505,10 +519,17 @@ impl State {
             let timer = self.timers.remove(&id).unwrap();
             if let Some(interval) = timer.interval {
                 due.push((timer.callable.clone(), timer.args.clone()));
-                let mut next = timer.at + interval;
-                while next <= now {
-                    next += interval;
-                }
+                let step = interval.max(Duration::from_millis(1));
+                let next = if timer.at + step > now {
+                    timer.at + step
+                } else {
+                    let elapsed_nanos = now.saturating_duration_since(timer.at).as_nanos();
+                    let step_nanos = step.as_nanos().max(1);
+                    let skipped = (elapsed_nanos / step_nanos) + 1;
+                    let advance_nanos = skipped.saturating_mul(step_nanos);
+                    let advance = Duration::from_nanos(advance_nanos.min(u64::MAX as u128) as u64);
+                    timer.at.checked_add(advance).unwrap_or(now + step)
+                };
                 self.timer_heap.push(Reverse((next, timer.id)));
                 self.timers.insert(timer.id, Timer { at: next, ..timer });
             } else {
@@ -779,9 +800,16 @@ pub(crate) fn run_worker_thread(
     wake: Arc<(Mutex<bool>, Condvar)>,
     parent_pump: Pump,
 ) -> i32 {
+    struct WorkerCacheDrain;
+    impl Drop for WorkerCacheDrain {
+        fn drop(&mut self) {
+            alloc::disable_and_drain_thread_cache();
+        }
+    }
     boa_engine::parser::stack_guard::arm(16 * 1024 * 1024);
     STATE.with(|slot| *slot.borrow_mut() = Some(State::new(worker_pump, package_root.clone())));
     alloc::enable_thread_cache();
+    let _cache_drain = WorkerCacheDrain;
     let jobs = Arc::new(Mutex::new(rx));
     with_state(|state| state.job_source = Some(Arc::clone(&jobs)));
     let mut context = Context::builder()
@@ -2642,5 +2670,35 @@ mod tests {
         )
         .unwrap();
         assert!(!is_frame_program_entry(&plain_entry, &plain));
+    }
+
+    #[test]
+    fn timers_clamp_zero_negative_and_non_finite_delays_and_advance_in_o1() {
+        let (tx, _rx) = mpsc::channel::<Job>();
+        let wake = Arc::new((Mutex::new(false), Condvar::new()));
+        let mut state = State::new(Pump::new(tx, wake), PathBuf::from("."));
+        for bad in [0.0, -10.0, f64::NAN, f64::INFINITY, f64::NEG_INFINITY, 1e20] {
+            state.add_timer(JsValue::undefined(), bad, None, vec![]);
+            state.add_timer(JsValue::undefined(), bad, Some(bad), vec![]);
+        }
+        // Simulate 24 hours elapsed (e.g. OS sleep/wake): must return immediately in O(1)
+        // without spinning forever on a zero interval or looping 86_400_000 times.
+        let future = Instant::now() + Duration::from_secs(86_400);
+        let started = Instant::now();
+        let due = state.take_due_timers(future);
+        assert!(
+            started.elapsed() < Duration::from_secs(1),
+            "take_due_timers took too long: {:?}",
+            started.elapsed()
+        );
+        // 5 bad inputs (0, -10, NaN, +Inf, -Inf) * 2 (one-shot + interval) = 10 due at +24h;
+        // the two 1e20 timers are clamped to MAX_TIMER_MS (~24.8 days) and stay pending.
+        assert_eq!(due.len(), 10);
+        // Every repeating timer must be rescheduled strictly after `future`.
+        assert!(state.next_deadline().is_some_and(|at| at > future));
+        // Even 35 days later, all remaining timers fire cleanly in O(1).
+        let far_future = Instant::now() + Duration::from_secs(3_000_000);
+        let due_later = state.take_due_timers(far_future);
+        assert_eq!(due_later.len(), 7);
     }
 }

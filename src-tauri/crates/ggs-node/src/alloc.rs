@@ -44,10 +44,28 @@ const CLASSES: usize = MAX_SMALL / STEP;
 /// One refill from the system heap: large enough that refills are rare, small enough that
 /// the tail a thread leaves in its last chunk does not matter.
 const CHUNK: usize = 256 * 1024;
+/// Maximum number of free blocks a thread-local pool keeps per size class before flushing
+/// a batch back to [`SHARED`]. Large enough that normal JS-thread parse/compile bursts
+/// stay 100% lock-free in L1/L2 cache with zero spinlock traffic, while still capping
+/// cross-thread producer/consumer accumulation (e.g. I/O threads allocating and the JS
+/// thread freeing) so memory cannot grow unboundedly.
+const LOCAL_CLASS_CAP: usize = 4096;
+/// Number of blocks transferred per batch between a thread-local pool and [`SHARED`].
+const TRANSFER_BATCH: usize = 512;
+
+/// Total number of `CHUNK` allocations requested from `System` (for diagnostics & tests).
+static SYSTEM_CHUNKS: AtomicUsize = AtomicUsize::new(0);
+
+/// Number of `CHUNK`s allocated from `System` so far.
+#[cfg(test)]
+pub fn system_chunk_count() -> usize {
+    SYSTEM_CHUNKS.load(Ordering::Relaxed)
+}
 
 /// A set of size-class free lists plus the chunk currently being carved.
 struct Pool {
     free: [*mut u8; CLASSES],
+    free_len: [usize; CLASSES],
     bump: *mut u8,
     end: *mut u8,
 }
@@ -56,30 +74,28 @@ impl Pool {
     const fn new() -> Self {
         Self {
             free: [ptr::null_mut(); CLASSES],
+            free_len: [0; CLASSES],
             bump: ptr::null_mut(),
             end: ptr::null_mut(),
         }
     }
 
-    /// A block of `class`, from its free list or carved from the current chunk.
-    ///
-    /// # Safety
-    /// The pool's lists must only hold blocks of their own class (the allocator's
-    /// invariant: only [`Pool::free`] pushes, with the class the block was served as).
-    unsafe fn take(&mut self, class: usize) -> *mut u8 {
-        let head = self.free[class];
-        if !head.is_null() {
-            // SAFETY: a free block's first word is the next link, written by `give`.
-            self.free[class] = unsafe { *(head as *mut *mut u8) };
-            return head;
-        }
+    /// Carve one block of `class` from the current bump chunk, requesting a new chunk
+    /// from `System` when the current chunk does not have enough room left.
+    #[cold]
+    #[inline(never)]
+    unsafe fn carve(&mut self, class: usize) -> *mut u8 {
         let size = (class + 1) * STEP;
         if (self.end as usize) - (self.bump as usize) < size {
+            // Recycle any remaining tail of the old chunk into smaller size classes so
+            // it is not stranded.
+            unsafe { self.retire_bump_tail() };
             // SAFETY: CHUNK is non-zero and STEP a power of two.
             let chunk = unsafe { System.alloc(Layout::from_size_align_unchecked(CHUNK, STEP)) };
             if chunk.is_null() {
                 return chunk;
             }
+            SYSTEM_CHUNKS.fetch_add(1, Ordering::Relaxed);
             self.bump = chunk;
             // SAFETY: `chunk` spans CHUNK bytes.
             self.end = unsafe { chunk.add(CHUNK) };
@@ -90,14 +106,163 @@ impl Pool {
         block
     }
 
-    /// Return a block of `class` to this pool's list.
+    /// Slice any remaining bytes in `bump..end` into blocks pushed onto `self.free`.
+    unsafe fn retire_bump_tail(&mut self) {
+        let mut rem = (self.end as usize).saturating_sub(self.bump as usize);
+        if rem < STEP {
+            self.bump = ptr::null_mut();
+            self.end = ptr::null_mut();
+            return;
+        }
+        for class in (0..CLASSES).rev() {
+            let size = (class + 1) * STEP;
+            while rem >= size {
+                let block = self.bump;
+                self.bump = unsafe { block.add(size) };
+                rem -= size;
+                unsafe { self.give_raw(class, block) };
+            }
+        }
+        self.bump = ptr::null_mut();
+        self.end = ptr::null_mut();
+    }
+
+    /// Pop up to `max` blocks of `class` as an intrusive singly-linked segment
+    /// `(head, tail, count)`. Returns `(null, null, 0)` when the list is empty.
+    #[cold]
+    #[inline(never)]
+    unsafe fn pop_batch(&mut self, class: usize, max: usize) -> (*mut u8, *mut u8, usize) {
+        let head = self.free[class];
+        if head.is_null() || max == 0 {
+            return (ptr::null_mut(), ptr::null_mut(), 0);
+        }
+        let mut tail = head;
+        let mut count = 1usize;
+        while count < max {
+            let next = unsafe { *(tail as *mut *mut u8) };
+            if next.is_null() {
+                break;
+            }
+            tail = next;
+            count += 1;
+        }
+        let rest = unsafe { *(tail as *mut *mut u8) };
+        unsafe { *(tail as *mut *mut u8) = ptr::null_mut() };
+        self.free[class] = rest;
+        self.free_len[class] = self.free_len[class].saturating_sub(count);
+        (head, tail, count)
+    }
+
+    /// Splice a non-empty singly-linked segment `(head..=tail)` of `count` blocks onto
+    /// the front of `self.free[class]` in O(1).
+    unsafe fn push_batch(&mut self, class: usize, head: *mut u8, tail: *mut u8, count: usize) {
+        if head.is_null() || count == 0 {
+            return;
+        }
+        unsafe { *(tail as *mut *mut u8) = self.free[class] };
+        self.free[class] = head;
+        self.free_len[class] = self.free_len[class].saturating_add(count);
+    }
+
+    /// A block of `class`, from its free list or carved from the current chunk.
+    ///
+    /// # Safety
+    /// The pool's lists must only hold blocks of their own class (the allocator's
+    /// invariant: only [`Pool::give_raw`] / [`Pool::push_batch`] pushes, with the class
+    /// the block was served as).
+    unsafe fn take_shared(&mut self, class: usize) -> *mut u8 {
+        let head = self.free[class];
+        if !head.is_null() {
+            // SAFETY: a free block's first word is the next link, written by `give_raw`.
+            self.free[class] = unsafe { *(head as *mut *mut u8) };
+            self.free_len[class] = self.free_len[class].saturating_sub(1);
+            return head;
+        }
+        unsafe { self.carve(class) }
+    }
+
+    /// Slow path for `take_local`: refill a batch from [`SHARED`] before carving.
+    #[cold]
+    #[inline(never)]
+    unsafe fn refill_local(&mut self, class: usize) -> *mut u8 {
+        let (batch_head, batch_tail, count) =
+            with_shared(|shared| unsafe { shared.pop_batch(class, TRANSFER_BATCH) });
+        if count > 0 {
+            let next = unsafe { *(batch_head as *mut *mut u8) };
+            if count > 1 {
+                unsafe { self.push_batch(class, next, batch_tail, count - 1) };
+            }
+            return batch_head;
+        }
+        unsafe { self.carve(class) }
+    }
+
+    /// A block of `class` from a thread-local pool: fast lock-free pop, falling back to
+    /// refilling a batch from [`SHARED`] before carving a new chunk from `System`.
+    #[inline(always)]
+    unsafe fn take_local(&mut self, class: usize) -> *mut u8 {
+        let head = self.free[class];
+        if !head.is_null() {
+            // SAFETY: a free block's first word is the next link.
+            self.free[class] = unsafe { *(head as *mut *mut u8) };
+            self.free_len[class] = self.free_len[class].saturating_sub(1);
+            return head;
+        }
+        unsafe { self.refill_local(class) }
+    }
+
+    /// Return a block of `class` to this pool's list without flushing.
     ///
     /// # Safety
     /// `block` must be a live block of `class` served by this allocator.
-    unsafe fn give(&mut self, class: usize, block: *mut u8) {
+    #[inline(always)]
+    unsafe fn give_raw(&mut self, class: usize, block: *mut u8) {
         // SAFETY: every block is at least STEP (16) bytes and 16-aligned: room for a link.
         unsafe { *(block as *mut *mut u8) = self.free[class] };
         self.free[class] = block;
+        self.free_len[class] = self.free_len[class].saturating_add(1);
+    }
+
+    /// Slow path for `give_local`: flush a batch back to [`SHARED`].
+    #[cold]
+    #[inline(never)]
+    unsafe fn flush_local(&mut self, class: usize) {
+        let (head, tail, count) = unsafe { self.pop_batch(class, TRANSFER_BATCH) };
+        if count > 0 {
+            with_shared(|shared| unsafe { shared.push_batch(class, head, tail, count) });
+        }
+    }
+
+    /// Return a block of `class` to a thread-local pool, flushing a batch back to
+    /// [`SHARED`] when the local list exceeds [`LOCAL_CLASS_CAP`].
+    #[inline(always)]
+    unsafe fn give_local(&mut self, class: usize, block: *mut u8) {
+        unsafe { self.give_raw(class, block) };
+        if self.free_len[class] >= LOCAL_CLASS_CAP {
+            unsafe { self.flush_local(class) };
+        }
+    }
+
+    /// Drain all cached blocks and any unused bump-chunk tail into [`SHARED`].
+    unsafe fn drain_to_shared(&mut self) {
+        unsafe { self.retire_bump_tail() };
+        let mut batches = [(ptr::null_mut::<u8>(), ptr::null_mut::<u8>(), 0usize); CLASSES];
+        let mut any = false;
+        for (class, slot) in batches.iter_mut().enumerate() {
+            if !self.free[class].is_null() {
+                *slot = unsafe { self.pop_batch(class, usize::MAX) };
+                any = true;
+            }
+        }
+        if any {
+            with_shared(|shared| {
+                for (class, &(head, tail, count)) in batches.iter().enumerate() {
+                    if count > 0 {
+                        unsafe { shared.push_batch(class, head, tail, count) };
+                    }
+                }
+            });
+        }
     }
 }
 
@@ -138,9 +303,23 @@ static SHARED: SharedPool = SharedPool {
 
 /// Serve this thread's small allocations from a lock-free thread-local pool from now on —
 /// the JS thread calls it before it builds its context. Blocks the thread frees afterwards
-/// join its own lists, whichever pool served them.
+/// join its own lists (flushing excess batches back to the shared pool so cross-thread
+/// traffic never leaks).
 pub fn enable_thread_cache() {
     CACHE.with(|cache| cache.enabled.set(true));
+}
+
+/// Disable this thread's local cache and return all of its cached blocks and remaining
+/// bump-chunk space to the shared pool. Worker threads MUST call this before exiting so
+/// their pools are not permanently stranded.
+pub fn disable_and_drain_thread_cache() {
+    let _ = CACHE.try_with(|cache| {
+        if cache.enabled.replace(false) {
+            // SAFETY: this thread exclusively owns `cache.pool`, and `enabled` is already
+            // false so no re-entrant allocation can touch `cache.pool`.
+            unsafe { (&mut *cache.pool.get()).drain_to_shared() };
+        }
+    });
 }
 
 /// The size class of a small layout, or `None` for the system heap.
@@ -171,27 +350,12 @@ fn system_layout(layout: Layout) -> Layout {
     }
 }
 
-/// Run `f` on this thread's pool if it has one, else on the shared pool under its lock.
+/// Run `f` on the shared pool under its spin lock.
 #[inline]
-fn with_pool<R>(f: impl FnOnce(&mut Pool) -> R) -> R {
-    let mut f = Some(f);
-    let local = CACHE.try_with(|cache| {
-        if cache.enabled.get() {
-            let f = f.take().expect("taken once");
-            // SAFETY: the pool is this thread's own and the allocator never re-enters
-            // itself while holding it (the pool code does not allocate).
-            Some(f(unsafe { &mut *cache.pool.get() }))
-        } else {
-            None
-        }
-    });
-    if let Ok(Some(result)) = local {
-        return result;
-    }
-    let f = f.take().expect("not run on the local pool");
+fn with_shared<R>(f: impl FnOnce(&mut Pool) -> R) -> R {
     // The pool work itself never allocates, so the spin lock is held across no re-entrant
     // path; waiting threads only burn `spin_loop` until the holder's pointer arithmetic is
-    // done (pool operations are a linked-list pop and a bump-pointer carve).
+    // done (pool operations are a linked-list pop/push and a bump-pointer carve).
     while SHARED
         .locked
         .compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed)
@@ -205,6 +369,41 @@ fn with_pool<R>(f: impl FnOnce(&mut Pool) -> R) -> R {
     result
 }
 
+#[inline]
+unsafe fn alloc_small(class: usize) -> *mut u8 {
+    let local = CACHE.try_with(|cache| {
+        if cache.enabled.get() {
+            // SAFETY: this thread exclusively owns `cache.pool` and `take_local` never
+            // re-enters `GgsAlloc`.
+            Some(unsafe { (&mut *cache.pool.get()).take_local(class) })
+        } else {
+            None
+        }
+    });
+    if let Ok(Some(block)) = local {
+        return block;
+    }
+    with_shared(|pool| unsafe { pool.take_shared(class) })
+}
+
+#[inline]
+unsafe fn dealloc_small(class: usize, block: *mut u8) {
+    let handled = CACHE.try_with(|cache| {
+        if cache.enabled.get() {
+            // SAFETY: this thread exclusively owns `cache.pool` and `give_local` never
+            // re-enters `GgsAlloc`.
+            unsafe { (&mut *cache.pool.get()).give_local(class, block) };
+            true
+        } else {
+            false
+        }
+    });
+    if matches!(handled, Ok(true)) {
+        return;
+    }
+    with_shared(|pool| unsafe { pool.give_raw(class, block) });
+}
+
 /// The allocator `ggs-node` installs as `#[global_allocator]`.
 pub struct GgsAlloc;
 
@@ -216,8 +415,8 @@ unsafe impl GlobalAlloc for GgsAlloc {
     #[inline]
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
         match class_of(&layout) {
-            // SAFETY: the pool invariant (see `Pool::take`).
-            Some(class) => with_pool(|pool| unsafe { pool.take(class) }),
+            // SAFETY: the pool invariant (see `Pool::take_shared` / `Pool::take_local`).
+            Some(class) => unsafe { alloc_small(class) },
             None => {
                 // SAFETY: forwarded with a nonzero size (see `system_layout`).
                 let block = unsafe { System.alloc(system_layout(layout)) };
@@ -233,7 +432,7 @@ unsafe impl GlobalAlloc for GgsAlloc {
     unsafe fn dealloc(&self, block: *mut u8, layout: Layout) {
         match class_of(&layout) {
             // SAFETY: the caller hands back a block this allocator served for `layout`.
-            Some(class) => with_pool(|pool| unsafe { pool.give(class, block) }),
+            Some(class) => unsafe { dealloc_small(class, block) },
             None => {
                 LARGE_LIVE.fetch_sub(layout.size(), Ordering::Relaxed);
                 // SAFETY: forwarded with the size it was served under.
@@ -494,5 +693,62 @@ mod tests {
             assert!(!zeroed.is_null());
             alloc.dealloc(zeroed, layout);
         }
+    }
+
+    #[test]
+    fn cross_thread_alloc_free_recycles_without_unbounded_chunk_growth() {
+        let layout = Layout::from_size_align(128, 16).unwrap();
+        // Warm up once so baseline reflects initial chunk(s).
+        let before = system_chunk_count();
+
+        // Direction 1: shared-pool thread allocates, cached thread frees (I/O -> JS).
+        for _ in 0..80 {
+            let batch: Vec<usize> = std::thread::spawn(move || {
+                (0..512)
+                    .map(|_| unsafe { GgsAlloc.alloc(layout) } as usize)
+                    .collect()
+            })
+            .join()
+            .unwrap();
+            std::thread::spawn(move || {
+                enable_thread_cache();
+                for addr in batch {
+                    unsafe { GgsAlloc.dealloc(addr as *mut u8, layout) };
+                }
+                disable_and_drain_thread_cache();
+            })
+            .join()
+            .unwrap();
+        }
+
+        // Direction 2: cached thread allocates, shared-pool thread frees (JS -> I/O).
+        for _ in 0..80 {
+            let batch: Vec<usize> = std::thread::spawn(move || {
+                enable_thread_cache();
+                let out: Vec<usize> = (0..512)
+                    .map(|_| unsafe { GgsAlloc.alloc(layout) } as usize)
+                    .collect();
+                disable_and_drain_thread_cache();
+                out
+            })
+            .join()
+            .unwrap();
+            std::thread::spawn(move || {
+                for addr in batch {
+                    unsafe { GgsAlloc.dealloc(addr as *mut u8, layout) };
+                }
+            })
+            .join()
+            .unwrap();
+        }
+
+        let after = system_chunk_count();
+        // 80 * 512 * 128 B = 5 MiB per direction (10 MiB total, >40 chunks without recycling).
+        // With bounded local caches + shared pool recycling + drain on exit, chunk growth stays tiny.
+        let added = after.saturating_sub(before);
+        assert!(
+            added <= 8,
+            "cross-thread alloc/free leaked chunks: added {added} chunks (before={before}, after={after})"
+        );
     }
 }

@@ -846,6 +846,7 @@ pub(super) fn h2_listen(
                         if stop_flag.load(Ordering::SeqCst) {
                             break;
                         }
+                        tokio::time::sleep(Duration::from_millis(50)).await;
                     }
                 }
             }

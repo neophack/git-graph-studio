@@ -223,25 +223,30 @@ mod desktop {
             print!("{}", cli_help());
             std::process::exit(0);
         }
-        // `ggs config` / `ggs-config` (either spelling, module 19): the one-command
-        // Remote Access setup — password, relay, links — from a command line, no window.
-        if args.get(1).map(String::as_str) == Some("config") {
-            // The bundled-extension install the GUI boot pass performs, run headless
-            // first (2026-10-24, the owner's direction: run remote right after install, no
-            // UI launch needed): until now the bundled Remote Access VSIX only reached the store
-            // through a window's first launch, so a headless box — a container — had to
-            // open a desktop once, Xvfb and all. Here the package is installed before the
-            // daemon is looked for, so `find_daemon` finds the extension's own binary and
-            // records its directory (the daemon then retires only if the extension is
-            // truly gone). An install failure never blocks the configuration — an
-            // already-installed daemon configures as before.
-            for line in cmd_ext::install_missing_bundled_headless() {
-                match line {
-                    Ok(line) => println!("{line}"),
-                    Err(error) => eprintln!("ggs-config: bundled extension install: {error}"),
-                }
-            }
-            std::process::exit(ggs_config::run(&args[2..]));
+        // `ggs --install-bundled`: the bundled-extension install the GUI boot pass performs,
+        // headless (2026-10-24, the owner's direction: run remote right after install, no
+        // UI launch needed — a headless box, a container, never opens a desktop once, Xvfb
+        // and all, for the bundled Remote Access VSIX to reach the store). The Remote Access
+        // configurator is the `ggs-config` binary beside this executable, which runs this
+        // mode first — so `find_daemon` finds the installed extension's own binary and
+        // records its directory (the daemon then retires only if the extension is truly
+        // gone). The old `ggs config` subcommand spelling is retired (2026-12-08, the
+        // owner's direction): the bare word read as the folder a plain `ggs <path>` launch
+        // opens, and the branch pre-empted that launch for every folder named `config`.
+        if args.get(1).map(String::as_str) == Some("--install-bundled") {
+            let failed = cmd_ext::install_missing_bundled_headless()
+                .into_iter()
+                .fold(0, |failed, line| match line {
+                    Ok(line) => {
+                        println!("{line}");
+                        failed
+                    }
+                    Err(error) => {
+                        eprintln!("ggs: bundled extension install: {error}");
+                        failed + 1
+                    }
+                });
+            std::process::exit(if failed > 0 { 1 } else { 0 });
         }
         // `git-graph-studio --measure <folder>` runs the performance probes headless and prints
         // JSON (scripts/measure.mjs folds it into metrics.json); no window is created.

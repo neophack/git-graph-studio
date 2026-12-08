@@ -2416,7 +2416,6 @@ dependencies = [
  "ggs-base",
  "ggs-can",
  "ggs-codec",
- "ggs-config",
  "ggs-csv",
  "ggs-dbc",
  "ggs-dmp",

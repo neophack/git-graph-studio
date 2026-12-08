@@ -815,9 +815,11 @@ src-tauri/
   替换，但那会让 config 依赖 bash；更好的是把关回显的十几行放进 `ggs-base::tty`）。
 - 说明：AGENTS.md 中"`remote_config.rs` 是模块 19 命名接缝的唯一例外"的约定随文件迁移到
   本 crate，`check-seams.mjs` 的例外路径同步更新。
-- `ggs config` 子命令仍由 app 的 `cli.rs` 分派——app 依赖 `ggs-config` 的 lib 部分
+- `ggs config` 子命令原由 app 的 `cli.rs` 分派——app 依赖 `ggs-config` 的 lib 部分
   （`ggs_config::run(args)`），这是 app → sidecar lib 的唯一一条边，且 `ggs-config` 很小、
-  无平台依赖。
+  无平台依赖。2026-12-08（owner 指令：`config` 易被当作文件夹名）：该子命令拼法退役，
+  配置入口是 `ggs-config` 二进制本体（先驱动同目录 `ggs` 的 `--install-bundled` 无窗口
+  安装），这条 app → sidecar lib 的边随分派分支一并移除。
 
 ### 4.3 依赖图与规则
 

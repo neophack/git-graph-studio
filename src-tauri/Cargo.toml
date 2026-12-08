@@ -249,8 +249,6 @@ ggs-git = { workspace = true }
 ggs-shellenv = { workspace = true }
 # The Remote Access control-channel messages (remote_host and the daemon share them).
 ggs-remote-proto = { workspace = true }
-# The one-command Remote Access setup CLI (the `ggs config` dispatch reaches it).
-ggs-config = { workspace = true }
 # The CAN Trace Analyzer engine (module 13).
 ggs-can = { workspace = true }
 # The Data Table engine (module 20): CSV/TSV parse, windows, sort, plot series.

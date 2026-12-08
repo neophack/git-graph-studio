@@ -1,9 +1,10 @@
 //! `ggs-config` (2026-10-13, the owner's direction): configure Remote Access from a
 //! command line — an SSH session on a fresh machine sets the password and the relay, and
 //! the phone can connect, without ever opening the desktop window. Reached as the
-//! `ggs-config` binary the installer carries beside `ggs`, as `ggs config` (either
-//! spelling of the same subcommand), and — the classic single-binary trick — under
-//! whatever name a symlink points at.
+//! `ggs-config` binary the installer carries beside `ggs` — the classic single-binary
+//! trick: under whatever name a symlink or copy points at. (2026-12-08, the owner's
+//! direction: the `ggs config` subcommand spelling retired — the bare word read as the
+//! folder a plain `ggs <path>` launch opens; the binary alone is the command.)
 //!
 //! The work itself is the tray daemon's own CLI (`ggs-remote install / set-password /
 //! admin / print-link`), driven end to end: this module finds the daemon binary (the
@@ -297,7 +298,7 @@ fn parse_scheme(text: &str) -> Result<Option<&'static str>, String> {
 /// unparseable bind is the wildcard address, so refuse garbage here); empty keeps the
 /// current one. The flag never prompts (2026-10-24): port and protocol are the two values
 /// a human answers; the bind is set once — `0.0.0.0` in a container, loopback in front of
-/// a reverse proxy — and a watchdog re-running `ggs config` must not hang on a new
+/// a reverse proxy — and a watchdog re-running `ggs-config` must not hang on a new
 /// question.
 fn parse_bind(text: &str) -> Result<Option<String>, String> {
     let text = text.trim();
@@ -368,7 +369,7 @@ fn daemon_sandbox(daemon: &Path) -> serde_json::Value {
 }
 
 /// The whole configuration pass. Exits the process itself (the caller is a one-shot CLI
-/// entry — `ggs config`, the `ggs-config` binary).
+/// entry — the `ggs-config` binary).
 pub fn run(args: &[String]) -> i32 {
     match configure(args) {
         Ok(()) => 0,

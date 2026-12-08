@@ -43,10 +43,10 @@ costs one certificate install per device and keeps everything off the wire.
 ggs-remote status | stop | start | pair | print-link | set-password | autostart on|off
 ```
 
-`ggs config --port <n> --scheme https|http --bind <addr>` (from the app's own command
-line) sets the fixed LAN port, protocol and bind address; the Remote Access page's
-Service section and the pairing page's LAN listener card set the port and protocol. The
-`ggs config` spelling also installs this extension from the bundled package first, so a
+`ggs-config --port <n> --scheme https|http --bind <addr>` (the binary the installer
+carries beside `ggs`) sets the fixed LAN port, protocol and bind address; the Remote
+Access page's Service section and the pairing page's LAN listener card set the port and
+protocol. `ggs-config` also installs this extension from the bundled package first, so a
 fresh machine — or a container — gets the service installed, started and registered at
 login without ever opening a window. The main repository's README covers the flags,
 `config.json` and running in Docker.

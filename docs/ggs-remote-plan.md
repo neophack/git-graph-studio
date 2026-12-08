@@ -1285,7 +1285,7 @@ cargo build --manifest-path extensions-src/ggs-remote/daemon/Cargo.toml --releas
 
 ### 15.3 随安装包分发
 
-`scripts/prepare.mjs` 新增开关 `GGS_BUNDLE_GGS_REMOTE`（默认 1，本地源码，离线可打包）：调用 `extensions-src/ggs-remote/build.mjs --out target/studio/extensions/`，只构建当前平台。首启由 `cmd_ext::install_missing_bundled` 安装（与现有内置包机制相同）；自 2026-10-24 起该安装不再依赖窗口 —— `ggs config` 子命令先跑同一安装（`install_missing_bundled_headless`，无 AppHandle，捆绑根按可执行文件旁解析），安装即装即跑：守护进程安装、启动、注册登录自启，全程无桌面（owner 指令：安装后就运行 remote，不需要启动一次界面）。
+`scripts/prepare.mjs` 新增开关 `GGS_BUNDLE_GGS_REMOTE`（默认 1，本地源码，离线可打包）：调用 `extensions-src/ggs-remote/build.mjs --out target/studio/extensions/`，只构建当前平台。首启由 `cmd_ext::install_missing_bundled` 安装（与现有内置包机制相同）；自 2026-10-24 起该安装不再依赖窗口 —— 配置命令先跑同一安装（`install_missing_bundled_headless`，无 AppHandle，捆绑根按可执行文件旁解析），安装即装即跑：守护进程安装、启动、注册登录自启，全程无桌面（owner 指令：安装后就运行 remote，不需要启动一次界面）。2026-12-08（owner 指令：`config` 易被当作文件夹名）：原 `ggs config` 子命令拼法退役，配置入口是 `ggs-config` 二进制本体，它先驱动同目录 `ggs` 的 `--install-bundled` 无窗口模式（`ggs config` 分支曾先于 `ggs <path>` 启动判定截获，名为 config 的文件夹再也打不开）；app 不再依赖 `ggs-config` 的 lib。
 
 ### 15.4 接缝检查（`scripts/check-seams.mjs`）新增规则
 

@@ -231,11 +231,13 @@ pub(super) fn proc_spawn(
         let pump = with_state(|state| state.pump());
         std::thread::spawn(move || loop {
             std::thread::sleep(Duration::from_millis(50));
-            let finished = children()
+            let child_arc = children().lock().unwrap().get(&handle).cloned();
+            let Some(child_arc) = child_arc else {
+                break;
+            };
+            let finished = child_arc
                 .lock()
-                .unwrap()
-                .get(&handle)
-                .and_then(|child| child.lock().ok())
+                .ok()
                 .and_then(|mut child| child.try_wait().ok())
                 .flatten();
             if let Some(status) = finished {

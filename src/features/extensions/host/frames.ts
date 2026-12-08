@@ -9,6 +9,25 @@ import { hook } from '../../../platform/hooks';
 
 
 
+const RECOVERY_WINDOW_MS = 60_000;
+const RECOVERY_MAX_ATTEMPTS = 3;
+const RECOVERY_BACKOFF_MS = [0, 1500, 4000] as const;
+const recoveryStates = new WeakMap<ExtensionHost, Map<string, { attempts: number; lastAttemptAt: number }>>();
+
+function recoveryStateFor(host: ExtensionHost, extId: string): { attempts: number; lastAttemptAt: number } {
+	let byExt = recoveryStates.get(host);
+	if (!byExt) {
+		byExt = new Map();
+		recoveryStates.set(host, byExt);
+	}
+	let state = byExt.get(extId);
+	if (!state) {
+		state = { attempts: 0, lastAttemptAt: 0 };
+		byExt.set(extId, state);
+	}
+	return state;
+}
+
 /** The delivery-gate half every webview surface carries — a tabbed panel's record and a
  *  sidebar view's alike: the frame hosting the page, the messages held until the page can
  *  receive them, and whether the frame's current document finished loading. */
@@ -52,18 +71,34 @@ export const framesMethods: ThisType<ExtensionHost> = {
 
 	recoverDeadBackend(extId: string, reason: string): void {
 		if (this.recoveringBackends.has(extId)) return;
+		const state = recoveryStateFor(this, extId);
+		const now = Date.now();
+		if (now - state.lastAttemptAt > RECOVERY_WINDOW_MS) {
+			state.attempts = 0;
+		}
+		if (state.attempts >= RECOVERY_MAX_ATTEMPTS) {
+			extLog('error', extId, `backend crashed ${state.attempts} times within ${RECOVERY_WINDOW_MS / 1000}s — automatic restart paused to prevent a crash loop`);
+			return;
+		}
+		const delay = RECOVERY_BACKOFF_MS[Math.min(state.attempts, RECOVERY_BACKOFF_MS.length - 1)] ?? 4000;
+		state.attempts += 1;
+		state.lastAttemptAt = now;
 		this.recoveringBackends.add(extId);
-		extLog('warn', extId, `backend disconnected (${reason}) — restarting and re-resolving views`);
-		void this.ensureNodeHost(extId)
-			.then(() => {
-				this.resetViewsAfterBackendRestart(extId);
-			})
-			.catch((error) => {
-				extLog('warn', extId, `automatic backend recovery failed: ${String(error)}`);
-			})
-			.finally(() => {
-				this.recoveringBackends.delete(extId);
-			});
+		extLog('warn', extId, `backend disconnected (${reason}) — restarting (attempt ${state.attempts}/${RECOVERY_MAX_ATTEMPTS}${delay > 0 ? ` in ${delay} ms` : ''}) and re-resolving views`);
+		const run = (): void => {
+			void this.ensureNodeHost(extId)
+				.then(() => {
+					this.resetViewsAfterBackendRestart(extId);
+				})
+				.catch((error) => {
+					extLog('warn', extId, `automatic backend recovery failed: ${String(error)}`);
+				})
+				.finally(() => {
+					this.recoveringBackends.delete(extId);
+				});
+		};
+		if (delay > 0) setTimeout(run, delay);
+		else run();
 	},
 
 	async ensureNodeHost(extId: string): Promise<void> {

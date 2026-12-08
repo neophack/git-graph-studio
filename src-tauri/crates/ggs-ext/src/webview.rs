@@ -440,7 +440,13 @@ fn proxy_accept_loop(
     documents: Arc<Mutex<HashMap<String, Document>>>,
 ) {
     for stream in listener.incoming() {
-        let Ok(stream) = stream else { continue };
+        let stream = match stream {
+            Ok(stream) => stream,
+            Err(_) => {
+                std::thread::sleep(Duration::from_millis(50));
+                continue;
+            }
+        };
         let documents = Arc::clone(&documents);
         let _ = std::thread::Builder::new()
             .name("ggs-webview-proxy-conn".to_owned())
@@ -1018,7 +1024,13 @@ fn is_token(token: &str) -> bool {
 
 fn accept_loop(listener: TcpListener, documents: Arc<Mutex<HashMap<String, Document>>>) {
     for stream in listener.incoming() {
-        let Ok(stream) = stream else { continue };
+        let stream = match stream {
+            Ok(stream) => stream,
+            Err(_) => {
+                std::thread::sleep(Duration::from_millis(50));
+                continue;
+            }
+        };
         let documents = Arc::clone(&documents);
         let _ = std::thread::Builder::new()
             .name("ggs-webview-document".to_owned())
