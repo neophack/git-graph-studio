@@ -21,6 +21,9 @@ ggs-proto.workspace = true
 # The JS engine, through the root [patch.crates-io] table's vendored 0.21.1 (the GGS
 # patches: scope-index maps, source reserve, the bytecode cache, the crash-proofing).
 boa_engine = { workspace = true }
+# The Trace/Finalize derives (events.rs, url.rs) expand to `::boa_gc` paths — the GC
+# crate must sit in this crate's extern prelude even though no source names it.
+boa_gc = "0.21.1"
 # The .node loader (native.rs): dlopen of an engine-layout addon.
 libloading = { workspace = true }
 # The HTTP(S) client under fetch and http(s).request (rustls), plus HTTP/2 & Cookie Jar.
@@ -45,6 +48,7 @@ if-addrs = { workspace = true }
 # ggs-codec's own (restructure P6-3) — the md-5 / sha1 / sha2 / hmac / pbkdf2 / hex
 # crates left the sidecar's dependency graph.
 ggs-codec.workspace = true
+ring = { workspace = true }
 aes-gcm = { workspace = true }
 getrandom = { workspace = true }
 base64 = { workspace = true }

@@ -25,12 +25,19 @@ export const framesMethods: ThisType<ExtensionHost> = {
 		if (existing) return existing;
 		const handle: FrameHandle = { remote: true, commandIds: new Set(), pendingCalls: new Set() };
 		handle.send = (message) => {
-			const data = message as { type?: string };
+			const data = message as { type?: string; event?: string };
 			// `__studioExtEvent` pushes translate one-to-one; the frame-only channels (the
 			// child-process events of the frame's own spawns) do not apply — a real-Node
 			// extension spawns real processes itself.
 			if (data?.type !== '__studioExtEvent') return;
-			void extProcessPushEvent(extId, message).catch(() => undefined);
+			void extProcessPushEvent(extId, message).catch((error) => {
+				if (data.event !== 'webviewViewMessage' && data.event !== 'webviewMessage') return;
+				const detail = String(error);
+				extLog('warn', extId, `push ${data.event} failed: ${detail}`);
+				if (/(?:not running|stdin is closed|broken pipe|epipe)/i.test(detail)) {
+					this.recoverDeadBackend(extId, detail);
+				}
+			});
 		};
 		handle.call = (method, args) => {
 			if (method === 'runCommand') {
@@ -41,6 +48,22 @@ export const framesMethods: ThisType<ExtensionHost> = {
 		};
 		this.remoteHandles.set(extId, handle);
 		return handle;
+	},
+
+	recoverDeadBackend(extId: string, reason: string): void {
+		if (this.recoveringBackends.has(extId)) return;
+		this.recoveringBackends.add(extId);
+		extLog('warn', extId, `backend disconnected (${reason}) — restarting and re-resolving views`);
+		void this.ensureNodeHost(extId)
+			.then(() => {
+				this.resetViewsAfterBackendRestart(extId);
+			})
+			.catch((error) => {
+				extLog('warn', extId, `automatic backend recovery failed: ${String(error)}`);
+			})
+			.finally(() => {
+				this.recoveringBackends.delete(extId);
+			});
 	},
 
 	async ensureNodeHost(extId: string): Promise<void> {

@@ -284,9 +284,13 @@ export class ExtensionHost {
 
 	readonly remoteHandles = new Map<string, FrameHandle>();
 
+	readonly recoveringBackends = new Set<string>();
+
 	declare backendHosted: (extId: string) => boolean ;
 
 	declare remoteHandle: (extId: string) => FrameHandle ;
+
+	declare recoverDeadBackend: (extId: string, reason: string) => void ;
 
 	declare ensureNodeHost: (extId: string) => Promise<void> ;
 

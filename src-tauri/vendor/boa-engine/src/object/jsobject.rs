@@ -186,7 +186,7 @@ impl JsObject {
     /// the provided `data`.
     ///
     /// [`OrdinaryObjectCreate`]: https://tc39.es/ecma262/#sec-ordinaryobjectcreate
-    pub(crate) fn from_proto_and_data_with_shared_shape<O: Into<Option<Self>>, T: NativeObject>(
+    pub fn from_proto_and_data_with_shared_shape<O: Into<Option<Self>>, T: NativeObject>(
         root_shape: &RootShape,
         prototype: O,
         data: T,
@@ -206,6 +206,167 @@ impl JsObject {
         });
 
         JsObject { inner }.upcast()
+    }
+
+    /// GGS-patch: Fast structural clone helper for plain `OrdinaryObject`s with a `SharedShape`
+    /// and no indexed properties. Allocates the target with the exact same `Shape` first
+    /// (allowing `on_alloc` to register it for cycle tracking), then clones slot values directly.
+    pub fn try_fast_clone_plain_object<S, R, F>(
+        &self,
+        expected_proto: &Self,
+        state: &mut S,
+        mut on_alloc: R,
+        mut clone_val: F,
+    ) -> JsResult<Option<Self>>
+    where
+        R: FnMut(&mut S, &Self),
+        F: FnMut(&mut S, &JsValue) -> JsResult<Option<JsValue>>,
+    {
+        use super::property_map::IndexedProperties;
+        use super::shape::slot::SlotAttributes;
+
+        if !self.is_ordinary() {
+            return Ok(None);
+        }
+        let (shape, values): (super::shape::Shape, Vec<JsValue>) = {
+            let borrowed = self.borrow();
+            let props = borrowed.properties();
+            let indexed_empty = match &props.indexed_properties {
+                IndexedProperties::DenseI32(v) => v.is_empty(),
+                IndexedProperties::DenseF64(v) => v.is_empty(),
+                IndexedProperties::DenseElement(v) => v.is_empty(),
+                IndexedProperties::Sparse(m) => m.is_empty(),
+            };
+            if !indexed_empty || !props.shape.is_shared() {
+                return Ok(None);
+            }
+            if props.shape.prototype().as_ref() != Some(expected_proto) {
+                return Ok(None);
+            }
+            let keys = props.shape.keys();
+            if keys.len() != props.storage.len() {
+                return Ok(None);
+            }
+            for k in &keys {
+                if matches!(k, PropertyKey::Symbol(_)) {
+                    return Ok(None);
+                }
+                let Some(slot) = props.shape.lookup(k) else {
+                    return Ok(None);
+                };
+                let req = SlotAttributes::ENUMERABLE
+                    | SlotAttributes::WRITABLE
+                    | SlotAttributes::CONFIGURABLE;
+                if slot.attributes.is_accessor_descriptor() || (slot.attributes & req) != req {
+                    return Ok(None);
+                }
+            }
+            (props.shape.clone(), props.storage.clone())
+        };
+
+        let mut map = PropertyMap::new(shape, IndexedProperties::default());
+        map.storage = vec![JsValue::undefined(); values.len()];
+        let out = JsObject {
+            inner: Gc::new(VTableObject {
+                object: GcRefCell::new(Object {
+                    data: ObjectData::new(OrdinaryObject),
+                    properties: map,
+                    extensible: true,
+                    private_elements: ThinVec::new(),
+                }),
+                vtable: OrdinaryObject.internal_methods(),
+            }),
+        }
+        .upcast();
+        on_alloc(state, &out);
+
+        let mut cloned_storage = Vec::with_capacity(values.len());
+        for v in &values {
+            let Some(c) = clone_val(state, v)? else {
+                return Ok(None);
+            };
+            cloned_storage.push(c);
+        }
+        out.borrow_mut().properties_mut().storage = cloned_storage;
+        Ok(Some(out))
+    }
+
+    /// GGS-patch: Fast structural clone helper for dense `Array`s without extra own properties.
+    pub fn try_fast_clone_dense_array<S, R, F>(
+        &self,
+        state: &mut S,
+        mut on_alloc: R,
+        mut clone_val: F,
+    ) -> JsResult<Option<Self>>
+    where
+        R: FnMut(&mut S, &Self),
+        F: FnMut(&mut S, &JsValue) -> JsResult<Option<JsValue>>,
+    {
+        use super::property_map::IndexedProperties;
+        use crate::builtins::array::Array;
+
+        if !self.is_array() {
+            return Ok(None);
+        }
+        enum Snapshot {
+            I32(ThinVec<i32>),
+            F64(ThinVec<f64>),
+            Elem(ThinVec<JsValue>),
+        }
+        let (shape, storage, snap) = {
+            let borrowed = self.borrow();
+            let props = borrowed.properties();
+            if !props.shape.is_shared() || props.storage.len() != 1 {
+                return Ok(None);
+            }
+            let len_val = props.storage[0].as_number().unwrap_or(-1.0);
+            let snap = match &props.indexed_properties {
+                IndexedProperties::DenseI32(v) if v.len() as f64 == len_val => {
+                    Snapshot::I32(v.clone())
+                }
+                IndexedProperties::DenseF64(v) if v.len() as f64 == len_val => {
+                    Snapshot::F64(v.clone())
+                }
+                IndexedProperties::DenseElement(v) if v.len() as f64 == len_val => {
+                    Snapshot::Elem(v.clone())
+                }
+                _ => return Ok(None),
+            };
+            (props.shape.clone(), props.storage.clone(), snap)
+        };
+
+        let mut map = PropertyMap::new(shape, IndexedProperties::default());
+        map.storage = storage;
+        let out = JsObject {
+            inner: Gc::new(VTableObject {
+                object: GcRefCell::new(Object {
+                    data: ObjectData::new(Array),
+                    properties: map,
+                    extensible: true,
+                    private_elements: ThinVec::new(),
+                }),
+                vtable: &ARRAY_EXOTIC_INTERNAL_METHODS,
+            }),
+        }
+        .upcast();
+        on_alloc(state, &out);
+
+        let indexed = match snap {
+            Snapshot::I32(v) => IndexedProperties::DenseI32(v),
+            Snapshot::F64(v) => IndexedProperties::DenseF64(v),
+            Snapshot::Elem(v) => {
+                let mut elems = ThinVec::with_capacity(v.len());
+                for item in &v {
+                    let Some(c) = clone_val(state, item)? else {
+                        return Ok(None);
+                    };
+                    elems.push(c);
+                }
+                IndexedProperties::DenseElement(elems)
+            }
+        };
+        out.borrow_mut().properties_mut().indexed_properties = indexed;
+        Ok(Some(out))
     }
 
     /// Downcasts the object's inner data if the object is of type `T`.

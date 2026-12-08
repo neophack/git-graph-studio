@@ -290,7 +290,7 @@ impl<T: ?Sized> Object<T> {
     ///
     /// If a field was already in the object with the same name, then `true` is returned
     /// otherwise, `false` is returned.
-    pub(crate) fn insert<K, P>(&mut self, key: K, property: P) -> bool
+    pub fn insert<K, P>(&mut self, key: K, property: P) -> bool
     where
         K: Into<PropertyKey>,
         P: Into<PropertyDescriptor>,

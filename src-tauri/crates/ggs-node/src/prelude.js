@@ -367,103 +367,25 @@ for (const name of ['dispose', 'asyncDispose']) {
 (() => {
 	/* A plain constructor function, not a class: pre-class libraries subclass it the
 	 * Node way — `EventEmitter.call(this)` + `util.inherits(Child, EventEmitter)` — and a
-	 * class constructor throws when called without `new`. The listener table is created on
-	 * first use too, so a subclass that never calls the constructor still works. */
-	function EventEmitter() {
-		if (this && typeof this === 'object') this._events = new Map();
-	}
-	const table = (emitter) => {
-		if (!(emitter._events instanceof Map)) emitter._events = new Map();
-		return emitter._events;
-	};
+	 * class constructor throws when called without `new`. Listener storage & dispatch live
+	 * in native Rust (`builtins/events.rs`), lazily initialized on first use. */
+	function EventEmitter() {}
 	Object.assign(EventEmitter.prototype, {
-		on(event, fn) {
-			this._add(event, fn, false, false);
-			return this;
-		},
-		addListener(event, fn) {
-			return this.on(event, fn);
-		},
-		once(event, fn) {
-			this._add(event, fn, true, false);
-			return this;
-		},
-		prependListener(event, fn) {
-			this._add(event, fn, false, true);
-			return this;
-		},
-		prependOnceListener(event, fn) {
-			this._add(event, fn, true, true);
-			return this;
-		},
-		off(event, fn) {
-			return this.removeListener(event, fn);
-		},
-		removeListener(event, fn) {
-			const events = table(this);
-			const list = events.get(event);
-			if (!list) return this;
-			const at = list.findIndex(([wrapped, original]) => wrapped === fn || original === fn);
-			if (at >= 0) list.splice(at, 1);
-			if (list.length === 0) events.delete(event);
-			return this;
-		},
-		removeAllListeners(event) {
-			if (event === undefined) table(this).clear();
-			else table(this).delete(event);
-			return this;
-		},
-		emit(event, ...args) {
-			const list = table(this).get(event);
-			if (!list || list.length === 0) {
-				if (event === 'error') throw args[0] instanceof Error ? args[0] : new Error(`Unhandled error. (${String(args[0])})`);
-				return false;
-			}
-			/* GGS-patch (2026-12-07): snapshot the wrapped callables once - the old walk
-			 * spread the list into pairs and destructured per element, two allocations
-			 * and an iterator per emit, and hot emitters (kimi's response pump) paid it
-			 * on every tick. A `once` wrapper still removes its entry mid-emit; the
-			 * snapshot keeps that walk stable exactly like node's copied handler array. */
-			const snapshot = new Array(list.length);
-			for (let i = 0; i < list.length; i++) snapshot[i] = list[i][0];
-			for (let i = 0; i < snapshot.length; i++) snapshot[i].apply(this, args);
-			return true;
-		},
-		listenerCount(event) {
-			return table(this).get(event)?.length ?? 0;
-		},
-		listeners(event) {
-			return (table(this).get(event) ?? []).map(([, original]) => original);
-		},
-		rawListeners(event) {
-			return (table(this).get(event) ?? []).map(([wrapped]) => wrapped);
-		},
-		eventNames() {
-			return [...table(this).keys()];
-		},
-		setMaxListeners() {
-			return this;
-		},
-		getMaxListeners() {
-			return EventEmitter.defaultMaxListeners;
-		},
-		_add(event, fn, once, prepend) {
-			if (typeof fn !== 'function') throw new TypeError('listener must be a function');
-			const events = table(this);
-			// Node announces every addition before it lands.
-			if (events.has('newListener') && event !== 'newListener') this.emit('newListener', event, fn);
-			const emitter = this;
-			const wrapped = once
-				? function (...args) {
-					emitter.removeListener(event, wrapped);
-					return fn.apply(this, args);
-				}
-				: fn;
-			const list = events.get(event) ?? [];
-			if (prepend) list.unshift([wrapped, fn]);
-			else list.push([wrapped, fn]);
-			events.set(event, list);
-		}
+		on: __ggsEvOn,
+		addListener: __ggsEvOn,
+		once: __ggsEvOnce,
+		prependListener: __ggsEvPrepend,
+		prependOnceListener: __ggsEvPrependOnce,
+		off: __ggsEvRemove,
+		removeListener: __ggsEvRemove,
+		removeAllListeners: __ggsEvRemoveAll,
+		emit: __ggsEvEmit,
+		listenerCount: __ggsEvCount,
+		listeners: __ggsEvListeners,
+		rawListeners: __ggsEvListeners,
+		eventNames: __ggsEvNames,
+		setMaxListeners: __ggsEvSetMax,
+		getMaxListeners: __ggsEvGetMax
 	});
 	EventEmitter.EventEmitter = EventEmitter;
 	EventEmitter.defaultMaxListeners = 10;
@@ -613,87 +535,130 @@ for (const name of ['dispose', 'asyncDispose']) {
 
 /* ---------- crypto: createHash over the Rust digest (md5 / sha1 / sha256) ---------- */
 (() => {
+	const EMPTY_BYTES = new Uint8Array(0);
 	const partsToBytes = (parts) => {
+		const count = parts.length;
+		if (count === 1) return parts[0];
+		if (count === 0) return EMPTY_BYTES;
 		let length = 0;
-		for (const part of parts) length += part.length;
+		for (let i = 0; i < count; i++) length += parts[i].length;
 		const out = new Uint8Array(length);
 		let at = 0;
-		for (const part of parts) {
+		for (let i = 0; i < count; i++) {
+			const part = parts[i];
 			out.set(part, at);
 			at += part.length;
 		}
 		return out;
 	};
 	const asBytes = (data) => {
+		if (data instanceof Uint8Array) return data;
 		if (typeof data === 'string') return new Uint8Array(__ggsUtf8Encode(data));
 		if (ArrayBuffer.isView(data)) return new Uint8Array(data.buffer, data.byteOffset, data.byteLength);
-		return new Uint8Array(0);
+		return EMPTY_BYTES;
 	};
 	const HEX = '0123456789abcdef';
-	const B64 = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/';
+	class GgsHash extends globalThis.EventEmitter {
+		constructor(algorithm) {
+			super();
+			this._algo = String(algorithm);
+			this._parts = [];
+			this.writable = true;
+			this.writableEnded = false;
+			this.writableFinished = false;
+			this.destroyed = false;
+		}
+		update(data, inputEncoding) {
+			if (typeof data === 'string' && inputEncoding && inputEncoding !== 'utf8' && inputEncoding !== 'utf-8') {
+				this._parts.push(globalThis.__ggsBufferClass.from(data, inputEncoding));
+			} else {
+				this._parts.push(asBytes(data));
+			}
+			return this;
+		}
+		write(chunk, encoding, callback) {
+			const cb = typeof encoding === 'function' ? encoding : callback;
+			const enc = typeof encoding === 'string' ? encoding : undefined;
+			this.update(chunk, enc);
+			if (typeof cb === 'function') Promise.resolve().then(() => cb(null));
+			return true;
+		}
+		end(chunk, encoding, callback) {
+			const cb = typeof chunk === 'function' ? chunk : typeof encoding === 'function' ? encoding : callback;
+			if (chunk !== undefined && chunk !== null && typeof chunk !== 'function') {
+				this.update(chunk, typeof encoding === 'string' ? encoding : undefined);
+			}
+			this.writableEnded = true;
+			this.writableFinished = true;
+			Promise.resolve().then(() => {
+				this.emit('finish');
+				this.emit('close');
+				if (typeof cb === 'function') cb(null);
+			});
+			return this;
+		}
+		destroy(error) {
+			if (this.destroyed) return this;
+			this.destroyed = true;
+			Promise.resolve().then(() => {
+				if (error) this.emit('error', error);
+				this.emit('close');
+			});
+			return this;
+		}
+		digest(encoding) {
+			const data = partsToBytes(this._parts);
+			if (encoding === 'hex') return __ggsDigestHex(this._algo, data, 'hex');
+			const algoLower = this._algo.toLowerCase();
+			if (algoLower !== 'md5' && algoLower !== 'sha224' && algoLower !== 'sha-224') {
+				if (encoding === 'base64' || encoding === 'base64url' || encoding === 'latin1' || encoding === 'binary') {
+					return __ggsDigestHex(this._algo, data, encoding);
+				}
+				const buf = new globalThis.__ggsBufferClass(__ggsDigestHex(this._algo, data, 'buffer'));
+				return encoding === undefined || encoding === 'buffer' ? buf : buf.toString(encoding);
+			}
+			const hex = __ggsDigestHex(this._algo, data, 'hex');
+			const bytes = new Uint8Array(__ggsHexDecode(hex));
+			if (encoding === 'base64') return __ggsBase64Encode(bytes, false);
+			if (encoding === 'base64url') return __ggsBase64Encode(bytes, true);
+			if (encoding === 'binary' || encoding === 'latin1') return __ggsLatin1Decode(bytes);
+			const digest = new globalThis.__ggsBufferClass(bytes.buffer);
+			return encoding === undefined || encoding === 'buffer' ? digest : digest.toString(encoding);
+		}
+	}
+	class GgsHmac {
+		constructor(algo, key) {
+			this._algo = algo;
+			this._key = asBytes(key);
+			this._parts = [];
+		}
+		update(data, inputEncoding) {
+			if (typeof data === 'string' && inputEncoding && inputEncoding !== 'utf8' && inputEncoding !== 'utf-8') {
+				this._parts.push(globalThis.__ggsBufferClass.from(data, inputEncoding));
+			} else {
+				this._parts.push(asBytes(data));
+			}
+			return this;
+		}
+		digest(encoding) {
+			const data = partsToBytes(this._parts);
+			if (encoding === 'hex' || encoding === 'base64' || encoding === 'base64url' || encoding === 'latin1' || encoding === 'binary') {
+				return __ggsHmacBytes(this._algo, this._key, data, encoding);
+			}
+			const buf = new globalThis.__ggsBufferClass(__ggsHmacBytes(this._algo, this._key, data));
+			if (encoding === undefined || encoding === 'buffer') return buf;
+			return buf.toString(encoding);
+		}
+	}
 	globalThis.crypto = {
 		createHash(algorithm) {
-			const parts = [];
-			const hash = new globalThis.EventEmitter();
-			hash.writable = true;
-			hash.writableEnded = false;
-			hash.writableFinished = false;
-			hash.destroyed = false;
-			hash.update = function (data, inputEncoding) {
-				if (typeof data === 'string' && inputEncoding && inputEncoding !== 'utf8' && inputEncoding !== 'utf-8') {
-					parts.push(new Uint8Array(globalThis.__ggsBufferClass.from(data, inputEncoding)));
-				} else {
-					parts.push(asBytes(data));
-				}
-				return this;
-			};
-			hash.write = function (chunk, encoding, callback) {
-				const cb = typeof encoding === 'function' ? encoding : callback;
-				const enc = typeof encoding === 'string' ? encoding : undefined;
-				this.update(chunk, enc);
-				if (typeof cb === 'function') Promise.resolve().then(() => cb(null));
-				return true;
-			};
-			hash.end = function (chunk, encoding, callback) {
-				const cb = typeof chunk === 'function' ? chunk : typeof encoding === 'function' ? encoding : callback;
-				if (chunk !== undefined && chunk !== null && typeof chunk !== 'function') {
-					this.update(chunk, typeof encoding === 'string' ? encoding : undefined);
-				}
-				this.writableEnded = true;
-				this.writableFinished = true;
-				Promise.resolve().then(() => {
-					this.emit('finish');
-					this.emit('close');
-					if (typeof cb === 'function') cb(null);
-				});
-				return this;
-			};
-			hash.destroy = function (error) {
-				if (this.destroyed) return this;
-				this.destroyed = true;
-				Promise.resolve().then(() => {
-					if (error) this.emit('error', error);
-					this.emit('close');
-				});
-				return this;
-			};
-			hash.digest = function (encoding) {
-				const hex = __ggsDigestHex(String(algorithm), partsToBytes(parts));
-				if (encoding === 'hex') return hex;
-				const bytes = new Uint8Array(__ggsHexDecode(hex));
-				if (encoding === 'base64') return __ggsBase64Encode(bytes, false);
-				if (encoding === 'base64url') return __ggsBase64Encode(bytes, true);
-				if (encoding === 'binary' || encoding === 'latin1') return __ggsLatin1Decode(bytes);
-				const digest = new globalThis.__ggsBufferClass(bytes);
-				return encoding === undefined || encoding === 'buffer' ? digest : digest.toString(encoding);
-			};
-			return hash;
+			return new GgsHash(algorithm);
 		},
 		// The random surfaces, over the OS generator (`__ggsRandomBytes`): Node's
 		// randomBytes (sync, or with a callback), randomUUID (RFC 4122 v4) and the Web
 		// Crypto getRandomValues — uuid-class libraries call them at module load.
 		randomBytes(size, callback) {
-			const bytes = new globalThis.__ggsBufferClass(new Uint8Array(__ggsRandomBytes(Number(size) || 0)));
+			const bytes = new globalThis.__ggsBufferClass(__ggsRandomBytes(Number(size) || 0));
 			if (typeof callback === 'function') {
 				Promise.resolve().then(() => callback(null, bytes));
 				return undefined;
@@ -710,7 +675,7 @@ for (const name of ['dispose', 'asyncDispose']) {
 				max = min;
 				min = 0;
 			}
-			const word = new Uint32Array(new Uint8Array(__ggsRandomBytes(4)).buffer)[0];
+			const word = new Uint32Array(__ggsRandomBytes(4))[0];
 			return min + (word % Math.max(1, max - min));
 		},
 		randomUUID() {
@@ -733,36 +698,14 @@ for (const name of ['dispose', 'asyncDispose']) {
 	// one whose tail would throw).
 	globalThis.crypto.getHashes = () => ['md5', 'sha1', 'sha224', 'sha256', 'sha384', 'sha512'];
 
-	// GGS-patch: createHmac and hkdfSync over the Rust natives (ggs-codec's HMAC-SHA256),
-	// in Node's shapes — the only digest both serves is sha256, which is what the pairing
-	// and frame-key derivations of Claude Remote ask for; other algorithms throw honestly.
+	// GGS-patch: createHmac and hkdfSync over the Rust natives (ring HMAC),
+	// in Node's shapes.
 	globalThis.crypto.createHmac = (algorithm, key) => {
 		const algo = String(algorithm).toLowerCase().replace(/-/g, '');
-		if (algo !== 'sha1' && algo !== 'sha256' && algo !== 'sha512') {
+		if (algo !== 'sha1' && algo !== 'sha256' && algo !== 'sha384' && algo !== 'sha512') {
 			throw new Error('Unknown HMAC digest ' + algorithm);
 		}
-		const keyBytes = asBytes(key);
-		const parts = [];
-		return {
-			update(data, inputEncoding) {
-				if (typeof data === 'string' && inputEncoding && inputEncoding !== 'utf8' && inputEncoding !== 'utf-8') {
-					parts.push(new Uint8Array(globalThis.__ggsBufferClass.from(data, inputEncoding)));
-				} else {
-					parts.push(asBytes(data));
-				}
-				return this;
-			},
-			digest(encoding) {
-				const bytes = new Uint8Array(__ggsHmacBytes(algo, keyBytes, partsToBytes(parts)));
-				if (encoding === 'hex') return __ggsHexEncode(bytes);
-				if (encoding === 'base64') return __ggsBase64Encode(bytes, false);
-				if (encoding === 'base64url') return __ggsBase64Encode(bytes, true);
-				if (encoding === 'latin1' || encoding === 'binary') return __ggsLatin1Decode(bytes);
-				const buf = new globalThis.__ggsBufferClass(bytes);
-				if (encoding === undefined || encoding === 'buffer') return buf;
-				return buf.toString(encoding);
-			}
-		};
+		return new GgsHmac(algo, key);
 	};
 	globalThis.crypto.hkdfSync = (digest, ikm, salt, info, length) => {
 		if (String(digest).toLowerCase().replace(/-/g, '') !== 'sha256') {
@@ -902,193 +845,22 @@ for (const name of ['dispose', 'asyncDispose']) {
 	}
 })();
 
-/* ---------- url: the URL class and the classic resolve, parsing-only ---------- */
+/* ---------- url: native Rust URL & URLSearchParams + classic helpers ---------- */
 (() => {
-	class URLSearchParams {
-		constructor(init, onChange) {
-			this._pairs = [];
-			this._onChange = typeof onChange === 'function' ? onChange : null;
-			if (init === undefined || init === null) return;
-			if (init instanceof URLSearchParams) {
-				for (const [k, v] of init._pairs) this._pairs.push([k, v]);
-			} else if (typeof init === 'object') {
-				if (typeof init[Symbol.iterator] === 'function') {
-					for (const entry of init) {
-						const pair = Array.from(entry);
-						if (pair.length !== 2) throw new TypeError('URLSearchParams: each sequence entry must have 2 elements');
-						this._pairs.push([String(pair[0]), String(pair[1])]);
-					}
-				} else {
-					for (const [k, v] of Object.entries(init)) this._pairs.push([String(k), String(v)]);
-				}
-			} else {
-				const text = String(init);
-				if (text.length === 0) return;
-				const raw = text.startsWith('?') ? text.slice(1) : text;
-				const decode = (part) => {
-					const spaced = part.replace(/\+/g, ' ');
-					try {
-						return decodeURIComponent(spaced);
-					} catch {
-						return spaced.replace(/%([0-9a-fA-F]{2})/g, (_, hex) => String.fromCharCode(parseInt(hex, 16)));
-					}
-				};
-				for (const pair of raw.split('&')) {
-					if (!pair) continue;
-					const at = pair.indexOf('=');
-					const key = at === -1 ? pair : pair.slice(0, at);
-					const value = at === -1 ? '' : pair.slice(at + 1);
-					this._pairs.push([decode(key), decode(value)]);
-				}
-			}
-		}
-		append(key, value) {
-			this._pairs.push([String(key), String(value)]);
-			if (this._onChange) this._onChange();
-		}
-		set(key, value) {
-			const k = String(key);
-			const v = String(value);
-			let replaced = false;
-			const next = [];
-			for (const pair of this._pairs) {
-				if (pair[0] === k) {
-					if (!replaced) {
-						next.push([k, v]);
-						replaced = true;
-					}
-				} else {
-					next.push(pair);
-				}
-			}
-			if (!replaced) next.push([k, v]);
-			this._pairs = next;
-			if (this._onChange) this._onChange();
-		}
-		delete(key, value) {
-			const k = String(key);
-			if (value === undefined) this._pairs = this._pairs.filter(([name]) => name !== k);
-			else {
-				const v = String(value);
-				this._pairs = this._pairs.filter(([name, val]) => name !== k || val !== v);
-			}
-			if (this._onChange) this._onChange();
-		}
-		get(key) { const found = this._pairs.find(([k]) => k === String(key)); return found === undefined ? null : found[1]; }
-		getAll(key) { return this._pairs.filter(([k]) => k === String(key)).map(([, value]) => value); }
-		has(key, value) {
-			const k = String(key);
-			return value === undefined
-				? this._pairs.some(([name]) => name === k)
-				: this._pairs.some(([name, val]) => name === k && val === String(value));
-		}
-		sort() {
-			this._pairs.sort((a, b) => (a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0));
-			if (this._onChange) this._onChange();
-		}
-		get size() { return this._pairs.length; }
-		entries() { return this._pairs[Symbol.iterator](); }
-		keys() { return this._pairs.map(([key]) => key)[Symbol.iterator](); }
-		values() { return this._pairs.map(([, value]) => value)[Symbol.iterator](); }
-		[Symbol.iterator]() { return this.entries(); }
-		forEach(visitor, thisArg) { this._pairs.forEach(([k, v]) => visitor.call(thisArg, v, k, this)); }
-		toString() {
-			const encode = (text) => encodeURIComponent(String(text))
-				.replace(/[!'()~]/g, (ch) => '%' + ch.charCodeAt(0).toString(16).toUpperCase().padStart(2, '0'))
-				.replace(/%20/g, '+');
-			return this._pairs.map(([k, v]) => encode(k) + '=' + encode(v)).join('&');
-		}
-	}
-	class URL {
-		constructor(input, base) {
-			input = String(input);
-			const nativeParts = __ggsUrlParse(input, base === undefined ? undefined : String(base));
-			let rawSearch = '';
-			let rawHash = '';
-			if (nativeParts !== null) {
-				this.protocol = nativeParts.protocol;
-				this.host = nativeParts.host;
-				Object.defineProperty(this, '__authority', { value: nativeParts.hasAuthority, enumerable: false });
-				this.hostname = nativeParts.hostname;
-				this.port = nativeParts.port;
-				this.username = nativeParts.username;
-				this.password = nativeParts.password;
-				this.pathname = nativeParts.pathname;
-				rawSearch = nativeParts.search;
-				rawHash = nativeParts.hash;
-			} else {
-				if (base !== undefined && !/^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(input)) {
-					input = URL._resolve(String(base), input);
-				}
-				const match = /^([a-zA-Z][a-zA-Z0-9+.-]*:)?(\/\/([^/?#]*))?([^?#]*)(\?([^#]*))?(#(.*))?/.exec(input) || [];
-				this.protocol = match[1] ?? '';
-				this.host = match[3] ?? '';
-				Object.defineProperty(this, '__authority', { value: match[2] !== undefined || this.protocol === 'file:', enumerable: false });
-				const authority = this.host;
-				const at = authority.lastIndexOf('@');
-				const hostPart = at === -1 ? authority : authority.slice(at + 1);
-				const colon = hostPart.lastIndexOf(':');
-				this.hostname = colon === -1 ? hostPart : hostPart.slice(0, colon);
-				this.port = colon === -1 ? '' : hostPart.slice(colon + 1);
-				this.username = at === -1 ? '' : authority.slice(0, at).split(':')[0] ?? '';
-				this.password = at === -1 ? '' : (authority.slice(0, at).split(':')[1] ?? '');
-				this.pathname = match[4] ?? '';
-				rawSearch = match[6] !== undefined ? '?' + match[6] : '';
-				rawHash = match[8] !== undefined ? '#' + match[8] : '';
-			}
-			let searchValue = '';
-			const syncSearchFromParams = () => {
-				const serialized = this.searchParams.toString();
-				searchValue = serialized ? '?' + serialized : '';
-			};
-			Object.defineProperty(this, 'search', {
-				enumerable: true,
-				configurable: true,
-				get: () => searchValue,
-				set: (value) => {
-					const text = String(value ?? '');
-					const stripped = text.startsWith('?') ? text.slice(1) : text;
-					searchValue = stripped ? '?' + stripped : '';
-					this.searchParams = new URLSearchParams(stripped, syncSearchFromParams);
-				}
-			});
-			this.search = rawSearch;
-			let hashValue = '';
-			Object.defineProperty(this, 'hash', {
-				enumerable: true,
-				configurable: true,
-				get: () => hashValue,
-				set: (value) => {
-					const text = String(value);
-					hashValue = text === '' || text === '#' ? '' : text.startsWith('#') ? text : '#' + text;
-				}
-			});
-			this.hash = rawHash;
-		}
-		get origin() {
-			return this.protocol + '//' + this.host;
-		}
-		get href() {
-			return this.toString();
-		}
-		toString() {
-			return this.protocol + (this.host || this.__authority ? '//' + this.host : '') + this.pathname + this.search + this.hash;
-		}
-		toJSON() {
-			return this.toString();
-		}
-		static _resolve(base, relative) {
-			const match = /^([a-zA-Z][a-zA-Z0-9+.-]*:)?(\/\/([^/?#]*))?([^?#]*)(\?[^#]*)?(#.*)?/.exec(base) || [];
-			if (relative.startsWith('//')) return (match[1] ?? '') + relative;
-			if (relative.startsWith('/')) return (match[1] ?? '') + (match[2] ?? '') + relative;
-			const dir = (match[4] ?? '').replace(/[^/]*$/, '');
-			return (match[1] ?? '') + (match[2] ?? '') + dir + relative;
-		}
-	}
+	const URL = globalThis.URL;
+	const URLSearchParams = globalThis.URLSearchParams;
+	const resolveUrl = (base, relative) => {
+		try { return new URL(relative, base).href; } catch {}
+		const match = /^([a-zA-Z][a-zA-Z0-9+.-]*:)?(\/\/([^/?#]*))?([^?#]*)(\?[^#]*)?(#.*)?/.exec(base) || [];
+		if (relative.startsWith('//')) return (match[1] ?? '') + relative;
+		if (relative.startsWith('/')) return (match[1] ?? '') + (match[2] ?? '') + relative;
+		const dir = (match[4] ?? '').replace(/[^/]*$/, '');
+		return (match[1] ?? '') + (match[2] ?? '') + dir + relative;
+	};
 	globalThis.url = {
 		URL,
 		URLSearchParams,
-		resolve: (from, to) => URL._resolve(from, to),
+		resolve: resolveUrl,
 		pathToFileURL(path) {
 			return new URL('file:///' + String(path).replace(/\\/g, '/').replace(/^\/+/, ''));
 		},
@@ -1147,9 +919,7 @@ for (const name of ['dispose', 'asyncDispose']) {
 			if (value instanceof ArrayBuffer) {
 				const offset = Number(encodingOrOffset) || 0;
 				const count = length === undefined ? value.byteLength - offset : Number(length);
-				const out = new Buffer(count);
-				out.set(new Uint8Array(value, offset, count));
-				return out;
+				return new Buffer(value, offset, count);
 			}
 			if (Array.isArray(value) || value instanceof Uint8Array) {
 				const out = new Buffer(value.length);
@@ -1176,7 +946,7 @@ for (const name of ['dispose', 'asyncDispose']) {
 				const n = Number(totalLength);
 				return new Buffer(Number.isFinite(n) && n > 0 ? Math.floor(n) : 0);
 			}
-			return new Buffer(new Uint8Array(__ggsBufferConcat(list, totalLength)));
+			return new Buffer(__ggsBufferConcat(list, totalLength));
 		}
 		static byteLength(value, encoding = 'utf8') {
 			if (typeof value === 'string') return Buffer._fromString(value, encoding).length;
@@ -1186,29 +956,26 @@ for (const name of ['dispose', 'asyncDispose']) {
 		static _fromString(text, encoding) {
 			switch (String(encoding).toLowerCase()) {
 				case 'utf8': case 'utf-8': {
-					// The Rust side owns multi-byte correctness (Boa strings are UTF-16).
-					return new Buffer(new Uint8Array(__ggsUtf8Encode(text)));
+					return new Buffer(__ggsUtf8Encode(text));
 				}
 				case 'ascii': case 'latin1': case 'binary': {
-					return new Buffer(new Uint8Array(__ggsLatin1Encode(text)));
+					return new Buffer(__ggsLatin1Encode(text));
 				}
 				case 'hex': {
-					return new Buffer(new Uint8Array(__ggsHexDecode(text)));
+					return new Buffer(__ggsHexDecode(text));
 				}
 				case 'ucs2': case 'ucs-2': case 'utf16le': case 'utf-16le': {
-					return new Buffer(new Uint8Array(__ggsUtf16LeEncode(text)));
+					return new Buffer(__ggsUtf16LeEncode(text));
 				}
 				case 'base64': case 'base64url': {
-					// Both alphabets decode, as in Node (base64url's - and _ are + and /), natively:
-					// the per-character JS loop was the slow half of every sealed message.
-					return Buffer.from(__ggsBase64Decode(text));
+					return new Buffer(__ggsBase64Decode(text));
 				}
 				default:
 					throw new TypeError(`Unknown encoding: ${encoding}`);
 			}
 		}
 		toString(encoding = 'utf8', start = 0, end = this.length) {
-			const bytes = this.subarray(start, end);
+			const bytes = (start === 0 && end === this.length) ? this : this.subarray(start, end);
 			encoding = String(encoding ?? 'utf8').toLowerCase();
 			switch (encoding) {
 				case 'ucs2': case 'ucs-2': case 'utf16le': case 'utf-16le': {
@@ -1460,7 +1227,7 @@ for (const name of ['dispose', 'asyncDispose']) {
 		}
 		return fallback;
 	};
-	const asBuffer = (arrayBuffer) => new globalThis.__ggsBufferClass(new Uint8Array(arrayBuffer));
+	const asBuffer = (arrayBuffer) => new globalThis.__ggsBufferClass(arrayBuffer);
 	/* Node's error shape: the natives answer `CODE: path: <OS message>` (the code from the
 	 * OS error kind); callers branch on `error.code`, ENOENT above all. */
 	const withCode = (error) => {
@@ -1593,7 +1360,7 @@ for (const name of ['dispose', 'asyncDispose']) {
 				return;
 			}
 			if (typeof data === 'string') return raw.writeFileSync(path, data, encoding);
-			return raw.writeFileSyncBytes(path, ArrayBuffer.isView(data) ? new Uint8Array(data.buffer, data.byteOffset, data.byteLength) : data);
+			return raw.writeFileSyncBytes(path, data);
 		},
 		appendFileSync: (path, data, options) => raw.appendFileSync(path, String(data), encodingOf(options, 'utf8')),
 		existsSync: (path) => raw.existsSync(path),
@@ -4036,6 +3803,7 @@ for (const name of ['dispose', 'asyncDispose']) {
 			this.readableObjectMode = Boolean(options.objectMode ?? options.readableObjectMode);
 			this.readableFlowing = null;
 			this.__queue = [];
+			this.__queueHead = 0;
 			this.__ended = false;
 			this.__encoding = options.encoding;
 			this.__reading = false;
@@ -4044,6 +3812,9 @@ for (const name of ['dispose', 'asyncDispose']) {
 			// Node's autoDestroy (the default since v14): a finished Readable destroys itself
 			// after 'end', so 'close' follows — consumers wait on it (stdout collectors).
 			this.__autoDestroy = options.autoDestroy !== false;
+			this.__pipeDest = null;
+			this.__pipeOnDrain = null;
+			this.__dataListenerCount = 0;
 		}
 		_read() { }
 		push(chunk, encoding) {
@@ -4053,23 +3824,41 @@ for (const name of ['dispose', 'asyncDispose']) {
 				return false;
 			}
 			if (typeof chunk === 'string' && !this.readableObjectMode && this.__encoding === undefined) chunk = Buffer.from(chunk, encoding);
+			if (this.readableFlowing === true && this.__queueHead === this.__queue.length) {
+				if (this.__pipeDest !== null && this.__dataListenerCount === 1 && this.__encoding === undefined) {
+					if (this.__pipeDest.write(chunk) === false) {
+						this.pause();
+						if (this.__pipeDest.once) this.__pipeDest.once('drain', this.__pipeOnDrain);
+					}
+					return true;
+				}
+				this.emit('data', this.__encoding !== undefined && !this.readableObjectMode && typeof chunk !== 'string' ? toText(chunk, this.__encoding) : chunk);
+				return true;
+			}
 			this.__queue.push(chunk);
 			this.__drain();
 			return true;
 		}
 		unshift(chunk) {
-			this.__queue.unshift(chunk);
+			if (this.__queueHead > 0) this.__queue[--this.__queueHead] = chunk;
+			else this.__queue.unshift(chunk);
 		}
 		setEncoding(encoding) {
 			this.__encoding = encoding;
 			return this;
 		}
 		read() {
-			if (this.__queue.length === 0) {
+			if (this.__queueHead >= this.__queue.length) {
 				this.__pull();
 				return null;
 			}
-			return this.__decode(this.__queue.shift());
+			const item = this.__queue[this.__queueHead];
+			this.__queue[this.__queueHead++] = undefined;
+			if (this.__queueHead === this.__queue.length) {
+				this.__queue.length = 0;
+				this.__queueHead = 0;
+			}
+			return this.__decode(item);
 		}
 		on(event, listener) {
 			super.on(event, listener);
@@ -4085,7 +3874,10 @@ for (const name of ['dispose', 'asyncDispose']) {
 			return this;
 		}
 		__noteListener(event) {
-			if (event === 'data' && this.readableFlowing !== false) this.resume();
+			if (event === 'data') {
+				this.__dataListenerCount += 1;
+				if (this.readableFlowing !== false) this.resume();
+			}
 			if (event === 'readable') tick(() => this.__pull());
 		}
 		pause() {
@@ -4105,6 +3897,12 @@ for (const name of ['dispose', 'asyncDispose']) {
 		}
 		pipe(destination, options) {
 			const onDrain = () => this.resume();
+			if (this.__pipeDest === null && this.__dataListenerCount === 0) {
+				this.__pipeDest = destination;
+				this.__pipeOnDrain = onDrain;
+			} else {
+				this.__pipeDest = null;
+			}
 			this.on('data', (chunk) => {
 				if (destination.write(chunk) === false) {
 					this.pause();
@@ -4173,10 +3971,46 @@ for (const name of ['dispose', 'asyncDispose']) {
 		}
 		static from(iterable, options = {}) {
 			const stream = new Readable({ objectMode: true, ...options });
+			if (typeof iterable === 'string' || ArrayBuffer.isView(iterable)) {
+				tick(() => {
+					if (!stream.destroyed) {
+						stream.push(iterable);
+						if (!stream.destroyed) stream.push(null);
+					}
+				});
+				return stream;
+			}
+			if (Array.isArray(iterable)) {
+				tick(() => {
+					try {
+						for (let i = 0; i < iterable.length; i++) {
+							if (stream.destroyed) return;
+							stream.push(iterable[i]);
+						}
+						if (!stream.destroyed) stream.push(null);
+					} catch (error) {
+						stream.destroy(error);
+					}
+				});
+				return stream;
+			}
+			if (iterable && typeof iterable[Symbol.iterator] === 'function' && typeof iterable[Symbol.asyncIterator] !== 'function') {
+				tick(() => {
+					try {
+						for (const item of iterable) {
+							if (stream.destroyed) return;
+							stream.push(item);
+						}
+						if (!stream.destroyed) stream.push(null);
+					} catch (error) {
+						stream.destroy(error);
+					}
+				});
+				return stream;
+			}
 			tick(async () => {
 				try {
-					if (typeof iterable === 'string' || ArrayBuffer.isView(iterable)) stream.push(iterable);
-					else for await (const item of iterable) {
+					for await (const item of iterable) {
 						if (stream.destroyed) return;
 						stream.push(item);
 					}
@@ -4229,11 +4063,19 @@ for (const name of ['dispose', 'asyncDispose']) {
 		}
 		__drain() {
 			if (this.readableFlowing === true) {
-				while (this.__queue.length > 0 && this.readableFlowing === true) this.emit('data', this.__decode(this.__queue.shift()));
-			} else if (this.__queue.length > 0 && this.listenerCount('readable') > 0) {
+				while (this.__queueHead < this.__queue.length && this.readableFlowing === true) {
+					const item = this.__queue[this.__queueHead];
+					this.__queue[this.__queueHead++] = undefined;
+					this.emit('data', this.__decode(item));
+				}
+				if (this.__queueHead === this.__queue.length && this.__queue.length > 0) {
+					this.__queue.length = 0;
+					this.__queueHead = 0;
+				}
+			} else if (this.__queueHead < this.__queue.length && this.listenerCount('readable') > 0) {
 				this.emit('readable');
 			}
-			if (this.__ended && this.__queue.length === 0 && !this.readableEnded) {
+			if (this.__ended && this.__queueHead >= this.__queue.length && !this.readableEnded) {
 				this.readableEnded = true;
 				this.readable = false;
 				tick(() => {
@@ -4266,17 +4108,23 @@ for (const name of ['dispose', 'asyncDispose']) {
 			const belowWatermark = this.writableLength < this.writableHighWaterMark;
 			if (!belowWatermark) this.writableNeedDrain = true;
 			this.__pendingWrites += 1;
-			this.__writeImpl(chunk, enc, (error) => {
-				this.__pendingWrites -= 1;
-				this.writableLength = Math.max(0, this.writableLength - chunkSize);
-				if (error) this.emit('error', error);
-				if (done) done(error ?? null);
-				if (this.__pendingWrites === 0 && (this.writableNeedDrain || this.writableLength < this.writableHighWaterMark)) {
-					this.writableNeedDrain = false;
-					this.emit('drain');
-				}
-				if (this.writableEnded && this.__pendingWrites === 0) this.__finishOnce();
-			});
+			if (done === undefined && this.__pendingWrites === 1) {
+				this.__fastSize = chunkSize;
+				this._write(chunk, enc, this.__fastCb);
+			} else {
+				this._write(chunk, enc, (error) => {
+					this.__pendingWrites -= 1;
+					const nextLen = this.writableLength - chunkSize;
+					this.writableLength = nextLen > 0 ? nextLen : 0;
+					if (error) this.emit('error', error);
+					if (done) done(error ?? null);
+					if (this.__pendingWrites === 0 && this.writableNeedDrain) {
+						this.writableNeedDrain = false;
+						this.emit('drain');
+					}
+					if (this.writableEnded && this.__pendingWrites === 0) this.__finishOnce();
+				});
+			}
 			return belowWatermark;
 		},
 		end(chunk, encoding, callback) {
@@ -4303,7 +4151,19 @@ for (const name of ['dispose', 'asyncDispose']) {
 		target.writableLength = 0;
 		target.writableNeedDrain = false;
 		target.__pendingWrites = 0;
-		target.__writeImpl = (chunk, encoding, callback) => (options.write ? options.write.call(target, chunk, encoding, callback) : target._write(chunk, encoding, callback));
+		target.__fastSize = 0;
+		target.__fastCb = (error) => {
+			target.__pendingWrites -= 1;
+			const nextLen = target.writableLength - target.__fastSize;
+			target.writableLength = nextLen > 0 ? nextLen : 0;
+			if (error) target.emit('error', error);
+			if (target.__pendingWrites === 0 && target.writableNeedDrain) {
+				target.writableNeedDrain = false;
+				target.emit('drain');
+			}
+			if (target.writableEnded && target.__pendingWrites === 0) target.__finishOnce();
+		};
+		if (options.write) target._write = options.write;
 		const finalImpl = (callback) => (options.final ? options.final.call(target, callback) : target._final(callback));
 		let finishing = false;
 		target.__finishOnce = () => {

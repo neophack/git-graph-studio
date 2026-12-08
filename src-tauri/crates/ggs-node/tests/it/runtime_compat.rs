@@ -374,7 +374,10 @@ module.exports = { dispatch: () => ({
         anchored.replace('/', "\\").ends_with("\\home\\user\\sibling\\x.txt"),
         "{anchored}"
     );
-    assert_eq!(result["joinStaysBare"], json!("\\a\\b"));
+    assert_eq!(
+        result["joinStaysBare"],
+        json!(if cfg!(windows) { "\\a\\b" } else { "/a/b" })
+    );
 }
 
 #[test]

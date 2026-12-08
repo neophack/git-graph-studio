@@ -1,37 +1,24 @@
 //! GGS-patch: the direct JSON text parser (`JSON.parse`'s value builder).
 //!
-//! Upstream `Json::parse` validated the text with `serde_json`, then re-parsed the whole
-//! string as a parenthesised script — a full lexer + parser + `ByteCompiler` pass, and a
-//! bytecode run whose every property was its own `DefineOwnPropertyByName` opcode. A
-//! claude-shaped payload paid that compile on every message. This parser walks the text
-//! once and builds the `JsValue` tree directly, with ECMA-404 as the grammar and JS
-//! semantics for the values:
-//!
-//! - objects are plain `Object.prototype` objects with data properties, insertion
-//!   ordered, duplicate keys overwriting in place (the position stays at the first
-//!   occurrence — exactly what the object-literal evaluation produced);
-//! - arrays are real `Array.prototype` arrays with dense storage;
-//! - numbers parse as `f64` with the same correct rounding the lexer applies;
-//!   out-of-range exponents become infinity, `-0` stays `-0`;
-//! - strings are UTF-16 `JsString`s: `\uXXXX` escapes combine surrogate pairs and lone
-//!   surrogates are preserved (JSON text outside escapes is UTF-8, which never carries
-//!   surrogate code points);
-//! - `__proto__` is an ordinary data property — JSON never assigns prototypes.
-//!
-//! The reviver path is untouched: it runs over whatever tree this builds.
+//! Walks the text once and builds the `JsValue` tree directly with ECMA-404 grammar and
+//! JS semantics: shared-shape plain objects, dense arrays, fast Latin-1 strings, fast i32
+//! integers, and full Unicode/surrogate escape support.
 
 use crate::{
     Context, JsError, JsNativeError, JsObject, JsResult, JsString, JsValue,
-    builtins::array::Array,
+    builtins::{array::Array, object::OrdinaryObject},
     property::PropertyDescriptor,
+    string::JsStr,
 };
 
 /// Parse `text` (UTF-8, already `ToString`-converted by the caller) into a `JsValue`.
 pub(super) fn parse_json_text(text: &str, context: &mut Context) -> JsResult<JsValue> {
+    let object_proto = context.intrinsics().constructors().object().prototype();
     let mut parser = Parser {
         bytes: text.as_bytes(),
         pos: 0,
         depth: 0,
+        object_proto,
     };
     parser.skip_whitespace();
     let value = parser.parse_value(context)?;
@@ -45,17 +32,11 @@ pub(super) fn parse_json_text(text: &str, context: &mut Context) -> JsResult<JsV
 struct Parser<'a> {
     bytes: &'a [u8],
     pos: usize,
-    /// Container nesting depth. The parser is recursive descent, so an unbounded depth
-    /// would overflow the JS thread's stack and take the whole backend down — a hostile
-    /// or pathological payload must answer a SyntaxError, never a crash. The cap sits
-    /// well above the tree any real producer serialises and matches the stringify
-    /// writer's own fast-path guard, so a tree this parser accepts is one the writer
-    /// handles without falling back.
     depth: u16,
+    object_proto: JsObject,
 }
 
-/// The maximum container nesting `JSON.parse` accepts (implementation-defined; V8 and
-/// serde_json carry their own, lower or higher).
+/// The maximum container nesting `JSON.parse` accepts.
 const MAX_NESTING_DEPTH: u16 = 512;
 
 impl Parser<'_> {
@@ -68,16 +49,19 @@ impl Parser<'_> {
             .into()
     }
 
+    #[inline]
     fn peek(&self) -> Option<u8> {
         self.bytes.get(self.pos).copied()
     }
 
+    #[inline]
     fn skip_whitespace(&mut self) {
         while let Some(b' ' | b'\t' | b'\r' | b'\n') = self.peek() {
             self.pos += 1;
         }
     }
 
+    #[inline]
     fn expect(&mut self, byte: u8) -> JsResult<()> {
         if self.peek() == Some(byte) {
             self.pos += 1;
@@ -91,7 +75,7 @@ impl Parser<'_> {
         match self.peek() {
             Some(b'{') => self.parse_object(context),
             Some(b'[') => self.parse_array(context),
-            Some(b'"') => Ok(JsString::from(self.parse_string()?).into()),
+            Some(b'"') => Ok(self.parse_string()?.into()),
             Some(b't') => self.parse_literal("true", JsValue::new(true)),
             Some(b'f') => self.parse_literal("false", JsValue::new(false)),
             Some(b'n') => self.parse_literal("null", JsValue::null()),
@@ -100,6 +84,7 @@ impl Parser<'_> {
         }
     }
 
+    #[inline]
     fn parse_literal(&mut self, text: &str, value: JsValue) -> JsResult<JsValue> {
         if self.bytes[self.pos..].starts_with(text.as_bytes()) {
             self.pos += text.len();
@@ -121,7 +106,11 @@ impl Parser<'_> {
 
     fn parse_object_inner(&mut self, context: &mut Context) -> JsResult<JsValue> {
         self.expect(b'{')?;
-        let object = JsObject::with_object_proto(context.intrinsics());
+        let object = JsObject::from_proto_and_data_with_shared_shape(
+            context.root_shape(),
+            self.object_proto.clone(),
+            OrdinaryObject,
+        );
         self.skip_whitespace();
         if self.peek() == Some(b'}') {
             self.pos += 1;
@@ -137,9 +126,6 @@ impl Parser<'_> {
             self.expect(b':')?;
             self.skip_whitespace();
             let value = self.parse_value(context)?;
-            // A data property, own, enumerable — the object-literal evaluation's shape
-            // (`__proto__` included: JSON never assigns prototypes). The object is a
-            // fresh plain object, so the direct insert IS the ordinary define.
             let property = PropertyDescriptor::builder()
                 .value(value)
                 .writable(true)
@@ -172,7 +158,7 @@ impl Parser<'_> {
     fn parse_array_inner(&mut self, context: &mut Context) -> JsResult<JsValue> {
         self.expect(b'[')?;
         self.skip_whitespace();
-        let mut elements: Vec<JsValue> = Vec::new();
+        let mut elements: thin_vec::ThinVec<JsValue> = thin_vec::ThinVec::new();
         if self.peek() == Some(b']') {
             self.pos += 1;
         } else {
@@ -197,43 +183,40 @@ impl Parser<'_> {
         array
             .borrow_mut()
             .properties_mut()
-            .override_indexed_properties(elements.into_iter().collect());
+            .override_indexed_properties(elements);
         Ok(array.into())
     }
 
-    /// Parse a JSON string (the cursor sits on the opening quote). Returns the decoded
-    /// UTF-16 code units.
+    /// Parse a JSON string (the cursor sits on the opening quote).
+    /// Fast path constructs a Latin-1 `JsString` directly without UTF-8 or ASCII re-validation.
+    #[inline]
     fn parse_string(&mut self) -> JsResult<JsString> {
         self.expect(b'"')?;
         let start = self.pos;
-        // Fast scan: a run with no escapes and no multi-byte UTF-8 can be borrowed from
-        // the input; anything else falls to the collecting loop.
-        while let Some(byte) = self.peek() {
-            match byte {
-                b'"' => {
-                    let slice = &self.bytes[start..self.pos];
-                    let text = std::str::from_utf8(slice)
-                        .map_err(|_| self.error("invalid UTF-8 in JSON string"))?;
-                    self.pos += 1;
-                    return Ok(JsString::from(text));
-                }
-                b'\\' => {
-                    return self.parse_string_escaped(start);
-                }
-                0x00..=0x1F => return Err(self.error("control character in JSON string")),
-                0x80..=0xFF => {
-                    return self.parse_string_escaped(start);
-                }
-                _ => self.pos += 1,
+        let bytes = self.bytes;
+        let mut i = start;
+        while i < bytes.len() {
+            let byte = bytes[i];
+            if byte == b'"' {
+                self.pos = i + 1;
+                return Ok(JsString::from(JsStr::latin1(&bytes[start..i])));
             }
+            if byte == b'\\' || byte >= 0x80 {
+                self.pos = i;
+                return self.parse_string_escaped(start);
+            }
+            if byte <= 0x1F {
+                self.pos = i;
+                return Err(self.error("control character in JSON string"));
+            }
+            i += 1;
         }
+        self.pos = i;
         Err(self.error("unterminated JSON string"))
     }
 
     /// The slow path: an escape sequence or multi-byte UTF-8 inside the string.
     fn parse_string_escaped(&mut self, start: usize) -> JsResult<JsString> {
-        // Rewind to the run's start and decode into UTF-16 units (JS string semantics:
-        // `\uD800\uDC00` combine; lone surrogates are preserved).
         self.pos = start;
         let mut units: Vec<u16> = Vec::new();
         loop {
@@ -266,13 +249,9 @@ impl Parser<'_> {
                                 self.pos += 2;
                                 let low = self.parse_hex4()?;
                                 if (0xDC00..=0xDFFF).contains(&low) {
-                                    // A valid pair: the UTF-16 units themselves are
-                                    // the encoding — push both unchanged.
                                     units.push(high);
                                     units.push(low);
                                 } else {
-                                    // A high surrogate followed by a non-low escape:
-                                    // emit both as-is.
                                     self.pos = saved;
                                     units.push(high);
                                 }
@@ -291,7 +270,6 @@ impl Parser<'_> {
                     self.pos += 1;
                 }
                 Some(_) => {
-                    // Multi-byte UTF-8: decode one scalar and push its units.
                     let rest = &self.bytes[self.pos..];
                     let text = match std::str::from_utf8(&rest[..rest.len().min(4)]) {
                         Ok(text) => text,
@@ -330,23 +308,36 @@ impl Parser<'_> {
         Ok(value)
     }
 
+    #[inline]
     fn parse_number(&mut self) -> JsResult<JsValue> {
         let start = self.pos;
-        if self.peek() == Some(b'-') {
+        let negative = if self.peek() == Some(b'-') {
             self.pos += 1;
-        }
-        // Integer part: 0 | [1-9][0-9]*
+            true
+        } else {
+            false
+        };
+        let mut acc: i64 = 0;
+        let mut int_digits = 0usize;
         match self.peek() {
-            Some(b'0') => self.pos += 1,
+            Some(b'0') => {
+                self.pos += 1;
+                int_digits = 1;
+            }
             Some(b'1'..=b'9') => {
-                while matches!(self.peek(), Some(b'0'..=b'9')) {
+                while let Some(b @ b'0'..=b'9') = self.peek() {
+                    if int_digits < 10 {
+                        acc = acc * 10 + i64::from(b - b'0');
+                    }
+                    int_digits += 1;
                     self.pos += 1;
                 }
             }
             _ => return Err(self.error("invalid JSON number")),
         }
-        // Fraction
+        let mut is_float = false;
         if self.peek() == Some(b'.') {
+            is_float = true;
             self.pos += 1;
             if !matches!(self.peek(), Some(b'0'..=b'9')) {
                 return Err(self.error("invalid JSON number"));
@@ -355,8 +346,8 @@ impl Parser<'_> {
                 self.pos += 1;
             }
         }
-        // Exponent
         if matches!(self.peek(), Some(b'e' | b'E')) {
+            is_float = true;
             self.pos += 1;
             if matches!(self.peek(), Some(b'+' | b'-')) {
                 self.pos += 1;
@@ -368,10 +359,12 @@ impl Parser<'_> {
                 self.pos += 1;
             }
         }
+        if !is_float && int_digits <= 9 && !(negative && acc == 0) {
+            let val = if negative { -acc } else { acc } as i32;
+            return Ok(JsValue::new(val));
+        }
         let text = std::str::from_utf8(&self.bytes[start..self.pos])
             .map_err(|_| self.error("invalid JSON number"))?;
-        // Rust's float parser is correctly rounded, as the ECMAScript literal lexer is;
-        // out-of-range exponents saturate to infinity in both.
         let number: f64 = text.parse().map_err(|_| self.error("invalid JSON number"))?;
         Ok(JsValue::new(number))
     }

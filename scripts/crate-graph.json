@@ -162,5 +162,9 @@
   "webview2-com",
   "objc2-app-kit"
  ],
- "unusedDepsAllow": {}
+ "unusedDepsAllow": {
+  "ggs-node": [
+   "boa_gc"
+  ]
+ }
 }

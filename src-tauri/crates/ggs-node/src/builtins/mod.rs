@@ -14,6 +14,7 @@ mod accel;
 mod child;
 mod cookie_jar;
 mod core;
+mod events;
 mod fs;
 mod h2_net;
 mod net;
@@ -22,6 +23,7 @@ mod path;
 mod protobuf;
 mod support;
 mod tls_net;
+mod url;
 mod worker_threads;
 mod zlib_io;
 
@@ -367,6 +369,16 @@ pub fn register_natives(context: &mut Context) -> JsResult<()> {
             NativeFunction::from_fn_ptr(core::url_parse),
         ),
         (
+            "__ggsUrlInit",
+            3,
+            NativeFunction::from_fn_ptr(core::url_init),
+        ),
+        (
+            "__ggsUrlQueryGet",
+            2,
+            NativeFunction::from_fn_ptr(core::url_query_get),
+        ),
+        (
             "__ggsUtf16LeEncode",
             1,
             NativeFunction::from_fn_ptr(core::utf16le_encode),
@@ -571,6 +583,8 @@ pub fn register_natives(context: &mut Context) -> JsResult<()> {
     for (name, length, function) in natives {
         context.register_global_callable((*name).into(), *length, function.clone())?;
     }
+    url::register_url_classes(context)?;
+    events::install_events_natives(context)?;
     // The prelude reads the raw fs module under __ggsFs and shapes it into the public one.
     context
         .global_object()

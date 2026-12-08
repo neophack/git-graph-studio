@@ -2467,6 +2467,39 @@ describe('the extension host UI surfaces (status bar, output, webview tabs)', ()
 		}
 	});
 
+	it('a dead backend on webviewViewMessage logs the failure and coalesces automatic restart + view re-resolve', async () => {
+		resetExtLog();
+		backend.on('ext_process_push_event', () => { throw new Error('acme.kimi backend is not running'); });
+		let resolveStart: (() => void) | null = null;
+		backend.on('ext_process_start', () => new Promise<null>((resolve) => { resolveStart = () => resolve(null); }));
+		backend.on('ext_process_invoke', () => true);
+
+		const host = new ExtensionHost();
+		const handle = host.remoteHandle('acme.kimi');
+		host['frames'].set('acme.kimi', handle);
+		await host['serve']('webviewView.register', ['kimi.webview'], 'acme.kimi', handle as never);
+		const section = document.body.appendChild(document.createElement('div'));
+		const dispose = host.mountWebviewView('kimi.webview', 'acme.kimi', section);
+		try {
+			// Two rapid webview messages hit a dead backend: both log, but recovery coalesces to a single start.
+			handle.send?.({ type: '__studioExtEvent', event: 'webviewViewMessage', viewId: 'kimi.webview', message: { id: 1 } });
+			handle.send?.({ type: '__studioExtEvent', event: 'webviewViewMessage', viewId: 'kimi.webview', message: { id: 2 } });
+			await flush(5);
+			expect(backend.callsTo('ext_process_start')).toEqual([{ extId: 'acme.kimi' }]);
+			expect(extLogEntries().some((entry) => entry.source === 'acme.kimi' && entry.level === 'warn' && entry.message.includes('push webviewViewMessage failed'))).toBe(true);
+
+			// Once the restarted backend settles, mounted webview views re-resolve against the new process.
+			resolveStart?.();
+			await flush(5);
+			expect(backend.callsTo('ext_process_invoke').filter((call) => call.extId === 'acme.kimi' && call.method === 'webviewView.resolve')).toEqual([
+				{ extId: 'acme.kimi', method: 'webviewView.resolve', args: ['kimi.webview'] }
+			]);
+		} finally {
+			dispose();
+			section.remove();
+		}
+	});
+
 	it('a page that settled without ever firing load still gets its messages (the watchdog\'s settle quirk)', async () => {
 		const { host } = hostWithFrame();
 		await host['serve']('webview.create', [1, 'demo.view', 'Demo Panel'], 'acme.demo', {} as never);

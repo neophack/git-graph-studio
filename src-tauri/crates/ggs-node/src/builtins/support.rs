@@ -63,8 +63,12 @@ pub(super) fn value_array_arg(args: &[JsValue], at: usize, context: &mut Context
         .collect()
 }
 
-/// Extract bytes from a Buffer/Uint8Array/ArrayBuffer argument.
-pub(super) fn bytes_arg(value: &JsValue, context: &mut Context) -> Option<Vec<u8>> {
+/// Zero-copy view of bytes from a Buffer/Uint8Array/TypedArray argument.
+pub(super) fn with_bytes_arg<R>(
+    value: &JsValue,
+    context: &mut Context,
+    f: impl FnOnce(&[u8]) -> R,
+) -> Option<R> {
     let object = value.as_object()?;
     let typed = JsTypedArray::from_object(object.clone()).ok()?;
     let buffer_value = typed.buffer(context).ok()?;
@@ -73,7 +77,13 @@ pub(super) fn bytes_arg(value: &JsValue, context: &mut Context) -> Option<Vec<u8
     let data = buffer.data()?;
     let offset = typed.byte_offset(context).ok()?;
     let length = typed.byte_length(context).ok()?;
-    Some(data.get(offset..offset + length)?.to_vec())
+    let slice = data.get(offset..offset + length)?;
+    Some(f(slice))
+}
+
+/// Extract bytes from a Buffer/Uint8Array/ArrayBuffer argument.
+pub(super) fn bytes_arg(value: &JsValue, context: &mut Context) -> Option<Vec<u8>> {
+    with_bytes_arg(value, context, |slice| slice.to_vec())
 }
 
 /// A Buffer for bytes crossing back into JS, built through the prelude's `Buffer.from`.

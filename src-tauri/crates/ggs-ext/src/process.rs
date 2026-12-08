@@ -1349,18 +1349,59 @@ impl ReaderState {
         if !still_mine {
             return;
         }
-        if let Some(mut handle) = procs.remove(&self.ext_id) {
-            let _ = handle.child.kill();
-            let reason = handle
-                .child
-                .wait()
-                .map(|status| exit_reason(&status))
-                .unwrap_or_else(|_| "the backend exited".to_owned());
-            handle.handshake.resolve(Err(reason.clone()));
-            push_log(&handle.log, reason.clone());
-            if let Some(history) = self.history.lock().unwrap().get_mut(&self.ext_id) {
-                history.last_error = Some(reason);
-            }
+        let Some(mut handle) = procs.remove(&self.ext_id) else {
+            return;
+        };
+        // Drop `self.procs` before waiting on the child or emitting `BACKEND_STATE_EVENT`:
+        // listeners (e.g. sandbox status refresh) may call `ExtHost::status()` and lock
+        // `self.procs`, which would deadlock if held across `(hooks.emit)(...)`.
+        drop(procs);
+
+        let _ = handle.child.kill();
+        let reason = handle
+            .child
+            .wait()
+            .map(|status| exit_reason(&status))
+            .unwrap_or_else(|_| "the backend exited".to_owned());
+        handle.handshake.resolve(Err(reason.clone()));
+        push_log(&handle.log, reason.clone());
+        let recent_stderr: Vec<String> = {
+            let log = handle.log.lock().unwrap_or_else(|p| p.into_inner());
+            log.iter()
+                .filter(|line| line.starts_with("stderr: "))
+                .rev()
+                .take(5)
+                .cloned()
+                .collect::<Vec<_>>()
+                .into_iter()
+                .rev()
+                .collect()
+        };
+        {
+            let mut history = self.history.lock().unwrap_or_else(|p| p.into_inner());
+            history.entry(self.ext_id.clone()).or_default().last_error = Some(reason.clone());
+        }
+        if recent_stderr.is_empty() {
+            crate::log::append_host_log_async(format!(
+                "[error] [{}] backend exited unexpectedly: {reason}",
+                self.ext_id
+            ));
+        } else {
+            crate::log::append_host_log_async(format!(
+                "[error] [{}] backend exited unexpectedly: {reason} | {}",
+                self.ext_id,
+                recent_stderr.join(" | ")
+            ));
+        }
+        if let Some(hooks) = &self.hooks {
+            (hooks.emit)(
+                BACKEND_STATE_EVENT,
+                json!({
+                    "extId": self.ext_id,
+                    "running": false,
+                    "error": reason,
+                }),
+            );
         }
     }
 }
@@ -2335,5 +2376,82 @@ mod tests {
         assert_eq!(got.pid, 42);
         assert_eq!(got.commands, vec!["acme.run".to_owned()]);
         assert_eq!(got.start_count, 1);
+    }
+
+    /// Unexpected backend EOF must release `procs`, record the error in `history`, and emit
+    /// `BACKEND_STATE_EVENT` with `running: false` without holding `procs` across the callback.
+    #[test]
+    fn an_unexpected_eof_emits_backend_state_without_holding_procs_lock() {
+        let pending: PendingMap = Arc::new(Mutex::new(HashMap::new()));
+        let procs: Arc<Mutex<HashMap<String, ProcHandle>>> = Arc::new(Mutex::new(HashMap::new()));
+        let history: Arc<Mutex<HashMap<String, ProcHistory>>> =
+            Arc::new(Mutex::new(HashMap::new()));
+        let child = Command::new(std::env::current_exe().unwrap())
+            .arg("--list")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        let pid = child.id();
+        procs.lock().unwrap().insert(
+            "acme.demo".to_owned(),
+            ProcHandle {
+                child,
+                stdin: Mutex::new(None),
+                pending: Arc::clone(&pending),
+                next_id: AtomicU64::new(HANDSHAKE_REQUEST_ID + 1),
+                commands: Vec::new(),
+                log: Arc::new(Mutex::new(vec!["stderr: boom".to_owned()])),
+                sandboxed: false,
+                program: String::new(),
+                handshake: HandshakeGate::pending(),
+            },
+        );
+
+        let emitted: Arc<Mutex<Vec<(String, Value)>>> = Arc::new(Mutex::new(Vec::new()));
+        let emitted_in_hook = Arc::clone(&emitted);
+        let procs_in_hook = Arc::clone(&procs);
+        let reader = ReaderState {
+            pending,
+            log: Arc::new(Mutex::new(Vec::new())),
+            procs: Arc::clone(&procs),
+            history: Arc::clone(&history),
+            ext_id: "acme.demo".to_owned(),
+            pid,
+            hooks: Some(Arc::new(HostHooks {
+                emit: Box::new(move |event, payload| {
+                    assert!(
+                        procs_in_hook.try_lock().is_ok(),
+                        "procs lock must be dropped before emitting {event}"
+                    );
+                    emitted_in_hook
+                        .lock()
+                        .unwrap()
+                        .push((event.to_owned(), payload));
+                    true
+                }),
+                node_host_resources: None,
+                frontend_of: None,
+            })),
+        };
+
+        reader.cleanup();
+
+        assert!(procs.lock().unwrap().is_empty());
+        assert!(
+            history
+                .lock()
+                .unwrap()
+                .get("acme.demo")
+                .and_then(|h| h.last_error.as_deref())
+                .is_some()
+        );
+        let events = emitted.lock().unwrap();
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].0, BACKEND_STATE_EVENT);
+        assert_eq!(events[0].1["extId"], json!("acme.demo"));
+        assert_eq!(events[0].1["running"], json!(false));
+        assert!(events[0].1["error"].as_str().is_some_and(|s| !s.is_empty()));
     }
 }

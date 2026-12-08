@@ -6,56 +6,109 @@
 //! them for artifact verification.
 
 pub fn md5(data: &[u8]) -> String {
-    // The per-round shift schedule, four rounds of sixteen.
-    const SHIFTS: [u32; 64] = [
-        7, 12, 17, 22, 7, 12, 17, 22, 7, 12, 17, 22, 7, 12, 17, 22, 5, 9, 14, 20, 5, 9, 14, 20, 5,
-        9, 14, 20, 5, 9, 14, 20, 4, 11, 16, 23, 4, 11, 16, 23, 4, 11, 16, 23, 4, 11, 16, 23, 6, 10,
-        15, 21, 6, 10, 15, 21, 6, 10, 15, 21, 6, 10, 15, 21,
+    const K: [u32; 64] = [
+        0xd76aa478, 0xe8c7b756, 0x242070db, 0xc1bdceee, 0xf57c0faf, 0x4787c62a, 0xa8304613,
+        0xfd469501, 0x698098d8, 0x8b44f7af, 0xffff5bb1, 0x895cd7be, 0x6b901122, 0xfd987193,
+        0xa679438e, 0x49b40821, 0xf61e2562, 0xc040b340, 0x265e5a51, 0xe9b6c7aa, 0xd62f105d,
+        0x02441453, 0xd8a1e681, 0xe7d3fbc8, 0x21e1cde6, 0xc33707d6, 0xf4d50d87, 0x455a14ed,
+        0xa9e3e905, 0xfcefa3f8, 0x676f02d9, 0x8d2a4c8a, 0xfffa3942, 0x8771f681, 0x6d9d6122,
+        0xfde5380c, 0xa4beea44, 0x4bdecfa9, 0xf6bb4b60, 0xbebfbc70, 0x289b7ec6, 0xeaa127fa,
+        0xd4ef3085, 0x04881d05, 0xd9d4d039, 0xe6db99e5, 0x1fa27cf8, 0xc4ac5665, 0xf4292244,
+        0x432aff97, 0xab9423a7, 0xfc93a039, 0x655b59c3, 0x8f0ccc92, 0xffeff47d, 0x85845dd1,
+        0x6fa87e4f, 0xfe2ce6e0, 0xa3014314, 0x4e0811a1, 0xf7537e82, 0xbd3af235, 0x2ad7d2bb,
+        0xeb86d391,
     ];
-    let k: Vec<u32> = (0..64)
-        .map(|i| ((i as f64 + 1.0).sin().abs() * 4_294_967_296.0) as u32)
-        .collect();
-    let mut state: [u32; 4] = [0x6745_2301, 0xefcd_ab89, 0x98ba_dcfe, 0x1032_5476];
-
-    let mut message = data.to_vec();
-    let bit_len = (data.len() as u64).wrapping_mul(8);
-    message.push(0x80);
-    while message.len() % 64 != 56 {
-        message.push(0);
-    }
-    message.extend_from_slice(&bit_len.to_le_bytes());
-
-    for chunk in message.chunks(64) {
-        let mut words = [0u32; 16];
-        for (i, word) in words.iter_mut().enumerate() {
-            *word = u32::from_le_bytes([
-                chunk[4 * i],
-                chunk[4 * i + 1],
-                chunk[4 * i + 2],
-                chunk[4 * i + 3],
-            ]);
+    #[inline(always)]
+    fn compress(state: &mut [u32; 4], chunk: &[u8; 64]) {
+        let mut w = [0u32; 16];
+        for i in 0..16 {
+            let o = i * 4;
+            w[i] = u32::from_le_bytes([chunk[o], chunk[o + 1], chunk[o + 2], chunk[o + 3]]);
         }
-        let [mut a, mut b, mut c, mut d] = state;
-        for i in 0..64 {
-            let (f, g) = match i / 16 {
-                0 => ((b & c) | (!b & d), i),
-                1 => ((d & b) | (!d & c), (5 * i + 1) % 16),
-                2 => (b ^ c ^ d, (3 * i + 5) % 16),
-                _ => (c ^ (b | !d), (7 * i) % 16),
+        let [mut a, mut b, mut c, mut d] = *state;
+        macro_rules! r1 {
+            ($a:ident, $b:ident, $c:ident, $d:ident, $k:expr, $s:expr, $i:expr) => {
+                $a = $b.wrapping_add(
+                    $a.wrapping_add(($b & $c) | (!$b & $d))
+                        .wrapping_add(w[$k])
+                        .wrapping_add(K[$i])
+                        .rotate_left($s),
+                );
             };
-            let next = d;
-            d = c;
-            c = b;
-            let sum = a.wrapping_add(f).wrapping_add(k[i]).wrapping_add(words[g]);
-            b = b.wrapping_add(sum.rotate_left(SHIFTS[i]));
-            a = next;
         }
+        macro_rules! r2 {
+            ($a:ident, $b:ident, $c:ident, $d:ident, $k:expr, $s:expr, $i:expr) => {
+                $a = $b.wrapping_add(
+                    $a.wrapping_add(($d & $b) | (!$d & $c))
+                        .wrapping_add(w[$k])
+                        .wrapping_add(K[$i])
+                        .rotate_left($s),
+                );
+            };
+        }
+        macro_rules! r3 {
+            ($a:ident, $b:ident, $c:ident, $d:ident, $k:expr, $s:expr, $i:expr) => {
+                $a = $b.wrapping_add(
+                    $a.wrapping_add($b ^ $c ^ $d)
+                        .wrapping_add(w[$k])
+                        .wrapping_add(K[$i])
+                        .rotate_left($s),
+                );
+            };
+        }
+        macro_rules! r4 {
+            ($a:ident, $b:ident, $c:ident, $d:ident, $k:expr, $s:expr, $i:expr) => {
+                $a = $b.wrapping_add(
+                    $a.wrapping_add($c ^ ($b | !$d))
+                        .wrapping_add(w[$k])
+                        .wrapping_add(K[$i])
+                        .rotate_left($s),
+                );
+            };
+        }
+        r1!(a, b, c, d, 0, 7, 0);   r1!(d, a, b, c, 1, 12, 1);  r1!(c, d, a, b, 2, 17, 2);   r1!(b, c, d, a, 3, 22, 3);
+        r1!(a, b, c, d, 4, 7, 4);   r1!(d, a, b, c, 5, 12, 5);  r1!(c, d, a, b, 6, 17, 6);   r1!(b, c, d, a, 7, 22, 7);
+        r1!(a, b, c, d, 8, 7, 8);   r1!(d, a, b, c, 9, 12, 9);  r1!(c, d, a, b, 10, 17, 10); r1!(b, c, d, a, 11, 22, 11);
+        r1!(a, b, c, d, 12, 7, 12); r1!(d, a, b, c, 13, 12, 13); r1!(c, d, a, b, 14, 17, 14); r1!(b, c, d, a, 15, 22, 15);
+        r2!(a, b, c, d, 1, 5, 16);  r2!(d, a, b, c, 6, 9, 17);  r2!(c, d, a, b, 11, 14, 18); r2!(b, c, d, a, 0, 20, 19);
+        r2!(a, b, c, d, 5, 5, 20);  r2!(d, a, b, c, 10, 9, 21); r2!(c, d, a, b, 15, 14, 22); r2!(b, c, d, a, 4, 20, 23);
+        r2!(a, b, c, d, 9, 5, 24);  r2!(d, a, b, c, 14, 9, 25); r2!(c, d, a, b, 3, 14, 26);  r2!(b, c, d, a, 8, 20, 27);
+        r2!(a, b, c, d, 13, 5, 28); r2!(d, a, b, c, 2, 9, 29);  r2!(c, d, a, b, 7, 14, 30);  r2!(b, c, d, a, 12, 20, 31);
+        r3!(a, b, c, d, 5, 4, 32);  r3!(d, a, b, c, 8, 11, 33); r3!(c, d, a, b, 11, 16, 34); r3!(b, c, d, a, 14, 23, 35);
+        r3!(a, b, c, d, 1, 4, 36);  r3!(d, a, b, c, 4, 11, 37); r3!(c, d, a, b, 7, 16, 38);  r3!(b, c, d, a, 10, 23, 39);
+        r3!(a, b, c, d, 13, 4, 40); r3!(d, a, b, c, 0, 11, 41); r3!(c, d, a, b, 3, 16, 42);  r3!(b, c, d, a, 6, 23, 43);
+        r3!(a, b, c, d, 9, 4, 44);  r3!(d, a, b, c, 12, 11, 45); r3!(c, d, a, b, 15, 16, 46); r3!(b, c, d, a, 2, 23, 47);
+        r4!(a, b, c, d, 0, 6, 48);  r4!(d, a, b, c, 7, 10, 49); r4!(c, d, a, b, 14, 15, 50); r4!(b, c, d, a, 5, 21, 51);
+        r4!(a, b, c, d, 12, 6, 52); r4!(d, a, b, c, 3, 10, 53); r4!(c, d, a, b, 10, 15, 54); r4!(b, c, d, a, 1, 21, 55);
+        r4!(a, b, c, d, 8, 6, 56);  r4!(d, a, b, c, 15, 10, 57); r4!(c, d, a, b, 6, 15, 58);  r4!(b, c, d, a, 13, 21, 59);
+        r4!(a, b, c, d, 4, 6, 60);  r4!(d, a, b, c, 11, 10, 61); r4!(c, d, a, b, 2, 15, 62);  r4!(b, c, d, a, 9, 21, 63);
         state[0] = state[0].wrapping_add(a);
         state[1] = state[1].wrapping_add(b);
         state[2] = state[2].wrapping_add(c);
         state[3] = state[3].wrapping_add(d);
     }
-    hex_bytes(state.iter().flat_map(|word| word.to_le_bytes()))
+
+    let mut state: [u32; 4] = [0x6745_2301, 0xefcd_ab89, 0x98ba_dcfe, 0x1032_5476];
+    let mut chunks = data.chunks_exact(64);
+    for chunk in &mut chunks {
+        compress(&mut state, chunk.try_into().unwrap());
+    }
+    let rem = chunks.remainder();
+    let bit_len = (data.len() as u64).wrapping_mul(8);
+    let mut tail = [0u8; 128];
+    tail[..rem.len()].copy_from_slice(rem);
+    tail[rem.len()] = 0x80;
+    let total_tail = if rem.len() < 56 { 64 } else { 128 };
+    tail[total_tail - 8..total_tail].copy_from_slice(&bit_len.to_le_bytes());
+    compress(&mut state, tail[..64].try_into().unwrap());
+    if total_tail == 128 {
+        compress(&mut state, tail[64..128].try_into().unwrap());
+    }
+    let mut raw = [0u8; 16];
+    for (i, word) in state.iter().enumerate() {
+        raw[i * 4..i * 4 + 4].copy_from_slice(&word.to_le_bytes());
+    }
+    to_hex(&raw)
 }
 
 pub fn sha1(data: &[u8]) -> String {

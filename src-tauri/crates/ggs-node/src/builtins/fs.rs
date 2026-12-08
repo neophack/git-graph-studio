@@ -202,8 +202,32 @@ fn fs_read_file_bytes(
     args: &[JsValue],
     context: &mut Context,
 ) -> JsResult<JsValue> {
+    use boa_engine::builtins::array_buffer::AlignedVec;
+    use std::io::Read;
+
     let path = string_arg(args, 0, context);
-    let bytes = std::fs::read(&path).map_err(|e| io_error(&path, &e))?;
+    let mut file = std::fs::File::open(&path).map_err(|e| io_error(&path, &e))?;
+    let meta_len = file.metadata().map(|m| m.len() as usize).unwrap_or(0);
+    if meta_len > 0 {
+        let mut aligned = AlignedVec::with_capacity(64, meta_len);
+        // SAFETY: we immediately fill `0..meta_len` via `read`, or truncate on short read.
+        unsafe { aligned.set_len(meta_len) };
+        let mut total = 0usize;
+        while total < meta_len {
+            match file.read(&mut aligned[total..]) {
+                Ok(0) => break,
+                Ok(n) => total += n,
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(e) => return Err(io_error(&path, &e)),
+            }
+        }
+        if total < meta_len {
+            aligned.truncate(total);
+        }
+        return JsArrayBuffer::from_byte_block(aligned, context).map(JsValue::from);
+    }
+    let mut bytes = Vec::new();
+    file.read_to_end(&mut bytes).map_err(|e| io_error(&path, &e))?;
     JsArrayBuffer::from_byte_block(crate::byte_block(bytes), context).map(JsValue::from)
 }
 
@@ -257,6 +281,21 @@ fn fs_write_range_bytes(
     Ok(JsValue::from(bytes.len() as f64))
 }
 
+fn write_bytes_creating_parents(path: &str, bytes: &[u8]) -> std::io::Result<()> {
+    match std::fs::write(path, bytes) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            if let Some(parent) = std::path::Path::new(path).parent() {
+                if !parent.as_os_str().is_empty() {
+                    let _ = std::fs::create_dir_all(parent);
+                }
+            }
+            std::fs::write(path, bytes)
+        }
+        Err(e) => Err(e),
+    }
+}
+
 fn fs_write_file_sync(
     _this: &JsValue,
     args: &[JsValue],
@@ -264,14 +303,14 @@ fn fs_write_file_sync(
 ) -> JsResult<JsValue> {
     let path = string_arg(args, 0, context);
     let data = args.get_or_undefined(1).clone();
-    let payload = match bytes_arg(&data, context) {
-        Some(bytes) => bytes,
-        None => string_arg(args, 1, context).into_bytes(),
-    };
-    if let Some(parent) = std::path::Path::new(&path).parent() {
-        let _ = std::fs::create_dir_all(parent);
+    if let Some(res) = with_bytes_arg(&data, context, |bytes| {
+        write_bytes_creating_parents(&path, bytes)
+    }) {
+        res.map_err(|e| io_error(&path, &e))?;
+        return Ok(JsValue::undefined());
     }
-    std::fs::write(&path, payload).map_err(|e| io_error(&path, &e))?;
+    let text_bytes = string_arg(args, 1, context);
+    write_bytes_creating_parents(&path, text_bytes.as_bytes()).map_err(|e| io_error(&path, &e))?;
     Ok(JsValue::undefined())
 }
 
@@ -281,12 +320,11 @@ fn fs_write_file_bytes(
     context: &mut Context,
 ) -> JsResult<JsValue> {
     let path = string_arg(args, 0, context);
-    let bytes = bytes_arg(args.get_or_undefined(1), context)
-        .ok_or_else(|| error("writeFileSyncBytes needs a Buffer or Uint8Array"))?;
-    if let Some(parent) = std::path::Path::new(&path).parent() {
-        let _ = std::fs::create_dir_all(parent);
-    }
-    std::fs::write(&path, bytes).map_err(|e| io_error(&path, &e))?;
+    let res = with_bytes_arg(args.get_or_undefined(1), context, |bytes| {
+        write_bytes_creating_parents(&path, bytes)
+    })
+    .ok_or_else(|| error("writeFileSyncBytes needs a Buffer or Uint8Array"))?;
+    res.map_err(|e| io_error(&path, &e))?;
     Ok(JsValue::undefined())
 }
 
