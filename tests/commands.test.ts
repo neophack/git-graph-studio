@@ -105,7 +105,10 @@ async function bootWithRepo(): Promise<Workbench> {
 }
 
 describe('every command of the workbench', () => {
-	it('runs against the mocked backend without throwing, parking at most on a dismissable overlay', { timeout: 60_000 }, async () => {
+	// 180s: the sweep alone runs ~45s (it waits out every parked command's overlay
+	// rounds), and under the full suite's worker contention — locally and on CI's
+	// shared runners — it crossed the old 60s ceiling and timed out (2026-12-26).
+	it('runs against the mocked backend without throwing, parking at most on a dismissable overlay', { timeout: 180_000 }, async () => {
 		const workbench = await bootWithRepo();
 		expect(workbench.currentRepo).toBe(REPO);
 		expect(workbench.editors.activeView, 'a text editor is active so editor commands are enabled').not.toBeNull();

@@ -48,7 +48,10 @@ fn encoding_bucket(headers: &HeaderMap) -> &'static str {
         .unwrap_or("");
     if accept.split(',').any(|part| part.trim().starts_with("br")) {
         "br"
-    } else if accept.split(',').any(|part| part.trim().starts_with("gzip")) {
+    } else if accept
+        .split(',')
+        .any(|part| part.trim().starts_with("gzip"))
+    {
         "gzip"
     } else {
         "id"
@@ -138,7 +141,14 @@ pub async fn proxy(
     let conditional = headers.contains_key(header::IF_NONE_MATCH)
         || headers.contains_key(header::IF_MODIFIED_SINCE)
         || headers.contains_key(header::RANGE);
-    let cache_key = cache_key_of(&method, &uuid, &rest, &query, conditional, encoding_bucket(&headers));
+    let cache_key = cache_key_of(
+        &method,
+        &uuid,
+        &rest,
+        &query,
+        conditional,
+        encoding_bucket(&headers),
+    );
 
     if let Some(key) = &cache_key {
         if let Some(cached) = hub.cache_get(key) {

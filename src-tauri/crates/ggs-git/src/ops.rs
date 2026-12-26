@@ -2291,7 +2291,10 @@ mod tests {
         .unwrap();
         main.run(&["commit", "-q", "-m", "add sub"]).unwrap();
 
-        let sub_work = Git::new(main.repo.join("deps/sub"));
+        // The submodule's working clone speaks through the scratch's git (the identity
+        // env its config carries): a bare Git::new has none, and a CI runner without a
+        // global git identity refuses the "sub v2" commit below (2026-12-26).
+        let sub_work = scratch.git(&main.repo.join("deps/sub"));
         write(&sub_work, "lib.txt", "dirty\n");
         let list = status(&main).unwrap();
         let entry = list.iter().find(|c| c.path == "deps/sub").unwrap();

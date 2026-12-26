@@ -1668,8 +1668,10 @@ mod tests {
         assert_eq!(header["right"]["binary"], true);
         assert_eq!(header["diff"]["binary"], true);
 
-        // Advance submodule commit in working tree.
-        let sub_work = ggs_git::runner::Git::new(git.repo.join("deps/sub"));
+        // Advance submodule commit in working tree — through the scratch's git, whose
+        // env carries the commit identity: a bare Git::new has none, and a CI runner
+        // without a global git identity refuses the commit (2026-12-26).
+        let sub_work = scratch.git(&git.repo.join("deps/sub"));
         let oid2 = commit(&sub_work, "f.txt", "v2\n", "sub v2");
         let sub_bytes = scm_open_diff_impl(
             &repo,
