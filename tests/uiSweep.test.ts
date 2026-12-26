@@ -525,6 +525,15 @@ function uiSweepIts(): void {
 			dismissOverlays();
 			type(scm.querySelector<HTMLTextAreaElement>('textarea')!, 'sweep commit');
 			await clickAll(scm, '.commit-row .button:not(.more)', count);
+			// The commit's busy state swallows the .more click (the double-click protection),
+			// and a loaded runner may still hold one of the commits above in flight when the
+			// menu is driven — wait for the busy to clear or the click never opens the menu
+			// ("commit actions: no menu opened", 2026-12-26, CI's full-suite load).
+			await until(() => {
+				const more = scm.querySelector<HTMLButtonElement>('.commit-row .more');
+				const commit = scm.querySelector<HTMLElement>('[data-busy-key="commit"]');
+				return !!more && !more.disabled && !commit?.classList.contains('is-busy');
+			});
 			await driveMenu(() => click(scm.querySelector('.commit-row .more')!), count, 'commit actions');
 			// Tree view mode: folders collapse and expand.
 			await commands.execute('workbench.showScm');
