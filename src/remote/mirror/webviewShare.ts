@@ -163,7 +163,8 @@ export class WebviewShare {
 				this.syncAnimations();
 				const text = this.replayer.handle(message);
 				if (message.k === 'copy') this.deps.send({ k: 'clip', to: message.from, w: this.stream, text: text ?? '' });
-				this.recorder.flush();
+				// Bare hover lets the normal batching window coalesce instead of bursting frames.
+				if (!(message.k === 'ptr' && message.ev === 'hover')) this.recorder.flush();
 			}
 		}
 	}

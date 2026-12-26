@@ -15,7 +15,7 @@ import { contextUri, matchingCustomEditors, menuSection, resourceContext } from 
 import { t, tf } from '../../platform/i18n';
 import { coalesced } from '../../platform/coalesce';
 import { transferMenuEntries } from './transfer';
-import { actionButton, basename, confirmDialog, dirname, el, icon, joinPath, liveSidebarTitle, notify, relativeTo, showContextMenu, toPosix, type MenuEntry } from '../../platform/ui/index';
+import { actionButton, basename, confirmDialog, dirname, el, icon, joinPath, liveSidebarTitle, notify, relativeTo, showContextMenu, toPosix, ViewProgressBar, type MenuEntry } from '../../platform/ui/index';
 
 import './explorer.css';
 
@@ -52,8 +52,11 @@ let reconcileDepth = 0;
 export class Explorer {
 	private readonly pane: HTMLElement;
 	private readonly header: HTMLElement;
+	private readonly progress = new ViewProgressBar();
 	private readonly body: HTMLElement;
 	private readonly tree: HTMLElement;
+	private readonly loadingFolders = new Set<string>();
+	private readonly folderLoadToken = new Map<string, number>();
 	private rootPath: string | null = null;
 	/** Every open root: one entry for a plain folder, one per folder of a workspace (M3 3.8).
 	 *  Several roots render a virtual top level - one expandable folder row per root. */
@@ -142,7 +145,7 @@ onModuleAnalysis: ((folders: string[]) => void) | null = null;
 		this.body.tabIndex = 0;
 		this.tree = el('div', 'tree');
 		this.body.appendChild(this.tree);
-		this.pane.append(this.header, this.body);
+		this.pane.append(this.header, this.progress.el, this.body);
 		container.appendChild(this.pane);
 		this.body.addEventListener('contextmenu', (event) => {
 			if ((event.target as HTMLElement).closest('.row')) return;
@@ -196,6 +199,8 @@ onModuleAnalysis: ((folders: string[]) => void) | null = null;
 		this.dirStatus = new Map();
 		this.rowByPath.clear();
 		this.expanded.clear();
+		this.loadingFolders.clear();
+		this.folderLoadToken.clear();
 		this.dirPages.clear(); // the old tree's paging state belongs to the old tree
 		this.clipboard = null; // the clipped entries belonged to the old tree
 		if (rootPath && expanded.length > 0) {
@@ -260,10 +265,12 @@ onModuleAnalysis: ((folders: string[]) => void) | null = null;
 		const inputs = Array.from(this.tree.querySelectorAll<HTMLInputElement>('.inline-input'));
 		const focused = inputs.find((input) => document.activeElement === input) ?? null;
 		reconcileDepth++;
+		const endProgress = this.progress.begin();
 		try {
 			if (this.rootPaths.length > 1) await this.renderRoots();
 			else await this.renderLevel(this.tree, this.rootPath, 0);
 		} finally {
+			endProgress();
 			reconcileDepth--;
 		}
 		for (const input of inputs) {
@@ -366,7 +373,7 @@ onModuleAnalysis: ((folders: string[]) => void) | null = null;
 		const actions = el('div', 'actions', [
 			actionButton('new-file', t('explorer.newFile'), () => void this.createInline(this.targetFolder(), false)),
 			actionButton('new-folder', t('explorer.newFolder'), () => void this.createInline(this.targetFolder(), true)),
-			actionButton('refresh', t('explorer.refresh'), () => void this.refresh()),
+			actionButton('refresh', t('explorer.refresh'), () => this.refresh()),
 			actionButton('collapse-all', t('explorer.collapseAll'), () => this.collapseAll())
 		]);
 		this.header.appendChild(actions);
@@ -567,8 +574,12 @@ onModuleAnalysis: ((folders: string[]) => void) | null = null;
 			row.appendChild(el('span', 'icon', [icon('ellipsis')]));
 			row.appendChild(el('span', 'label'));
 			row.addEventListener('click', () => {
+				if (row!.classList.contains('is-loading')) return;
+				row!.classList.add('is-loading');
+				const glyph = row!.querySelector('.icon .codicon');
+				if (glyph) glyph.className = 'codicon codicon-loading codicon-modifier-spin';
 				const loaded = this.dirPages.get(dirPath)?.entries.length ?? 0;
-				void this.fetchDirPage(dirPath, loaded, DIR_PAGE_SIZE)
+				void this.progress.track(() => this.fetchDirPage(dirPath, loaded, DIR_PAGE_SIZE)
 					.then((page) => {
 						const current = this.dirPages.get(dirPath);
 						// Another load-more (or a refresh) raced ahead: keep whichever saw more.
@@ -577,7 +588,12 @@ onModuleAnalysis: ((folders: string[]) => void) | null = null;
 						}
 						return this.renderLevel(parent, dirPath, depth);
 					})
-					.catch((error) => notify('error', String(error)));
+					.catch((error) => notify('error', String(error)))
+					.finally(() => {
+						row?.classList.remove('is-loading');
+						const g = row?.querySelector('.icon .codicon');
+						if (g) g.className = 'codicon codicon-ellipsis';
+					}));
 			});
 		}
 		parent.appendChild(row); // always last: the reconcile above may have re-appended its rows
@@ -685,7 +701,12 @@ onModuleAnalysis: ((folders: string[]) => void) | null = null;
 		const row = this.rowFor(path);
 		if (!row) return;
 		const expanded = this.expanded.has(path);
-		row.querySelector('.twistie')!.className = `codicon codicon-${expanded ? 'chevron-down' : 'chevron-right'} twistie`;
+		const twistie = row.querySelector('.twistie');
+		if (twistie) {
+			twistie.className = this.loadingFolders.has(path)
+				? 'codicon codicon-loading codicon-modifier-spin twistie'
+				: `codicon codicon-${expanded ? 'chevron-down' : 'chevron-right'} twistie`;
+		}
 		row.querySelector('.icon')!.innerHTML = '';
 		row.querySelector('.icon')!.appendChild(icon(expanded ? 'folder-opened' : 'folder'));
 	}
@@ -695,11 +716,25 @@ onModuleAnalysis: ((folders: string[]) => void) | null = null;
 		if (!row) return;
 		if (this.expanded.has(path)) {
 			this.expanded.delete(path);
+			this.loadingFolders.delete(path);
+			this.folderLoadToken.set(path, (this.folderLoadToken.get(path) ?? 0) + 1);
 			const next = row.nextElementSibling as HTMLElement | null;
 			if (next?.classList.contains('children')) next.remove();
 		} else {
+			if (this.loadingFolders.has(path)) return;
+			const token = (this.folderLoadToken.get(path) ?? 0) + 1;
+			this.folderLoadToken.set(path, token);
 			this.expanded.add(path);
-			await this.renderLevel(this.childrenContainer(row, path), path, Number(row.dataset['depth']) + 1);
+			this.loadingFolders.add(path);
+			this.updateTwistie(path);
+			try {
+				await this.renderLevel(this.childrenContainer(row, path), path, Number(row.dataset['depth']) + 1);
+			} finally {
+				if (this.folderLoadToken.get(path) === token) {
+					this.loadingFolders.delete(path);
+				}
+			}
+			if (this.folderLoadToken.get(path) !== token) return;
 		}
 		this.updateTwistie(path);
 		this.onExpandedChange?.();
@@ -921,7 +956,7 @@ onModuleAnalysis: ((folders: string[]) => void) | null = null;
 		if (paths.length === 0) return true;
 		let landed: string[] = [];
 		try {
-			landed = await copyInto(paths, folder);
+			landed = await this.progress.track(() => copyInto(paths, folder));
 		} catch (error) {
 			notify('error', String(error));
 			return true;
@@ -1225,7 +1260,9 @@ onModuleAnalysis: ((folders: string[]) => void) | null = null;
 			? await confirmDialog(tf('explorer.deletePermanentConfirm', what), t('explorer.deletePermanentButton'))
 			: await confirmDialog(tf('explorer.deleteConfirm', what, restorable), t('explorer.deleteRecycleButton'));
 		if (!confirmed) return;
-		for (const target of deletable) await this.deleteConfirmed(target, permanent);
+		await this.progress.track(async () => {
+			for (const target of deletable) await this.deleteConfirmed(target, permanent);
+		});
 		await this.refresh();
 	}
 
@@ -1291,7 +1328,9 @@ onModuleAnalysis: ((folders: string[]) => void) | null = null;
 		if (!clipped || !this.rootPath) return;
 		let landed: string[] = [];
 		try {
-			landed = (clipped.cut ? await pasteMove(clipped.paths, folder) : await pasteCopy(clipped.paths, folder)) ?? [];
+			landed = await this.progress.track(async () =>
+				(clipped.cut ? await pasteMove(clipped.paths, folder) : await pasteCopy(clipped.paths, folder)) ?? []
+			);
 		} catch (error) {
 			notify('error', String(error));
 			return;
@@ -1319,9 +1358,11 @@ onModuleAnalysis: ((folders: string[]) => void) | null = null;
 		if (groups.size === 0) return;
 		let landed: string[] = [];
 		try {
-			for (const [parent, entries] of groups) {
-				landed = landed.concat((await pasteCopy(entries, parent)) ?? []);
-			}
+			await this.progress.track(async () => {
+				for (const [parent, entries] of groups) {
+					landed = landed.concat((await pasteCopy(entries, parent)) ?? []);
+				}
+			});
 		} catch (error) {
 			notify('error', String(error));
 			return;

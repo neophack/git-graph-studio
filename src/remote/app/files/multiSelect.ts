@@ -6,6 +6,7 @@
 // explorer's copy pair (Copy Path / Copy Relative Path, one path a line when several are
 // marked). The list renders the marks: this module owns the STATE and the bars.
 import { el, notify, confirmDialog, relativeTo } from '../../../platform/ui';
+import { hook } from '../../../platform/hooks';
 import { deletePath, renamePath } from '../../../platform/ipc/fs';
 import { t, tf, trText } from '../../../platform/i18n';
 import { downloadManyTo, downloadTo } from '../../../features/explorer';
@@ -31,15 +32,19 @@ export function createMultiSelect(hooks: MultiSelectHooks) {
 	/** The two bars; built once, shown while the selection is on. */
 	const countBar = el('div', 'ggs-select-bar');
 	const actionBar = el('div', 'ggs-select-actions');
+	countBar.hidden = true;
+	actionBar.hidden = true;
 	let countText = el('span', 'count');
 	let renamed = false;
 
 	function syncBars(): void {
 		if (!active) {
-			countBar.remove();
-			actionBar.remove();
+			countBar.hidden = true;
+			actionBar.hidden = true;
 			return;
 		}
+		countBar.hidden = false;
+		actionBar.hidden = false;
 		countText.textContent = tf('remote.files.selected', selected.size);
 		countBar.replaceChildren(
 			countText,
@@ -51,18 +56,16 @@ export function createMultiSelect(hooks: MultiSelectHooks) {
 			barButton(t('transfer.cancel'), () => clear())
 		);
 		const single = selected.size === 1 ? [...selected][0] : null;
+		const canTransfer = hook('transferWire') !== null;
+		const renameBtn = barButton(t('remote.files.rename'), () => single && void rename(single));
+		renameBtn.disabled = single === null;
 		actionBar.replaceChildren(
-			barButton(t('remote.files.download'), () => void download()),
+			...(canTransfer ? [barButton(t('remote.files.download'), () => void download())] : []),
 			barButton(t('remote.files.delete'), () => void remove()),
-			barButton(t('remote.files.rename'), () => single && void rename(single)),
+			renameBtn,
 			barButton(t('remote.files.copyPath'), () => void copyAll()),
-			// The sheet rows resolve labels through trText; these bare buttons spell it
-			// themselves — the literal is the desktop explorer's own menu label, and the
-			// zh-cn text table already carries its translation.
 			barButton(trText('Copy Relative Path'), () => void copyAll(true))
 		);
-		// Rename reads one selection only (§6.1): the button stays disabled otherwise.
-		(actionBar.children[2] as HTMLButtonElement).disabled = single === null;
 	}
 
 	function barButton(label: string, onTap: () => void, extraClass = ''): HTMLButtonElement {

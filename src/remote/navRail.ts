@@ -182,6 +182,9 @@ function syncButtons(bar: HTMLElement, onTap: (page: PageId) => void, menu: HTML
 		foot.className = 'ggs-rail-foot';
 		if (actions) foot.appendChild(actions);
 		if (back) foot.appendChild(back);
+		// Preserve desktop Device Mode's window controls across rail rebuilds.
+		const winControls = bar.querySelector<HTMLElement>('.window-controls');
+		if (winControls) foot.appendChild(winControls);
 		bar.replaceChildren(body, foot);
 	}
 	syncRail(bar);

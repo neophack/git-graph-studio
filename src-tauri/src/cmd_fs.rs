@@ -5,7 +5,8 @@
 use ggs_fs::*;
 use ggs_fs::{cached_file_list, walk_files};
 use ggs_git::revision::{
-    parse_status_branch, repo_folder_name, revision_file_bytes, write_temp_blob, HeadInfo,
+    parse_status_branch, repo_folder_name, revision_entry, revision_file_bytes,
+    working_submodule_text, write_temp_blob, HeadInfo, RevisionContent,
 };
 
 use serde::Serialize;
@@ -314,10 +315,29 @@ pub async fn write_file(
 /// finally Windows-1252), so a mixed-encoding diff does not show replacement characters
 /// on one side. A path absent at the revision keeps the "does not exist" error the
 /// editors' missing-side handling keys off.
+fn validate_repo_rel_path(path: &str) -> Result<&Path, String> {
+    let rel = Path::new(path);
+    if rel.is_absolute()
+        || rel
+            .components()
+            .any(|c| matches!(c, std::path::Component::ParentDir))
+    {
+        return Err(format!("{path}: invalid repository-relative path"));
+    }
+    Ok(rel)
+}
+
 fn revision_file_contents(git: &Git, revision: &str, path: &str) -> Result<FileContents, String> {
-    match revision_file_bytes(git, revision, path)? {
-        None => Err(format!("The file \"{path}\" does not exist in {revision}")),
-        Some(bytes) => Ok(decode(bytes, None)),
+    match revision_entry(git, revision, path)? {
+        RevisionContent::Missing => Err(format!("The file \"{path}\" does not exist in {revision}")),
+        RevisionContent::Blob(bytes) => Ok(decode(bytes, None)),
+        RevisionContent::Submodule(text) => Ok(FileContents {
+            size: text.len() as u64,
+            contents: Some(text),
+            binary: false,
+            encoding: "utf8".to_owned(),
+            eol: "lf".to_owned(),
+        }),
     }
 }
 
@@ -333,16 +353,31 @@ pub async fn read_file_at(
 ) -> Result<FileContents, String> {
     // The repository the revision belongs to rides with the request (a diff opened from a
     // submodule's commit reads that submodule); the shell's own reads name none and get the
-    // open repository.
+    // open repository. Empty string is normalized to None so main-repo callers never fail.
     let repo_path = repo
+        .filter(|r| !r.is_empty())
         .or_else(|| roots.inner().first())
         .ok_or_else(|| "No repository is open".to_string())?;
     if revision == "*" {
-        return read_file(
-            Path::new(&repo_path).join(&path).display().to_string(),
-            None,
-        )
-        .await;
+        let rel = validate_repo_rel_path(&path)?;
+        let full = Path::new(&repo_path).join(rel);
+        if full.is_dir() {
+            let rp = repo_path.clone();
+            let p = path.clone();
+            return tauri::async_runtime::spawn_blocking(move || match working_submodule_text(&rp, &p)? {
+                Some(text) => Ok(FileContents {
+                    size: text.len() as u64,
+                    contents: Some(text),
+                    binary: false,
+                    encoding: "utf8".to_owned(),
+                    eol: "lf".to_owned(),
+                }),
+                None => Err(format!("{p}: is a directory")),
+            })
+            .await
+            .map_err(|e| e.to_string())?;
+        }
+        return read_file(full.display().to_string(), None).await;
     }
     let (rev, file_path) = (revision.clone(), path.clone());
     tauri::async_runtime::spawn_blocking(move || {
@@ -366,11 +401,16 @@ pub async fn materialize_revision_file(
     path: String,
     repo: Option<String>,
 ) -> Result<String, String> {
+    if revision.is_empty() {
+        return write_temp_blob(&path, &[]);
+    }
     let repo_path = repo
+        .filter(|r| !r.is_empty())
         .or_else(|| roots.inner().first())
         .ok_or_else(|| "No repository is open".to_string())?;
     if revision == "*" {
-        let full = Path::new(&repo_path).join(&path);
+        let rel = validate_repo_rel_path(&path)?;
+        let full = Path::new(&repo_path).join(rel);
         if full.is_file() {
             return Ok(full.display().to_string());
         }
@@ -1496,6 +1536,31 @@ mod revision_read_tests {
             Ok(_) => panic!("a missing path must not answer contents"),
         };
         assert!(error.contains("does not exist in HEAD"), "{error}");
+    }
+
+    #[test]
+    fn a_submodule_at_a_revision_returns_subproject_commit_text() {
+        let scratch = Scratch::new("read-file-at-submodule");
+        let sub_src = scratch.repo("subsrc");
+        let oid = commit(&sub_src, "a.txt", "v1\n", "sub v1");
+        let git = scratch.repo("repo");
+        git.run(&[
+            "-c",
+            "protocol.file.allow=always",
+            "submodule",
+            "add",
+            &sub_src.repo.display().to_string(),
+            "deps/sub",
+        ])
+        .unwrap();
+        git.run(&["commit", "-q", "-m", "add sub"]).unwrap();
+
+        let contents = revision_file_contents(&git, "HEAD", "deps/sub").unwrap();
+        assert!(!contents.binary);
+        assert_eq!(
+            contents.contents.as_deref(),
+            Some(format!("Subproject commit {oid}\n").as_str())
+        );
     }
 }
 

@@ -5,6 +5,9 @@
 
 import { extReadFileBase64 } from './ipc/ext';
 import { imageMime } from './markdown';
+import { hook } from './hooks';
+
+const MAX_DATA_URL_CACHE = 256;
 
 /** An extension package file's image MIME type: the shared table (markdown.ts), with the
  *  jpeg fallback an extension's odd-named icon file still needs to embed as a data URL. */
@@ -15,15 +18,30 @@ export function extImageMime(path: string): string {
 /** Cached base64 reads of a file inside an installed extension, as a data URL. */
 const dataUrlCache = new Map<string, Promise<string | null>>();
 
-/** An extension file as a data URL (icons and README images cross the bridge this way), or null
- *  when the file cannot be read. Cached per extension id + path. */
+/** An extension file as a data URL (or HTTP ggs:// asset URL on remote sessions so icons
+ *  ride HTTP caching + brotli/gzip instead of WS base64 JSON), or null when unreadable. */
 export function extFileDataUrl(extId: string, relPath: string): Promise<string | null> {
 	const key = `${extId}:${relPath}`;
 	let pending = dataUrlCache.get(key);
 	if (!pending) {
+		if (hook('session').remote()) {
+			const clean = relPath.replace(/^\/+/, '');
+			const url = hook('assetUrl')(`${extId}/${clean}`, 'ggs');
+			if (url && !url.startsWith('data:')) {
+				return Promise.resolve(url);
+			}
+		}
 		pending = extReadFileBase64(extId, relPath)
 			.then((base64) => `data:${extImageMime(relPath)};base64,${base64}`)
-			.catch(() => null);
+			.catch(() => {
+				// Do not permanently cache transient failures.
+				dataUrlCache.delete(key);
+				return null;
+			});
+		if (dataUrlCache.size >= MAX_DATA_URL_CACHE) {
+			const oldest = dataUrlCache.keys().next().value;
+			if (oldest !== undefined) dataUrlCache.delete(oldest);
+		}
 		dataUrlCache.set(key, pending);
 	}
 	return pending;

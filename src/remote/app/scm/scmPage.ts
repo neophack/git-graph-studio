@@ -19,7 +19,7 @@
 // collapsed groups, sort), so a device-class switch is seamless by construction: the wide
 // form's classic view and this page are two renderings of the same repository state, and
 // the switch re-renders both once.
-import { basename, closeRevealedRow, el, icon, toPosix, swipeReveal, type MenuEntry, type RevealAction } from '../../../platform/ui';
+import { applyBusyState, basename, closeRevealedRow, el, icon, toPosix, swipeReveal, ViewProgressBar, withBusyButton, type MenuEntry, type RevealAction } from '../../../platform/ui';
 import { t, tf } from '../../../platform/i18n';
 import { fileIcon, fileIconColor } from '../../../platform/fileIcons';
 import { currentWorkbench } from '../../../workbench';
@@ -111,6 +111,7 @@ export function installScmPage(): void {
 	});
 
 	const page = el('div', 'ggs-scm-page');
+	const progress = new ViewProgressBar();
 	const scroll = el('div', 'ggs-scm-scroll');
 	const shell = workbench;
 
@@ -182,21 +183,23 @@ export function installScmPage(): void {
 		commitButton.disabled = false;
 		if (action === 'commit') {
 			commitButton.append(icon('check'), t('remote.scm.commit'));
-			commitButton.onclick = () => void scm.commit();
+			commitButton.onclick = () => void withBusyButton(commitButton, () => progress.track(() => scm.commit()));
 		} else if (action === 'publish') {
 			commitButton.append(icon('cloud-upload'), t('remote.scm.publish'));
-			commitButton.onclick = () => void scm.run('scm_push', { remote: null, setUpstream: true, force: false });
+			commitButton.onclick = () => void withBusyButton(commitButton, () => progress.track(() => scm.run('scm_push', { remote: null, setUpstream: true, force: false }, ['commit'])));
 		} else if (action === 'push') {
 			commitButton.append(icon('cloud-upload'), tf('remote.scm.pushN', scm.ahead));
 			commitButton.title = `${scm.upstream ?? ''}`;
-			commitButton.onclick = () => void scm.run('scm_push', { remote: null, setUpstream: false, force: false });
+			commitButton.onclick = () => void withBusyButton(commitButton, () => progress.track(() => scm.run('scm_push', { remote: null, setUpstream: false, force: false }, ['commit'])));
 		} else if (action === 'sync') {
 			commitButton.append(icon('sync'), t('remote.scm.sync'));
-			commitButton.onclick = () => void scm.run('scm_sync', { rebase: false });
+			commitButton.onclick = () => void withBusyButton(commitButton, () => progress.track(() => scm.run('scm_sync', { rebase: false }, ['commit'])));
 		} else {
 			commitButton.append(icon('check'), t('remote.scm.commit'));
 			commitButton.disabled = true;
 		}
+		if (scm.busy.isBusy('commit')) applyBusyState(commitButton, true);
+		commitMore.disabled = scm.busy.isBusy('commit');
 		commitMore.hidden = action !== 'commit';
 	}
 
@@ -224,7 +227,7 @@ export function installScmPage(): void {
 		}
 		const entries: MenuEntry[] = [
 			{ label: t('remote.scm.openChanges'), run: () => (sub ? scm.subOpenChange(sub, file, key, letter) : scm.openChange(file, key, letter)) },
-			{ label: t('remote.scm.openFile'), run: open }
+			...(file.submodule ? [] : [{ label: t('remote.scm.openFile'), run: open }])
 		];
 		if (key === 'changes') {
 			entries.push('separator', { label: t('remote.scm.stage'), run: stage }, { label: t('remote.scm.discard'), run: discard });
@@ -240,8 +243,8 @@ export function installScmPage(): void {
 		const posix = toPosix(file.path);
 		const name = basename(posix);
 		const dir = posix.slice(0, Math.max(0, posix.length - name.length - 1));
-		const glyph = icon(fileIcon(name));
-		glyph.style.color = fileIconColor(name) ?? '';
+		const glyph = file.submodule ? icon('file-submodule') : icon(fileIcon(name));
+		if (!file.submodule) glyph.style.color = fileIconColor(name) ?? '';
 		const more = el('button', 'ggs-scm-rowmore', [icon('ellipsis')]);
 		more.type = 'button';
 		more.title = t('remote.scm.rowMenu');
@@ -289,28 +292,35 @@ export function installScmPage(): void {
 	};
 
 	function groupActions(key: ScmGroup, files: ScmChange[], sub?: SubRepoState): HTMLElement[] {
-		const button = (iconName: string, label: string, run: () => void): HTMLButtonElement => {
+		const button = (iconName: string, label: string, busyKey: string, run: () => Promise<void>): HTMLButtonElement => {
 			const node = el('button', 'ggs-scm-groupbtn', [icon(iconName)]);
 			node.type = 'button';
 			node.title = label;
+			node.dataset.busyKey = busyKey;
 			node.setAttribute('aria-label', label);
+			if (scm.busy.isBusy(busyKey)) applyBusyState(node, true);
 			node.addEventListener('click', (event) => {
 				event.stopPropagation();
-				run();
+				void withBusyButton(node, () => progress.track(run));
 			});
 			return node;
 		};
+		const prefix = sub ? `sub:${sub.repoPath}:` : '';
 		if (key === 'merge') {
-			return [button('add', t('remote.scm.stageResolved'), () => sub
-				? void scm.subRun(sub, 'git_stage', { paths: files.map((change) => change.path) })
-				: void scm.run('git_stage', { paths: files.map((change) => change.path) }))];
+			const k = `${prefix}group:merge:stage-all`;
+			return [button('add', t('remote.scm.stageResolved'), k, () => sub
+				? scm.subRun(sub, 'git_stage', { paths: files.map((change) => change.path) }, [k])
+				: scm.run('git_stage', { paths: files.map((change) => change.path) }, [k]))];
 		}
 		if (key === 'staged') {
-			return [button('remove', t('remote.scm.unstageAll'), () => sub ? void scm.subRun(sub, 'git_unstage_all') : void scm.run('git_unstage_all'))];
+			const k = `${prefix}group:staged:unstage-all`;
+			return [button('remove', t('remote.scm.unstageAll'), k, () => sub ? scm.subRun(sub, 'git_unstage_all', {}, [k]) : scm.run('git_unstage_all', {}, [k]))];
 		}
+		const dk = `${prefix}group:changes:discard-all`;
+		const sk = `${prefix}group:changes:stage-all`;
 		return [
-			button('discard', t('remote.scm.discardAll'), () => sub ? void scm.subDiscardAll(sub) : void scm.discardAll()),
-			button('add', t('remote.scm.stageAll'), () => sub ? void scm.subRun(sub, 'git_stage_all') : void scm.run('git_stage_all'))
+			button('discard', t('remote.scm.discardAll'), dk, () => sub ? scm.subDiscardAll(sub, [dk]) : scm.discardAll([dk])),
+			button('add', t('remote.scm.stageAll'), sk, () => sub ? scm.subRun(sub, 'git_stage_all', {}, [sk]) : scm.run('git_stage_all', {}, [sk]))
 		];
 	}
 
@@ -456,7 +466,7 @@ export function installScmPage(): void {
 		}
 	}
 
-	page.append(commitCard, scroll);
+	page.append(progress.el, commitCard, scroll);
 	view.appendChild(page);
 	render();
 }

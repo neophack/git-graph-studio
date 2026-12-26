@@ -31,4 +31,6 @@ export function setDataSaver(on: boolean): void {
 		/* storage unavailable */
 	}
 	document.documentElement.toggleAttribute('data-data-saver', on);
+	const env = (globalThis as { __GGS_REMOTE__?: { transport?: { setDataSaver?: (enabled: boolean) => void } } }).__GGS_REMOTE__;
+	env?.transport?.setDataSaver?.(on);
 }

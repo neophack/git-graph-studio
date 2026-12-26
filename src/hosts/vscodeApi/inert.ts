@@ -1083,11 +1083,7 @@ export function buildAuthentication(): Record<string, unknown> {
 /* ---------- Localization API (`vscode.l10n`) ---------- */
 
 export function buildL10n(s?: ShimState): Record<string, unknown> {
-	const l10nDir = typeof s?.ctx.packageJSON?.l10n === 'string' ? s.ctx.packageJSON.l10n : undefined;
 	const bundle: Record<string, string> | undefined = (s?.ctx as { l10nBundle?: Record<string, string> } | undefined)?.l10nBundle;
-	const uri = l10nDir && s?.ctx.extensionPath
-		? Uri.file(`${s.ctx.extensionPath.replace(/[\\/]+$/, '')}/${l10nDir.replace(/^\.?[\\/]/, '')}/bundle.l10n.json`)
-		: undefined;
 
 	return {
 		/** `t(message, ...args)`, `t(message, { named })` and the `{ message, args }` form. */
@@ -1106,7 +1102,13 @@ export function buildL10n(s?: ShimState): Record<string, unknown> {
 			return text;
 		},
 		bundle,
-		uri
+		get uri(): Uri | undefined {
+			const dir = typeof s?.ctx.packageJSON?.l10n === 'string' ? s.ctx.packageJSON.l10n : undefined;
+			if (!dir || !s?.ctx.extensionPath) return undefined;
+			const lang = (s.ctx.language || '').trim();
+			const file = lang && !/^en(-us)?$/i.test(lang) ? `bundle.l10n.${lang.toLowerCase()}.json` : 'bundle.l10n.json';
+			return Uri.file(`${s.ctx.extensionPath.replace(/[\\/]+$/, '')}/${dir.replace(/^\.?[\\/]/, '')}/${file}`);
+		}
 	};
 }
 

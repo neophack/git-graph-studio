@@ -315,7 +315,9 @@ export function createEditorEmptyState(): HTMLElement {
 		const tab = activeTab();
 		// The device's recents follow the tab that is being looked at, wherever the page is.
 		if (tab?.dataset.kind === 'file' && tab.title) rememberRecent(tab.title);
-		const show = currentPage() === 'editor' && (editorPlaceholderShown() || !tab || Boolean(launcherForTab(tab)));
+		const show = document.documentElement.hasAttribute('data-page-stack')
+			&& currentPage() === 'editor'
+			&& (editorPlaceholderShown() || !tab || Boolean(launcherForTab(tab)));
 		pane.hidden = !show;
 		if (!show) return;
 		subtitle.textContent = workspaceName();

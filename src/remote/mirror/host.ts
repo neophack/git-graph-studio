@@ -173,8 +173,8 @@ export class MirrorHost {
 				this.touch(message.from);
 				const text = this.replayer.handle(message);
 				if (message.k === 'copy') this.deps.send({ k: 'clip', to: message.from, text: text ?? '' });
-				// Input changes the page: the next batch should not wait out the throttle.
-				this.recorder.flush();
+				// Input changes the page: the next batch should not wait out the throttle (except bare hover).
+				if (!(message.k === 'ptr' && message.ev === 'hover')) this.recorder.flush();
 			}
 		}
 	}

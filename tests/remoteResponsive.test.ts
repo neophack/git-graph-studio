@@ -1770,6 +1770,27 @@ describe('the device classifier (§4.1)', () => {
 		expect(overrideClass('nope', 390, 844)).toBeNull();
 		expect(settleDeviceClass('phone-portrait', 1440, 800, false, { w: 390, h: 844 }, false, 'phone')).toBe('phone-landscape');
 	});
+
+	it('commits pure same-form-factor tablet orientation flips immediately', () => {
+		// iPad portrait ↔ landscape
+		expect(settleDeviceClass('tablet-portrait', 1024, 768, true, { w: 768, h: 1024 }, false, null)).toBe('tablet-landscape');
+		expect(settleDeviceClass('tablet-landscape', 768, 1024, true, { w: 1024, h: 768 }, false, null)).toBe('tablet-portrait');
+		// iPad Pro portrait ↔ landscape
+		expect(settleDeviceClass('tablet-portrait', 1366, 1024, true, { w: 1024, h: 1366 }, false, null)).toBe('tablet-landscape');
+		expect(settleDeviceClass('tablet-landscape', 1024, 1366, true, { w: 1366, h: 1024 }, false, null)).toBe('tablet-portrait');
+	});
+
+	it('uses touch vs desktop hysteresis bands', () => {
+		// Touch boundary near 500 and 1100 (short edge) — desktop 600 / 1024 edges do not trap touch
+		expect(withinHysteresis('phone-portrait', 512, 900, true)).toBe(true);
+		expect(withinHysteresis('tablet-portrait', 1090, 1200, true)).toBe(true);
+		expect(withinHysteresis('tablet-portrait', 1024, 1200, true)).toBe(false);
+		expect(withinHysteresis('tablet-portrait', 610, 900, true)).toBe(false);
+		// Desktop boundary near 600 and 1024 (width or short edge)
+		expect(withinHysteresis('desktop', 1010, 800, false)).toBe(true);
+		expect(withinHysteresis('tablet-portrait', 610, 900, false)).toBe(true);
+		expect(withinHysteresis('tablet-portrait', 750, 900, false)).toBe(false);
+	});
 });
 
 // The display language follows the remote shell (the owner's 2026-10-16 direction: the

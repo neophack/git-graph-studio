@@ -21,7 +21,7 @@ import { t, tf } from '../../platform/i18n';
 import { queryHasUppercase } from '../../platform/find/findOptions';
 import { FindHistory, HistoryRecall, recallKey } from '../../platform/find/findHistory';
 import { settings } from '../../platform/settings';
-import { actionButton, basename, confirmDialog, dirname, el, icon, liveSidebarTitle, notify, showContextMenu, type MenuEntry } from '../../platform/ui/index';
+import { actionButton, basename, confirmDialog, dirname, el, icon, liveSidebarTitle, notify, showContextMenu, withBusyButton, type MenuEntry } from '../../platform/ui/index';
 
 import './searchView.css';
 
@@ -179,7 +179,7 @@ export class SearchView {
 		this.replaceInput = el('input', 'input');
 		this.includeInput = this.makeFilterInput('search.include.placeholder', 'include', this.includeRecall);
 		this.excludeInput = this.makeFilterInput('search.exclude.placeholder', 'exclude', this.excludeRecall);
-		this.replaceAllButton = actionButton('replace-all', 'Replace All', () => void this.replaceAll());
+		this.replaceAllButton = actionButton('replace-all', 'Replace All', () => this.replaceAll());
 		this.progress = el('div', 'search-progress');
 		this.messageArea = el('div', 'search-messages');
 		this.list = el('div', 'pane-body search-results');
@@ -264,7 +264,7 @@ export class SearchView {
 		// VS Code's title actions exactly: refresh, clear, collapse all (its tree collapses
 		// in place and offers no expand-all).
 		this.title.appendChild(el('div', 'actions', [
-			actionButton('refresh', 'Refresh Search', () => void this.runSearch()),
+			actionButton('refresh', 'Refresh Search', () => this.runSearch()),
 			actionButton('clear-all', 'Clear Search Results', () => this.clear()),
 			actionButton('collapse-all', 'Collapse All', () => this.setAllCollapsed(true))
 		]));
@@ -852,11 +852,14 @@ export class SearchView {
 		await this.flushPendingSearch();
 		if (this.results.indexOf(file) === -1) return;
 		if (!(await this.confirmDirtyTargets(this.dirtyTargets([file])))) return;
+		this.progress.classList.add('running');
 		try {
 			await replaceInFiles(this.matcher(), this.replacement, file.root, [file.path]);
 			await this.runSearch();
 		} catch (error) {
 			notify('error', String(error));
+		} finally {
+			this.progress.classList.toggle('running', this.searching);
 		}
 	}
 
@@ -889,6 +892,7 @@ export class SearchView {
 			t('search.replaceAll.confirmButton')
 		);
 		if (!confirmed) return;
+		this.progress.classList.add('running');
 		try {
 			let files = 0;
 			let replacements = 0;
@@ -906,6 +910,8 @@ export class SearchView {
 		} catch (error) {
 			notify('error', String(error));
 			return;
+		} finally {
+			this.progress.classList.toggle('running', this.searching);
 		}
 		await this.runSearch();
 	}
@@ -1001,7 +1007,7 @@ export class SearchView {
 		fileReplace.addEventListener('click', (event) => {
 			event.preventDefault();
 			event.stopPropagation();
-			void this.replaceFileAll(file);
+			void withBusyButton(fileReplace, () => this.replaceFileAll(file));
 		});
 		const head = el('div', 'row search-file-head', [
 			icon(collapsed ? 'chevron-right' : 'chevron-down', 'twistie'),
@@ -1053,7 +1059,7 @@ export class SearchView {
 			replaceButton.addEventListener('click', (event) => {
 				event.preventDefault();
 				event.stopPropagation();
-				void this.replaceOne(file, match);
+				void withBusyButton(replaceButton, () => this.replaceOne(file, match));
 			});
 			line.appendChild(replaceButton);
 		}

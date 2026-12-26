@@ -188,20 +188,33 @@ async function fetchOne(spec, { base, cacheDir, targetPlatform, ttlHours, requir
 }
 
 async function lookup(base, spec, targetPlatform) {
-	const response = await fetch(`${base}/api/${spec.namespace}/${spec.name}`, {
-		signal: AbortSignal.timeout(30_000)
-	});
-	if (!response.ok) throw new Error(`registry answered ${response.status}`);
-	const entry = await response.json();
-	if (entry.downloadable === false) throw new Error('the registry entry is not downloadable');
-	const downloads = entry.downloads ?? {};
-	const url = downloads[targetPlatform] ?? downloads.universal;
-	if (!url) {
-		throw new Error(
-			`no ${targetPlatform}${downloads.universal ? '' : ' or universal'} build of ${spec.namespace}.${spec.name}`
-		);
+	// Query platform-specific endpoint first (matches gallery.rs): Open VSX's bare
+	// `/api/{ns}/{name}` returns whichever platform was published last and can miss
+	// the requested architecture or report a stale version.
+	const candidates = [
+		`${base}/api/${spec.namespace}/${spec.name}/${targetPlatform}`,
+		`${base}/api/${spec.namespace}/${spec.name}/universal`,
+		`${base}/api/${spec.namespace}/${spec.name}`
+	];
+	let lastErr = 'no matching registry entry';
+	for (const endpoint of candidates) {
+		const response = await fetch(endpoint, { signal: AbortSignal.timeout(30_000) });
+		if (response.status === 404) {
+			lastErr = `registry answered 404 at ${endpoint}`;
+			continue;
+		}
+		if (!response.ok) throw new Error(`registry answered ${response.status}`);
+		const entry = await response.json();
+		if (entry.downloadable === false) throw new Error('the registry entry is not downloadable');
+		const downloads = entry.downloads ?? {};
+		const url = downloads[targetPlatform] ?? downloads.universal ?? entry.files?.download;
+		if (!url) {
+			lastErr = `no ${targetPlatform} or universal build of ${spec.namespace}.${spec.name}`;
+			continue;
+		}
+		return { id: `${spec.namespace}.${spec.name}`, version: entry.version, url };
 	}
-	return { id: `${spec.namespace}.${spec.name}`, version: entry.version, url };
+	throw new Error(lastErr);
 }
 
 /* The download's budget is the connection's liveliness, not a total wall clock:

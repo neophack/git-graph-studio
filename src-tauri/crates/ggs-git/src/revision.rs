@@ -34,6 +34,119 @@ pub fn revision_file_bytes(
     Ok(Some(output.stdout))
 }
 
+/// What sits at `<revision>:<path>`: nothing, a regular blob, or a gitlink submodule
+/// rendered as VS Code / git's standard `Subproject commit <oid>\n` text.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RevisionContent {
+    Missing,
+    Blob(Vec<u8>),
+    Submodule(String),
+}
+
+/// Read a path at `revision` (or `:index`), falling back to gitlink mode `160000`
+/// lookup when `cat-file blob` does not find a blob.
+pub fn revision_entry(
+    git: &Git,
+    revision: &str,
+    path: &str,
+) -> Result<RevisionContent, String> {
+    if let Some(bytes) = revision_file_bytes(git, revision, path)? {
+        return Ok(RevisionContent::Blob(bytes));
+    }
+    if revision == ":index" {
+        if let Ok(out) = git.output(&["ls-files", "--stage", "--", path]) {
+            let mut fallback: Option<String> = None;
+            for line in out.lines() {
+                let Some((meta, _)) = line.split_once('\t') else {
+                    continue;
+                };
+                let parts: Vec<&str> = meta.split_whitespace().collect();
+                if parts.len() >= 3 && parts[0] == "160000" {
+                    let text = format!("Subproject commit {}\n", parts[1]);
+                    if parts[2] == "0" {
+                        return Ok(RevisionContent::Submodule(text));
+                    }
+                    if fallback.is_none() {
+                        fallback = Some(text);
+                    }
+                }
+            }
+            if let Some(text) = fallback {
+                return Ok(RevisionContent::Submodule(text));
+            }
+        }
+    } else if !revision.is_empty() {
+        if let Ok(out) = git.output(&["ls-tree", revision, "--", path]) {
+            for line in out.lines() {
+                let Some((meta, _)) = line.split_once('\t') else {
+                    continue;
+                };
+                let parts: Vec<&str> = meta.split_whitespace().collect();
+                if parts.len() >= 3 && parts[0] == "160000" {
+                    return Ok(RevisionContent::Submodule(format!(
+                        "Subproject commit {}\n",
+                        parts[2]
+                    )));
+                }
+            }
+        }
+    }
+    Ok(RevisionContent::Missing)
+}
+
+fn is_gitlink_in_repo(repo_path: &str, rel_path: &str) -> bool {
+    let git = Git::new(repo_path);
+    if let Ok(out) = git.output(&["ls-files", "--stage", "--", rel_path]) {
+        if out
+            .lines()
+            .any(|line| line.starts_with("160000 "))
+        {
+            return true;
+        }
+    }
+    if let Ok(out) = git.output(&["ls-tree", "HEAD", "--", rel_path]) {
+        if out
+            .lines()
+            .any(|line| line.starts_with("160000 "))
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// Resolve a working-tree directory that represents a submodule (gitlink) into git's
+/// standard `Subproject commit <oid>[-dirty]\n` representation. Returns `Ok(None)` when
+/// the path is not a directory or not a submodule.
+pub fn working_submodule_text(repo_path: &str, rel_path: &str) -> Result<Option<String>, String> {
+    let full = Path::new(repo_path).join(rel_path);
+    if !full.is_dir() {
+        return Ok(None);
+    }
+    let has_git = full.join(".git").exists();
+    if !has_git && !is_gitlink_in_repo(repo_path, rel_path) {
+        return Ok(None);
+    }
+    if !has_git {
+        return Ok(Some("Subproject commit (uninitialized)\n".to_owned()));
+    }
+    let sub_git = Git::new(&full);
+    let oid = sub_git
+        .output(&["rev-parse", "HEAD"])
+        .map(|s| s.trim().to_owned())
+        .ok()
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "(unborn)".to_owned());
+    let dirty = sub_git
+        .output(&["status", "--porcelain"])
+        .map(|s| !s.trim().is_empty())
+        .unwrap_or(false);
+    Ok(Some(format!(
+        "Subproject commit {oid}{}\n",
+        if dirty { "-dirty" } else { "" }
+    )))
+}
+
 /// Write `bytes` to a fresh temp file named after `path`'s basename, in a directory unique to
 /// this call, and return its absolute path.
 pub fn write_temp_blob(path: &str, bytes: &[u8]) -> Result<String, String> {
@@ -144,5 +257,47 @@ mod tests {
         let unborn = parse_status_branch("# branch.oid (initial)\n# branch.head main\n");
         assert_eq!(unborn.short_hash, "");
         assert_eq!(unborn.hash, "");
+    }
+
+    #[test]
+    fn revision_entry_and_working_submodule_text_resolve_gitlinks() {
+        use crate::testkit_ext::{commit, write, ScratchGit};
+        use ggs_testkit::Scratch;
+
+        let scratch = Scratch::new("rev-submodule");
+        let sub_src = scratch.repo("subsrc");
+        let oid1 = commit(&sub_src, "a.txt", "v1\n", "sub v1");
+        let main = scratch.repo("main");
+        main.run(&[
+            "-c",
+            "protocol.file.allow=always",
+            "submodule",
+            "add",
+            &sub_src.repo.display().to_string(),
+            "deps/sub",
+        ])
+        .unwrap();
+        main.run(&["commit", "-q", "-m", "add sub"]).unwrap();
+
+        let expected = format!("Subproject commit {oid1}\n");
+        assert_eq!(
+            revision_entry(&main, "HEAD", "deps/sub").unwrap(),
+            RevisionContent::Submodule(expected.clone())
+        );
+        assert_eq!(
+            revision_entry(&main, ":index", "deps/sub").unwrap(),
+            RevisionContent::Submodule(expected.clone())
+        );
+        assert_eq!(
+            working_submodule_text(&main.repo.display().to_string(), "deps/sub").unwrap(),
+            Some(expected)
+        );
+
+        let sub_work = Git::new(main.repo.join("deps/sub"));
+        write(&sub_work, "a.txt", "dirty\n");
+        assert_eq!(
+            working_submodule_text(&main.repo.display().to_string(), "deps/sub").unwrap(),
+            Some(format!("Subproject commit {oid1}-dirty\n"))
+        );
     }
 }

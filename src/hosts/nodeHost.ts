@@ -350,7 +350,9 @@ async function loadExtensionEntry(
 	isExplicitEsm: boolean,
 	ensureEsmHook: () => Promise<void>
 ): Promise<{ activate?: (context: unknown) => unknown; deactivate?: () => unknown } | null> {
-	if (isExplicitEsm) await ensureEsmHook();
+	// Always register the ESM 'vscode' hook before loading: a CJS entry may dynamically
+	// `import()` an ESM dependency that imports `'vscode'`.
+	await ensureEsmHook();
 	let loaded: { activate?: (context: unknown) => unknown; deactivate?: () => unknown } | undefined;
 	try {
 		if (isExplicitEsm) {
@@ -432,9 +434,6 @@ function ensureActivated(): Promise<void> {
 		if (params.entryOverride && entryOverride === null) {
 			entryOverride = resolve(params.entryOverride);
 		}
-		try {
-			if (process.cwd() !== params.extensionPath) process.chdir(params.extensionPath);
-		} catch { /* best effort if directory is already current or inaccessible */ }
 		// Overlap `host.env` IPC round-trip with local `package.json` reading or preloaded module.
 		const envPromise = hostRequest('host.env', [])
 			.then((value) => value as Partial<HostContext> & { settings?: Record<string, unknown>; state?: { global: Record<string, unknown>; workspace: Record<string, unknown> } })
@@ -604,7 +603,10 @@ function dispatch(id: number, method: string, params: unknown): void {
 		return;
 	}
 	const args = ((params as { args?: unknown[] } | undefined)?.args ?? []) as unknown[];
-	void ensureActivated().then(() => handleCall(method, args)).then(
+	void ensureActivated().then(async () => {
+		if (!activationDone) await waitForActivationTail();
+		return handleCall(method, args);
+	}).then(
 		(result) => answer(id, result === undefined ? null : result),
 		(error) => answerError(id, String(error))
 	);

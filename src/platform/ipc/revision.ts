@@ -21,4 +21,6 @@ export const repoHead = (repo?: string) => invoke<HeadInfo>('repo_head', repo ==
 export const repoSubmodules = (repo: string) => invoke<string[] | null>('repo_submodules', { repo });
 export const readFileAt = (revision: string, path: string, repo: string | null | undefined) =>
 	invoke<FileContents>('read_file_at', repo === undefined ? { revision, path } : { revision, path, repo });
-export const materializeRevisionFile = (repo: string, revision: string, path: string) => invoke<string>('materialize_revision_file', { repo, revision, path });
+export const materializeRevisionFile = (repo: string | undefined, revision: string, path: string) =>
+	invoke<string>('materialize_revision_file', repo ? { repo, revision, path } : { revision, path });
+export const discardTempBlob = (path: string) => invoke<void>('discard_temp_blob', { path });

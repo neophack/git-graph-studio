@@ -20,8 +20,10 @@ import {
 	inflate,
 	jsonFrame,
 	makeFrame,
+	MAX_PAYLOAD,
 	msgpackFrame,
 	Reassembler,
+	splitFrame,
 	T
 } from './frame';
 import { leavingPage } from './backStack';
@@ -105,6 +107,8 @@ export class Transport {
 	private readonly channels = new Map<number, (message: unknown) => void>();
 	private readonly listeners = new Map<number, EventHandler>();
 	private readonly listenSpecs = new Map<number, { event: string; target?: unknown }>();
+	private readonly muxByKey = new Map<string, { stream: number; handlers: Map<number, EventHandler> }>();
+	private readonly subToKey = new Map<number, string>();
 	private readonly windowsHandlers = new Set<(list: InstanceInfo[]) => void>();
 	private readonly noticeHandlers = new Set<(notice: Notice) => void>();
 	private readonly joiner = new Reassembler((reason) => console.warn(`[ggs] remote link: ${reason}`));
@@ -216,20 +220,55 @@ export class Transport {
 	}
 
 	listen(event: string, handler: EventHandler, target?: unknown): number {
-		const stream = this.allocStream();
-		this.listeners.set(stream, handler);
-		this.listenSpecs.set(stream, { event, target });
-		// `saver` rides every LISTEN: the Relay reads it as the coalescing window's tier
-		// (data-saver batches merge coarser) and — its mere presence — as a browser that
-		// reconstructs event names itself, so event envelopes cross without them.
-		this.send(msgpackFrame(T.LISTEN, { event, ...(target === undefined ? {} : { target }), saver: this.options.dataSaver ?? false }, stream));
-		return stream;
+		const key = target === undefined ? event : `${event}\0${JSON.stringify(target)}`;
+		const subId = this.allocStream();
+		let mux = this.muxByKey.get(key);
+		if (!mux) {
+			const stream = subId;
+			const handlers = new Map<number, EventHandler>();
+			mux = { stream, handlers };
+			this.muxByKey.set(key, mux);
+			this.listeners.set(stream, (evt) => {
+				for (const fn of [...handlers.values()]) fn(evt);
+			});
+			this.listenSpecs.set(stream, { event, target });
+			// `saver` rides every LISTEN: the Relay reads it as the coalescing window's tier
+			// (data-saver batches merge coarser) and — its mere presence — as a browser that
+			// reconstructs event names itself, so event envelopes cross without them.
+			this.send(msgpackFrame(T.LISTEN, { event, ...(target === undefined ? {} : { target }), saver: this.options.dataSaver ?? false }, stream));
+		}
+		mux.handlers.set(subId, handler);
+		this.subToKey.set(subId, key);
+		return subId;
 	}
 
-	unlisten(stream: number): void {
-		this.listeners.delete(stream);
-		this.listenSpecs.delete(stream);
-		this.send(makeFrame(T.UNLISTEN, Enc.Raw, new Uint8Array(0), stream));
+	unlisten(subId: number): void {
+		const key = this.subToKey.get(subId);
+		if (key === undefined) {
+			this.listeners.delete(subId);
+			this.listenSpecs.delete(subId);
+			this.send(makeFrame(T.UNLISTEN, Enc.Raw, new Uint8Array(0), subId));
+			return;
+		}
+		this.subToKey.delete(subId);
+		const mux = this.muxByKey.get(key);
+		if (!mux) return;
+		mux.handlers.delete(subId);
+		if (mux.handlers.size === 0) {
+			this.muxByKey.delete(key);
+			this.listeners.delete(mux.stream);
+			this.listenSpecs.delete(mux.stream);
+			this.send(makeFrame(T.UNLISTEN, Enc.Raw, new Uint8Array(0), mux.stream));
+		}
+	}
+
+	/** Update the Data Saver coalescing tier on all live event subscriptions. */
+	setDataSaver(enabled: boolean): void {
+		if (this.options.dataSaver === enabled) return;
+		this.options.dataSaver = enabled;
+		for (const [stream, spec] of this.listenSpecs) {
+			this.send(msgpackFrame(T.LISTEN, { event: spec.event, ...(spec.target === undefined ? {} : { target: spec.target }), saver: enabled }, stream));
+		}
 	}
 
 	emit(event: string, payload: unknown, target?: unknown): void {
@@ -495,6 +534,11 @@ export class Transport {
 		countBytes(this.stats.upByType, frame.type, wire.payload.length + HEADER_LEN);
 		if (frame.type === T.INVOKE) countBytes(this.stats.byName, nameKey('invoke', this.pending.get(frame.stream)?.cmd ?? '?'), wire.payload.length + HEADER_LEN);
 		else if (frame.type === T.CHAN_CLOSE) countBytes(this.stats.byName, 'channel', wire.payload.length + HEADER_LEN);
+		if (wire.payload.length > MAX_PAYLOAD) {
+			this.flushBatch();
+			this.sendNow(splitFrame(wire, MAX_PAYLOAD));
+			return;
+		}
 		const small = wire.payload.length <= BATCH_MAX && (wire.type === T.INVOKE || wire.type === T.EMIT);
 		if (!small) {
 			this.flushBatch();

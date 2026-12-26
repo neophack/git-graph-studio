@@ -134,7 +134,7 @@ async fn install_verified(
     state: tauri::State<'_, ggs_ext::process::ExtHost>,
     downloaded: Result<(PathBuf, String), String>,
 ) -> Result<ExtInfo, String> {
-    let (package, ext_id) = downloaded.map_err(|e| format!("the download was cancelled: {e}"))?;
+    let (package, ext_id) = downloaded?;
     let _ = state.stop(&ext_id);
     let dir = crate::cmd_ext::extensions_dir(&app)?;
     tauri::async_runtime::spawn_blocking(move || {

@@ -676,9 +676,17 @@ napi_fn!(napi_create_string_utf8(env: *mut c_void, text: *const c_char, length: 
 
 napi_fn!(napi_create_string_latin1(env: *mut c_void, text: *const c_char, length: isize, result: *mut *mut c_void) -> u32 {
     let Some(_) = env_mut(env) else { return NAPI_INVALID_ARG };
-    if result.is_null() { return NAPI_INVALID_ARG; }
-    let Some(text) = utf8_or_latin1(text, length) else { return NAPI_INVALID_ARG };
-    *result = any_env().handle(crate::text(text));
+    if result.is_null() || text.is_null() { return NAPI_INVALID_ARG; }
+    let decoded: String = unsafe {
+        let bytes = if length == -1 {
+            CStr::from_ptr(text).to_bytes()
+        } else {
+            std::slice::from_raw_parts(text.cast::<u8>(), length as usize)
+        };
+        // ISO-8859-1 maps each byte 0x00..=0xFF directly to its Unicode scalar value.
+        bytes.iter().map(|&b| b as char).collect()
+    };
+    *result = any_env().handle(crate::text(decoded));
     NAPI_OK
 });
 
@@ -1552,8 +1560,7 @@ napi_fn!(napi_create_threadsafe_function(
         value_of(js_function).unwrap_or_else(JsValue::undefined)
     };
     let mut functions = TSFNS.lock().unwrap();
-    let id = functions.len();
-    functions.push(Some(Tsfn {
+    let entry = Tsfn {
         js_callback,
         maybe_call_to_js,
         context: tsfn_context,
@@ -1561,7 +1568,15 @@ napi_fn!(napi_create_threadsafe_function(
         owner: std::thread::current().id(),
         wake: THREAD_WAKE.with(|slot| slot.borrow().clone()),
         finalize: thread_finalize_cb.map(|callback| (callback, SendPtr(thread_finalize_data))),
-    }));
+    };
+    let id = if let Some(slot) = functions.iter().position(Option::is_none) {
+        functions[slot] = Some(entry);
+        slot
+    } else {
+        let slot = functions.len();
+        functions.push(Some(entry));
+        slot
+    };
     *result = (id + 1) as *mut c_void;
     NAPI_OK
 });
@@ -1653,8 +1668,9 @@ type AsyncComplete = unsafe extern "C" fn(*mut c_void, u32, *mut c_void);
 // INSIDE `complete` (napi-rs's task runtime does exactly that), which runs on the JS
 // thread after the runner has moved on, so freeing there must be sound.
 struct AsyncWork {
-    /// 0 created, 1 queued, 2 running, 3 done, 4 cancelled.
-    state: std::sync::atomic::AtomicU8,
+    /// 0 created, 1 queued, 2 running, 3 done, 4 cancelled. Shared via `Arc` so deleting
+    /// the work after cancel/complete can never race a still-starting runner thread.
+    state: Arc<std::sync::atomic::AtomicU8>,
     execute: Option<AsyncExecute>,
     complete: Option<AsyncComplete>,
     data: *mut c_void,
@@ -1683,7 +1699,7 @@ napi_fn!(napi_create_async_work(
         return NAPI_INVALID_ARG;
     }
     let work = Box::into_raw(Box::new(AsyncWork {
-        state: std::sync::atomic::AtomicU8::new(0),
+        state: Arc::new(std::sync::atomic::AtomicU8::new(0)),
         execute,
         complete,
         data,
@@ -1699,30 +1715,26 @@ napi_fn!(napi_queue_async_work(env: *mut c_void, work: *mut c_void) -> u32 {
     if work.is_null() {
         return NAPI_INVALID_ARG;
     }
-    let work_ptr = SendPtr(work);
+    let work_ref = unsafe { &*(work as *const AsyncWork) };
     // Created → Queued: only the JS thread queues, so a plain CAS failure means the
     // addon queued one work twice — Node refuses that, and so does this host.
-    let state_ptr = SendPtr(std::ptr::addr_of_mut!(
-        (*(work_ptr.0 as *mut AsyncWork)).state
-    ) as *mut c_void);
-    unsafe {
-        if (*(state_ptr.0 as *mut std::sync::atomic::AtomicU8))
-            .compare_exchange(0, 1, Ordering::SeqCst, Ordering::SeqCst)
-            .is_err()
-        {
-            return NAPI_GENERIC_FAILURE;
-        }
+    if work_ref
+        .state
+        .compare_exchange(0, 1, Ordering::SeqCst, Ordering::SeqCst)
+        .is_err()
+    {
+        return NAPI_GENERIC_FAILURE;
     }
-    // Copy everything the runner needs while still on the JS thread; after `execute`
-    // returns the runner only pushes the completion and wakes.
-    let execute = unsafe { (*(work_ptr.0 as *mut AsyncWork)).execute };
-    let complete = unsafe { (*(work_ptr.0 as *mut AsyncWork)).complete };
-    let data = SendPtr(unsafe { (*(work_ptr.0 as *mut AsyncWork)).data });
-    let owner = unsafe { (*(work_ptr.0 as *mut AsyncWork)).owner };
-    let owner_wake = unsafe { (*(work_ptr.0 as *mut AsyncWork)).wake.clone() };
+    // Clone the `Arc<AtomicU8>` and copy everything the runner needs while still on the JS thread.
+    let state = Arc::clone(&work_ref.state);
+    let execute = work_ref.execute;
+    let complete = work_ref.complete;
+    let data = SendPtr(work_ref.data);
+    let owner = work_ref.owner;
+    let owner_wake = work_ref.wake.clone();
     let env_ptr = SendPtr(ENV.with(|slot| slot.get()) as *mut c_void);
     spawn_async_runner::spawn(spawn_async_runner::Runner {
-        state_ptr,
+        state,
         execute,
         complete,
         data,
@@ -1737,11 +1749,11 @@ napi_fn!(napi_queue_async_work(env: *mut c_void, work: *mut c_void) -> u32 {
 /// owned struct so the capture set is explicit (raw pointers wrapped in [`SendPtr`]).
 mod spawn_async_runner {
     use super::{wake, AsyncComplete, AsyncExecute, SendPtr, ThreadId, ASYNC_COMPLETIONS};
-    use std::sync::atomic::Ordering;
+    use std::sync::atomic::{AtomicU8, Ordering};
     use std::sync::Arc;
 
     pub(super) struct Runner {
-        pub(super) state_ptr: SendPtr,
+        pub(super) state: Arc<AtomicU8>,
         pub(super) execute: Option<AsyncExecute>,
         pub(super) complete: Option<AsyncComplete>,
         pub(super) data: SendPtr,
@@ -1755,8 +1767,7 @@ mod spawn_async_runner {
     }
 
     fn run(runner: Runner) {
-        let state =
-            unsafe { &*(runner.state_ptr.0 as *mut std::sync::atomic::AtomicU8) };
+        let state = &runner.state;
         // Queued → Running: `napi_cancel_async_work` may no longer win past this point.
         if state
             .compare_exchange(1, 2, Ordering::SeqCst, Ordering::SeqCst)
@@ -2191,6 +2202,73 @@ mod tests {
         assert_eq!(status, NAPI_OK);
         assert_eq!(buffer, [0x55; 4], "nothing written");
         assert_eq!(written, 0);
+        release_thread_env();
+    }
+
+    #[test]
+    fn napi_create_string_latin1_preserves_high_bytes() {
+        let mut context = Context::default();
+        let env = env_over(&mut context);
+        let raw = [0x63u8, 0xE9, 0xFF]; // "céÿ" in ISO-8859-1
+        let mut handle = std::ptr::null_mut();
+        assert_eq!(
+            unsafe {
+                napi_create_string_latin1(env, raw.as_ptr().cast(), raw.len() as isize, &mut handle)
+            },
+            NAPI_OK
+        );
+        let value = unsafe { value_of(handle) }.expect("string handle");
+        let text = value.as_string().expect("js string").to_std_string_escaped();
+        assert_eq!(text, "c\u{00E9}\u{00FF}");
+        release_thread_env();
+    }
+
+    #[test]
+    fn tsfn_slots_are_reused_after_release() {
+        let mut context = Context::default();
+        let env = env_over(&mut context);
+        let mut first = std::ptr::null_mut();
+        let mut second = std::ptr::null_mut();
+        assert_eq!(
+            unsafe {
+                napi_create_threadsafe_function(
+                    env,
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                    std::ptr::null(),
+                    0,
+                    1,
+                    std::ptr::null_mut(),
+                    None,
+                    std::ptr::null_mut(),
+                    None,
+                    &mut first,
+                )
+            },
+            NAPI_OK
+        );
+        assert_eq!(unsafe { napi_release_threadsafe_function(first, 0) }, NAPI_OK);
+        assert_eq!(
+            unsafe {
+                napi_create_threadsafe_function(
+                    env,
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                    std::ptr::null(),
+                    0,
+                    1,
+                    std::ptr::null_mut(),
+                    None,
+                    std::ptr::null_mut(),
+                    None,
+                    &mut second,
+                )
+            },
+            NAPI_OK
+        );
+        assert_eq!(first, second, "released TSFN slot should be reused");
+        let _ = unsafe { napi_release_threadsafe_function(second, 0) };
+        RETIRED.lock().unwrap().clear();
         release_thread_env();
     }
 }

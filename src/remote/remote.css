@@ -13,24 +13,32 @@
 /* Touch: bigger targets, no hover-only affordances, no grey flash on tap. */
 :root.remote-shell[data-pointer="coarse"] { --row-height: 36px; --tab-height: 40px; -webkit-tap-highlight-color: transparent; }
 :root.remote-shell[data-pointer="coarse"] .action-btn { min-width: 32px; min-height: 32px; }
-:root.remote-shell[data-pointer="coarse"] .row .actions { visibility: visible !important; opacity: 1 !important; }
+:root.remote-shell[data-pointer="coarse"] .row .actions { display: flex !important; visibility: visible !important; opacity: 1 !important; }
+:root.remote-shell[data-pointer="coarse"] .terminal-tabs .row .actions { display: flex !important; visibility: visible !important; opacity: 1 !important; }
+:root.remote-shell[data-pointer="coarse"] .ext-tree-inline-actions { display: flex !important; visibility: visible !important; opacity: 1 !important; }
+:root.remote-shell[data-pointer="coarse"] .match-replace,
+:root.remote-shell[data-pointer="coarse"] .file-replace,
+:root.remote-shell[data-pointer="coarse"] .tab .close { visibility: visible !important; opacity: 1 !important; }
 /* A pane header's actions (Source Control's "View Git Graph") are hover-revealed on the
    desktop; a finger has no hover. */
 :root.remote-shell[data-pointer="coarse"] .pane-header .actions { visibility: visible !important; }
 
 /* ---------- Full-viewport height stability across iOS / iPadOS Safari ---------- */
 :root.remote-shell body {
-	height: 100dvh;
-	height: var(--vvh, 100vh);
+	height: var(--vvh, 100dvh);
+}
+:root.remote-shell[data-layout="tablet-landscape"] body {
+	position: fixed; left: 0; right: 0; top: var(--vv-top, 0px);
+	height: var(--vvh, 100dvh);
 }
 
 /* ---------- Tablet: fallback overlay drawer before layout host settles ---------- */
-:root.remote-shell[data-form-factor="tablet"]:not([data-layout="tablet-landscape"]) #sidebar:not([hidden]) {
+:root.remote-shell[data-form-factor="tablet"]:not([data-page-stack]):not([data-layout="tablet-landscape"]) #sidebar:not([hidden]) {
 	position: fixed; z-index: 40; left: var(--activity-size); top: 35px; bottom: var(--status-height);
 	width: min(360px, 70vw) !important;
 	box-shadow: 0 8px 28px rgba(0, 0, 0, 0.38);
 }
-:root.remote-shell[data-form-factor="tablet"]:not([data-layout="tablet-landscape"]) #sidebarSash { display: none !important; }
+:root.remote-shell[data-form-factor="tablet"]:not([data-page-stack]):not([data-layout="tablet-landscape"]) #sidebarSash { display: none !important; }
 
 /* ===================================================================================
    Phone: an app, not a shrunken desktop. One column of full-screen pages (pages.ts):
@@ -64,10 +72,7 @@
 :root.remote-shell textarea { font-size: 16px; }
 :root.remote-shell[data-page-stack] body {
 	position: fixed; left: 0; right: 0; top: var(--vv-top, 0px);
-	/* dvh where the browser has it (before the first JS pass), the visual-viewport height
-	   once responsive.ts writes --vvh (§4.3 — the JS value also tracks iOS panning). */
-	height: 100dvh;
-	height: var(--vvh, 100vh);
+	height: var(--vvh, 100dvh);
 	overscroll-behavior: none;
 }
 /* The desktop chrome steps aside: its jobs moved to the app bar, the navigation and the
@@ -249,12 +254,11 @@
 :root.remote-shell[data-page-stack] .cm-editor.has-minimap .cm-scroller { padding-right: 0; }
 :root.remote-shell[data-page-stack] .cm-editor.has-minimap .cm-find-widget { right: 14px; }
 
+.ggs-editor-empty { display: none; }
 .ggs-editor-empty[hidden] { display: none !important; }
-/* The empty Editor page as a small dashboard of the workspace (the owner's 2026-10-16
-   direction: better to use, more professional): the mark and the workspace's name up top, the repository's
-   own state as a card, the three ways to something open as tiles, and the two lists below.
-   Top-aligned and scrolling — a list-bearing page, not a centered apology. */
-.ggs-editor-empty {
+/* The empty Editor page as a small dashboard of the workspace (only on page-stack shells). */
+:root.remote-shell[data-page-stack] .ggs-editor-empty:not([hidden]) {
+	display: block;
 	position: absolute; inset: 0; z-index: 30; overflow-y: auto; overscroll-behavior: contain;
 	-webkit-overflow-scrolling: touch;
 	padding: max(32px, 7vh) max(20px, env(safe-area-inset-right)) 32px max(20px, env(safe-area-inset-left));
@@ -406,9 +410,11 @@
 :root.remote-shell[data-page-stack] #sidebar .ext-webview-view-pane { min-height: 0; }
 
 /* ---------- The Terminal page ---------- */
-:root.remote-shell[data-page-stack] #panel .panel-header { height: 44px; padding: 0 4px 0 8px; border-bottom: 1px solid var(--ggs-sep); }
+:root.remote-shell[data-page-stack] #panel .panel-header { height: 44px; padding: 0 4px 0 8px; border-bottom: 1px solid var(--ggs-sep); gap: 4px; }
+:root.remote-shell[data-page-stack] #panel .panel-tabs { overflow-x: auto; scrollbar-width: none; min-width: 0; flex: 1 1 auto; }
+:root.remote-shell[data-page-stack] #panel .panel-tabs::-webkit-scrollbar { display: none; }
 :root.remote-shell[data-page-stack] #panel .panel-title {
-	font-size: 13px; line-height: 44px; text-transform: none; padding: 0 12px; letter-spacing: 0;
+	font-size: 13px; line-height: 44px; text-transform: none; padding: 0 12px; letter-spacing: 0; flex: none;
 	color: var(--vscode-panelTitle-inactiveForeground, var(--ggs-muted));
 }
 :root.remote-shell[data-page-stack] #panel .panel-title.active { color: var(--vscode-panelTitle-activeForeground, var(--vscode-foreground)); font-weight: 600; }
@@ -417,18 +423,31 @@
 :root.remote-shell[data-page-stack] #panel .panel-header > .actions { display: none; }
 :root.remote-shell[data-page-stack] .terminal-host { padding-left: 6px; }
 :root.remote-shell[data-page-stack] .terminal-instance { inset: 4px 0 4px 6px; }
-:root.remote-shell[data-page-stack] .terminal-tabs { width: 112px; }
+:root.remote-shell[data-page-stack] .terminal-tabs { width: 88px; }
 :root.remote-shell[data-page-stack] .terminal-tabs .row { height: 40px; }
 
-/* The terminal's extra key row, at the page's foot — on the Terminal view only. */
-.ggs-terminal-keys {
+/* Responsive workbench overrides on page-stack / narrow touch viewports */
+:root.remote-shell[data-page-stack] .diff-header { height: auto; min-height: 32px; flex-wrap: wrap; row-gap: 2px; padding: 2px 4px; }
+:root.remote-shell[data-page-stack] .cm-find-widget { width: calc(100% - 16px); max-width: 480px; right: 8px; flex-wrap: wrap; }
+:root.remote-shell[data-page-stack] .cm-find-widget input { height: auto; min-height: 30px; }
+:root.remote-shell[data-page-stack] .search-widget .input { height: auto; min-height: 30px; }
+:root.remote-shell[data-page-stack] .editor-outline,
+:root.remote-shell[data-page-stack] .fast-outline { display: none !important; }
+:root.remote-shell[data-page-stack] .fc-body { flex-direction: column; }
+:root.remote-shell[data-page-stack] .fc-list { min-width: 0; max-height: 45%; border-right: 0; border-bottom: 1px solid var(--ggs-sep); }
+:root.remote-shell[data-page-stack] .hex-toolbar { flex-wrap: wrap; height: auto; min-height: 32px; }
+:root.remote-shell[data-page-stack] .hex-cmp-row { flex-direction: column; }
+
+/* The terminal's extra key row, at the page's foot — on page-stack Terminal view only. */
+.ggs-terminal-keys { display: none; }
+:root.remote-shell[data-page-stack] .ggs-terminal-keys:not([hidden]) {
 	display: flex; gap: 6px; padding: 6px max(8px, env(safe-area-inset-right)) max(6px, env(safe-area-inset-bottom)) max(8px, env(safe-area-inset-left));
 	overflow-x: auto; flex: none; scrollbar-width: none;
 	background: var(--vscode-panel-background); border-top: 1px solid var(--vscode-panel-border);
 }
 .ggs-terminal-keys::-webkit-scrollbar { display: none; }
-.ggs-terminal-keys[hidden] { display: none; }
-:root[data-panel-view]:not([data-panel-view="terminal"]):not([data-panel-view=""]) .ggs-terminal-keys { display: none; }
+.ggs-terminal-keys[hidden] { display: none !important; }
+:root.remote-shell[data-page-stack][data-panel-view]:not([data-panel-view="terminal"]):not([data-panel-view=""]) .ggs-terminal-keys { display: none !important; }
 .ggs-terminal-keys button {
 	flex: none; min-width: 44px; min-height: 38px; padding: 0 11px; border-radius: 9px; font-size: 13px; font-weight: 500; cursor: pointer;
 	background: var(--vscode-button-secondaryBackground, var(--vscode-input-background));
@@ -442,7 +461,8 @@
 
 /* ---------- Bottom sheets (actionSheet.ts) ---------- */
 .ggs-action-sheet-backdrop {
-	position: fixed; inset: 0; z-index: 1000; display: flex; align-items: flex-end; justify-content: center;
+	position: fixed; left: 0; right: 0; top: var(--vv-top, 0px); height: var(--vvh, 100dvh);
+	z-index: 1000; display: flex; align-items: flex-end; justify-content: center;
 	background: rgba(0, 0, 0, 0); transition: background-color 220ms var(--ggs-ease, ease);
 }
 .ggs-action-sheet-backdrop.open { background: rgba(0, 0, 0, 0.48); }
@@ -775,10 +795,15 @@ button.ggs-drawer-footer:active { background: var(--vscode-list-hoverBackground)
 :root.remote-shell[data-page-stack] input:not([type="checkbox"]):not([type="radio"]),
 :root.remote-shell[data-page-stack] textarea,
 :root.remote-shell[data-page-stack] select { font-size: 16px; }
-/* Toasts sit above the navigation, full width. */
+/* Toasts sit above the navigation, tracking the visual viewport. */
 :root.remote-shell[data-page-stack] #notifications {
 	left: max(8px, env(safe-area-inset-left)); right: max(8px, env(safe-area-inset-right)); width: auto; max-width: none;
 	bottom: calc(var(--ggs-nav-h) + env(safe-area-inset-bottom) + 8px);
+}
+:root.remote-shell[data-layout="phone-landscape"] #notifications,
+:root.remote-shell[data-layout="tablet-portrait"] #notifications {
+	left: calc(56px + env(safe-area-inset-left, 0px) + 8px);
+	bottom: calc(env(safe-area-inset-bottom, 0px) + 8px);
 }
 :root.remote-shell[data-page-stack][data-keyboard] #notifications { bottom: 8px; }
 :root.remote-shell[data-page-stack] .notification { border-radius: 12px; }
@@ -789,7 +814,7 @@ button.ggs-drawer-footer:active { background: var(--vscode-list-hoverBackground)
 	to { opacity: 1; transform: translate(-50%, 0); }
 }
 .remote-banner {
-	position: fixed; z-index: 2000; top: max(10px, env(safe-area-inset-top)); left: 50%; transform: translateX(-50%);
+	position: fixed; z-index: 2000; top: calc(var(--vv-top, 0px) + max(10px, env(safe-area-inset-top))); left: 50%; transform: translateX(-50%);
 	max-width: calc(100vw - 32px); display: flex; gap: 12px; align-items: center; padding: 9px 15px; border-radius: 12px;
 	background: var(--vscode-notifications-background, var(--vscode-editorWidget-background));
 	color: var(--vscode-notifications-foreground, var(--vscode-foreground));
@@ -800,9 +825,9 @@ button.ggs-drawer-footer:active { background: var(--vscode-list-hoverBackground)
 @supports (backdrop-filter: blur(10px)) {
 	.remote-banner { backdrop-filter: blur(12px); -webkit-backdrop-filter: blur(12px); }
 }
-:root.remote-shell[data-page-stack] .remote-banner { top: calc(env(safe-area-inset-top) + var(--ggs-appbar-h) + 8px); }
+:root.remote-shell[data-page-stack] .remote-banner { top: calc(var(--vv-top, 0px) + env(safe-area-inset-top) + var(--ggs-appbar-h) + 8px); }
 /* Portrait tablet has no app bar, so the banner sits cleanly at the top safe edge. */
-:root.remote-shell[data-layout="tablet-portrait"] .remote-banner { top: max(12px, env(safe-area-inset-top)); }
+:root.remote-shell[data-layout="tablet-portrait"] .remote-banner { top: calc(var(--vv-top, 0px) + max(12px, env(safe-area-inset-top))); }
 .remote-banner button {
 	background: var(--vscode-button-background); color: var(--vscode-button-foreground); cursor: pointer;
 	border: 0; border-radius: 8px; padding: 5px 12px; min-height: 34px; font-weight: 500;
@@ -882,7 +907,7 @@ html.mirror-mode body {
 	cursor: pointer;
 }
 @media (pointer: fine) {
-	.mirror-bar button.mirror-bar-button {
+	.mirror-bar button.mirror-bar-kbd {
 		display: none;
 	}
 }

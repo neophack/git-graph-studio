@@ -3,6 +3,7 @@
 // Platform is a leaf layer — nothing here imports features/, workbench/, hosts/ or remote/.
 
 export * from './dom';
+export * from './busy';
 export * from './codicon';
 export * from './notify';
 export * from './progress';

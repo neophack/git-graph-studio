@@ -15,7 +15,7 @@ import { loadDiffView, loadHexCompare, loadTextEditor } from '../../platform/laz
 import type { HexCompareView } from '../viewers/types';
 
 import { tf } from '../../platform/i18n';
-import { basename, confirmDialog, dirname, el, icon, joinPath, notify, showContextMenu, type MenuEntry } from '../../platform/ui/index';
+import { basename, confirmDialog, dirname, el, icon, joinPath, notify, progressToast, showContextMenu, ViewProgressBar, withBusyButton, type MenuEntry } from '../../platform/ui/index';
 
 import type { DirDiffEntry } from '../../platform/ipc/search';
 export type { DirDiffEntry };
@@ -42,6 +42,7 @@ function sameFile(a: string, b: string): boolean {
 
 export class FolderCompareView {
 	private readonly pane: HTMLElement;
+	private readonly progress = new ViewProgressBar();
 	private readonly left: string;
 	private readonly right: string;
 	private entries: DirDiffEntry[] = [];
@@ -89,15 +90,17 @@ export class FolderCompareView {
 		this.loading = true;
 		this.renderLimit = FC_RENDER_PAGE;
 		this.render();
-		try {
-			const entries = await compareDirs(this.left, this.right, null, null);
-			// A backend that answers nothing (a stub, a refused call) is an empty comparison,
-			// not a crash in the render that follows.
-			this.entries = Array.isArray(entries) ? entries : [];
-		} catch (error) {
-			this.entries = [];
-			notify('error', String(error));
-		}
+		await this.progress.track(async () => {
+			try {
+				const entries = await compareDirs(this.left, this.right, null, null);
+				// A backend that answers nothing (a stub, a refused call) is an empty comparison,
+				// not a crash in the render that follows.
+				this.entries = Array.isArray(entries) ? entries : [];
+			} catch (error) {
+				this.entries = [];
+				notify('error', String(error));
+			}
+		});
 		this.loading = false;
 		if (this.selected && !this.entries.some((e) => e.path === this.selected)) this.selected = null;
 		this.render();
@@ -131,6 +134,7 @@ export class FolderCompareView {
 		if (!this.headerElement) {
 			this.headerElement = this.header();
 			this.pane.appendChild(this.headerElement);
+			this.pane.appendChild(this.progress.el);
 			this.summaryBar = el('div', 'fc-controls');
 			this.summaryBar.style.cssText = 'padding:4px 10px;border-bottom:1px solid var(--vscode-panel-border);gap:6px;flex-wrap:wrap;';
 			this.pane.appendChild(this.summaryBar);
@@ -178,16 +182,16 @@ export class FolderCompareView {
 		});
 		const syncLR = el('button', 'action-btn', [icon('arrow-right')]) as HTMLButtonElement;
 		syncLR.title = 'Sync all differing & left-only files Left → Right';
-		syncLR.addEventListener('click', () => void this.syncAll('lr'));
+		syncLR.addEventListener('click', () => void withBusyButton(syncLR, () => this.syncAll('lr')));
 		const syncRL = el('button', 'action-btn', [icon('arrow-left')]) as HTMLButtonElement;
 		syncRL.title = 'Sync all differing & right-only files Right → Left';
-		syncRL.addEventListener('click', () => void this.syncAll('rl'));
+		syncRL.addEventListener('click', () => void withBusyButton(syncRL, () => this.syncAll('rl')));
 		const exportBtn = el('button', 'action-btn', [icon('copy')]) as HTMLButtonElement;
 		exportBtn.title = 'Copy comparison report (Markdown)';
-		exportBtn.addEventListener('click', () => void this.copyReport());
-		const refresh = el('button', 'action-btn', [icon('refresh')]);
+		exportBtn.addEventListener('click', () => void withBusyButton(exportBtn, () => this.copyReport()));
+		const refresh = el('button', 'action-btn', [icon('refresh')]) as HTMLButtonElement;
 		refresh.title = 'Refresh comparison';
-		refresh.addEventListener('click', () => void this.refresh());
+		refresh.addEventListener('click', () => void withBusyButton(refresh, () => this.refresh()));
 		return el('div', 'fc-header', [
 			el('div', 'fc-sides', [side('left', this.left), el('span', 'fc-vs', ['↔']), side('right', this.right)]),
 			el('div', 'fc-controls', [filter, hideSame, syncLR, syncRL, exportBtn, refresh])
@@ -274,11 +278,20 @@ export class FolderCompareView {
 		const ok = await confirmDialog(`Copy ${targets.length} file(s) ${label}?`, 'Sync');
 		if (!ok) return;
 		let copied = 0;
-		for (const entry of targets) {
-			const from = joinPath(direction === 'lr' ? this.left : this.right, entry.path);
-			const to = joinPath(direction === 'lr' ? this.right : this.left, entry.path);
-			try { await this.copyOneFile(from, to); copied++; } catch (err) { notify('error', `${entry.path}: ${String(err)}`); }
-		}
+		const toast = targets.length > 1 ? progressToast(tf('compare.syncingProgress', 0, targets.length)) : null;
+		await this.progress.track(async () => {
+			try {
+				for (let i = 0; i < targets.length; i++) {
+					const entry = targets[i]!;
+					const from = joinPath(direction === 'lr' ? this.left : this.right, entry.path);
+					const to = joinPath(direction === 'lr' ? this.right : this.left, entry.path);
+					try { await this.copyOneFile(from, to); copied++; } catch (err) { notify('error', `${entry.path}: ${String(err)}`); }
+					toast?.update(((i + 1) / targets.length) * 100, tf('compare.syncingProgress', i + 1, targets.length));
+				}
+			} finally {
+				toast?.done();
+			}
+		});
 		this.onFilesChanged?.();
 		notify('info', `Synced ${copied} / ${targets.length} file(s) ${label}.`);
 		await this.refresh();

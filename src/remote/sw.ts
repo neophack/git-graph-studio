@@ -96,11 +96,18 @@ function isShell(url: URL): boolean {
 }
 
 function isHashedAsset(url: URL): boolean {
-	return /\/w\/[^/]+\/v\/[^/]+\/assets\/[^/]+-[\w-]{6,}\.\w+$/.test(url.pathname);
+	return /\/w\/[^/]+\/v\/[^/]+\/(?:main\/)?assets\/[^/]+-[\w-]{6,}\.\w+$/.test(url.pathname)
+		|| /\/w\/[^/]+\/v\/[^/]+\/(?:main\/)?theme\/[^/]+\.css$/.test(url.pathname);
 }
 
 function isPackageFile(url: URL): boolean {
 	return /\/w\/[^/]+\/ggs\/[^/]+\//.test(url.pathname);
+}
+
+/** Strip the rotating resource token from package cache keys so re-logins keep cached bundles. */
+function packageCacheKey(url: URL): Request {
+	const stable = url.pathname.replace(/\/w\/[^/]+\/ggs\/[^/]+\//, '/ggs-pkg/');
+	return new Request(url.origin + stable, { method: 'GET' });
 }
 
 self.addEventListener('fetch', (event) => {
@@ -140,14 +147,15 @@ self.addEventListener('fetch', (event) => {
 		return;
 	}
 	if (isPackageFile(url)) {
+		const cacheKey = packageCacheKey(url);
 		event.respondWith(
 			(async () => {
-				const hit = await cacheHit(PACKAGES, request);
+				const hit = await cacheHit(PACKAGES, cacheKey);
 				return (
 					hit ??
 					fetch(request)
 						.then((response) => {
-							if (response.ok) cacheFill(PACKAGES, request, response.clone());
+							if (response.ok) cacheFill(PACKAGES, cacheKey, response.clone());
 							return response;
 						})
 						.catch(() => hit ?? Response.error())

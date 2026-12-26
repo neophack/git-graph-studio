@@ -323,7 +323,48 @@ export const tabsMethods: ThisType<EditorGroup> = {
 				tabDrag.groupId = this.groupId;
 				event.dataTransfer?.setData('text/plain', editor.id);
 			});
-			tab.addEventListener('dragend', () => { tabDrag.editor = null; tabDrag.groupId = null; });
+			tab.addEventListener('dragover', (event) => {
+				if (!tabDrag.editor || tabDrag.groupId !== this.groupId || tabDrag.editor === editor) return;
+				// Respect VS Code's pinned boundary: pinned tabs reorder among pinned, unpinned among unpinned.
+				if (Boolean(tabDrag.editor.pinned) !== Boolean(editor.pinned)) return;
+				event.preventDefault();
+				event.stopPropagation();
+				const rect = tab.getBoundingClientRect();
+				const before = rect.width <= 0 || event.clientX < rect.left + rect.width / 2;
+				tab.classList.toggle('drop-before', before);
+				tab.classList.toggle('drop-after', !before);
+			});
+			tab.addEventListener('dragleave', () => {
+				tab.classList.remove('drop-before', 'drop-after');
+			});
+			tab.addEventListener('drop', (event) => {
+				tab.classList.remove('drop-before', 'drop-after');
+				if (!tabDrag.editor || tabDrag.groupId !== this.groupId || tabDrag.editor === editor) return;
+				if (Boolean(tabDrag.editor.pinned) !== Boolean(editor.pinned)) return;
+				event.preventDefault();
+				event.stopPropagation();
+				const dragged = tabDrag.editor;
+				tabDrag.editor = null;
+				tabDrag.groupId = null;
+				const fromIndex = this.open.indexOf(dragged);
+				const targetIndex = this.open.indexOf(editor);
+				if (fromIndex === -1 || targetIndex === -1) return;
+				const rect = tab.getBoundingClientRect();
+				const before = rect.width <= 0 || event.clientX < rect.left + rect.width / 2;
+				this.open.splice(fromIndex, 1);
+				let insertAt = this.open.indexOf(editor);
+				if (!before) insertAt += 1;
+				this.open.splice(insertAt, 0, dragged);
+				this.renderTabs();
+				this.onTabsChange?.();
+			});
+			tab.addEventListener('dragend', () => {
+				tabDrag.editor = null;
+				tabDrag.groupId = null;
+				for (const node of this.tabs.querySelectorAll('.tab.drop-before, .tab.drop-after')) {
+					node.classList.remove('drop-before', 'drop-after');
+				}
+			});
 			tab.addEventListener('auxclick', (event) => {
 				// Middle-click closes; a pinned tab is sticky, as in VS Code.
 				if (event.button === 1 && !editor.pinned) void this.close(editor);

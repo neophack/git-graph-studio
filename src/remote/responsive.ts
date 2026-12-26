@@ -96,7 +96,12 @@ export function setPointerOverride(kind: 'coarse' | 'fine' | null): void {
 
 export function coarsePointer(): boolean {
 	if (pointerOverride !== null) return pointerOverride === 'coarse';
-	return typeof matchMedia === 'function' && matchMedia('(pointer: coarse)').matches;
+	if (typeof matchMedia === 'function') {
+		if (matchMedia('(pointer: coarse)').matches) return true;
+		if (matchMedia('(any-pointer: coarse)').matches) return true;
+		if (matchMedia('(pointer: fine)').matches) return false;
+	}
+	return typeof navigator !== 'undefined' && (navigator.maxTouchPoints ?? 0) > 0;
 }
 
 export function onFormFactorChange(listener: (factor: FormFactor) => void): () => void {
@@ -185,9 +190,11 @@ function apply(): void {
 	const visible = Math.round(viewport?.height ?? window.innerHeight);
 	root.style.setProperty('--vvh', `${visible}px`);
 	root.style.setProperty('--vv-top', `${Math.round(viewport?.offsetTop ?? 0)}px`);
-	const full = Math.max(fullHeight.get(window.innerWidth) ?? 0, window.innerHeight, visible);
+	const editable = editableFocused();
+	const currentHeight = Math.max(window.innerHeight, visible);
+	const full = editable ? Math.max(fullHeight.get(window.innerWidth) ?? 0, currentHeight) : currentHeight;
 	fullHeight.set(window.innerWidth, full);
-	root.toggleAttribute('data-keyboard', keyboardOpen(visible, full, editableFocused()));
+	root.toggleAttribute('data-keyboard', keyboardOpen(visible, full, editable));
 	if (next !== current && current === null) {
 		// The pre-settle fallback: until the first class settles, the width cut keeps the
 		// CSS from flashing the wrong shell.
@@ -247,5 +254,6 @@ export function initResponsive(): () => void {
 		current = null;
 		device = null;
 		lastSize = { w: 0, h: 0 };
+		fullHeight.clear();
 	};
 }

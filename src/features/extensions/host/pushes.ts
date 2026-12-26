@@ -82,7 +82,11 @@ export const pushesMethods: ThisType<ExtensionHost> = {
 			if (text !== undefined) this.lastPushedDocument = info.path;
 			push = { type: '__studioExtEvent', event: 'activeEditorChanged', editor: { ...info, text } };
 		}
-		for (const handle of this.frames.values()) handle.send?.(push);
+		const main = hook('session').frontendClass() === 'main';
+		for (const [extId, handle] of this.frames) {
+			if (!main && this.backendHosted(extId)) continue;
+			handle.send?.(push);
+		}
 	},
 
 	noteThemeChanged(): void {
@@ -90,7 +94,11 @@ export const pushesMethods: ThisType<ExtensionHost> = {
 		for (const page of this.pageFrames.values()) {
 			page.frame.contentWindow?.postMessage({ __ggsHost: true, type: 'event', event: { kind: 'theme' } }, '*');
 		}
-		for (const handle of this.frames.values()) handle.send?.({ type: '__studioExtEvent', event: 'themeChanged', kind });
+		const main = hook('session').frontendClass() === 'main';
+		for (const [extId, handle] of this.frames) {
+			if (!main && this.backendHosted(extId)) continue;
+			handle.send?.({ type: '__studioExtEvent', event: 'themeChanged', kind });
+		}
 		void this.refreshWebviewTheme();
 	},
 
@@ -100,17 +108,26 @@ export const pushesMethods: ThisType<ExtensionHost> = {
 			page.frame.contentWindow?.postMessage({ __ggsHost: true, type: 'event', event: { kind: 'workspace', folders } }, '*');
 		}
 		// `workspace.workspaceFolders` / `onDidChangeWorkspaceFolders` in every extension.
-		for (const handle of this.frames.values()) handle.send?.({ type: '__studioExtEvent', event: 'workspaceFoldersChanged', folders });
+		const main = hook('session').frontendClass() === 'main';
+		for (const [extId, handle] of this.frames) {
+			if (!main && this.backendHosted(extId)) continue;
+			handle.send?.({ type: '__studioExtEvent', event: 'workspaceFoldersChanged', folders });
+		}
 	},
 
 	noteDocumentChanged(path: string, text: () => string): void {
 		if (this.frames.size === 0) return;
+		const main = hook('session').frontendClass() === 'main';
 		const pending = this.documentChangeTimers.get(path);
 		if (pending !== undefined) clearTimeout(pending);
 		this.documentChangeTimers.set(path, setTimeout(() => {
 			this.documentChangeTimers.delete(path);
-			const push = { type: '__studioExtEvent', event: 'documentChanged', path, languageId: languageIdFor(path), text: text() };
-			for (const handle of this.frames.values()) handle.send?.(push);
+			let payload: Record<string, unknown> | null = null;
+			for (const [extId, handle] of this.frames) {
+				if (!main && this.backendHosted(extId)) continue;
+				if (!payload) payload = { type: '__studioExtEvent', event: 'documentChanged', path, languageId: languageIdFor(path), text: text() };
+				handle.send?.(payload);
+			}
 		}, DOCUMENT_CHANGE_DEBOUNCE_MS));
 	},
 
@@ -119,12 +136,20 @@ export const pushesMethods: ThisType<ExtensionHost> = {
 		if (pending !== undefined) clearTimeout(pending);
 		this.documentChangeTimers.delete(path);
 		if (this.lastPushedDocument === path) this.lastPushedDocument = null;
-		for (const handle of this.frames.values()) handle.send?.({ type: '__studioExtEvent', event: 'documentClosed', path });
+		const main = hook('session').frontendClass() === 'main';
+		for (const [extId, handle] of this.frames) {
+			if (!main && this.backendHosted(extId)) continue;
+			handle.send?.({ type: '__studioExtEvent', event: 'documentClosed', path });
+		}
 	},
 
 	noteDocumentSaved(path: string): void {
 		const push = { type: '__studioExtEvent', event: 'documentSaved', path, languageId: languageIdFor(path) };
-		for (const handle of this.frames.values()) handle.send?.(push);
+		const main = hook('session').frontendClass() === 'main';
+		for (const [extId, handle] of this.frames) {
+			if (!main && this.backendHosted(extId)) continue;
+			handle.send?.(push);
+		}
 		for (const page of this.pageFrames.values()) {
 			page.frame.contentWindow?.postMessage({ __ggsHost: true, type: 'event', event: { kind: 'documentSaved', path, languageId: languageIdFor(path) } }, '*');
 		}

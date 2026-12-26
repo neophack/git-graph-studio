@@ -22,8 +22,12 @@ pub struct FileProbe {
 /// The probe behind the app's `file_probe` command, reading at most the sniff window.
 pub fn probe(path: &str) -> Result<FileProbe, String> {
     use std::io::Read;
+    let meta = std::fs::metadata(path).map_err(|e| format!("{path}: {e}"))?;
+    if meta.is_dir() {
+        return Err(format!("{path}: is a directory"));
+    }
     let mut file = std::fs::File::open(path).map_err(|e| format!("{path}: {e}"))?;
-    let size = file.metadata().map_err(|e| format!("{path}: {e}"))?.len();
+    let size = meta.len();
     let mut head = Vec::with_capacity(crate::encoding::SNIFF_BYTES);
     file.by_ref()
         .take(crate::encoding::SNIFF_BYTES as u64)
@@ -57,5 +61,20 @@ fn head_has_long_lines(head: &[u8], size: u64) -> bool {
     }
     // No break anywhere in the sniff window: a file this size is one huge (minified) line.
     !saw_break && size > 1024 * 1024
+}
+
+#[cfg(test)]
+mod tests {
+    use super::probe;
+
+    #[test]
+    fn probing_a_directory_returns_friendly_error() {
+        let dir = std::env::temp_dir().join(format!("ggs-probe-dir-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let err = probe(&dir.display().to_string()).unwrap_err();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(err.contains("is a directory"), "{err}");
+    }
 }
 

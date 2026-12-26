@@ -74,6 +74,9 @@ export class StatusBar {
 	private readonly centrePanel: HTMLElement;
 	private centreOpen = false;
 	private hasRepo = false;
+	private lastHead: HeadInfo | null = null;
+	private gitBusyCount = 0;
+	private gitBusyLabel = '';
 	/** Extension-owned items (`window.createStatusBarItem`): left items join after the app's
 	 *  own left cluster, right items before its right one, as VS Code places them. */
 	private readonly extLeft: HTMLElement;
@@ -127,7 +130,10 @@ export class StatusBar {
 		this.branchItem.addEventListener('click', () => this.onBranchClick?.());
 		this.syncItem = el('div', 'status-item');
 		this.syncItem.hidden = true;
-		this.syncItem.addEventListener('click', () => this.onSyncClick?.());
+		this.syncItem.addEventListener('click', () => {
+			if (this.gitBusyCount > 0) return;
+			this.onSyncClick?.();
+		});
 		this.conflictsItem = el('div', 'status-item warning');
 		this.conflictsItem.hidden = true;
 		this.conflictsItem.addEventListener('click', () => this.onConflictsClick?.());
@@ -358,10 +364,12 @@ export class StatusBar {
 
 	setRepo(hasRepo: boolean): void {
 		this.hasRepo = hasRepo;
+		this.lastHead = null;
 		this.generation++; // a repo_head still in flight for the old folder is dropped
 		this.repoItem.hidden = true;
 		this.branchItem.hidden = !hasRepo;
 		this.syncItem.hidden = true;
+		this.syncItem.classList.remove('busy');
 		this.symbolsItem.hidden = !hasRepo;
 		if (hasRepo) this.renderSymbolsIdle();
 		document.body.classList.toggle('no-folder', !hasRepo);
@@ -369,6 +377,48 @@ export class StatusBar {
 		// No repo_head here: the Source Control view's refresh fetches it and feeds this bar
 		// through applyHead, so a refresh cycle costs one subprocess instead of two. The bar
 		// keeps its own refreshHead for cycles the SCM view is not part of.
+	}
+
+	/** Mark a Git network/commit operation in flight: spins the status bar sync icon until
+	 *  the returned idempotent disposer runs. */
+	beginGitBusy(label?: string): () => void {
+		this.gitBusyCount += 1;
+		if (label) this.gitBusyLabel = label;
+		this.renderSyncItem();
+		let done = false;
+		return () => {
+			if (done) return;
+			done = true;
+			this.gitBusyCount = Math.max(0, this.gitBusyCount - 1);
+			if (this.gitBusyCount === 0) this.gitBusyLabel = '';
+			this.renderSyncItem();
+		};
+	}
+
+	private renderSyncItem(): void {
+		const head = this.lastHead;
+		if (this.gitBusyCount > 0) {
+			if (!this.hasRepo) return;
+			this.syncItem.hidden = false;
+			this.syncItem.classList.add('busy');
+			this.syncItem.innerHTML = '';
+			if (head?.upstream) {
+				this.syncItem.append(icon('sync', 'codicon-modifier-spin'), ` ${head.ahead}`, icon('arrow-up'), ` ${head.behind}`, icon('arrow-down'));
+			} else {
+				this.syncItem.append(icon('sync', 'codicon-modifier-spin'), ` ${this.gitBusyLabel || t('status.syncing')}`);
+			}
+			this.syncItem.title = this.gitBusyLabel || t('status.syncing');
+			return;
+		}
+		this.syncItem.classList.remove('busy');
+		if (head?.upstream && this.hasRepo) {
+			this.syncItem.hidden = false;
+			this.syncItem.innerHTML = '';
+			this.syncItem.append(icon('sync'), ` ${head.ahead}`, icon('arrow-up'), ` ${head.behind}`, icon('arrow-down'));
+			this.syncItem.title = tf('status.syncTitle', head.behind, head.ahead, head.upstream);
+		} else {
+			this.syncItem.hidden = true;
+		}
 	}
 
 	/** Bumped by setRepo: a head request that started before a folder switch is dropped. */
@@ -405,6 +455,7 @@ export class StatusBar {
 	 *  generation; only a closed repository is dropped here. */
 	applyHead(head: HeadInfo): void {
 		if (!this.hasRepo) return;
+		this.lastHead = head;
 		// The repo item: the repository's folder name, its own button like the branch is.
 		this.repoItem.hidden = !head.repo;
 		this.repoItem.innerHTML = '';
@@ -413,16 +464,7 @@ export class StatusBar {
 		this.branchItem.hidden = false;
 		this.branchItem.innerHTML = '';
 		this.branchItem.append(icon('source-control'), head.branch ?? head.shortHash);
-		// The sync item carries both counts (VS Code puts them on the branch; one button per
-		// action reads better), and appears only for a branch that tracks an upstream.
-		if (head.upstream) {
-			this.syncItem.hidden = false;
-			this.syncItem.innerHTML = '';
-			this.syncItem.append(icon('sync'), ` ${head.ahead}`, icon('arrow-up'), ` ${head.behind}`, icon('arrow-down'));
-			this.syncItem.title = tf('status.syncTitle', head.behind, head.ahead, head.upstream);
-		} else {
-			this.syncItem.hidden = true;
-		}
+		this.renderSyncItem();
 		this.branchItem.title = head.branch
 			? `${head.branch}${head.upstream ? ` (tracking ${head.upstream})` : ''} - Checkout Branch/Tag...`
 			: `Detached at ${head.shortHash} - Checkout Branch/Tag...`;

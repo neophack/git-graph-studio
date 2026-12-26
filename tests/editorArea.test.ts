@@ -1106,6 +1106,56 @@ describe('VS Code\'s editor-group navigation and management', () => {
 		drag(tab2, document.querySelectorAll('.editor-group-box')[0]!);
 		expect(groupTabs()).toEqual([['b.ts', 'a.ts']]);
 	});
+
+	it('reorders tabs within the same group while respecting pinned boundaries', async () => {
+		files({ 'C:\\repo\\a.ts': 'a\n', 'C:\\repo\\b.ts': 'b\n', 'C:\\repo\\c.ts': 'c\n' });
+		const area = new EditorArea(document.getElementById('editorGroup')!);
+		area.setRoot('C:\\repo');
+		await area.openFile('C:\\repo\\a.ts');
+		await area.openFile('C:\\repo\\b.ts');
+		await area.openFile('C:\\repo\\c.ts');
+		const tabEls = () => Array.from(document.querySelectorAll<HTMLElement>('.tab'));
+		for (const el of tabEls()) {
+			el.getBoundingClientRect = () => ({ width: 100, height: 30, top: 0, left: 0, right: 100, bottom: 30, x: 0, y: 0, toJSON: () => undefined });
+		}
+		// Drag c.ts before a.ts.
+		tabEls()[2]!.dispatchEvent(new Event('dragstart', { bubbles: true }));
+		tabEls()[0]!.dispatchEvent(new MouseEvent('dragover', { bubbles: true, cancelable: true, clientX: 10 }));
+		expect(tabEls()[0]!.classList.contains('drop-before')).toBe(true);
+		tabEls()[0]!.dispatchEvent(new MouseEvent('drop', { bubbles: true, cancelable: true, clientX: 10 }));
+		tabEls()[0]!.dispatchEvent(new Event('dragend', { bubbles: true }));
+		expect(groupTabs()).toEqual([['c.ts', 'a.ts', 'b.ts']]);
+		// Pin c.ts and confirm dragging b.ts onto it is ignored.
+		area.activeGroup.togglePin(area.activeGroup.open[0]!);
+		const afterPin = tabEls();
+		for (const el of afterPin) {
+			el.getBoundingClientRect = () => ({ width: 100, height: 30, top: 0, left: 0, right: 100, bottom: 30, x: 0, y: 0, toJSON: () => undefined });
+		}
+		afterPin[2]!.dispatchEvent(new Event('dragstart', { bubbles: true }));
+		afterPin[0]!.dispatchEvent(new MouseEvent('dragover', { bubbles: true, cancelable: true, clientX: 10 }));
+		expect(afterPin[0]!.classList.contains('drop-before')).toBe(false);
+		afterPin[0]!.dispatchEvent(new MouseEvent('drop', { bubbles: true, cancelable: true, clientX: 10 }));
+		afterPin[0]!.dispatchEvent(new Event('dragend', { bubbles: true }));
+		expect(groupTabs()).toEqual([['c.ts', 'a.ts', 'b.ts']]);
+	});
+
+	it('runs the group loading progress bar while opening a file', async () => {
+		let resolveRead!: () => void;
+		backend.on('file_probe', () => ({ size: 10, binary: false }));
+		backend.on('read_file_raw', () => new Promise<never>((_resolve, reject) => {
+			resolveRead = () => reject(new Error('stop'));
+		}));
+		backend.on('read_file', () => ({ contents: 'ok\n', binary: false, size: 3 }));
+		const area = new EditorArea(document.getElementById('editorGroup')!);
+		area.setRoot('C:\\repo');
+		const opening = area.openFile('C:\\repo\\slow.ts');
+		await flush();
+		expect(area.activeGroup.loading.active).toBe(true);
+		expect(document.querySelector('.editor-group-container .view-progress')!.classList.contains('running')).toBe(true);
+		resolveRead();
+		await opening;
+		expect(area.activeGroup.loading.active).toBe(false);
+	});
 });
 
 /** The root row's shares, as the grid serialises them. */

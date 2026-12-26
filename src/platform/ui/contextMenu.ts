@@ -64,12 +64,17 @@ function renderMenu(x: number, y: number, entries: MenuEntry[], level: number, m
 		});
 		if (entry.submenu) {
 			item.appendChild(icon('chevron-right', 'submenu-indicator'));
-			item.addEventListener('mouseenter', () => {
+			const showSub = () => {
 				closeSubmenu();
 				const rect = item.getBoundingClientRect();
 				openSubmenu = renderMenu(rect.right - 4, rect.top - 5, entry.submenu!, level + 1, 180);
+			};
+			item.addEventListener('mouseenter', showSub);
+			item.addEventListener('click', (event) => {
+				event.stopPropagation();
+				if (openSubmenu) closeSubmenu();
+				else showSub();
 			});
-			item.addEventListener('click', (event) => event.stopPropagation());
 		} else {
 			if (entry.keybinding) item.appendChild(el('span', 'keybinding', [entry.keybinding]));
 			item.addEventListener('mouseenter', closeSubmenu);

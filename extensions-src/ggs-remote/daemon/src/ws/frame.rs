@@ -320,7 +320,7 @@ impl Frame {
 
 /// deflate-raw, the format the browser's `CompressionStream('deflate-raw')` speaks.
 pub fn deflate_raw(data: &[u8]) -> Vec<u8> {
-    let mut encoder = flate2::write::DeflateEncoder::new(Vec::new(), flate2::Compression::fast());
+    let mut encoder = flate2::write::DeflateEncoder::new(Vec::new(), flate2::Compression::new(4));
     let _ = encoder.write_all(data);
     encoder.finish().unwrap_or_default()
 }

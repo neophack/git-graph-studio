@@ -8,7 +8,9 @@ import type { ShimState } from './state';
 
 export function buildEnv(s: ShimState) {
 	return {
-			language: s.ctx.language,
+			get language(): string {
+				return s.ctx.language;
+			},
 			appName: 'Visual Studio Code',
 			appRoot: '',
 			appHost: 'desktop',

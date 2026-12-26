@@ -41,7 +41,7 @@ function makeApi() {
 		webviewResourceBase: 'ggs://localhost/Google.google-antigravity/',
 		state: { global: {}, workspace: {} }
 	};
-	return { api: createVscodeApi(ctx, bridge), requests, logs };
+	return { api: createVscodeApi(ctx, bridge), requests, logs, ctx };
 }
 
 describe('Kimi & Antigravity VS Code API compatibility', () => {
@@ -551,5 +551,57 @@ describe('VS Code parity implementations for formerly degraded APIs', () => {
 		]);
 		watcher.dispose();
 		expect(logs.filter((l) => l.message.includes('creations and deletions'))).toEqual([]);
+	});
+
+	it('dispatches custom-scheme workspace.fs to registered FileSystemProvider', async () => {
+		const { api } = makeApi();
+		const bytes = new TextEncoder().encode('vfs-data');
+		const sub = api.workspace.registerFileSystemProvider('memfs', {
+			readFile: async () => bytes,
+			stat: async () => ({ type: 1, ctime: 1, mtime: 2, size: bytes.length }),
+			readDirectory: async () => [['a.txt', 1]] as [string, number][]
+		});
+		const uri = Uri.from({ scheme: 'memfs', path: '/a.txt' });
+		expect(await api.workspace.fs.readFile(uri)).toEqual(bytes);
+		expect(await api.workspace.fs.stat(uri)).toEqual({ type: 1, ctime: 1, mtime: 2, size: bytes.length });
+		expect(await api.workspace.fs.readDirectory(Uri.from({ scheme: 'memfs', path: '/' }))).toEqual([['a.txt', 1]]);
+		sub.dispose();
+	});
+
+	it('gates createFileSystemWatcher ignoreCreate/ignoreDelete/ignoreChange independently', () => {
+		const { api } = makeApi();
+		const events: string[] = [];
+		const watcher = api.workspace.createFileSystemWatcher('**/*.rs', false, true, false);
+		(watcher.onDidCreate as (cb: (u: unknown) => void) => unknown)((u) => events.push(`create:${(u as { fsPath: string }).fsPath}`));
+		(watcher.onDidDelete as (cb: (u: unknown) => void) => unknown)((u) => events.push(`delete:${(u as { fsPath: string }).fsPath}`));
+		(watcher.onDidChange as (cb: (u: unknown) => void) => unknown)((u) => events.push(`change:${(u as { fsPath: string }).fsPath}`));
+		api.handleHostEvent({ event: 'fsChanged', fs: { root: '/tmp/ws', paths: ['src/gone.rs', 'src/main.rs', 'src/new.rs'], created: ['src/new.rs'], deleted: ['src/gone.rs'], gitChanged: false, truncated: false } });
+		expect([...events].sort()).toEqual([
+			'create:/tmp/ws/src/new.rs',
+			'delete:/tmp/ws/src/gone.rs'
+		]);
+		watcher.dispose();
+	});
+
+	it('clears Uri query and fragment on explicit null, replaces DiagnosticCollection.set(entries), and updates env.language dynamically', () => {
+		const { api, ctx } = makeApi();
+		const base = Uri.parse('file:///tmp/a.ts?foo=1#bar');
+		const cleared = base.with({ query: null, fragment: null });
+		expect(cleared.query).toBe('');
+		expect(cleared.fragment).toBe('');
+
+		const collection = api.languages.createDiagnosticCollection('lint');
+		const target = Uri.file('/tmp/a.ts');
+		const d1 = { range: new Range(0, 0, 0, 1), message: 'first', severity: 0 };
+		const d2 = { range: new Range(1, 0, 1, 2), message: 'second', severity: 1 };
+		collection.set([[target, [d1]]]);
+		expect(collection.get(target)).toEqual([d1]);
+		collection.set([[target, [d2]]]);
+		expect(collection.get(target)).toEqual([d2]);
+		collection.dispose();
+
+		expect(api.env.language).toBe('en');
+		ctx.language = 'zh-cn';
+		expect(api.env.language).toBe('zh-cn');
 	});
 });

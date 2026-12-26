@@ -39,9 +39,11 @@ function webviewUriFor(ctx: HostContext, local: Uri | string): Uri {
 	const path = typeof local === 'string' ? local : local.fsPath;
 	const root = ctx.extensionPath.replace(/[\\/]+$/, '').replace(/\\/g, '/');
 	const trimmed = path.replace(/[\\/]+$/, '').replace(/\\/g, '/');
-	if (trimmed === root) return withSuffix(Uri.parse(ctx.webviewResourceBase.replace(/\/+$/, '')));
+	const foldWin = (p: string) => (/^[A-Za-z]:/.test(p) ? p[0]!.toLowerCase() + p.slice(1) : p);
+	const rootCmp = foldWin(root);
+	if (foldWin(trimmed) === rootCmp) return withSuffix(Uri.parse(ctx.webviewResourceBase.replace(/\/+$/, '')));
 	const slashed = path.replace(/\\/g, '/');
-	if (slashed.startsWith(root + '/')) {
+	if (foldWin(slashed).startsWith(rootCmp + '/')) {
 		return withSuffix(Uri.parse(ctx.webviewResourceBase + encodePathSegments(slashed.slice(root.length + 1))));
 	}
 	// An absolute filesystem path outside the extension directory (e.g. a workspace PDF,

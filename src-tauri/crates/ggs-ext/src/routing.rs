@@ -194,7 +194,15 @@ fn is_tabs(method: &str) -> bool {
 /// land in the remote session's own page storage, and the value was gone at the next
 /// boot of the desktop, which serves every later read.
 fn is_instance_state(method: &str) -> bool {
-    method == "state.update" || method == "state.get"
+    matches!(
+        method,
+        "state.update"
+            | "state.get"
+            | "secrets.get"
+            | "secrets.store"
+            | "secrets.delete"
+            | "settings.update"
+    )
 }
 
 /// A panel id as [`ExtRoutes::panels`] keys it.

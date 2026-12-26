@@ -36,7 +36,31 @@ function changed(): void {
 export function registerEditLock(host: HTMLElement, setLocked: (locked: boolean) => void, focus: () => void): void {
 	handles.set(host, { setLocked, focus });
 	host.dataset['editLock'] = 'locked';
+	liveHosts.add(host);
 	changed();
+}
+
+const liveHosts = new Set<HTMLElement>();
+
+/** Unlock every currently locked editor (called when leaving the phone form factor, where
+ *  the app bar's lock button is hidden and files would otherwise stay trapped read-only). */
+export function unlockAllEditLocks(): void {
+	let unlocked = false;
+	for (const host of liveHosts) {
+		if (!host.isConnected) {
+			liveHosts.delete(host);
+			continue;
+		}
+		if (isEditLocked(host)) {
+			const handle = handles.get(host);
+			if (handle) {
+				handle.setLocked(false);
+				host.dataset['editLock'] = 'unlocked';
+				unlocked = true;
+			}
+		}
+	}
+	if (unlocked) changed();
 }
 
 /** The lock of the editor on screen — the visible pane of the focused group — or null when

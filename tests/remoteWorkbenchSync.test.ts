@@ -20,6 +20,7 @@ import { EditorArea, type EditorInput } from '../src/features/editor';
 import { Workbench } from '../src/workbench';
 import { commands } from '../src/platform/commands';
 import { attachWorkbenchSync, DEFERRED_CLOSES_KEY, WORKBENCH_SYNC_EVENT, type SyncedEditorArea, type SyncPresence, type SyncedWorkbench, type WorkbenchSyncMessage } from '../src/remote/workbenchSync';
+import { attachCommandSync, type CommandSyncMessage } from '../src/remote/commandSync';
 import { currentPresence } from '../src/remote/presence';
 import { setRemoteEnv } from '../src/remote/session';
 import { provideHook, hook } from '../src/platform/hooks';
@@ -2513,5 +2514,92 @@ describe('the extension pages across frontends — Claude Code and Git Graph', (
 		expect(activeExtTab(workbench)).toBe(GRAPH_TAB);
 		expect(sentByMain()).toEqual([{ by: 'main', k: 'activeTab', id: GRAPH_TAB }]);
 		expect(backend.callsTo('ext_process_run_command').length + backend.callsTo('ext_process_invoke').filter((c) => c.method === 'runCommand').length).toBe(0);
+	});
+});
+
+describe('commandSync (allowlisted commands & run-once domain effects)', () => {
+	function cmdBus() {
+		const handlers = new Set<(m: CommandSyncMessage) => void>();
+		const sent: CommandSyncMessage[] = [];
+		return {
+			sent,
+			send(m: CommandSyncMessage) {
+				sent.push(m);
+				for (const h of handlers) h(m);
+			},
+			receive(h: (m: CommandSyncMessage) => void) {
+				handlers.add(h);
+				return () => { handlers.delete(h); };
+			}
+		};
+	}
+
+	it('mirrors allowlisted commands once without echo, relays domain effects, blocks sidebar/security commands, and honours K11', async () => {
+		const wire = cmdBus();
+		const allowRun = vi.fn();
+		const stageRun = vi.fn();
+		const refreshScm = vi.fn();
+		const saved = new Map<string, ReturnType<typeof commands.get>>();
+		const reg = (id: string, title: string, run: () => void) => {
+			saved.set(id, commands.get(id));
+			commands.register({ id, title, run });
+		};
+		reg('editor.toggleWordWrap', 'Toggle Word Wrap', allowRun);
+		reg('git.stageAll', 'Stage All', stageRun);
+		reg('workbench.showExplorer', 'Show Explorer', () => undefined);
+		reg('workbench.toggleSidebar', 'Toggle Sidebar', () => undefined);
+		reg('workbench.openFolder', 'Open Folder', () => undefined);
+		reg('remote.testOnly', 'Remote Only', () => undefined);
+
+		let allowed = true;
+		const presence = { syncAllowed: () => allowed };
+		const detachA = attachCommandSync({}, { ...wire, presence }, 'main');
+		const detachB = attachCommandSync({ refreshScm }, { ...wire, presence }, 'remote/1');
+
+		try {
+			// Allowlisted command executes on peer without echo loop.
+			await commands.execute('editor.toggleWordWrap');
+			await flush(3);
+			expect(allowRun).toHaveBeenCalledTimes(2);
+			expect(wire.sent.filter((m) => m.by === 'main')).toEqual([{ by: 'main', k: 'cmd', id: 'editor.toggleWordWrap' }]);
+
+			// Run-once domain command broadcasts cmdEffect and calls peer's refreshScm without re-running git.stageAll.
+			// (Both fakes share one singleton `commands` registry in jsdom, so filter by initiator `main`.)
+			wire.sent.length = 0;
+			await commands.execute('git.stageAll');
+			await flush(3);
+			expect(stageRun).toHaveBeenCalledTimes(1);
+			expect(refreshScm).toHaveBeenCalledTimes(1);
+			expect(wire.sent.filter((m) => m.by === 'main')).toEqual([{ by: 'main', k: 'cmdEffect', domain: 'scm', id: 'git.stageAll' }]);
+
+			// Sidebar layout, security, and remote.* commands send nothing and are rejected if received.
+			wire.sent.length = 0;
+			await commands.execute('workbench.showExplorer');
+			await commands.execute('workbench.toggleSidebar');
+			await commands.execute('workbench.openFolder');
+			await commands.execute('remote.testOnly');
+			await flush(3);
+			expect(wire.sent).toEqual([]);
+
+			const openFolderCalls = stageRun.mock.calls.length;
+			wire.send({ by: 'remote/9', k: 'cmd', id: 'workbench.openFolder' });
+			wire.send({ by: 'remote/9', k: 'cmd', id: 'workbench.showExplorer' });
+			await flush(3);
+			expect(stageRun).toHaveBeenCalledTimes(openFolderCalls);
+
+			// K11: when lone frontend, nothing is sent.
+			wire.sent.length = 0;
+			allowed = false;
+			await commands.execute('editor.toggleWordWrap');
+			await commands.execute('git.stageAll');
+			await flush(3);
+			expect(wire.sent).toEqual([]);
+		} finally {
+			detachA();
+			detachB();
+			for (const [, prev] of saved) {
+				if (prev) commands.register(prev);
+			}
+		}
 	});
 });

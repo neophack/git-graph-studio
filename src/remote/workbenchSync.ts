@@ -48,6 +48,7 @@ import type { ActiveEditorInfo, EditorArea } from '../features/editor';
 import { frontendId, remoteEnv } from './session';
 import { withinRoots } from './pathGate';
 import { Presence, registerPresence } from './presence';
+import { attachCommandSync, type CommandSyncMessage } from './commandSync';
 
 export const WORKBENCH_SYNC_EVENT = 'studio://workbench-sync';
 
@@ -81,7 +82,7 @@ const CATCH_UP_WINDOW_MS = 10_000;
  *  answers with the open tabs' ids — paths and inputs, never contents — and its active
  *  tab. The receiver merges by union and follows the active tab. */
 export type WorkbenchSyncMessage =
-	| { by: string; k: 'open'; path: string; line?: number; column?: number; inactive?: boolean; quiet?: boolean }
+	| { by: string; k: 'open'; path: string; line?: number; column?: number; inactive?: boolean; quiet?: boolean; forceDefault?: boolean }
 	| { by: string; k: 'close'; path: string }
 	| { by: string; k: 'active'; path: string }
 	| { by: string; k: 'closeTab'; id: string }
@@ -250,7 +251,7 @@ function saveDeferredCloses(record: DeferredCloseRecord): void {
 /** The editor-area surface the sync rides on — the real `EditorArea` satisfies it
  *  structurally, and a test can fake it. */
 export interface SyncedEditorArea {
-	openFile(path: string, options?: { line?: number; column?: number; inactive?: boolean }, placement?: EditorPlacement): Promise<void>;
+	openFile(path: string, options?: { line?: number; column?: number; inactive?: boolean; forceDefault?: boolean }, placement?: EditorPlacement): Promise<void>;
 	openFilePaths(): string[];
 	readonly activeInput: { kind: string; path?: string; id?: string } | null;
 	onTabsChange: (() => void) | null;
@@ -264,6 +265,7 @@ export interface SyncedEditorArea {
 	 *  an area without them syncs no whole tabs. */
 	openTabInputs?(): { id: string; input: EditorInput }[];
 	openDiff?(input: Extract<EditorInput, { kind: 'diff' }>): Promise<void>;
+	openRevision?(revision: string, path: string, title: string, repo?: string): Promise<void>;
 	openFileHistory?(path: string): Promise<void>;
 	/** Opens this frontend's own rendered preview of a Markdown file — the receiving half of
 	 *  a preview tab that crosses whole. Optional: an area without it drops preview tabs. */
@@ -271,6 +273,7 @@ export interface SyncedEditorArea {
 	/** The receiving halves of the other whole-tab kinds: each opens this frontend's own
 	 *  instance of the page. Optional — an area without the one a tab needs drops it. */
 	openHex?(path: string): Promise<void>;
+	openCanStats?(path: string): void;
 	openFolderCompare?(input: Extract<EditorInput, { kind: 'folders' }>): Promise<void>;
 	openSymbolDatabase?(): Promise<void>;
 	openAnalysisPage?(tool: import('../features/analysis').AnalysisToolId, folders?: string[]): Promise<void>;
@@ -292,6 +295,10 @@ export interface SyncedWorkbench {
 	/** Opens the Extensions view's detail page for an installed package — the receiving
 	 *  half of a detail tab that crossed whole. Optional: without it, detail tabs drop. */
 	openExtensionDetailById?(extId: string): boolean;
+	scm?: { refresh?(): unknown };
+	explorer?: { refresh?(): unknown };
+	terminal?: { refresh?(): unknown };
+	analysis?: { refresh?(): unknown };
 }
 
 export interface WorkbenchSyncDeps {
@@ -599,11 +606,15 @@ export function attachWorkbenchSync(
 	const openSyncedTab = (input: SyncedTabInput): unknown => {
 		announcedTabInputs.set(inputId(input), tabFingerprint(input));
 		switch (input.kind) {
-			case 'diff': return editors.openDiff?.(input);
+			case 'diff':
+				if (input.revision !== undefined) {
+					return editors.openRevision?.(input.revision, input.left.path, input.title, input.repo);
+				}
+				return editors.openDiff?.(input);
 			case 'history': return editors.openFileHistory?.(input.path);
 			case 'markdown': return editors.openMarkdownPreview?.(input.path);
 			case 'hex': return editors.openHex?.(input.path);
-			case 'canlog': return rawOpenFile(input.path);
+			case 'canlog': return editors.openCanStats ? editors.openCanStats(input.path) : rawOpenFile(input.path);
 			case 'folders': return editors.openFolderCompare?.(input);
 			case 'symboldb': return editors.openSymbolDatabase?.();
 			case 'analysis': return editors.openAnalysisPage?.(input.tool, input.folders);
@@ -653,7 +664,7 @@ export function attachWorkbenchSync(
 	const rawOpenFile = editors.openFile.bind(editors) as typeof editors.openFile;
 	editors.openFile = (path, options, placement) => {
 		const key = keyOf(path);
-		announce({ by, k: 'open', path, line: options?.line, column: options?.column });
+		announce({ by, k: 'open', path, line: options?.line, column: options?.column, ...(options?.forceDefault ? { forceDefault: true } : {}) });
 		announced.set(key, path);
 		applyingOpens.add(key);
 		if (options?.inactive !== true) pendingOpens.add(key);
@@ -1010,9 +1021,13 @@ export function attachWorkbenchSync(
 			droppedOpens.set(key, message);
 			return;
 		}
-		const openOptions = message.line !== undefined
-			? { line: message.line, column: message.column, inactive: message.inactive === true }
-			: message.inactive === true ? { inactive: true } : undefined;
+		const openOptions = (message.line !== undefined || message.inactive === true || message.forceDefault === true)
+			? {
+				...(message.line !== undefined ? { line: message.line, column: message.column } : {}),
+				...(message.inactive === true ? { inactive: true } : {}),
+				...(message.forceDefault === true ? { forceDefault: true } : {})
+			}
+			: undefined;
 		void run(() => rawOpenFile(message.path, openOptions), { add: key, spell: message.path })
 			.then(() => {
 				if (message.quiet !== true) noteOpened(fileTitle(message.path), landedFile(key));
@@ -1262,6 +1277,7 @@ export function installWorkbenchSync(workbench: SyncedWorkbench): AttachedWorkbe
 		device: () => (remoteEnv() ? document.documentElement.dataset['device'] ?? 'remote' : 'PC')
 	});
 	registerPresence(presence);
+	let detachCommands: (() => void) | null = null;
 	const attached = attachWorkbenchSync(workbench, wire(), by, {
 		startImmediately: false,
 		presence,
@@ -1280,9 +1296,22 @@ export function installWorkbenchSync(workbench: SyncedWorkbench): AttachedWorkbe
 	attached.start = (): void => {
 		baseStart();
 		presence.start();
+		detachCommands?.();
+		detachCommands = attachCommandSync(
+			{
+				refreshScm: () => void workbench.scm?.refresh?.(),
+				refreshExplorer: () => void workbench.explorer?.refresh?.(),
+				refreshTerminal: () => void workbench.terminal?.refresh?.(),
+				refreshAnalysis: () => void workbench.analysis?.refresh?.()
+			},
+			{ ...wire<CommandSyncMessage>(), presence },
+			by
+		);
 	};
 	const baseDetach = attached.detach.bind(attached);
 	attached.detach = (): void => {
+		detachCommands?.();
+		detachCommands = null;
 		presence.stop();
 		baseDetach();
 		registerPresence(null);

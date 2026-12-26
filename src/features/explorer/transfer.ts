@@ -117,10 +117,11 @@ export async function downloadManyTo(paths: string[]): Promise<boolean> {
 /** The Explorer context menu's transfer rows — a remote session's own (a file downloads, a
  *  folder downloads zipped and receives uploads). */
 export function transferMenuEntries(path: string, isDir: boolean): MenuEntry[] {
+	const ios = typeof document !== 'undefined' && document.documentElement.hasAttribute('data-cap-ios');
 	return isDir ? [
 		{ label: t('transfer.downloadZip'), run: () => void downloadTo(path, true) },
 		{ label: t('transfer.uploadHere'), run: () => void uploadInto(path, false) },
-		{ label: t('transfer.uploadFolderHere'), run: () => void uploadInto(path, true) }
+		...(ios ? [] : [{ label: t('transfer.uploadFolderHere'), run: () => void uploadInto(path, true) }])
 	] : [
 		{ label: t('transfer.download'), run: () => void downloadTo(path) }
 	];

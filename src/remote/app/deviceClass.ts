@@ -17,9 +17,12 @@ export type DeviceClass = 'phone-portrait' | 'phone-landscape' | 'tablet-portrai
 export function classify(w: number, h: number, touch: boolean): DeviceClass {
 	const short = Math.min(w, h);
 	const portrait = h >= w;
-	if (short < 500) return portrait ? 'phone-portrait' : 'phone-landscape';
+	// Only phones/touch devices or genuinely narrow windows (< 600 px) collapse to phone
+	// on a short edge: a wide-but-short desktop browser (e.g. 1440×480 with docked DevTools)
+	// stays in the desktop shell.
+	if (short < 500 && (touch || w < 600)) return portrait ? 'phone-portrait' : 'phone-landscape';
 	if (touch && short < 1100) return portrait ? 'tablet-portrait' : 'tablet-landscape';
-	if (w < 600) return 'phone-portrait';
+	if (w < 600) return portrait ? 'phone-portrait' : 'phone-landscape';
 	if (w < 1024) return portrait ? 'tablet-portrait' : 'tablet-landscape';
 	return 'desktop';
 }
@@ -45,13 +48,19 @@ export function pageStackOfClass(device: DeviceClass): boolean {
  *  boundaries (§4.2: 24 px either side of a boundary keeps the current class, so dragging
  *  a window across one does not flap it). */
 const BOUNDARIES = [500, 600, 1024, 1100];
+const TOUCH_BOUNDARIES = [500, 1100];
 
 /** Whether a switch from `current` to `candidate` sits too close to a boundary to act on.
  *  A first classification (`current === null`) always stands. The band is inclusive
- *  (§4.2's own example: a short edge anywhere in 476–524 keeps the current class). */
-export function withinHysteresis(current: DeviceClass | null, w: number, h: number): boolean {
+ *  (§4.2's own example: a short edge anywhere in 476–524 keeps the current class).
+ *  When `touch` is true, only touch short-edge boundaries (500 / 1100) apply so desktop
+ *  width edges (600 / 1024) never lock tablet/foldable resizes. */
+export function withinHysteresis(current: DeviceClass | null, w: number, h: number, touch?: boolean): boolean {
 	if (current === null) return false;
 	const short = Math.min(w, h);
+	if (touch === true) {
+		return TOUCH_BOUNDARIES.some((edge) => Math.abs(short - edge) <= 24);
+	}
 	return BOUNDARIES.some((edge) => Math.abs(short - edge) <= 24 || Math.abs(w - edge) <= 24);
 }
 
@@ -90,6 +99,9 @@ export function settleDeviceClass(
 	if (frozen && current !== null && w === previous.w) return current;
 	const candidate = classify(w, h, touch);
 	if (candidate === current) return candidate;
-	if (withinHysteresis(current, w, h)) return current!;
+	// Pure orientation flips inside the same form factor (e.g. iPad 768×1024 ↔ 1024×768
+	// or iPad Pro 1024×1366 ↔ 1366×1024) are never jitter: commit immediately.
+	if (current !== null && formFactorOfClass(current) === formFactorOfClass(candidate)) return candidate;
+	if (withinHysteresis(current, w, h, touch)) return current!;
 	return candidate;
 }

@@ -40,6 +40,10 @@ export interface ScmChange {
 	untracked: boolean;
 	/** The index holds conflict stages for the path: git lists it under "Unmerged paths". */
 	conflicted?: boolean;
+	/** True when the entry is a gitlink submodule (mode 160000). */
+	submodule?: boolean;
+	/** Short summary of submodule state ("commit", "dirty", "untracked"). */
+	submoduleState?: string;
 }
 
 /** One commit of `file_log` (the Timeline). */
@@ -129,8 +133,8 @@ export interface OpenDiffSideSpec {
 }
 
 export interface OpenDiffResult {
-	left: { contents: string | null; binary: boolean; size: number; encoding: string; eol: 'lf' | 'crlf' };
-	right: { contents: string | null; binary: boolean; size: number; encoding: string; eol: 'lf' | 'crlf' };
+	left: { contents: string | null; binary: boolean; size: number; encoding: string; eol: 'lf' | 'crlf'; submodule?: boolean };
+	right: { contents: string | null; binary: boolean; size: number; encoding: string; eol: 'lf' | 'crlf'; submodule?: boolean };
 	diff: LineDiffData;
 }
 
@@ -150,8 +154,8 @@ export async function scmOpenDiff(args: {
 	const headerLen = Number(new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength).getBigUint64(0, true));
 	const decoder = new TextDecoder();
 	const header = JSON.parse(decoder.decode(bytes.subarray(8, 8 + headerLen))) as {
-		left: { binary: boolean; size: number; encoding: string; eol: 'lf' | 'crlf' };
-		right: { binary: boolean; size: number; encoding: string; eol: 'lf' | 'crlf' };
+		left: { binary: boolean; size: number; encoding: string; eol: 'lf' | 'crlf'; submodule?: boolean };
+		right: { binary: boolean; size: number; encoding: string; eol: 'lf' | 'crlf'; submodule?: boolean };
 		leftLen: number;
 		rightLen: number;
 		diff: LineDiffData;

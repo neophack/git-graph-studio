@@ -25,6 +25,7 @@
 //     browser session's (navDrawer routes its row accordingly);
 //   - the explorer's remote behaviours (paged listings, the transfer rows, no Reveal) and
 //     the read-only edit lock stay off: those are session truths, not shell shapes.
+import { provideHook } from '../platform/hooks';
 import { SETTINGS_EVENT, settings } from '../platform/settings';
 import { noteTitleBarMouseDown } from '../platform/windowDrag';
 import { initResponsive, onDeviceClassChange, setDeviceOverride, type DeviceOverride } from './responsive';
@@ -98,7 +99,7 @@ async function activate(): Promise<void> {
 	// remote.css first (the page-stack block and the app bar live there), then the pieces
 	// whose equal-specificity rules follow it.
 	await import('./remote.css');
-	const [, , host, files, scm, back, quickBack, swipe, sheets, gesturesMod, pagesMod] = await Promise.all([
+	const [, , host, files, scm, back, quickBack, swipe, sheets, gesturesMod, pagesMod, navMod] = await Promise.all([
 		import('./deviceShell.css'),
 		import('./app/layouts/layouts.css'),
 		import('./app/layouts/host'),
@@ -109,7 +110,8 @@ async function activate(): Promise<void> {
 		import('./swipeNav'),
 		import('./actionSheet'),
 		import('./gestures'),
-		import('./pages')
+		import('./pages'),
+		import('./nav')
 	]);
 	if (token !== generation) return;
 	if (!primed) {
@@ -117,6 +119,16 @@ async function activate(): Promise<void> {
 		stopResponsive = initResponsive();
 	}
 	document.documentElement.dataset['deviceShell'] = '';
+	// Install navigation hooks so page-stack shells dismiss #sidebar on file/diff/terminal open.
+	provideHook('navigation', {
+		phoneShell: navMod.phoneShell,
+		fullScreenSideViewOpen: navMod.fullScreenSideViewOpen,
+		dismissFullScreenSideView: navMod.dismissFullScreenSideView,
+		revealEditorPage: navMod.revealEditorPage,
+		revealEditorPageUngated: navMod.revealEditorPageNow,
+		holdPage: navMod.holdPhonePage,
+		noteBackgroundOpen: () => undefined
+	});
 	// The override (also the live phone↔tablet switch): overrides win over the classifier
 	// outright, portrait/landscape still following the window's aspect.
 	setDeviceOverride(overrideOf(settings.deviceMode));
@@ -137,10 +149,9 @@ async function activate(): Promise<void> {
 		};
 		mark();
 		pagesMod.onWorkbenchChange(mark);
-		// The touch affordances a handheld reaches for: menus as bottom sheets and
-		// long-press as contextmenu — both inert under a fine pointer.
-		sheets.installActionSheet();
 	}
+	// Always re-register action sheet presenter on re-activation (deactivate clears it).
+	sheets.installActionSheet();
 	stopLongPress?.();
 	stopLongPress = gesturesMod.installLongPress(document);
 	// The five forms' arrangements over the booted workbench — installed once the title
@@ -175,7 +186,6 @@ async function deactivate(): Promise<void> {
 	const token = ++generation;
 	const ui = await import('../platform/ui');
 	if (token !== generation) return;
-	setDeviceOverride(null);
 	// The parts go home BEFORE the frame goes: the layout host's stop removes the frame
 	// root, and with it everything parked inside (index.html's body order).
 	const anchor = document.getElementById('notifications');
@@ -192,15 +202,29 @@ async function deactivate(): Promise<void> {
 	stopLayoutHost = null;
 	stopLongPress?.();
 	stopLongPress = null;
+	// Restore desktop navigation no-op defaults.
+	provideHook('navigation', {
+		phoneShell: () => false,
+		fullScreenSideViewOpen: () => false,
+		dismissFullScreenSideView: () => false,
+		revealEditorPage: () => undefined,
+		holdPage: () => () => undefined
+	});
 	// The bottom-sheet presenter back to the desktop's own menus.
 	ui.setMenuPresenter(null);
+	setDeviceOverride(null);
 	stopResponsive?.();
 	stopResponsive = null;
 	primed = false;
-	delete document.documentElement.dataset['deviceShell'];
+	const root = document.documentElement;
+	delete root.dataset['deviceShell'];
+	delete root.dataset['layout'];
+	delete root.dataset['phonePage'];
+	delete root.dataset['panelView'];
+	delete root.dataset['editorFocus'];
 	// responsive's stop leaves the two collapsed vocabularies; nothing may read a stale one.
-	delete document.documentElement.dataset['formFactor'];
-	delete document.documentElement.dataset['pointer'];
+	delete root.dataset['formFactor'];
+	delete root.dataset['pointer'];
 	window.dispatchEvent(new Event('resize'));
 }
 

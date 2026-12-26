@@ -120,20 +120,30 @@ export function buildLanguages(s: ShimState) {
 				const entries = new Map<string, { uri: Uri; diagnostics: unknown[] }>();
 				s.diagnosticCollections.add(entries);
 				const toUri = (value: Uri | string) => (typeof value === 'string' ? Uri.file(value) : value instanceof Uri ? value : (rehydrateUris(value) as Uri));
+				const collectionName = name ?? 'collection';
 				const push = (uri: Uri) => {
 					const diagnostics = entries.get(uri.toString())?.diagnostics ?? [];
-					s.send('diagnostics.set', [s.ctx.extensionId, s.hostPathOf(uri), diagnostics.map(serializeDiagnostic)]);
+					s.send('diagnostics.set', [s.ctx.extensionId, s.hostPathOf(uri), diagnostics.map(serializeDiagnostic), collectionName]);
 				};
 				const changed = (uris: Uri[]) => s.diagnosticsChanged.fire({ uris });
 				const collection = {
-					name: name ?? 'collection',
+					name: collectionName,
 					set: (uriOrEntries: Uri | string | readonly [Uri, readonly unknown[] | undefined][], diagnostics?: readonly unknown[] | null) => {
 						const touched: Uri[] = [];
 						if (Array.isArray(uriOrEntries)) {
+							const seen = new Set<string>();
 							for (const [uri, list] of uriOrEntries as [Uri, readonly unknown[] | undefined][]) {
 								const target = toUri(uri);
-								if (list === undefined) entries.delete(target.toString());
-								else entries.set(target.toString(), { uri: target, diagnostics: [...(entries.get(target.toString())?.diagnostics ?? []), ...list] });
+								const key = target.toString();
+								if (list === undefined || list === null) {
+									entries.delete(key);
+									seen.add(key);
+								} else if (!seen.has(key)) {
+									entries.set(key, { uri: target, diagnostics: [...list] });
+									seen.add(key);
+								} else {
+									entries.set(key, { uri: target, diagnostics: [...(entries.get(key)?.diagnostics ?? []), ...list] });
+								}
 								touched.push(target);
 							}
 						} else {

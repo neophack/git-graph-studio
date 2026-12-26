@@ -24,7 +24,17 @@ export interface GitCommandHost {
 	commit(options: { amend?: boolean; all?: boolean; stagedOnly?: boolean; signoff?: boolean }): Promise<void>;
 	/** Undo Last Commit through the view, so the undone message refills its commit box. */
 	undoCommit(): Promise<void>;
+	/** Optional activity wrapper to show SCM progress bar, spinning status bar sync icon,
+	 *  and (for network operations) a progress toast. */
+	withGitActivity?<T>(label: string, fn: () => Promise<T>, options?: { toast?: boolean }): Promise<T>;
 }
+
+const NETWORK_GIT_COMMANDS = new Set([
+	'git.clone', 'git.pull', 'git.pullRebase', 'git.pullFrom',
+	'git.push', 'git.pushTo', 'git.pushForce', 'git.sync', 'git.syncRebase',
+	'git.fetch', 'git.fetchPrune', 'git.fetchFrom', 'git.pushTags',
+	'git.deleteRemoteBranch', 'git.deleteRemoteTag', 'git.gerritPushRef'
+]);
 
 /** Run one mutating backend command against the open repository; git's own complaint travels
  *  as the rejection the caller's `run` reports. */
@@ -32,18 +42,30 @@ async function gitOp(command: string, args: Record<string, unknown>): Promise<vo
 	await invoke(command, args);
 }
 
-async function run(host: GitCommandHost, work: () => Promise<void>, done?: string): Promise<void> {
+async function run(
+	host: GitCommandHost,
+	work: () => Promise<void>,
+	done?: string,
+	activity?: { label: string; toast?: boolean }
+): Promise<void> {
 	if (!host.repoPath()) {
 		notify('warning', 'Open a folder containing a Git repository first.');
 		return;
 	}
-	try {
-		await work();
-		if (done) notify('info', done);
-	} catch (error) {
-		notify('error', String(error instanceof Error ? error.message : error));
+	const execute = async (): Promise<void> => {
+		try {
+			await work();
+			if (done) notify('info', done);
+		} catch (error) {
+			notify('error', String(error instanceof Error ? error.message : error));
+		}
+		host.repoChanged();
+	};
+	if (activity && host.withGitActivity) {
+		await host.withGitActivity(activity.label, execute, { toast: activity.toast });
+	} else {
+		await execute();
 	}
-	host.repoChanged();
 }
 
 async function pickBranch(placeholder: string, filter: (b: BranchInfo) => boolean = () => true): Promise<BranchInfo | null> {
@@ -151,7 +173,14 @@ export function registerGitCommands(commands: CommandRegistry, host: GitCommandH
 	const category = 'Git';
 	const hasRepo = () => host.repoPath() !== null;
 	const add = (id: string, title: string, work: () => Promise<void>, keybinding?: string) =>
-		commands.register({ id, title, category, keybinding, enabled: hasRepo, run: () => run(host, work) });
+		commands.register({
+			id,
+			title,
+			category,
+			keybinding,
+			enabled: hasRepo,
+			run: () => run(host, work, undefined, { label: title, toast: NETWORK_GIT_COMMANDS.has(id) })
+		});
 
 	/* Sync */
 	add('git.pull', 'Pull', () => scmPull(null, null, false));
@@ -207,7 +236,10 @@ export function registerGitCommands(commands: CommandRegistry, host: GitCommandH
 			if (!parent) return;
 			const folder = Array.isArray(parent) ? parent[0]! : parent;
 			try {
-				const path = await scmClone(url.trim(), folder, null);
+				const exec = () => scmClone(url.trim(), folder, null);
+				const path = host.withGitActivity
+					? await host.withGitActivity('Clone Repository', exec, { toast: true })
+					: await exec();
 				notify('info', tf('scm.clone.done', path), [{ label: 'Open', run: () => void host.openFolder(path) }]);
 			} catch (error) {
 				notify('error', String(error));

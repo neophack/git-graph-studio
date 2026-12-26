@@ -337,7 +337,7 @@ function composeWebview(html: string, theme: { kind: 'vscode-dark' | 'vscode-lig
 	// the injected api script reuses it) — without it a `script-src 'nonce-…'` policy
 	// blocks the boot and the webview can never speak. When a page sets a strict `script-src`
 	// or `style-src` without a nonce or `'unsafe-inline'`, we mint a boot nonce for host tags.
-	const existingNonce = /nonce="([A-Za-z0-9+/=_-]+)"/.exec(html)?.[1] ?? null;
+	const existingNonce = /\bnonce=(["'])([A-Za-z0-9+/=_-]+)\1/.exec(html)?.[2] ?? null;
 	const { html: preparedHtml, nonce } = ensureBootScriptCspNonce(
 		stripUnsupportedViewportKeys(escapeDataJsonAttributes(html)),
 		existingNonce
@@ -350,9 +350,21 @@ function composeWebview(html: string, theme: { kind: 'vscode-dark' | 'vscode-lig
 	// boot admits it.
 	const agent = mirrorAgent === null ? '' : `<script${nonce ? ` nonce="${nonce}"` : ''}>${mirrorAgent}</script>`;
 	const boot = themeHead + webviewBoot(nonce, fileRoot, owner) + agent;
-	for (const marker of ['</head>', '</HEAD>']) {
-		const at = preparedHtml.indexOf(marker);
-		if (at !== -1) return `${preparedHtml.slice(0, at)}${boot}${preparedHtml.slice(at)}`;
+	// Inject inside <head> right before the first <script> (falling back to before </head>),
+	// so <meta charset> and CSP meta tags stay inside HTML5's 1024-byte prescan window while
+	// acquireVsCodeApi, the srcdoc history shield, and theme vars still precede every script.
+	const headOpen = /<head\b[^>]*>/i.exec(preparedHtml);
+	if (headOpen) {
+		const headInnerStart = headOpen.index + headOpen[0].length;
+		const headClose = /<\/head>/i.exec(preparedHtml.slice(headInnerStart));
+		if (headClose) {
+			const headCloseIndex = headInnerStart + headClose.index;
+			const headInner = preparedHtml.slice(headInnerStart, headCloseIndex);
+			const firstScript = /<script\b/i.exec(headInner);
+			const cut = firstScript ? headInnerStart + firstScript.index : headCloseIndex;
+			return `${preparedHtml.slice(0, cut)}${boot}${preparedHtml.slice(cut)}`;
+		}
+		return `${preparedHtml.slice(0, headInnerStart)}${boot}${preparedHtml.slice(headInnerStart)}`;
 	}
 	const at = preparedHtml.indexOf('<html');
 	if (at !== -1) {
@@ -420,9 +432,19 @@ interface FrameLoadState {
 	pendingNavigation: boolean;
 	crossOrigin: boolean;
 	staleDoc: Document | null;
+	watchdogTimer: ReturnType<typeof setTimeout> | null;
 }
 
 const FRAME_LOAD_STATES = new WeakMap<HTMLIFrameElement, FrameLoadState>();
+
+function cancelFrameWatchdog(frame: HTMLIFrameElement | null | undefined): void {
+	if (!frame) return;
+	const state = FRAME_LOAD_STATES.get(frame);
+	if (state && state.watchdogTimer !== null) {
+		clearTimeout(state.watchdogTimer);
+		state.watchdogTimer = null;
+	}
+}
 
 /** Whether a frame currently holds a cross-origin document (a loopback-staged webview on
  *  `http://127.0.0.1:<port>`): WebKit logs a console security error on `frame.contentDocument`
@@ -493,11 +515,13 @@ export function loadFrameDoc(frame: HTMLIFrameElement, html: string, theme: { ki
 			}
 		} catch { /* cross-origin previous document: cannot match a same-origin settle check */ }
 	}
+	cancelFrameWatchdog(frame);
 	const navState: FrameLoadState = {
 		generation: (FRAME_LOAD_STATES.get(frame)?.generation ?? 0) + 1,
 		pendingNavigation: true,
 		crossOrigin: staged,
-		staleDoc
+		staleDoc,
+		watchdogTimer: null
 	};
 	FRAME_LOAD_STATES.set(frame, navState);
 	let done = false;
@@ -537,7 +561,7 @@ export function loadFrameDoc(frame: HTMLIFrameElement, html: string, theme: { ki
 					navState.crossOrigin = false;
 					frame.removeAttribute('src');
 					frame.srcdoc = composed;
-					armLoadWatchdog(frame, composed, owner, started);
+					armLoadWatchdog(frame, composed, owner, started, navState);
 				});
 			return;
 		}
@@ -545,7 +569,7 @@ export function loadFrameDoc(frame: HTMLIFrameElement, html: string, theme: { ki
 		navState.pendingNavigation = false;
 		frame.removeAttribute('src');
 		frame.srcdoc = composed;
-		armLoadWatchdog(frame, composed, owner, started);
+		armLoadWatchdog(frame, composed, owner, started, navState);
 	};
 	if (frame.isConnected) { assign(); return; }
 	extLog('info', 'host', `webview ${owner}: mount frame not connected yet — waiting for the pane to attach`);
@@ -575,7 +599,8 @@ export function loadFrameDoc(frame: HTMLIFrameElement, html: string, theme: { ki
  *  unfinished document — the wedge, or the dropped navigation's empty about:blank —
  *  restarts, up to three tries. Every decision is logged. */
 
-function armLoadWatchdog(frame: HTMLIFrameElement, composed: string, owner: string, startedAt: number, attempt = 1): void {
+function armLoadWatchdog(frame: HTMLIFrameElement, composed: string, owner: string, startedAt: number, navState: FrameLoadState, attempt = 1): void {
+	if (FRAME_LOAD_STATES.get(frame) !== navState) return;
 	if (attempt > 3) {
 		extLog('warn', 'host', `webview ${owner}: the navigation never settled after 3 watchdog restarts (${Math.round(performance.now() - startedAt)} ms) — the page may sit blank`);
 		return;
@@ -583,6 +608,7 @@ function armLoadWatchdog(frame: HTMLIFrameElement, composed: string, owner: stri
 	let loaded = false;
 	frame.addEventListener('load', () => {
 		loaded = true;
+		if (FRAME_LOAD_STATES.get(frame) === navState) cancelFrameWatchdog(frame);
 		extLog('info', 'host', `webview ${owner}: load event fired (${Math.round(performance.now() - startedAt)} ms)`);
 	}, { once: true });
 	const snapshot = (): string | null => {
@@ -594,15 +620,16 @@ function armLoadWatchdog(frame: HTMLIFrameElement, composed: string, owner: stri
 		} catch { return null; } // cross-origin document: nothing to inspect
 	};
 	const baseline = snapshot();
-	setTimeout(() => {
-		if (loaded || isCrossOriginFrame(frame)) return;
+	navState.watchdogTimer = setTimeout(() => {
+		navState.watchdogTimer = null;
+		if (loaded || FRAME_LOAD_STATES.get(frame) !== navState || isCrossOriginFrame(frame)) return;
 		const now = snapshot();
 		if (now === null || now !== baseline) {
 			// Gone, or a slow load that moved since the arm: keep waiting on the same
 			// attempt (the cap below only counts real restarts).
 			if (now !== null) {
 				extLog('info', 'host', `webview ${owner}: load still moving (${baseline} -> ${now}) — waiting on`);
-				armLoadWatchdog(frame, composed, owner, startedAt, attempt);
+				armLoadWatchdog(frame, composed, owner, startedAt, navState, attempt);
 			}
 			return;
 		}
@@ -627,9 +654,11 @@ function armLoadWatchdog(frame: HTMLIFrameElement, composed: string, owner: stri
 		frame.srcdoc = '';
 		// The re-assign crosses on a timer, not requestAnimationFrame: the retry must
 		// not inherit a suspended paint callback from a hidden or occluded pane.
-		setTimeout(() => {
+		navState.watchdogTimer = setTimeout(() => {
+			navState.watchdogTimer = null;
+			if (FRAME_LOAD_STATES.get(frame) !== navState) return;
 			frame.srcdoc = composed;
-			armLoadWatchdog(frame, composed, owner, startedAt, attempt + 1);
+			armLoadWatchdog(frame, composed, owner, startedAt, navState, attempt + 1);
 		}, 0);
 	}, 4000 * attempt);
 }
@@ -813,6 +842,7 @@ export const webviewsMethods: ThisType<ExtensionHost> = {
 		this.webviewSessions.delete(this.webviewKey(extId, panelId));
 		if (view.loadGrace !== null) clearTimeout(view.loadGrace);
 		if (view.firstPaintTimer !== null) clearTimeout(view.firstPaintTimer);
+		cancelFrameWatchdog(view.frame);
 		view.frame = null;
 		extLog('info', 'host', `webview ${extId}#${panelId}: closed`);
 		// A panel left behind by an extension-host restart has no object in the live
@@ -980,13 +1010,16 @@ export const webviewsMethods: ThisType<ExtensionHost> = {
 		this.webviewSessions.delete(key);
 		if (view.loadGrace !== null) clearTimeout(view.loadGrace);
 		if (view.firstPaintTimer !== null) clearTimeout(view.firstPaintTimer);
+		cancelFrameWatchdog(view.frame);
 		view.frame = null;
 		this.onCloseWebviewTab?.(this.webviewTabId(extId, panelId));
 		extLog('info', 'host', `webview ${extId}#${panelId}: the desktop window's panel closed — its copy goes`);
 	},
 
 	closeWebview(extId: string, panelId: number): void {
-		if (!this.webviews.has(this.webviewKey(extId, panelId))) return;
+		const view = this.webviews.get(this.webviewKey(extId, panelId));
+		if (!view) return;
+		cancelFrameWatchdog(view.frame);
 		// A copy's panel is the desktop window's to dispose: here only the copy goes.
 		if (this.sharesWebviews(extId)) {
 			this.releaseWebview(extId, panelId);

@@ -271,7 +271,7 @@ fn walk_find(dir: &Path, prefix: &str, pattern: &str, found: &mut Vec<String>, d
     };
     for entry in entries.flatten() {
         let name = entry.file_name().to_string_lossy().into_owned();
-        if name == ".git" {
+        if name == ".git" || name == "node_modules" || name == "target" {
             continue;
         }
         let relative = if prefix.is_empty() {
@@ -340,13 +340,21 @@ pub fn ext_fs_core(
                 std::fs::read_dir(&target).map_err(|e| format!("read {}: {e}", target.display()))?
             {
                 let entry = entry.map_err(|e| e.to_string())?;
-                let meta = entry.metadata().map_err(|e| e.to_string())?;
-                let kind = if meta.is_dir() {
-                    2
-                } else if entry.path().is_symlink() {
-                    64
-                } else {
-                    1
+                let file_type = match entry.file_type() {
+                    Ok(ft) => ft,
+                    Err(_) => continue,
+                };
+                let is_symlink = file_type.is_symlink();
+                let meta = match entry.metadata() {
+                    Ok(m) => m,
+                    Err(_) if is_symlink => continue, // broken symlink
+                    Err(e) => return Err(e.to_string()),
+                };
+                let kind = match (meta.is_dir(), is_symlink) {
+                    (true, true) => 66,  // Directory | SymbolicLink
+                    (false, true) => 65, // File | SymbolicLink
+                    (true, false) => 2,
+                    (false, false) => 1,
                 };
                 entries.push(ExtFsEntry {
                     name: entry.file_name().to_string_lossy().into_owned(),

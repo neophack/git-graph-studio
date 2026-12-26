@@ -37,6 +37,10 @@ async function boot(): Promise<void> {
 	manifest.rel = 'manifest';
 	manifest.href = new URL('manifest.webmanifest', new URL(basePath, location.href)).href;
 	document.head.appendChild(manifest);
+	// Initialize responsive classification and persisted layout override BEFORE creating
+	// Transport so the initial WS ATTACH reports the accurate form factor.
+	document.documentElement.setAttribute('data-remote-shell', '');
+	const stopResponsive = initResponsive();
 	status('Connecting…');
 	const transport = new Transport({
 		basePath,
@@ -57,15 +61,13 @@ async function boot(): Promise<void> {
 	// The replica is the explicit mode now (`?mirror=1`, the remote.liveView command): the
 	// PC window's live DOM copy, booted for whoever asked for it by name.
 	if (requestedMode(location.search) === 'mirror') {
+		stopResponsive();
+		document.documentElement.removeAttribute('data-remote-shell');
 		const { bootMirrorViewer } = await import('./mirror/viewerBoot');
 		watchNotices(transport);
 		bootMirrorViewer(transport, attached, basePath);
 		return;
 	}
-	// The marker every shared module reads to take its remote-mode defaults (§10.3): the
-	// open-size threshold below all, others as they grow one.
-	document.documentElement.setAttribute('data-remote-shell', '');
-	initResponsive();
 	installInternals();
 	watchNotices(transport);
 	// The shared modules' remote hooks install before the workbench loads (the session
@@ -76,9 +78,30 @@ async function boot(): Promise<void> {
 	// overriding whatever stale announcement it holds. The word is remembered for the
 	// table that does not exist yet — the connect's frame always beats the workbench's
 	// boot — and replays into it at the sync's own registration.
+	let lastFoldersKey: string | null = null;
 	transport.onWindows((list) => {
 		const info = list.find((entry) => entry.id === instance);
-		if (info) noteExternalPresence('main', info.visible && !info.minimized);
+		if (!info) return;
+		noteExternalPresence('main', info.visible && !info.minimized);
+		const foldersKey = (info.folders ?? []).join('\0');
+		if (lastFoldersKey === null) {
+			lastFoldersKey = foldersKey;
+		} else if (foldersKey !== lastFoldersKey) {
+			lastFoldersKey = foldersKey;
+			// PC opened, switched, or closed a folder: keep the attached remote workbench's
+			// roots in lockstep so pathGate and Explorer never drift onto stale folders.
+			void import('../workbench').then(({ currentWorkbench }) => {
+				if (!currentWorkbench) return;
+				const next = info.folders ?? [];
+				if (next.length === 0) {
+					void (currentWorkbench as unknown as { closeFolder?: () => Promise<void> }).closeFolder?.();
+				} else if (next.length === 1) {
+					void (currentWorkbench as unknown as { openFolder?: (p: string) => Promise<void> }).openFolder?.(next[0]!);
+				} else {
+					void (currentWorkbench as unknown as { openWorkspace?: (ps: string[]) => Promise<void> }).openWorkspace?.(next);
+				}
+			}).catch(() => undefined);
+		}
 	});
 	status('Loading Git Graph Studio…');
 	installVSCodeSelectDropdown(document);

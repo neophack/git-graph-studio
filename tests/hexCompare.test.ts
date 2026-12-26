@@ -473,4 +473,35 @@ describe('hex compare', () => {
 		expect(view.root.querySelectorAll('.hex-selected').length).toBe(0);
 		view.destroy();
 	});
+
+	it('main-repo binary diff omits empty repo string and discards temp blobs on tab close', async () => {
+		const left = Uint8Array.from({ length: 16 }, (_, i) => i);
+		const right = Uint8Array.from({ length: 16 }, (_, i) => i ^ 1);
+		chunkServer({
+			'C:\\tmp\\git-graph-studio-hex-123-0\\blob.bin': left,
+			'C:\\repo\\blob.bin': right
+		});
+		backend.on('read_file_at', () => ({ contents: null, binary: true, size: 16 }));
+		backend.on('materialize_revision_file', ({ revision }) =>
+			revision === 'HEAD' ? 'C:\\tmp\\git-graph-studio-hex-123-0\\blob.bin' : 'C:\\repo\\blob.bin'
+		);
+		backend.on('discard_temp_blob', () => null);
+		const group = new EditorGroup(document.getElementById('editorGroup')!);
+		group.setRoot('C:\\repo');
+		await group.openDiff({
+			kind: 'diff',
+			id: 'scm:worktree:blob.bin',
+			title: 'blob.bin (Working Tree)',
+			left: { revision: 'HEAD', path: 'blob.bin', label: 'HEAD', exists: true },
+			right: { revision: '*', path: 'blob.bin', label: 'Working Tree', exists: true }
+		});
+		await waitForReady(() => document.querySelector('.hex-compare .hex-cmp-label') !== null);
+		for (const call of backend.callsTo('materialize_revision_file')) {
+			expect('repo' in call).toBe(false);
+		}
+		await group.close();
+		expect(backend.callsTo('discard_temp_blob')).toEqual([
+			{ path: 'C:\\tmp\\git-graph-studio-hex-123-0\\blob.bin' }
+		]);
+	});
 });

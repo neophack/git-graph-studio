@@ -170,6 +170,7 @@ pub const FORWARDED_HEADERS: &[&str] = &[
     "user-agent",
     "content-type",
     "accept",
+    "accept-encoding",
     "accept-language",
     "range",
     "if-range",

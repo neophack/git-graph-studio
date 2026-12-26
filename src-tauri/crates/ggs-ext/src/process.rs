@@ -1019,6 +1019,9 @@ impl ExtHost {
     /// A deliberate stop is not an error state: the history keeps its start count and clears
     /// the last error, so the status surface never blames a clean stop.
     pub fn stop(&self, ext_id: &str) -> Result<(), String> {
+        if let Some(warm) = self.take_preloaded(ext_id) {
+            warm.terminate();
+        }
         let mut procs = self.procs.lock().unwrap();
         let stopped = drop_handle(&mut procs, ext_id);
         if stopped.is_ok() {

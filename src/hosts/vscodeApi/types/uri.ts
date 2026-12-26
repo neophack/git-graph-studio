@@ -91,7 +91,13 @@ export class Uri {
 		return { scheme: this.scheme, authority: this.authority, path: this.path, query: this.query, fragment: this.fragment, fsPath: this.fsPath, external: this.toString() };
 	}
 	with(change: { scheme?: string; authority?: string | null; path?: string | null; query?: string | null; fragment?: string | null }): Uri {
-		return new Uri(change.scheme ?? this.scheme, change.authority ?? this.authority, change.path ?? this.path, change.query ?? this.query, change.fragment ?? this.fragment);
+		return new Uri(
+			change.scheme === undefined ? this.scheme : change.scheme,
+			change.authority === undefined ? this.authority : (change.authority ?? ''),
+			change.path === undefined ? this.path : (change.path ?? ''),
+			change.query === undefined ? this.query : (change.query ?? ''),
+			change.fragment === undefined ? this.fragment : (change.fragment ?? '')
+		);
 	}
 	static file(path: string): Uri {
 		let normalized = String(path ?? '');

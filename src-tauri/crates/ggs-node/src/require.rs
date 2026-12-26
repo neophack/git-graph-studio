@@ -522,7 +522,11 @@ pub(crate) fn preload_module(path: &Path, context: &mut Context) {
                     if let Ok(blob) =
                         bincode::serialize(&boa_engine::vm::bytecode_cache::to_mirror(&codeblock))
                     {
-                        let tmp = cache_path.with_extension("tmp");
+                        static TMP_SEQ: std::sync::atomic::AtomicU64 =
+                            std::sync::atomic::AtomicU64::new(0);
+                        let seq = TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        let tmp = cache_path
+                            .with_extension(format!("{}.{seq}.tmp", std::process::id()));
                         if std::fs::write(&tmp, &blob).is_ok() {
                             let _ = std::fs::rename(&tmp, &cache_path);
                         }
@@ -974,7 +978,11 @@ fn evaluate_module(path: &Path, raw_source: &str, context: &mut Context) -> JsRe
                     );
                 }
                 if let Ok(blob) = blob {
-                    let tmp = cache_path.with_extension("tmp");
+                    static TMP_SEQ: std::sync::atomic::AtomicU64 =
+                        std::sync::atomic::AtomicU64::new(0);
+                    let seq = TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    let tmp =
+                        cache_path.with_extension(format!("{}.{seq}.tmp", std::process::id()));
                     if std::fs::write(&tmp, &blob).is_ok() {
                         let _ = std::fs::rename(&tmp, &cache_path);
                     }

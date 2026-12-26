@@ -390,8 +390,9 @@ export const hostRequestsMethods: ThisType<ExtensionHost> = {
 			case 'diagnostics.set': {
 				// A frame pushed its diagnostic collection changes: they land in the editor
 				// diagnostics store, which re-renders every open editor for that file.
-				const [, diagPath, diagList] = args as [string, string, SerializableDiagnostic[]];
-				setFileDiagnostics(diagPath, diagList ?? []);
+				const [diagExt, diagPath, diagList, diagCollection] = args as [string, string, SerializableDiagnostic[], string?];
+				const owner = diagCollection ? `${diagExt || extId}::${diagCollection}` : (diagExt || extId);
+				setFileDiagnostics(diagPath, diagList ?? [], owner);
 				return Promise.resolve(undefined);
 			}
 			case 'languages.registerCompletion': {
@@ -598,7 +599,12 @@ export const hostRequestsMethods: ThisType<ExtensionHost> = {
 			case 'decoration.type': {
 				// GGS-patch: the frame created a decoration type (see editorDecorations.ts).
 				const [declaration] = args as [{ key: string; options: Record<string, string | boolean> }];
-				this.decorTypesByExt.get(extId)?.add(declaration.key);
+				let keys = this.decorTypesByExt.get(extId);
+				if (!keys) {
+					keys = new Set<string>();
+					this.decorTypesByExt.set(extId, keys);
+				}
+				keys.add(declaration.key);
 				this.onDecorateType?.(declaration.key, declaration.options ?? {});
 				return Promise.resolve(undefined);
 			}

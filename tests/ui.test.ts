@@ -1,6 +1,6 @@
 import { describe, expect, it, vi } from 'vitest';
 
-import { basename, closeContextMenu, confirmDialog, dirname, el, icon, isMenuOpen, joinPath, matchesQuery, notify, quickInput, quickPick, relativeTo, showContextMenu, showMenuBelow, toPosix, type QuickPickItem, type QuickPickSource } from '../src/platform/ui';
+import { actionButton, basename, BusyTracker, closeContextMenu, confirmDialog, dirname, el, icon, isMenuOpen, joinPath, matchesQuery, notify, quickInput, quickPick, relativeTo, showContextMenu, showMenuBelow, toPosix, ViewProgressBar, type QuickPickItem, type QuickPickSource } from '../src/platform/ui';
 import { click, flush, hover, key, menuItem, menuLabels, notificationButton, notifications, texts, type } from './helpers';
 
 describe('dom & path helpers', () => {
@@ -274,5 +274,94 @@ describe('quick input', () => {
 		} finally {
 			warn.mockRestore();
 		}
+	});
+});
+
+describe('busy and progress primitives', () => {
+	it('ViewProgressBar ref-counts overlapping operations and disposers are idempotent', async () => {
+		const bar = new ViewProgressBar();
+		expect(bar.active).toBe(false);
+		expect(bar.el.classList.contains('running')).toBe(false);
+		const end1 = bar.begin();
+		const end2 = bar.begin();
+		expect(bar.active).toBe(true);
+		expect(bar.el.classList.contains('running')).toBe(true);
+		end1();
+		end1(); // idempotent
+		expect(bar.active).toBe(true);
+		end2();
+		expect(bar.active).toBe(false);
+		expect(bar.el.classList.contains('running')).toBe(false);
+
+		let sawRunning = false;
+		await expect(bar.track(async () => {
+			sawRunning = bar.el.classList.contains('running');
+			throw new Error('boom');
+		})).rejects.toThrow('boom');
+		expect(sawRunning).toBe(true);
+		expect(bar.active).toBe(false);
+	});
+
+	it('BusyTracker preserves button spinner and row busy state across DOM rebuilds', () => {
+		const host = document.createElement('div');
+		const tracker = new BusyTracker(() => tracker.syncContainer(host));
+		const makeDom = () => {
+			const btn = el('button', 'action-btn', [icon('add')]) as HTMLButtonElement;
+			btn.dataset.busyKey = 'row:a:stage';
+			const strip = el('div', 'actions', [btn]);
+			const row = el('div', 'row', [strip]);
+			row.dataset.busyRow = 'row:a';
+			host.replaceChildren(row);
+			tracker.syncContainer(host);
+			return { btn, strip, row };
+		};
+
+		const end = tracker.begin(['row:a:stage', 'row:a']);
+		const first = makeDom();
+		expect(first.btn.classList.contains('is-busy')).toBe(true);
+		expect(first.btn.disabled).toBe(true);
+		expect(first.btn.querySelector('.codicon')!.className).toContain('codicon-loading');
+		expect(first.btn.querySelector('.codicon')!.className).toContain('codicon-modifier-spin');
+		expect(first.strip.classList.contains('has-busy')).toBe(true);
+		expect(first.row.classList.contains('busy')).toBe(true);
+
+		// Simulate a view re-render while still busy.
+		const rebuilt = makeDom();
+		expect(rebuilt.btn.classList.contains('is-busy')).toBe(true);
+		expect(rebuilt.row.classList.contains('busy')).toBe(true);
+
+		end();
+		expect(rebuilt.btn.classList.contains('is-busy')).toBe(false);
+		expect(rebuilt.btn.disabled).toBe(false);
+		expect(rebuilt.btn.querySelector('.codicon')!.className).toContain('codicon-add');
+		expect(rebuilt.strip.classList.contains('has-busy')).toBe(false);
+		expect(rebuilt.row.classList.contains('busy')).toBe(false);
+	});
+
+	it('actionButton auto-spins on async handler, blocks double-clicks, and restores on rejection', async () => {
+		let calls = 0;
+		let rejectTask!: (err: Error) => void;
+		const btn = actionButton('add', 'Stage Changes', () => {
+			calls++;
+			return new Promise<void>((_resolve, reject) => { rejectTask = reject; });
+		});
+		const strip = el('div', 'actions', [btn]);
+		document.body.appendChild(strip);
+
+		click(btn);
+		click(btn); // ignored while busy
+		expect(calls).toBe(1);
+		expect(btn.disabled).toBe(true);
+		expect(btn.classList.contains('is-busy')).toBe(true);
+		expect(btn.querySelector('.codicon')!.className).toContain('codicon-loading');
+		expect(strip.classList.contains('has-busy')).toBe(true);
+
+		rejectTask(new Error('ignored'));
+		await flush();
+		expect(btn.disabled).toBe(false);
+		expect(btn.classList.contains('is-busy')).toBe(false);
+		expect(btn.querySelector('.codicon')!.className).toContain('codicon-add');
+		expect(strip.classList.contains('has-busy')).toBe(false);
+		strip.remove();
 	});
 });

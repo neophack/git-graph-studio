@@ -410,7 +410,9 @@ export class ExtensionHost {
 		// no frame and no vscode API to watch with, so the batch is the only way its view
 		// (the graph's) learns a file changed or a stage/commit landed without polling.
 		void listen<{ root: string; paths: string[]; gitChanged: boolean; truncated: boolean }>('studio://fs-changed', (event) => {
-			for (const handle of this.frames.values()) {
+			const main = hook('session').frontendClass() === 'main';
+			for (const [extId, handle] of this.frames) {
+				if (!main && this.backendHosted(extId)) continue;
 				handle.send?.({ type: '__studioExtEvent', event: 'fsChanged', fs: event.payload });
 			}
 			for (const page of this.pageFrames.values()) {

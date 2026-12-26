@@ -106,7 +106,7 @@ impl WorkspaceRoots {
     /// else is refused: the frontend never gets to run git in an arbitrary folder.
     pub fn resolve_repo(&self, repo: Option<String>) -> Result<String, String> {
         let repos = self.repos.lock().unwrap();
-        let Some(repo) = repo else {
+        let Some(repo) = repo.filter(|r| !r.is_empty()) else {
             return repos
                 .first()
                 .cloned()
@@ -168,5 +168,17 @@ mod tests {
             &path(&root.join("sub")).replace('\\', "/")
         ));
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn resolve_repo_treats_empty_string_as_default_root() {
+        let roots = WorkspaceRoots::default();
+        roots.set(vec!["C:\\repo".to_owned()]);
+        assert_eq!(roots.resolve_repo(None).unwrap(), "C:\\repo");
+        assert_eq!(
+            roots.resolve_repo(Some(String::new())).unwrap(),
+            "C:\\repo"
+        );
+        assert!(roots.resolve_repo(Some("C:\\unrelated".to_owned())).is_err());
     }
 }

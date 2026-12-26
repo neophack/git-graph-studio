@@ -1664,3 +1664,123 @@ describe('git commands', () => {
 		expect(backend.callsTo('git_stage_all_untracked')).toEqual([{}]);
 	});
 });
+
+describe('SCM async spinners, submodule rows, keyboard navigation, and tree folder actions', () => {
+	function setup(initial: ReturnType<typeof change>[]) {
+		let changes = initial;
+		backend.on('scm_status', () => changes);
+		backend.on('repo_head', () => ({ repo: 'repo', branch: 'main', shortHash: 'abc1234', hash: 'a'.repeat(40), ahead: 0, behind: 0, upstream: 'origin/main' }));
+		backend.on('repo_submodules', () => []);
+		for (const command of ['git_stage', 'git_unstage', 'git_stage_all', 'git_unstage_all', 'git_discard', 'git_discard_all', 'git_commit', 'scm_push', 'scm_sync']) {
+			backend.on(command, () => null);
+		}
+		const view = new SourceControlView(document.getElementById('sidebar')!, new CommandRegistry());
+		return { view, setChanges: (next: typeof changes) => { changes = next; } };
+	}
+
+	it('spins buttons and progress bar during async Stage All and survives render()', async () => {
+		const { view } = setup([change('a.txt', { unstaged: 'modified' })]);
+		let resolveStage!: () => void;
+		backend.on('git_stage_all', () => new Promise<null>((resolve) => { resolveStage = () => resolve(null); }));
+		view.setRepo(REPO);
+		await view.refresh();
+
+		const stageAllBtn = () => document.querySelector<HTMLButtonElement>('.scm-group .pane-header button[data-busy-key="group:changes:stage-all"]')!;
+		click(stageAllBtn());
+		await flush();
+		expect(document.querySelector('.view-progress')!.classList.contains('running')).toBe(true);
+		expect(stageAllBtn().classList.contains('is-busy')).toBe(true);
+		expect(stageAllBtn().querySelector('.codicon-loading.codicon-modifier-spin')).not.toBeNull();
+		expect(document.querySelector('.scm-rows .row')!.classList.contains('busy')).toBe(true);
+
+		// A re-render while staging preserves the spinner and row busy state.
+		view.render();
+		expect(stageAllBtn().classList.contains('is-busy')).toBe(true);
+		expect(document.querySelector('.scm-rows .row')!.classList.contains('busy')).toBe(true);
+
+		resolveStage();
+		await flush();
+		expect(document.querySelector('.view-progress')!.classList.contains('running')).toBe(false);
+		expect(stageAllBtn().classList.contains('is-busy')).toBe(false);
+	});
+
+	it('renders submodule rows with submodule icon, opens read-only diff even when conflicted, and omits Open File', async () => {
+		const { view } = setup([
+			{ path: 'deps/sub', oldPath: null, staged: null, unstaged: 'modified', untracked: false, conflicted: true, submodule: true, submoduleState: 'commit, dirty' }
+		]);
+		const openedFiles: string[] = [];
+		const openedDiffs: DiffRequest[] = [];
+		const revealed: string[] = [];
+		view.onOpenFile = (p) => openedFiles.push(p);
+		view.onOpenDiff = (d) => openedDiffs.push(d);
+		view.onReveal = (p) => revealed.push(p);
+		view.setRepo(REPO);
+		await view.refresh();
+
+		const row = document.querySelector<HTMLElement>('.scm-rows .row')!;
+		expect(row.querySelector('.codicon-file-submodule')).not.toBeNull();
+		expect(row.title).toContain('commit, dirty');
+
+		click(row);
+		expect(openedFiles).toEqual([]);
+		expect(openedDiffs).toHaveLength(1);
+		expect(openedDiffs[0]!.readOnly).toBe(true);
+
+		const revealBtn = row.querySelector('.actions .codicon-folder-opened')!.parentElement!;
+		click(revealBtn);
+		expect(revealed).toEqual([`${REPO}\\deps\\sub`]);
+
+		rightClick(row);
+		expect(menuLabels()).not.toContain('Open File');
+		expect(menuLabels()).not.toContain('Open in Merge Editor');
+		expect(menuLabels()).toContain('Open Changes');
+	});
+
+	it('supports keyboard navigation, tree folder hover actions, folder menu, and collapsible main header', async () => {
+		const { view } = setup([
+			change('src/a.ts', { unstaged: 'modified' }),
+			change('src/b.ts', { unstaged: 'modified' }),
+			change('README.md', { unstaged: 'modified' })
+		]);
+		const openedDiffs: DiffRequest[] = [];
+		view.onOpenDiff = (d) => openedDiffs.push(d);
+		view.setViewMode('tree');
+		view.setRepo(REPO);
+		await view.refresh();
+
+		const body = document.querySelector<HTMLElement>('.pane-body.list')!;
+		key(body, 'ArrowDown');
+		expect(document.querySelector('.scm-rows .row.focused')?.dataset.scmFolderKey).toBe('changes:src');
+
+		// Left collapses the focused folder; Right expands it again.
+		key(body, 'ArrowLeft');
+		expect(texts('.scm-rows .row .label')).toEqual(['src', 'README.md']);
+		key(body, 'ArrowRight');
+		expect(texts('.scm-rows .row .label')).toEqual(['src', 'a.ts', 'b.ts', 'README.md']);
+
+		// Down moves to a.ts; Enter opens its diff; Ctrl+A selects all files in the group.
+		key(body, 'ArrowDown');
+		key(body, 'Enter');
+		expect(openedDiffs).toHaveLength(1);
+		key(body, 'a', { ctrlKey: true });
+		expect(document.querySelectorAll('.scm-rows .row.selected')).toHaveLength(3);
+
+		// Folder hover action stages every file inside the folder.
+		const folder = document.querySelector<HTMLElement>('.scm-folder')!;
+		click(folder.querySelector('.actions .codicon-add')!.parentElement!);
+		await flush();
+		expect(backend.callsTo('git_stage').at(-1)).toEqual({ paths: ['src/a.ts', 'src/b.ts'] });
+
+		// Folder context menu offers folder-scoped actions.
+		rightClick(folder);
+		expect(menuLabels()).toContain('Stage All Changes in Folder');
+		expect(menuLabels()).toContain('Discard All Changes in Folder');
+
+		// Clicking the main repo header collapses and expands the main section.
+		const mainHeader = document.querySelector<HTMLElement>('.scm-main-header')!;
+		click(mainHeader);
+		expect(document.querySelector<HTMLElement>('.scm-rows')!.hidden).toBe(true);
+		click(mainHeader);
+		expect(document.querySelector<HTMLElement>('.scm-rows')!.hidden).toBe(false);
+	});
+});

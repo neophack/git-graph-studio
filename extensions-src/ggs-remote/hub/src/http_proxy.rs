@@ -41,12 +41,27 @@ const HEAD_TIMEOUT: Duration = Duration::from_secs(30);
 /// a key that kept them never matched across PCs. Only immutable-marked answers are ever
 /// stored (see below), so nothing per-PC — API answers, package files, downloads — can land
 /// under it.
+fn encoding_bucket(headers: &HeaderMap) -> &'static str {
+    let accept = headers
+        .get(header::ACCEPT_ENCODING)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
+    if accept.split(',').any(|part| part.trim().starts_with("br")) {
+        "br"
+    } else if accept.split(',').any(|part| part.trim().starts_with("gzip")) {
+        "gzip"
+    } else {
+        "id"
+    }
+}
+
 fn cache_key_of(
     method: &Method,
     link: &str,
     rest: &str,
     query: &str,
     conditional: bool,
+    enc: &str,
 ) -> Option<String> {
     if method != Method::GET || !query.is_empty() || conditional {
         return None;
@@ -62,7 +77,7 @@ fn cache_key_of(
                               // any keyholder's daemon poison an entry that every other PC's browsers then ran
                               // as same-origin script. Losing that dedup costs some bytes; the isolation is the
                               // point of a relay.
-    Some(format!("{link}/w/_/v/{tail}"))
+    Some(format!("{link}/w/_/v/{tail}|{enc}"))
 }
 
 pub fn peer_ip(hub: &Hub, peer: IpAddr, request: &Request) -> IpAddr {
@@ -123,7 +138,7 @@ pub async fn proxy(
     let conditional = headers.contains_key(header::IF_NONE_MATCH)
         || headers.contains_key(header::IF_MODIFIED_SINCE)
         || headers.contains_key(header::RANGE);
-    let cache_key = cache_key_of(&method, &uuid, &rest, &query, conditional);
+    let cache_key = cache_key_of(&method, &uuid, &rest, &query, conditional, encoding_bucket(&headers));
 
     if let Some(key) = &cache_key {
         if let Some(cached) = hub.cache_get(key) {
@@ -689,7 +704,7 @@ mod tests {
     }
 
     fn get(rest: &str) -> Option<String> {
-        cache_key_of(&Method::GET, "u1", rest, "", false)
+        cache_key_of(&Method::GET, "u1", rest, "", false, "id")
     }
 
     #[test]
@@ -697,12 +712,31 @@ mod tests {
         // The same PC's link, the same version and hashed tail, two window ids: one key.
         assert_eq!(
             get("w/ggs-101/v/0.1.10/assets/remote-Ab12Cd34.js").as_deref(),
-            Some("u1/w/_/v/0.1.10/assets/remote-Ab12Cd34.js")
+            Some("u1/w/_/v/0.1.10/assets/remote-Ab12Cd34.js|id")
         );
         assert_eq!(
             get("w/ggs-98765/v/0.1.10/assets/remote-Ab12Cd34.js").as_deref(),
-            Some("u1/w/_/v/0.1.10/assets/remote-Ab12Cd34.js")
+            Some("u1/w/_/v/0.1.10/assets/remote-Ab12Cd34.js|id")
         );
+        // Encoding buckets vary the cache key so br/gzip/identity never collide.
+        let br = cache_key_of(
+            &Method::GET,
+            "u1",
+            "w/ggs-101/v/0.1.10/assets/remote-Ab12Cd34.js",
+            "",
+            false,
+            "br",
+        );
+        let gzip = cache_key_of(
+            &Method::GET,
+            "u1",
+            "w/ggs-101/v/0.1.10/assets/remote-Ab12Cd34.js",
+            "",
+            false,
+            "gzip",
+        );
+        assert_ne!(br, gzip);
+        assert_ne!(br, get("w/ggs-101/v/0.1.10/assets/remote-Ab12Cd34.js"));
         // Another PC's link NEVER shares the entry (audit H-2): cross-PC dedup let any
         // keyholder's daemon poison same-origin script for everyone else's browsers.
         assert_ne!(
@@ -712,7 +746,8 @@ mod tests {
                 "another-link",
                 "w/ggs-101/v/0.1.10/assets/remote-Ab12Cd34.js",
                 "",
-                false
+                false,
+                "id"
             )
         );
         // A different version is a different build: a different key.
@@ -728,9 +763,9 @@ mod tests {
         assert!(get("api/session").is_none());
         assert!(get("w/ggs-101/ggs/tok/pkg/index.html").is_none());
         assert!(get("login").is_none());
-        assert!(cache_key_of(&Method::GET, "u1", "w/g/v/1/a.js", "x=1", false).is_none());
-        assert!(cache_key_of(&Method::GET, "u1", "w/g/v/1/a.js", "", true).is_none());
-        assert!(cache_key_of(&Method::POST, "u1", "w/g/v/1/a.js", "", false).is_none());
+        assert!(cache_key_of(&Method::GET, "u1", "w/g/v/1/a.js", "x=1", false, "id").is_none());
+        assert!(cache_key_of(&Method::GET, "u1", "w/g/v/1/a.js", "", true, "id").is_none());
+        assert!(cache_key_of(&Method::POST, "u1", "w/g/v/1/a.js", "", false, "id").is_none());
     }
 
     #[test]

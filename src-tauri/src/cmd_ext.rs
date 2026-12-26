@@ -80,20 +80,24 @@ fn migrate_from_app_data(app: &tauri::AppHandle, dir: &Path) {
 }
 
 #[tauri::command]
-pub fn ext_list(app: tauri::AppHandle) -> Result<Vec<ExtInfo>, String> {
-    let dir = extensions_dir(&app)?;
-    let mut list = list_installed(&dir)?;
-    // The bundled offers follow the installs: a package already installed is its own listing
-    // (its version is the install's), and only the not-installed bundled ones remain offers —
-    // safe because the boot pass's refresh brings an installed one current (an upgrade when
-    // the bundled build is newer, a refresh when it is a rebuild of the same version).
-    for package in bundled_packages(&app) {
-        if list.iter().any(|ext| ext.id == package.id) {
-            continue;
+pub async fn ext_list(app: tauri::AppHandle) -> Result<Vec<ExtInfo>, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let dir = extensions_dir(&app)?;
+        let mut list = list_installed(&dir)?;
+        // The bundled offers follow the installs: a package already installed is its own listing
+        // (its version is the install's), and only the not-installed bundled ones remain offers —
+        // safe because the boot pass's refresh brings an installed one current (an upgrade when
+        // the bundled build is newer, a refresh when it is a rebuild of the same version).
+        for package in bundled_packages(&app) {
+            if list.iter().any(|ext| ext.id == package.id) {
+                continue;
+            }
+            list.push(bundled_offer(&package));
         }
-        list.push(bundled_offer(&package));
-    }
-    Ok(list)
+        Ok(list)
+    })
+    .await
+    .map_err(|e| format!("ext_list task failed: {e}"))?
 }
 
 /// The directories a bundled package can sit in: the installer's `extensions/` resource
@@ -129,7 +133,7 @@ fn bundled_packages(app: &tauri::AppHandle) -> Vec<ggs_ext::BundledPackage> {
 /// ships (its `ggs` key makes it a full package here). A newer version replaces an
 /// installed package of the same id, forward-only.
 #[tauri::command]
-pub fn ext_install_from_vsix(
+pub async fn ext_install_from_vsix(
     app: tauri::AppHandle,
     webview: tauri::Webview,
     request: tauri::ipc::Request<'_>,
@@ -139,11 +143,16 @@ pub fn ext_install_from_vsix(
     if crate::cmd_sandbox::is_remote_caller(&webview, &request) {
         return Err("EXT_INSTALL_REMOTE_FORBIDDEN: 远程会话不允许安装新插件".to_owned());
     }
-    let dir = extensions_dir(&app)?;
-    // The old install's backend cannot outlive the directory its exe lives in.
-    let manifest = read_vsix_manifest(Path::new(&path))?;
-    let _ = state.stop(&manifest.extension_id());
-    install_from_vsix_into(&dir, Path::new(&path), false)
+    let host = state.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let dir = extensions_dir(&app)?;
+        // The old install's backend cannot outlive the directory its exe lives in.
+        let manifest = read_vsix_manifest(Path::new(&path))?;
+        let _ = host.stop(&manifest.extension_id());
+        install_from_vsix_into(&dir, Path::new(&path), false)
+    })
+    .await
+    .map_err(|e| format!("ext_install_from_vsix task failed: {e}"))?
 }
 
 /// Install one of the bundled packages the installer ships — the one-click Install on the
@@ -152,7 +161,7 @@ pub fn ext_install_from_vsix(
 /// A standard install either way: forward-only like any package, uninstallable like any
 /// package.
 #[tauri::command]
-pub fn ext_install_bundled(
+pub async fn ext_install_bundled(
     app: tauri::AppHandle,
     webview: tauri::Webview,
     request: tauri::ipc::Request<'_>,
@@ -162,21 +171,26 @@ pub fn ext_install_bundled(
     if crate::cmd_sandbox::is_remote_caller(&webview, &request) {
         return Err("EXT_INSTALL_REMOTE_FORBIDDEN: 远程会话不允许安装新插件".to_owned());
     }
-    let dir = extensions_dir(&app)?;
-    let package = bundled_packages(&app)
-        .into_iter()
-        .find(|package| package.id == ext_id)
-        .ok_or_else(|| format!("{ext_id} has no bundled package"))?;
-    // The old install's backend cannot outlive the directory its exe lives in —
-    // the same stop-first the VSIX and gallery installs enforce (a live backend
-    // running from unlinked files answers RPCs for code no longer on disk).
-    let _ = state.stop(&ext_id);
-    let info = install_from_vsix_into(&dir, &package.path, false)?;
-    ggs_ext::store::record_bundled_stamp(
-        &dir.join(format!("{ext_id}-{}", info.version)),
-        &package.path,
-    );
-    Ok(info)
+    let host = state.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let dir = extensions_dir(&app)?;
+        let package = bundled_packages(&app)
+            .into_iter()
+            .find(|package| package.id == ext_id)
+            .ok_or_else(|| format!("{ext_id} has no bundled package"))?;
+        // The old install's backend cannot outlive the directory its exe lives in —
+        // the same stop-first the VSIX and gallery installs enforce (a live backend
+        // running from unlinked files answers RPCs for code no longer on disk).
+        let _ = host.stop(&ext_id);
+        let info = install_from_vsix_into(&dir, &package.path, false)?;
+        ggs_ext::store::record_bundled_stamp(
+            &dir.join(format!("{ext_id}-{}", info.version)),
+            &package.path,
+        );
+        Ok(info)
+    })
+    .await
+    .map_err(|e| format!("ext_install_bundled task failed: {e}"))?
 }
 
 /// The boot pass's refresh of installed packages the installer also ships (the engine's
@@ -268,7 +282,7 @@ pub fn uninstall_stopping(
 /// Uninstall an extension. The bundled git-graph-rs copy carries the built-in flag and is
 /// refused by the core (`uninstall`); a user-installed copy — an upgrade of it — goes freely.
 #[tauri::command]
-pub fn ext_uninstall(
+pub async fn ext_uninstall(
     app: tauri::AppHandle,
     webview: tauri::Webview,
     request: tauri::ipc::Request<'_>,
@@ -278,16 +292,21 @@ pub fn ext_uninstall(
     if crate::cmd_sandbox::is_remote_caller(&webview, &request) {
         return Err("EXT_UNINSTALL_REMOTE_FORBIDDEN: 远程会话不允许卸载插件".to_owned());
     }
-    let dir = extensions_dir(&app)?;
-    uninstall_stopping(&dir, &ext_id, &state)?;
-    // A deliberate uninstall of a bundled package is remembered: the boot pass
-    // auto-installs only what the user never removed (the marker file, not the package
-    // directory, is what a later boot reads).
-    let _ = std::fs::write(
-        dir.join(format!(".bundled-dismissed-{ext_id}")),
-        b"uninstalled\n",
-    );
-    Ok(())
+    let host = state.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let dir = extensions_dir(&app)?;
+        uninstall_stopping(&dir, &ext_id, &host)?;
+        // A deliberate uninstall of a bundled package is remembered: the boot pass
+        // auto-installs only what the user never removed (the marker file, not the package
+        // directory, is what a later boot reads).
+        let _ = std::fs::write(
+            dir.join(format!(".bundled-dismissed-{ext_id}")),
+            b"uninstalled\n",
+        );
+        Ok(())
+    })
+    .await
+    .map_err(|e| format!("ext_uninstall task failed: {e}"))?
 }
 
 /// Read a file inside an installed extension's directory (the extension host loads the
@@ -336,13 +355,17 @@ pub fn ext_read_file_base64(
 
 /// The extension's loadable code map — what the host hands the frame at activation.
 #[tauri::command]
-pub fn ext_load_code(
+pub async fn ext_load_code(
     app: tauri::AppHandle,
     ext_id: String,
 ) -> Result<ggs_ext::ExtCodeBundle, String> {
-    let dir = extensions_dir(&app)?;
-    let root = ggs_ext::installed_dir(&dir, &ext_id)?;
-    load_code_from(&root)
+    tauri::async_runtime::spawn_blocking(move || {
+        let dir = extensions_dir(&app)?;
+        let root = ggs_ext::installed_dir(&dir, &ext_id)?;
+        load_code_from(&root)
+    })
+    .await
+    .map_err(|e| format!("ext_load_code task failed: {e}"))?
 }
 
 /// The frame's Node environment facts, as `os` / `process` report them: the sandboxed frame
@@ -357,22 +380,26 @@ pub fn ext_node_env() -> ExtNodeEnv {
 /// outside them. `exists` / `find` answer matching paths (empty = none) — the activation
 /// pass uses them for `workspaceContains`, the frame's `workspace.fs` for everything else.
 #[tauri::command]
-pub fn ext_fs(
+pub async fn ext_fs(
     op: String,
     roots: Vec<String>,
     path: String,
     to: Option<String>,
     data: Option<String>,
 ) -> Result<serde_json::Value, String> {
-    use base64::Engine;
-    ext_fs_core(
-        &op,
-        &roots,
-        &path,
-        to.as_deref(),
-        data.as_deref(),
-        |bytes| base64::engine::general_purpose::STANDARD.encode(bytes),
-    )
+    tauri::async_runtime::spawn_blocking(move || {
+        use base64::Engine;
+        ext_fs_core(
+            &op,
+            &roots,
+            &path,
+            to.as_deref(),
+            data.as_deref(),
+            |bytes| base64::engine::general_purpose::STANDARD.encode(bytes),
+        )
+    })
+    .await
+    .map_err(|e| format!("ext_fs task failed: {e}"))?
 }
 
 /// `__revisionFileBytes`: a file's whole bytes at one revision (`git cat-file blob`),
@@ -478,7 +505,10 @@ pub fn serve_ext_asset(
             Err(_) => ggs_ext::ext_not_found(&path),
         }
     };
-    eprintln!("[ext-asset] {} {uri}", response.status().as_u16());
+    let status = response.status().as_u16();
+    if cfg!(debug_assertions) || status >= 400 {
+        eprintln!("[ext-asset] {status} {uri}");
+    }
     response
 }
 

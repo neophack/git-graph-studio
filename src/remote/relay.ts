@@ -27,6 +27,20 @@ import {
 } from './frame';
 
 const HOST_REQUEST_EVENT = 'ext-host-request';
+/** Allowlist of command ids a remote may forward via `studio://workbench-sync` `k: 'cmd'`. */
+const RELAY_SYNCABLE_COMMANDS = new Set([
+	'workbench.closeActiveEditor',
+	'workbench.closeAllEditors',
+	'workbench.closeOtherEditors',
+	'workbench.showOutput',
+	'workbench.showTerminal',
+	'workbench.showReferences',
+	'workbench.showDefinition',
+	'workbench.showContext',
+	'editor.toggleBlame',
+	'editor.toggleWordWrap',
+	'editor.toggleBookmark'
+]);
 /** A state mirror addressed to ONE frontend — its own live page of a per-frontend webview
  *  (Git Graph, ggs-remote-plan.md §8.6 #5): it crosses that session's link alone, never
  *  every phone watching copies of other extensions' pages. */
@@ -522,6 +536,10 @@ export class RelayEngine {
 				if (!this.sessions.get(session)?.listeners.has(stream)) return;
 				if (event === HOST_REQUEST_EVENT && this.hostRequestTarget((e.payload as { frontend?: string })?.frontend) !== session) return;
 				if (event === HOST_STATE_EVENT && (e.payload as { frontend?: string }).frontend !== undefined && (e.payload as { frontend?: string }).frontend !== `remote/${session}`) return;
+				if (event === 'studio://mirror-down') {
+					const to = (e.payload as { to?: unknown })?.to;
+					if (typeof to === 'string' && to !== '*' && to !== `remote/${session}`) return;
+				}
 				if (pty && typeof e.payload === 'string') return this.coalescePty(session, stream, event, e.id, e.payload, slim, saver ? PTY_COALESCE_SAVER_MS : PTY_COALESCE_MS);
 				if (fs) return this.coalesceFs(session, stream, e.id, e.payload, slim, saver ? FS_COALESCE_SAVER_MS : FS_COALESCE_MS);
 				// Split like a result: an event can outgrow one frame (the replica's snapshot of
@@ -670,8 +688,25 @@ export class RelayEngine {
 		if (stamped && typeof stamped === 'object') {
 			if ('from' in stamped) stamped.from = `remote/${frame.session}`;
 			if ('by' in stamped) stamped.by = `remote/${frame.session}`;
+			// Defense-in-depth: block disallowed command ids at the relay boundary.
+			if (event === 'studio://workbench-sync' && (stamped as { k?: unknown }).k === 'cmd') {
+				const cmdId = (stamped as { id?: unknown }).id;
+				if (typeof cmdId !== 'string' || !RELAY_SYNCABLE_COMMANDS.has(cmdId)) return;
+			}
 		}
 		await this.deps.emitTo('main' as never, event, stamped);
+		// Multi-remote fanout: emitTo('main') reaches only the PC window, so Remote A →
+		// Remote B presence and sync intents must also forward directly to every other
+		// remote session subscribed to `studio://workbench-sync`.
+		if (event === 'studio://workbench-sync') {
+			for (const [otherSession, otherState] of this.sessions) {
+				if (otherSession === frame.session) continue;
+				for (const [stream, evt] of otherState.events) {
+					if (evt !== event || !otherState.listeners.has(stream)) continue;
+					this.send(splitFrame(this.eventFrame(event, 0, stamped, stream, otherSession, true)));
+				}
+			}
+		}
 	}
 
 	/** The daemon ended a session (sign-out, kick, resume timeout): drop everything of it. */

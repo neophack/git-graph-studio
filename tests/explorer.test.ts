@@ -1087,4 +1087,28 @@ describe('explorer clipboard', () => {
 		expect(workbench.pendingReveal).toBeNull();
 		workbench.dispose();
 	});
+
+	it('spins the folder twistie while lazily expanding a directory', async () => {
+		fileSystem({ [ROOT]: ['src/'], [`${ROOT}\\src`]: ['a.ts'] });
+		const orig = backend.handlers.get('list_dir')!;
+		let release!: () => void;
+		backend.on('list_dir', (args) => {
+			const res = orig(args);
+			if (String(args['path']).endsWith('src')) {
+				return new Promise((resolve) => { release = () => resolve(res); });
+			}
+			return res;
+		});
+		const explorer = new Explorer(document.getElementById('sidebar')!);
+		explorer.setRoot(ROOT);
+		await flush();
+		const srcRow = document.querySelector<HTMLElement>('.tree .row[data-dir="1"]')!;
+		click(srcRow);
+		await flush();
+		expect(srcRow.querySelector('.twistie')!.className).toContain('codicon-loading');
+		expect(srcRow.querySelector('.twistie')!.className).toContain('codicon-modifier-spin');
+		release();
+		await flush();
+		expect(srcRow.querySelector('.twistie')!.className).toContain('codicon-chevron-down');
+	});
 });

@@ -180,7 +180,7 @@ guarantees the window is never a blank dark rectangle.
   the file watcher's dot — green while every open root's watch answers, red once one is
   refused or degraded, the state where only the Refresh actions keep the views current),
   `src/workbench/panel.ts` (panel chrome; its Output view is
-  the Git channel), `src/platform/ui/` (shared DOM kit: dom, codicon, notify, progress,
+  the Git channel), `src/platform/ui/` (shared DOM kit: dom, busy, codicon, notify, progress,
   contextMenu, quickInput, globalContextMenu under one facade — codicons, notifications,
   context menus, quick input, and the app-wide fallback context menu (Copy/Paste/Select
   All over every unclaimed surface — selectable text is copyable on every page, popups
@@ -1074,7 +1074,7 @@ plus the Extensions view with detail
 pages, backend status and restart, and the **marketplace** (2026-09-24): Open VSX — the
 open-source registry the VS Code ecosystem publishes to, the same service code-server and
 Theia point at. The view offers exactly the featured packages `ext_gallery.rs` names
-(`FEATURED`: claude-code and git-graph-rs — no free-text search, 2026-09-27), each looked
+(`FEATURED`: claude-code, git-graph-rs, kimi-code, and google-antigravity — no free-text search, 2026-09-27), each looked
 up by exact id as THIS machine's platform build (the registry's bare listing answers an
 arbitrary platform), over `ext_gallery.rs`'s commands (featured ids, lookup, icon,
 download-and-install), every URL confined to the gallery's own origin, and

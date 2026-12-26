@@ -3,7 +3,7 @@
 // Remote Access window picker shows per window. Polled cheaply and sent only on change; an
 // instance without the command (or no daemon at all) costs one failed call, then silence.
 import { remoteHostSetSummary } from '../platform/ipc/remote';
-import { frontendId } from './session';
+import { frontendId, remoteEnv } from './session';
 
 export interface SummarySource {
 	tabs(): { path: string; dirty: boolean; active: boolean }[];
@@ -13,6 +13,8 @@ export interface SummarySource {
 const EVERY_MS = 1500;
 
 export function startSummaryReporter(source: SummarySource): () => void {
+	// Only the PC window owns the instance summary; remote browsers must not poll it every 1.5s.
+	if (remoteEnv()) return () => undefined;
 	let last = '';
 	let failed = false;
 	const tick = () => {

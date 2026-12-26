@@ -79,6 +79,15 @@ async fn close_with(
         .await;
 }
 
+const MAX_COALESCE_BYTES: usize = 65_536;
+
+fn is_coalesceable_downlink(frame_bytes: &[u8]) -> bool {
+    matches!(
+        frame_bytes.first().copied(),
+        Some(ty::RESULT | ty::CHAN_DATA | ty::EVENT | ty::FETCH_DATA)
+    )
+}
+
 async fn run(
     daemon: Arc<Daemon>,
     socket: WebSocket,
@@ -189,9 +198,35 @@ async fn run(
                     _ => {}
                 }
             }
-            Some(bytes) = rx.recv() => {
+            Some(mut bytes) = rx.recv() => {
+                // Coalesce immediately-queued data frames into one WS binary message
+                // to reduce per-frame WS/TLS/TCP overhead, while keeping control frames
+                // (HELLO_ACK, WINDOWS, ATTACHED, NOTICE, CLOSE, ...) in their own messages.
+                let mut deferred: Option<Vec<u8>> = None;
+                if is_coalesceable_downlink(&bytes) {
+                    while bytes.len() < MAX_COALESCE_BYTES {
+                        match rx.try_recv() {
+                            Ok(more) => {
+                                if is_coalesceable_downlink(&more)
+                                    && bytes.len() + more.len() <= MAX_COALESCE_BYTES
+                                {
+                                    bytes.extend_from_slice(&more);
+                                } else {
+                                    deferred = Some(more);
+                                    break;
+                                }
+                            }
+                            Err(_) => break,
+                        }
+                    }
+                }
                 if sink.send(Message::Binary(bytes.into())).await.is_err() {
                     break Exit::Dropped;
+                }
+                if let Some(next) = deferred {
+                    if sink.send(Message::Binary(next.into())).await.is_err() {
+                        break Exit::Dropped;
+                    }
                 }
             }
             kick = kicks.recv() => {

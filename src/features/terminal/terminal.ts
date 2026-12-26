@@ -683,9 +683,13 @@ export class TerminalView {
 		await this.subscribeOutput(session, true).then(() => {
 			if (!this.follow.shouldSubscribeNew()) this.dropOutput(session);
 		});
-		// §8.6 #5: the attacher's viewport governs the shared geometry — fit resizes the
-		// session when it differs, and every other frontend showing it deforms along.
-		fit.fit();
+		// Avoid a narrow phone remote squashing the shared PC PTY geometry on initial attach:
+		// on page-stack remote shells, fit the local xterm viewport without pushing a resize
+		// down to a wider active backend session.
+		const narrowRemote = typeof document !== 'undefined'
+			&& document.documentElement.hasAttribute('data-remote-shell')
+			&& document.documentElement.hasAttribute('data-page-stack');
+		if (!narrowRemote) fit.fit();
 		this.renderList();
 	}
 

@@ -11,9 +11,11 @@
 // click dismisses, so the back key keeps its leave-the-workbench meaning there.
 import { dismissQuickInput } from '../platform/ui';
 import { pushBack } from './backStack';
+import { onDeviceClassChange } from './responsive';
 
 let release: (() => void) | null = null;
 let observer: MutationObserver | null = null;
+let offDevice: (() => void) | null = null;
 
 function pageStackShell(): boolean {
 	if (typeof document === 'undefined') return false;
@@ -43,6 +45,7 @@ export function installQuickInputBack(): void {
 	if (!overlays) return;
 	observer = new MutationObserver(sync);
 	observer.observe(overlays, { childList: true });
+	offDevice = onDeviceClassChange(sync);
 	sync();
 }
 
@@ -50,6 +53,8 @@ export function installQuickInputBack(): void {
 export function resetQuickInputBack(): void {
 	observer?.disconnect();
 	observer = null;
+	offDevice?.();
+	offDevice = null;
 	release?.();
 	release = null;
 }

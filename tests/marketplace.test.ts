@@ -168,7 +168,7 @@ describe('the marketplace fetch cache (module 15)', () => {
 		const cacheDir = primeCache();
 		const newer = makeVsix();
 		const fetchMock = vi.fn(async (url: string) => {
-			if (url === `${REGISTRY}/api/neophack/git-graph-rs`) {
+			if (url.startsWith(`${REGISTRY}/api/neophack/git-graph-rs`)) {
 				return registryEntry('1.1.0', `${REGISTRY}/file/git-graph-rs-1.1.0.vsix`);
 			}
 			return fileResponse(newer);
@@ -213,7 +213,7 @@ describe('the marketplace fetch cache (module 15)', () => {
 		const newer = makeVsix();
 		vi.stubEnv('GGS_MARKETPLACE_DOWNLOAD_STALL_MS', '1000');
 		vi.stubGlobal('fetch', vi.fn(async (url: string) => {
-			if (url === `${REGISTRY}/api/neophack/git-graph-rs`) {
+			if (url.startsWith(`${REGISTRY}/api/neophack/git-graph-rs`)) {
 				return registryEntry('1.1.0', `${REGISTRY}/file/git-graph-rs-1.1.0.vsix`);
 			}
 			return { ok: true, status: 200, body: bodyMock(splitInto(newer, 3), 30) };
@@ -234,7 +234,7 @@ describe('the marketplace fetch cache (module 15)', () => {
 		const firstChunk = splitInto(newer, 2)[0]!;
 		vi.stubEnv('GGS_MARKETPLACE_DOWNLOAD_STALL_MS', '50');
 		vi.stubGlobal('fetch', vi.fn(async (url: string) => {
-			if (url === `${REGISTRY}/api/neophack/git-graph-rs`) {
+			if (url.startsWith(`${REGISTRY}/api/neophack/git-graph-rs`)) {
 				return registryEntry('1.1.0', `${REGISTRY}/file/git-graph-rs-1.1.0.vsix`);
 			}
 			return { ok: true, status: 200, body: bodyMock([firstChunk, 'stall']) };

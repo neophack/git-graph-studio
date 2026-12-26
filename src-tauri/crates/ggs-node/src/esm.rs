@@ -175,7 +175,7 @@ fn load_path(path: &Path, context: &mut Context) -> JsResult<Module> {
         // via FORCE_ESCAPING). On hit, skips 100% of parsing, scope analysis, and bytecode
         // compilation of multi-megabyte ESM bundles (e.g. Kimi Code's 9.34 MB entry).
         let cached_module = if !FORCE_ESCAPING.with(Cell::get) {
-            read_esm_bytecode_cache(&bytes).and_then(|blob_bytes| {
+            read_esm_bytecode_cache(accelerated.as_bytes()).and_then(|blob_bytes| {
                 let blob: boa_engine::vm::bytecode_cache::EsmCacheBlob =
                     bincode::deserialize(&blob_bytes).ok()?;
                 Module::from_cached(blob, &accelerated, Some(path.to_path_buf()), None, context)
@@ -390,7 +390,9 @@ fn write_esm_bytecode_cache_for_hash(hash: &str, module: &Module, context: &Cont
         return;
     };
     if let Ok(encoded) = bincode::serialize(&blob) {
-        let tmp = cache_path.with_extension("tmp");
+        static TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let seq = TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let tmp = cache_path.with_extension(format!("{}.{seq}.tmp", std::process::id()));
         if std::fs::write(&tmp, &encoded).is_ok() {
             let _ = std::fs::rename(&tmp, &cache_path);
         }
@@ -428,9 +430,12 @@ pub(crate) fn require_esm(path: &Path, context: &mut Context) -> JsResult<JsValu
     let known: HashSet<PathBuf> = with_state(|state| state.esm_cache.keys().cloned().collect());
     // Compute the source hash once instead of re-reading and re-hashing multi-megabyte
     // ESM bundles (e.g. Kimi Code's 9.3 MB entry) up to three times per startup.
-    let source_hash = std::fs::read(path)
+    let source_hash = std::fs::read_to_string(path)
         .ok()
-        .map(|bytes| ggs_codec::hash::sha256(&bytes));
+        .map(|raw| {
+            let accelerated = crate::require::accelerate_known_polyfills(&raw);
+            ggs_codec::hash::sha256(accelerated.as_bytes())
+        });
     let has_bytecode_cache = source_hash
         .as_deref()
         .and_then(esm_bytecode_cache_path_for_hash)

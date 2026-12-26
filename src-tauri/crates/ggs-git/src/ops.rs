@@ -11,7 +11,7 @@ use serde::Serialize;
 use crate::runner::has_undecodable_name;
 use crate::runner::is_safe_ref_name;
 use crate::runner::is_valid_commit_hash;
-use crate::runner::run_chunked;
+use crate::runner::run_pathspec_stdin;
 use crate::runner::Git;
 
 type Status = Result<(), String>;
@@ -129,6 +129,10 @@ pub struct ScmStatusChange {
     pub unstaged: Option<&'static str>,
     pub untracked: bool,
     pub conflicted: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub submodule: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub submodule_state: Option<String>,
 }
 
 /// One porcelain status letter as the view's status word. `T` (type change) reads as a
@@ -181,6 +185,8 @@ pub fn parse_status_z(output: &str) -> Vec<ScmStatusChange> {
                 unstaged: None,
                 untracked: true,
                 conflicted: false,
+                submodule: false,
+                submodule_state: None,
             });
         } else if x == b'U' || y == b'U' || (x == b'A' && y == b'A') || (x == b'D' && y == b'D') {
             // An unmerged path shows in the Merge Changes section; which side staged what is
@@ -192,6 +198,8 @@ pub fn parse_status_z(output: &str) -> Vec<ScmStatusChange> {
                 unstaged: None,
                 untracked: false,
                 conflicted: true,
+                submodule: false,
+                submodule_state: None,
             });
         } else {
             changes.push(ScmStatusChange {
@@ -201,6 +209,151 @@ pub fn parse_status_z(output: &str) -> Vec<ScmStatusChange> {
                 unstaged: status_word(y),
                 untracked: false,
                 conflicted: false,
+                submodule: false,
+                submodule_state: None,
+            });
+        }
+    }
+    changes
+}
+
+/// Format git status v2's 4-byte submodule field (`S<c><m><u>` or `N...`) into a human-
+/// readable summary of what changed inside the submodule.
+fn format_submodule_state(sub: &str) -> Option<String> {
+    let bytes = sub.as_bytes();
+    if bytes.len() < 4 || bytes[0] != b'S' {
+        return None;
+    }
+    let mut parts = Vec::new();
+    if bytes[1] == b'C' {
+        parts.push("commit");
+    }
+    if bytes[2] == b'M' {
+        parts.push("dirty");
+    }
+    if bytes[3] == b'U' {
+        parts.push("untracked");
+    }
+    if parts.is_empty() {
+        None
+    } else {
+        Some(parts.join(", "))
+    }
+}
+
+/// Parse `git status --porcelain=v2 -z --untracked-files=all` output into the view's change
+/// list. Porcelain v2 reports exact file modes and submodule state flags (`S<c><m><u>`), so
+/// gitlinks are identified without extra subprocess calls.
+pub fn parse_status_v2_z(output: &str) -> Vec<ScmStatusChange> {
+    let mut changes = Vec::new();
+    let mut untracked_seen = 0usize;
+    let mut fields = output.split('\0');
+    while let Some(entry) = fields.next() {
+        if entry.is_empty() || entry.starts_with('#') || entry.starts_with('!') {
+            continue;
+        }
+        if let Some(path) = entry.strip_prefix("? ") {
+            if untracked_seen >= MAX_UNTRACKED_CHANGES {
+                continue;
+            }
+            untracked_seen += 1;
+            changes.push(ScmStatusChange {
+                path: path.to_owned(),
+                old_path: None,
+                staged: None,
+                unstaged: None,
+                untracked: true,
+                conflicted: false,
+                submodule: false,
+                submodule_state: None,
+            });
+            continue;
+        }
+        if entry.starts_with("1 ") {
+            let parts: Vec<&str> = entry.splitn(9, ' ').collect();
+            if parts.len() < 9 {
+                continue;
+            }
+            let xy = parts[1].as_bytes();
+            let (x, y) = if xy.len() >= 2 {
+                (xy[0], xy[1])
+            } else {
+                (b'.', b'.')
+            };
+            let sub = parts[2];
+            let submodule = sub.starts_with('S')
+                || parts[3] == "160000"
+                || parts[4] == "160000"
+                || parts[5] == "160000";
+            changes.push(ScmStatusChange {
+                path: parts[8].to_owned(),
+                old_path: None,
+                staged: status_word(x),
+                unstaged: status_word(y),
+                untracked: false,
+                conflicted: false,
+                submodule,
+                submodule_state: if submodule {
+                    format_submodule_state(sub)
+                } else {
+                    None
+                },
+            });
+        } else if entry.starts_with("2 ") {
+            let parts: Vec<&str> = entry.splitn(10, ' ').collect();
+            if parts.len() < 10 {
+                continue;
+            }
+            let xy = parts[1].as_bytes();
+            let (x, y) = if xy.len() >= 2 {
+                (xy[0], xy[1])
+            } else {
+                (b'.', b'.')
+            };
+            let sub = parts[2];
+            let submodule = sub.starts_with('S')
+                || parts[3] == "160000"
+                || parts[4] == "160000"
+                || parts[5] == "160000";
+            let old_path = fields.next().map(str::to_owned);
+            changes.push(ScmStatusChange {
+                path: parts[9].to_owned(),
+                old_path,
+                staged: status_word(x),
+                unstaged: status_word(y),
+                untracked: false,
+                conflicted: false,
+                submodule,
+                submodule_state: if submodule {
+                    format_submodule_state(sub)
+                } else {
+                    None
+                },
+            });
+        } else if entry.starts_with("u ") {
+            let parts: Vec<&str> = entry.splitn(11, ' ').collect();
+            if parts.len() < 11 {
+                continue;
+            }
+            let sub = parts[2];
+            let submodule = sub.starts_with('S')
+                || parts[3] == "160000"
+                || parts[4] == "160000"
+                || parts[5] == "160000"
+                || parts[6] == "160000";
+            changes.push(ScmStatusChange {
+                path: parts[10].to_owned(),
+                old_path: None,
+                staged: None,
+                unstaged: None,
+                untracked: false,
+                conflicted: true,
+                submodule,
+                submodule_state: if submodule {
+                    format_submodule_state(sub)
+                } else {
+                    None
+                },
             });
         }
     }
@@ -214,11 +367,11 @@ pub fn status(git: &Git) -> Result<Vec<ScmStatusChange>, String> {
         "-c",
         "core.quotepath=false",
         "status",
-        "--porcelain=v1",
+        "--porcelain=v2",
         "-z",
         "--untracked-files=all",
     ])?;
-    Ok(parse_status_z(&output))
+    Ok(parse_status_v2_z(&output))
 }
 
 /// `git add --update` — stage every change to tracked files (modifications and deletions,
@@ -252,7 +405,7 @@ pub fn stage_all_untracked(git: &Git) -> Status {
     if paths.is_empty() {
         return Ok(());
     }
-    run_chunked(git, &["add", "--all", "--"], &paths)
+    run_pathspec_stdin(git, &["add"], &["add", "--all", "--"], &paths)
 }
 
 /// One commit of a file's history, as the Timeline lists it (camelCase on the wire).
@@ -1341,6 +1494,8 @@ mod tests {
                 unstaged: None,
                 untracked: false,
                 conflicted: false,
+                submodule: false,
+                submodule_state: None,
             }
         );
         assert_eq!(changes[1].staged, None);
@@ -2070,5 +2225,83 @@ mod tests {
             .unwrap()
             .trim()
             .is_empty());
+    }
+
+    #[test]
+    fn parse_status_v2_z_parses_ordinary_renames_conflicts_untracked_and_submodules() {
+        let raw = concat!(
+            "# branch.oid abcdef1234567890\0",
+            "# branch.head main\0",
+            "1 .M N... 100644 100644 100644 aaaa bbbb src/with space.rs\0",
+            "2 R. N... 100644 100644 100644 aaaa bbbb R100 new name.rs\0old name.rs\0",
+            "u UU N... 100644 100644 100644 100644 a b c clash.txt\0",
+            "1 .M SC.. 160000 160000 160000 aaaa bbbb vendor/sub1\0",
+            "1 MM S.MU 160000 160000 160000 aaaa bbbb vendor/sub2\0",
+            "u UU S... 160000 160000 160000 160000 a b c vendor/sub3\0",
+            "? untracked file.txt\0",
+            "! ignored.log\0",
+        );
+        let parsed = parse_status_v2_z(raw);
+        assert_eq!(parsed.len(), 7);
+        assert_eq!(parsed[0].path, "src/with space.rs");
+        assert_eq!(parsed[0].unstaged, Some("modified"));
+        assert!(!parsed[0].submodule);
+
+        assert_eq!(parsed[1].path, "new name.rs");
+        assert_eq!(parsed[1].old_path.as_deref(), Some("old name.rs"));
+        assert_eq!(parsed[1].staged, Some("renamed"));
+
+        assert_eq!(parsed[2].path, "clash.txt");
+        assert!(parsed[2].conflicted);
+        assert!(!parsed[2].submodule);
+
+        assert_eq!(parsed[3].path, "vendor/sub1");
+        assert!(parsed[3].submodule);
+        assert_eq!(parsed[3].submodule_state.as_deref(), Some("commit"));
+
+        assert_eq!(parsed[4].path, "vendor/sub2");
+        assert!(parsed[4].submodule);
+        assert_eq!(
+            parsed[4].submodule_state.as_deref(),
+            Some("dirty, untracked")
+        );
+
+        assert_eq!(parsed[5].path, "vendor/sub3");
+        assert!(parsed[5].submodule);
+        assert!(parsed[5].conflicted);
+
+        assert_eq!(parsed[6].path, "untracked file.txt");
+        assert!(parsed[6].untracked);
+    }
+
+    #[test]
+    fn status_detects_real_submodule_commit_and_dirty_changes() {
+        let scratch = Scratch::new("scm-sub-status");
+        let sub_src = scratch.repo("subsrc");
+        commit(&sub_src, "lib.txt", "v1\n", "sub v1");
+        let main = scratch.repo("main");
+        main.run(&[
+            "-c",
+            "protocol.file.allow=always",
+            "submodule",
+            "add",
+            &sub_src.repo.display().to_string(),
+            "deps/sub",
+        ])
+        .unwrap();
+        main.run(&["commit", "-q", "-m", "add sub"]).unwrap();
+
+        let sub_work = Git::new(main.repo.join("deps/sub"));
+        write(&sub_work, "lib.txt", "dirty\n");
+        let list = status(&main).unwrap();
+        let entry = list.iter().find(|c| c.path == "deps/sub").unwrap();
+        assert!(entry.submodule);
+        assert_eq!(entry.submodule_state.as_deref(), Some("dirty"));
+
+        commit(&sub_work, "lib.txt", "v2\n", "sub v2");
+        let list = status(&main).unwrap();
+        let entry = list.iter().find(|c| c.path == "deps/sub").unwrap();
+        assert!(entry.submodule);
+        assert_eq!(entry.submodule_state.as_deref(), Some("commit"));
     }
 }

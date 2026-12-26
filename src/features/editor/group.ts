@@ -9,7 +9,7 @@ import type { DefinitionSubject } from '../search';
 import type { RelationRoot, WsSymbol } from '../search/types';
 import type { RelationKind } from '../../platform/ipc/symbols';
 import { SETTINGS_EVENT } from '../../platform/settings';
-import { el, type MenuEntry } from '../../platform/ui/index';
+import { el, ViewProgressBar, type MenuEntry } from '../../platform/ui/index';
 import { editorState } from './editorState';
 import type { Editor, EditorInput, NavEntry } from './inputs';
 
@@ -23,6 +23,8 @@ export class EditorGroup {
 	readonly tabs: HTMLElement;
 
 	readonly breadcrumbs: HTMLElement;
+
+	readonly loading: ViewProgressBar;
 
 	readonly editors: HTMLElement;
 
@@ -130,10 +132,11 @@ export class EditorGroup {
 		container.addEventListener('mousedown', () => this.onFocus?.(), true);
 		this.tabs = el('div', 'tabs-container');
 		this.tabs.setAttribute('role', 'tablist');
+		this.loading = new ViewProgressBar('overlay');
 		this.breadcrumbs = el('div', 'breadcrumbs');
 		this.editors = el('div', 'editors');
 		this.welcome = el('div', 'welcome');
-		container.append(this.tabs, this.breadcrumbs, this.editors);
+		container.append(this.tabs, this.loading.el, this.breadcrumbs, this.editors);
 		this.editors.appendChild(this.welcome);
 		this.tabs.addEventListener('wheel', (event) => {
 			// A vertical wheel scrolls the strip horizontally, like VS Code.
@@ -288,6 +291,12 @@ export class EditorGroup {
 	declare openFileHistory: (path?: string) => Promise<void>;
 
 	declare toggleBlame: () => Promise<void> ;
+
+	declare toggleBlameInner: () => Promise<void> ;
+
+	declare openDiffInner: (input: Extract<EditorInput, { kind: 'diff' }>) => Promise<void> ;
+
+	declare openRevisionInner: (revision: string, path: string, title: string, repo?: string) => Promise<void> ;
 
 	declare refreshPreviews: (path: string) => void ;
 

@@ -308,12 +308,15 @@ pub fn ext_node_runtime() -> Result<Option<String>, String> {
 }
 
 #[tauri::command]
-pub fn ext_process_stop(
+pub async fn ext_process_stop(
     app: tauri::AppHandle,
     state: tauri::State<'_, ExtHost>,
     ext_id: String,
 ) -> Result<(), String> {
-    let res = state.stop(&ext_id);
+    let host = state.inner().clone();
+    let res = tauri::async_runtime::spawn_blocking(move || host.stop(&ext_id))
+        .await
+        .map_err(|e| format!("ext_process_stop task failed: {e}"))?;
     crate::cmd_sandbox::emit_sandbox_status(&app);
     res
 }

@@ -1200,7 +1200,22 @@ button.ggs-symbol-hover-relations:hover { text-decoration: underline; color: var
 
 /* ---------- SCM tree view ---------- */
 .scm-group .row.scm-folder { padding-left: 8px; }
-.scm-group .row.scm-folder .actions { display: none; }
+.scm-group .row.scm-folder .actions { display: flex; }
+
+/* ---------- Shared async busy / progress feedback ---------- */
+.view-progress { position: relative; flex: 0 0 auto; height: 2px; width: 100%; overflow: hidden; opacity: 0; pointer-events: none; transition: opacity 0.12s ease; }
+.view-progress.running { opacity: 1; }
+.view-progress.running::before { content: ''; display: block; height: 100%; width: 40%; background: var(--vscode-progressBar-background, #0e70c0); animation: search-progress-slide 1.2s ease-in-out infinite; }
+.view-progress.overlay { position: relative; height: 2px; margin-bottom: -2px; z-index: 10; }
+.action-btn.is-busy { opacity: 0.9; cursor: progress; pointer-events: none; }
+.actions.has-busy { visibility: visible !important; opacity: 1 !important; }
+.actions:has(.is-busy) { visibility: visible !important; opacity: 1 !important; }
+.button.is-busy { opacity: 0.78; cursor: progress; }
+.scm-group .row.busy, .scm-repo .row.busy { opacity: 0.65; transition: opacity 0.12s ease; }
+.scm-group .row.focused, .scm-repo .row.focused { outline: 1px solid var(--vscode-focusBorder); outline-offset: -1px; }
+.status-item.busy { cursor: progress; opacity: 0.92; }
+.tab.drop-before { box-shadow: inset 2px 0 0 var(--vscode-focusBorder, #007fd4); }
+.tab.drop-after { box-shadow: inset -2px 0 0 var(--vscode-focusBorder, #007fd4); }
 
 /* ---------- The Extensions view ---------- */
 

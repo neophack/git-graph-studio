@@ -188,7 +188,7 @@ export class ViewerInput {
 	) {
 		this.embedded = options.embedded === true;
 		this.pageView = page.defaultView;
-		this.coarse = typeof matchMedia === 'function' && matchMedia('(pointer: coarse)').matches;
+		this.coarse = typeof matchMedia === 'function' && (matchMedia('(pointer: coarse)').matches || matchMedia('(any-pointer: coarse)').matches);
 		const proxy = page.createElement('textarea');
 		proxy.className = 'mirror-proxy';
 		proxy.setAttribute('autocapitalize', 'off');
@@ -297,10 +297,14 @@ export class ViewerInput {
 				if (spot) this.send({ k: 'ptr', ev: 'move', b: 0, m: modsOf(event), d: 0, ...spot });
 			});
 		}, opts);
+		let lastHoverAt = 0;
 		doc.addEventListener('mouseover', (event) => {
-			if (this.nativeScrollDrag || localTarget(event.target) || echo() || event.buttons !== 0) return;
+			if (this.coarse || this.nativeScrollDrag || localTarget(event.target) || echo() || event.buttons !== 0) return;
+			const now = Date.now();
+			if (now - lastHoverAt < 100) return;
 			const spot = this.spot(event, doc);
 			if (!spot || spot.i === this.hoverId) return;
+			lastHoverAt = now;
 			this.hoverId = spot.i;
 			this.send({ k: 'ptr', ev: 'hover', b: 0, m: modsOf(event), d: 0, ...spot });
 		}, opts);

@@ -176,22 +176,32 @@ export class ExtensionTreeView {
 		// is bounded: a provider that has not answered within it yields an empty level
 		// and the loop lives on for the next `onDidChangeTreeData`.
 		const pass = this.buildVisible(null, 0, []);
+		const TIMEOUT = Symbol('tree-pass-timeout');
+		let timer: ReturnType<typeof setTimeout> | null = null;
+		const finishPass = (rows: Row[], timedOut: boolean) => {
+			if (!timedOut) {
+				this.rows = rows;
+				this.render();
+				this.renderTitleActions();
+			}
+			this.refreshing = false;
+			if (this.refreshQueued) {
+				this.refreshQueued = false;
+				this.refresh();
+			}
+		};
 		void Promise.race([
 			pass,
-			new Promise<Row[]>((resolve) => setTimeout(() => resolve([]), ExtensionTreeView.TREE_PASS_TIMEOUT_MS))
-		]).finally(() => {
-			void pass.then((rows) => {
-				if (rows.length > 0 || !this.refreshing) {
-					this.rows = rows;
-					this.render();
-					this.renderTitleActions();
-				}
-				this.refreshing = false;
-				if (this.refreshQueued) {
-					this.refreshQueued = false;
-					this.refresh();
-				}
-			});
+			new Promise<typeof TIMEOUT>((resolve) => {
+				timer = setTimeout(() => resolve(TIMEOUT), ExtensionTreeView.TREE_PASS_TIMEOUT_MS);
+			})
+		]).then((result) => {
+			if (timer !== null) clearTimeout(timer);
+			if (result === TIMEOUT) {
+				finishPass([], true);
+				return;
+			}
+			finishPass(result, false);
 		});
 	}
 

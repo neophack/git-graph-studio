@@ -2,6 +2,7 @@
 // button shapes built on them.
 
 import { el } from './dom';
+import { withBusyButton } from './busy';
 import { trText } from '../i18n';
 
 /** A codicon glyph (`@vscode/codicons`), the icon font VS Code itself draws with. */
@@ -24,15 +25,26 @@ export function labelWithIcons(text: string): (string | HTMLElement)[] {
 }
 
 /** A 22px toolbar button: a codicon with a title, as VS Code's view title actions. Titles
- *  arrive as the callers' English text and localize here, beside the menus' labels. */
-export function actionButton(iconName: string, title: string, onClick: (event: MouseEvent) => void): HTMLButtonElement {
+ *  arrive as the callers' English text and localize here, beside the menus' labels. When
+ *  `onClick` returns a Promise, the button automatically spins and disables until settled. */
+export function actionButton(
+	iconName: string,
+	title: string,
+	onClick: (event: MouseEvent) => void | Promise<unknown>
+): HTMLButtonElement {
 	const button = el('button', 'action-btn', [icon(iconName)]);
 	const label = trText(title);
 	button.title = label;
 	button.setAttribute('aria-label', label);
 	button.addEventListener('click', (event) => {
 		event.stopPropagation();
-		onClick(event);
+		if (button.disabled || button.classList.contains('is-busy')) return;
+		const result = onClick(event);
+		if (result && typeof (result as PromiseLike<unknown>).then === 'function') {
+			void withBusyButton(button, () => Promise.resolve(result)).catch((err) => {
+				console.error('[actionButton]', err);
+			});
+		}
 	});
 	return button;
 }

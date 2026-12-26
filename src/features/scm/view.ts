@@ -15,7 +15,7 @@ import { isSafeRefName } from './gitCommands';
 import * as state from '../../platform/state';
 import { coalesced } from '../../platform/coalesce';
 import { tf } from '../../platform/i18n';
-import { actionButton, basename, el, icon, liveSidebarTitle, notify, quickPick, showMenuBelow, toPosix, type MenuEntry, type QuickPickItem } from '../../platform/ui/index';
+import { actionButton, basename, BusyTracker, el, icon, liveSidebarTitle, notify, quickPick, showMenuBelow, toPosix, ViewProgressBar, type MenuEntry, type QuickPickItem } from '../../platform/ui/index';
 
 export type ScmGroup = 'merge' | 'staged' | 'changes';
 
@@ -296,13 +296,40 @@ export class SourceControlView {
 
 	onShowOutput: (() => void) | null = null;
 
+	/** Optional hook wired to StatusBar.beginGitBusy so git network/commit ops spin the sync icon. */
+	onGitBusy: ((label?: string) => () => void) | null = null;
+
+	/** Persistent top progress bar for SCM operations (survives `render()` clearing `this.content`). */
+	readonly progress = new ViewProgressBar();
+
+	/** State-driven busy registry so button spinners and row busy states survive re-renders. */
+	readonly busy = new BusyTracker(() => this.syncBusyUi());
+
+	mainCollapsed = false;
+
+	private readonly subFlights = new Map<string, Promise<void>>();
+
 	constructor(container: HTMLElement, commands: CommandRegistry | null = null) {
 		this.commands = commands;
 		this.container = container;
 		this.title = liveSidebarTitle('scm.title');
 		this.content = el('div', 'view-pane');
-		container.append(this.title, this.content);
+		container.append(this.title, this.progress.el, this.content);
 		this.render();
+	}
+
+	syncBusyUi(): void {
+		this.busy.syncContainer(this.content);
+		for (const more of this.content.querySelectorAll<HTMLButtonElement>('.commit-row .more')) {
+			const primary = more.parentElement?.querySelector<HTMLButtonElement>('[data-busy-key]');
+			const key = primary?.dataset.busyKey;
+			more.disabled = key ? this.busy.isBusy(key) : false;
+		}
+	}
+
+	/** Explicit user-initiated refresh (spins the Refresh header button). */
+	refreshInteractive(): Promise<void> {
+		return this.busy.track(['refresh'], () => this.refresh());
 	}
 
 	setRepo(repoPath: string | null, isRepo = true): void {
@@ -352,6 +379,7 @@ export class SourceControlView {
 
 	private async refreshNow(): Promise<void> {
 		if (!this.repoPath || !this.isRepo) return;
+		await this.progress.track(async () => {
 		const generation = this.generation;
 		// Fetch working-tree status, HEAD metadata, and submodules concurrently instead of
 		// three serial IPC round-trips.
@@ -407,6 +435,7 @@ export class SourceControlView {
 		this.onCount?.(allChanges.length);
 		this.onConflicts?.(allConflicts);
 		this.render();
+		});
 	}
 
 	async statusDiffers(): Promise<boolean> {
@@ -438,7 +467,7 @@ export class SourceControlView {
 			for (const key of groups) valid.add(key + ':' + path);
 		}
 		const remap = (id: string | null): string | null => {
-			if (id === null || valid.has(id)) return id;
+			if (id === null || id.startsWith('folder:') || valid.has(id)) return id;
 			const groups = groupsOf.get(id.slice(id.indexOf(':') + 1)) ?? [];
 			return groups.length === 1 ? groups[0] + ':' + id.slice(id.indexOf(':') + 1) : null;
 		};
@@ -449,7 +478,7 @@ export class SourceControlView {
 	repaintSelection(): void {
 		if (!this.listInner) return;
 		for (const element of this.listInner.querySelectorAll<HTMLElement>('.row')) {
-			const id = element.dataset.scmKey ?? '';
+			const id = element.dataset.scmKey ?? (element.dataset.scmFolderKey ? `folder:${element.dataset.scmFolderKey}` : '');
 			element.classList.toggle('selected', this.selection.has(id));
 			element.classList.toggle('focused', id === this.anchor);
 		}
@@ -555,24 +584,33 @@ export class SourceControlView {
 		// there sits inside "..." (moreMenu below) — exactly VS Code's split.
 		const repoPath = this.repoPath;
 		const actions: HTMLElement[] = this.extensionTitleButtons(repoPath);
+		const refreshBtn = actionButton('refresh', 'Refresh', () => this.refreshInteractive());
+		refreshBtn.dataset.busyKey = 'refresh';
 		actions.push(
 			actionButton(this.viewMode === 'tree' ? 'list-flat' : 'list-tree', this.viewMode === 'tree' ? 'View as List' : 'View as Tree', () => this.setViewMode(this.viewMode === 'tree' ? 'list' : 'tree')),
-			actionButton('refresh', 'Refresh', () => void this.refresh()),
+			refreshBtn,
 			actionButton('ellipsis', 'More Actions...', (event) => showMenuBelow(event.currentTarget as HTMLElement, this.moreMenu(), 220))
 		);
 		const header = el('div', 'pane-header scm-main-header', [
-			icon('chevron-down', 'twistie'),
+			icon(this.mainCollapsed ? 'chevron-right' : 'chevron-down', 'twistie'),
 			el('span', 'label', [basename(this.repoPath)]),
 			el('div', 'actions', actions)
 		]);
 		header.title = this.repoPath;
+		header.addEventListener('click', (event) => {
+			if ((event.target as HTMLElement).closest('.actions')) return;
+			this.mainCollapsed = !this.mainCollapsed;
+			this.render();
+		});
 		if (this.changes.length > 0) header.appendChild(el('span', 'badge', [String(this.changes.length)]));
 		this.content.appendChild(header);
 
 		const body = el('div', 'pane-body list');
 		body.tabIndex = 0;
-		body.appendChild(this.commitBox());
-		if (this.error) {
+		const commitSection = this.commitBox();
+		if (this.mainCollapsed) commitSection.hidden = true;
+		body.appendChild(commitSection);
+		if (this.error && !this.mainCollapsed) {
 			body.appendChild(el('div', 'scm-input', [el('div', 'error', [this.error])]));
 		}
 		// The change list: a scroll container over a spacer of the full height, with only the
@@ -580,10 +618,12 @@ export class SourceControlView {
 		// top of render() — reading it here, after the wipe, would answer 0.
 		this.list = el('div', 'scm-list scm-group');
 		this.listInner = el('div', 'scm-rows');
+		if (this.mainCollapsed) this.listInner.hidden = true;
 		this.list.appendChild(this.listInner);
 		this.list.addEventListener('scroll', () => this.scheduleWindow(), { passive: true });
+		body.addEventListener('keydown', (event) => this.onListKeyDown(event));
 		body.appendChild(this.list);
-		this.rows = this.buildRows();
+		this.rows = this.mainCollapsed ? [] : this.buildRows();
 		this.listInner.style.height = `${this.rows.length * SCM_ROW_HEIGHT}px`;
 		this.content.appendChild(body);
 		this.list.scrollTop = previousScroll;
@@ -593,13 +633,15 @@ export class SourceControlView {
 		// with several repositories open: the sections follow the content above them compactly
 		// (never pushed to the bottom of the view) and one scrollbar covers everything.
 		for (const sub of this.subRepos) this.list.appendChild(this.renderSubRepo(sub));
-		if (hadFocus) {
+		if (hadFocus && !this.mainCollapsed) {
 			const input = body.querySelector<HTMLTextAreaElement>('textarea');
 			if (input) {
 				input.focus();
 				if (caret) input.setSelectionRange(caret.start, caret.end);
 			}
 		}
+		// Re-apply active button spinners and row busy classes across the fresh DOM.
+		this.syncBusyUi();
 	}
 
 	declare commitAction: (state: { changes: number; branch: string | null; shortHash: string; ahead: number; behind: number; upstream: string | null }) => 'commit' | 'publish' | 'push' | 'sync' | 'idle' ;
@@ -636,6 +678,7 @@ export class SourceControlView {
 			frag.appendChild(element);
 		}
 		this.listInner.replaceChildren(frag);
+		this.syncBusyUi();
 	}
 
 	scheduleWindow(): void {
@@ -686,13 +729,13 @@ export class SourceControlView {
 
 	declare undoCommit: () => Promise<void> ;
 
-	declare discard: (file: ScmChange) => Promise<void> ;
+	declare discard: (file: ScmChange, busyKeys?: readonly string[]) => Promise<void> ;
 
 	declare confirmDiscardOne: (file: ScmChange) => Promise<boolean> ;
 
 	declare discardChangesOf: (changes: ScmChange[], run: (command: string, args: Record<string, unknown>) => Promise<void>) => Promise<void> ;
 
-	declare discardFiles: (files: ScmChange[]) => Promise<void> ;
+	declare discardFiles: (files: ScmChange[], busyKeys?: readonly string[]) => Promise<void> ;
 
 	declare navCluster: (key: ScmGroup, file: ScmChange, absolute: (relative: string) => string, timeline: boolean, explicit?: ScmChange[]) => MenuEntry[] ;
 
@@ -704,7 +747,9 @@ export class SourceControlView {
 
 	declare deleteChange: (file: ScmChange, absolute: (relative: string) => string) => Promise<void> ;
 
-	declare discardAll: () => Promise<void> ;
+	declare onListKeyDown: (event: KeyboardEvent) => void ;
+
+	declare discardAll: (busyKeys?: readonly string[]) => Promise<void> ;
 
 	/** The one in-flight mutating run: every `run` joins this chain, so a double-click on
 	 *  Stage never spawns two concurrent `git add` — the second's `index.lock: File exists`
@@ -712,8 +757,13 @@ export class SourceControlView {
 	 *  refreshes stay parallel; only the writes serialize. */
 	private mutationFlight: Promise<void> = Promise.resolve();
 
-	async run(command: string, args: Record<string, unknown> = {}): Promise<void> {
+	async run(command: string, args: Record<string, unknown> = {}, busyKeys?: readonly string[]): Promise<void> {
 		if (PATH_COMMANDS.has(command) && refuseUndecodablePaths(args)) return;
+		const keys = busyKeys && busyKeys.length > 0 ? busyKeys : [];
+		const endBusy = this.busy.begin(keys);
+		const endProgress = this.progress.begin();
+		const isGitBusy = command === 'scm_push' || command === 'scm_pull' || command === 'scm_sync' || command === 'scm_fetch' || command === 'git_commit';
+		const endGit = isGitBusy ? (this.onGitBusy?.() ?? (() => undefined)) : (() => undefined);
 		const flight = this.mutationFlight.then(async () => {
 			try {
 				await invoke(command, args);
@@ -726,7 +776,13 @@ export class SourceControlView {
 		// The chain itself never rejects: a failed run's notification has been delivered
 		// above, and the next queued write must still start.
 		this.mutationFlight = flight.catch(() => undefined);
-		await flight;
+		try {
+			await flight;
+		} finally {
+			endGit();
+			endProgress();
+			endBusy();
+		}
 	}
 
 	declare subGroups: (sub: SubRepoState) => { key: ScmGroup; label: string; files: ScmChange[]; always: boolean }[] ;
@@ -747,19 +803,35 @@ export class SourceControlView {
 
 	declare subUndoCommit: (sub: SubRepoState) => Promise<void> ;
 
-	declare subDiscard: (sub: SubRepoState, file: ScmChange) => Promise<void> ;
+	declare subDiscard: (sub: SubRepoState, file: ScmChange, busyKeys?: readonly string[]) => Promise<void> ;
 
-	declare subDiscardAll: (sub: SubRepoState) => Promise<void> ;
+	declare subDiscardAll: (sub: SubRepoState, busyKeys?: readonly string[]) => Promise<void> ;
 
-	async subRun(sub: SubRepoState, command: string, args: Record<string, unknown> = {}): Promise<void> {
+	async subRun(sub: SubRepoState, command: string, args: Record<string, unknown> = {}, busyKeys?: readonly string[]): Promise<void> {
 		if (PATH_COMMANDS.has(command) && refuseUndecodablePaths(args)) return;
+		const keys = busyKeys && busyKeys.length > 0 ? busyKeys : [];
+		const endBusy = this.busy.begin(keys);
+		const endProgress = this.progress.begin();
+		const isGitBusy = command === 'scm_push' || command === 'scm_pull' || command === 'scm_sync' || command === 'scm_fetch' || command === 'git_commit';
+		const endGit = isGitBusy ? (this.onGitBusy?.() ?? (() => undefined)) : (() => undefined);
+		const prev = this.subFlights.get(sub.repoPath) ?? Promise.resolve();
+		const flight = prev.then(async () => {
+			try {
+				await invoke(command, { ...args, repo: sub.repoPath });
+			} catch (error) {
+				notify('error', String(error));
+			}
+			await this.refresh();
+			this.onChanged?.();
+		});
+		this.subFlights.set(sub.repoPath, flight.catch(() => undefined));
 		try {
-			await invoke(command, { ...args, repo: sub.repoPath });
-		} catch (error) {
-			notify('error', String(error));
+			await flight;
+		} finally {
+			endGit();
+			endProgress();
+			endBusy();
 		}
-		await this.refresh();
-		this.onChanged?.();
 	}
 
 	declare subMenuRun: (work: () => Promise<void>, done?: string) => Promise<void> ;

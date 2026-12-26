@@ -44,7 +44,7 @@ enum Entry {
 }
 
 static TABLE: OnceLock<Mutex<HashMap<u64, Entry>>> = OnceLock::new();
-static NEXT_ID: AtomicU64 = AtomicU64::new(1);
+static NEXT_ID: AtomicU64 = AtomicU64::new(100);
 
 fn table() -> &'static Mutex<HashMap<u64, Entry>> {
     TABLE.get_or_init(|| Mutex::new(HashMap::new()))
@@ -549,13 +549,28 @@ fn run_http(
         .map(Duration::from_millis);
     // Disable ureq's built-in redirect following so we capture Set-Cookie headers on every
     // intermediate 3xx hop and attach matching cookies to each subsequent hop.
-    let agent: ureq::Agent = ureq::Agent::config_builder()
-        .http_status_as_error(false)
-        .timeout_global(timeout)
-        .proxy(ureq::Proxy::try_from_env())
-        .max_redirects(0)
-        .build()
-        .into();
+    // Reuse a process-wide pooled Agent for default requests without a custom timeout.
+    static SHARED_AGENT: std::sync::OnceLock<ureq::Agent> = std::sync::OnceLock::new();
+    let agent: ureq::Agent = if timeout.is_none() {
+        SHARED_AGENT
+            .get_or_init(|| {
+                ureq::Agent::config_builder()
+                    .http_status_as_error(false)
+                    .proxy(ureq::Proxy::try_from_env())
+                    .max_redirects(0)
+                    .build()
+                    .into()
+            })
+            .clone()
+    } else {
+        ureq::Agent::config_builder()
+            .http_status_as_error(false)
+            .timeout_global(timeout)
+            .proxy(ureq::Proxy::try_from_env())
+            .max_redirects(0)
+            .build()
+            .into()
+    };
 
     let mut base_headers: Vec<(String, String)> = Vec::new();
     let mut explicit_cookies: Vec<String> = Vec::new();

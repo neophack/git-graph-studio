@@ -4,7 +4,7 @@ import { mountAccessibleDiffViewer, PREVIEW_CAP as VIEWER_PREVIEW_CAP, type Diff
 import type { OverviewMark } from './editorExtras';
 import type { TextDiffView } from './diffView';
 import { type FileContents, type FileProbe, fileProbe, readFileBase64 } from '../../platform/ipc/fs';
-import { materializeRevisionFile, readFileAt } from '../../platform/ipc/revision';
+import { discardTempBlob, materializeRevisionFile, readFileAt } from '../../platform/ipc/revision';
 import { scmBlame, scmDiff, scmOpenDiff, type DiffHunkData, type LineDiffData } from '../../platform/ipc/scm';
 import { symbolLookup, symbolMemberLookup, symbolScopeLookup } from '../../platform/ipc/symbols';
 import { hasBookmark } from './bookmarks';
@@ -143,7 +143,9 @@ export const openMethods: ThisType<EditorGroup> = {
 	},
 
 	async openFile(path: string, options: { line?: number; column?: number; inactive?: boolean; restore?: boolean; forceDefault?: boolean } = {}): Promise<void> {
-		const intent = this.beginOpen();
+		const endLoad = options.inactive ? () => undefined : this.loading.begin();
+		try {
+			const intent = this.beginOpen();
 		// Any spelling of an open file reveals its tab (an extension's backslashed path is
 		// the Explorer's forward-slashed one).
 		const existing = this.open.find((e) => e.input.kind === 'file' && samePath(e.input.path, path));
@@ -471,6 +473,9 @@ export const openMethods: ThisType<EditorGroup> = {
 				this.navHistory[this.navIndex] = { input: editor.input, line: options.line, column: options.column ?? 1 };
 			}
 		}
+		} finally {
+			endLoad();
+		}
 	},
 
 
@@ -693,6 +698,10 @@ export const openMethods: ThisType<EditorGroup> = {
 	},
 
 	async toggleBlame(): Promise<void> {
+		return this.loading.track(() => this.toggleBlameInner());
+	},
+
+	async toggleBlameInner(): Promise<void> {
 		const editor = this.active;
 		if (!editor || editor.input.kind !== 'file' || !editor.view || !this.rootPath || !editorState.cm) return;
 		if (editor.blame) {
@@ -746,6 +755,10 @@ export const openMethods: ThisType<EditorGroup> = {
 	},
 
 	async openDiff(input: Extract<EditorInput, { kind: 'diff' }>): Promise<void> {
+		return this.loading.track(() => this.openDiffInner(input));
+	},
+
+	async openDiffInner(input: Extract<EditorInput, { kind: 'diff' }>): Promise<void> {
 		const intent = this.beginOpen();
 		const existing = this.open.find((e) => e.input.kind === 'diff' && e.input.id === input.id);
 		if (existing) {
@@ -760,6 +773,11 @@ export const openMethods: ThisType<EditorGroup> = {
 		const name = basename(input.right.path || input.left.path);
 		const modulesPromise = Promise.all([textEditor(), loadDiffView(), import('./editorProviderViews'), import('./editorExtras')]);
 		const languagePromise = modulesPromise.then(([cm]) => cm.loadLanguage(name)).catch(() => null);
+		// Explicit hex comparison (openLocalHexCompare synced across frontends) skips probing.
+		if (input.hex) {
+			await this.openHexCompare(input, undefined, intent);
+			return;
+		}
 		// Two files on disk route through a cheap probe first: a binary on either side opens
 		// the hex comparison, so a multi-gigabyte pair is never read whole only to be
 		// refused as text.
@@ -793,8 +811,8 @@ export const openMethods: ThisType<EditorGroup> = {
 			input.right.content === undefined;
 		let left: FileContents, right: FileContents;
 		let initialDiff: LineDiffData | null = null;
+		let opened: Awaited<ReturnType<typeof scmOpenDiff>> = null;
 		try {
-			let opened = null as Awaited<ReturnType<typeof scmOpenDiff>>;
 			if (canSingleShot) {
 				try {
 					opened = await scmOpenDiff({
@@ -830,7 +848,7 @@ export const openMethods: ThisType<EditorGroup> = {
 				return;
 			}
 			const resolve = (side: DiffSide): Promise<string> =>
-				side.local ? Promise.resolve(side.path) : materializeRevisionFile(input.repo ?? '', side.revision, side.path);
+				side.local ? Promise.resolve(side.path) : materializeRevisionFile(input.repo, side.exists ? side.revision : '', side.path);
 			try {
 				const [leftPath, rightPath] = await Promise.all([resolve(input.left), resolve(input.right)]);
 				await this.openHexCompare(input, { left: leftPath, right: rightPath }, intent);
@@ -843,14 +861,14 @@ export const openMethods: ThisType<EditorGroup> = {
 		// VS Code's rule: the diff editor is editable when the modified side is a real file —
 		// the working tree (a `*` revision resolved under the diff's repository) or a plain
 		// local file — and read-only when both sides are revisions or supplied text (a staged
-		// or committed compare edits nothing). The writable side's absolute path is resolved
-		// once here: the save writes there.
-		const savePath = resolveDiffSavePath(input.right, input.repo, this.rootPath);
+		// or committed compare edits nothing), or when either side is a gitlink submodule.
+		const isSubmodule = Boolean(opened?.left.submodule || opened?.right.submodule);
+		const savePath = (input.readOnly || isSubmodule) ? null : resolveDiffSavePath(input.right, input.repo, this.rootPath);
 		const editor: Editor = {
 			input,
 			id: 'diff:' + input.id,
 			label: input.title,
-			iconClass: 'diff',
+			iconClass: isSubmodule ? 'file-submodule' : 'diff',
 			pane: el('div', 'editor-pane'),
 			dirty: false,
 			diffSavePath: savePath ?? undefined
@@ -1576,6 +1594,7 @@ export const openMethods: ThisType<EditorGroup> = {
 			kind: 'diff',
 			id: `paths:${left}::${right}`,
 			title: `${basename(left)} ↔ ${basename(right)}`,
+			hex: true,
 			left: { revision: '*', path: left, label: left, exists: true, local: true },
 			right: { revision: '*', path: right, label: right, exists: true, local: true }
 		};
@@ -1589,6 +1608,9 @@ export const openMethods: ThisType<EditorGroup> = {
 	},
 
 	async openHexCompare(input: Extract<EditorInput, { kind: 'diff' }>, paths?: { left: string; right: string }, intent?: number): Promise<void> {
+		const leftPath = paths?.left ?? input.left.path;
+		const rightPath = paths?.right ?? input.right.path;
+		const tempPaths = [leftPath, rightPath].filter((p) => p.includes('git-graph-studio-hex-'));
 		const editor: Editor = {
 			input,
 			id: 'diff:' + input.id,
@@ -1599,15 +1621,22 @@ export const openMethods: ThisType<EditorGroup> = {
 		};
 		const sideLabel = (side: DiffSide): string => side.local || side.label === side.path ? side.path : `${side.path} (${side.label})`;
 		const { HexCompareView } = await loadHexCompare();
-		const view = new HexCompareView(paths?.left ?? input.left.path, paths?.right ?? input.right.path, { left: sideLabel(input.left), right: sideLabel(input.right) });
+		const view = new HexCompareView(leftPath, rightPath, { left: sideLabel(input.left), right: sideLabel(input.right) });
 		editor.hexCompare = view;
 		editor.pane.appendChild(view.root);
-		editor.onClose = () => view.destroy();
+		editor.onClose = () => {
+			view.destroy();
+			for (const tempPath of tempPaths) void discardTempBlob(tempPath).catch(() => undefined);
+		};
 		this.add(editor, true, intent);
 		void view.load().then(() => view.scan());
 	},
 
 	async openRevision(revision: string, path: string, title: string, repo?: string): Promise<void> {
+		return this.loading.track(() => this.openRevisionInner(revision, path, title, repo));
+	},
+
+	async openRevisionInner(revision: string, path: string, title: string, repo?: string): Promise<void> {
 		const id = `rev:${revision}:${path}`;
 		// The tab id matches what `inputId` computes for the input (a revision shows as a
 		// read-only diff-kind editor), or back/forward could never find the open tab.
@@ -1629,7 +1658,7 @@ export const openMethods: ThisType<EditorGroup> = {
 		// a symbolic ref (the extension's "HEAD") stays itself.
 		const revisionLabel = /^[0-9a-f]{40}$/i.test(revision) ? revision.slice(0, 8) : revision;
 		const editor: Editor = {
-			input: { kind: 'diff', id, title, left: { revision, path, label: revisionLabel, exists: true }, right: { revision, path, label: revisionLabel, exists: true } },
+			input: { kind: 'diff', id, title, repo, revision, readOnly: true, left: { revision, path, label: revisionLabel, exists: true }, right: { revision, path, label: revisionLabel, exists: true } },
 			id: 'diff:' + id,
 			label: title,
 			iconClass: fileIcon(name),

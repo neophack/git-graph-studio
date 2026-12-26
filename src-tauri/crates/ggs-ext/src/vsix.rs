@@ -46,6 +46,8 @@ pub struct VsixManifest {
     /// cannot serve; the install honours it by deriving the ggs-node backend.
     #[serde(default, rename = "extensionKind")]
     pub(crate) extension_kind: Vec<String>,
+    #[serde(default, rename = "type")]
+    pub(crate) module_type: Option<String>,
     #[serde(default)]
     pub(crate) contributes: Option<VsixContributes>,
 }
@@ -489,8 +491,11 @@ pub fn resolve_node_binaries(
                     code_text.push('\n');
                 }
             }
+            let main_lower = main.to_ascii_lowercase();
+            let is_esm = main_lower.ends_with(".mjs")
+                || manifest.module_type.as_deref() == Some("module");
             let too_big = entry_bytes > FRAME_MAIN_MAX_BYTES || tree_bytes > FRAME_TREE_MAX_BYTES;
-            if too_big || code_needs_process_runtime(&code_text) {
+            if is_esm || too_big || code_needs_process_runtime(&code_text) {
                 return Ok(Some(BackendDecl {
                     kind: "node".to_owned(),
                     command: main.to_owned(),
@@ -607,15 +612,59 @@ pub(crate) fn extract_vsix(vsix: &Path, target: &Path) -> Result<(), String> {
     Ok(())
 }
 
-/// Numeric x.y.z comparison; anything unparseable sorts below everything else.
+/// Semver comparison supporting arbitrary numeric segment counts and prerelease ordering
+/// (`1.2.3-beta.1 < 1.2.3`, `1.2.3.4 < 1.2.3.5`).
 pub fn compare_versions(a: &str, b: &str) -> std::cmp::Ordering {
-    parse_version(a).cmp(&parse_version(b))
+    let (a_nums, a_pre) = parse_version(a);
+    let (b_nums, b_pre) = parse_version(b);
+    let len = a_nums.len().max(b_nums.len());
+    for i in 0..len {
+        let av = a_nums.get(i).copied().unwrap_or(0);
+        let bv = b_nums.get(i).copied().unwrap_or(0);
+        if av != bv {
+            return av.cmp(&bv);
+        }
+    }
+    match (a_pre, b_pre) {
+        (None, None) => std::cmp::Ordering::Equal,
+        (None, Some(_)) => std::cmp::Ordering::Greater,
+        (Some(_), None) => std::cmp::Ordering::Less,
+        (Some(ap), Some(bp)) => {
+            let mut ai = ap.split('.');
+            let mut bi = bp.split('.');
+            loop {
+                match (ai.next(), bi.next()) {
+                    (None, None) => return std::cmp::Ordering::Equal,
+                    (None, Some(_)) => return std::cmp::Ordering::Less,
+                    (Some(_), None) => return std::cmp::Ordering::Greater,
+                    (Some(x), Some(y)) => {
+                        let ord = match (x.parse::<u64>(), y.parse::<u64>()) {
+                            (Ok(xn), Ok(yn)) => xn.cmp(&yn),
+                            (Ok(_), Err(_)) => std::cmp::Ordering::Less,
+                            (Err(_), Ok(_)) => std::cmp::Ordering::Greater,
+                            (Err(_), Err(_)) => x.cmp(y),
+                        };
+                        if ord != std::cmp::Ordering::Equal {
+                            return ord;
+                        }
+                    }
+                }
+            }
+        }
+    }
 }
 
-fn parse_version(v: &str) -> (u64, u64, u64) {
-    let mut parts = v.split(['-', '+']).next().unwrap_or("").split('.');
-    let mut next = || parts.next().and_then(|p| p.parse().ok()).unwrap_or(0);
-    (next(), next(), next())
+fn parse_version(v: &str) -> (Vec<u64>, Option<&str>) {
+    let no_build = v.split('+').next().unwrap_or("");
+    let (core, pre) = match no_build.split_once('-') {
+        Some((c, p)) => (c, Some(p)),
+        None => (no_build, None),
+    };
+    let nums = core
+        .split('.')
+        .map(|p| p.parse::<u64>().unwrap_or(0))
+        .collect();
+    (nums, pre)
 }
 
 /// Reject archive entries that escape the install directory.
@@ -958,5 +1007,58 @@ module.exports = { mac };",
             .expect("list_installed upgrades stale backend: null");
         assert_eq!(upgraded.kind, "node");
         assert_eq!(upgraded.command, "./extension.js");
+    }
+
+    #[test]
+    fn compare_versions_handles_prerelease_and_four_segments() {
+        use crate::compare_versions;
+        use std::cmp::Ordering;
+        assert_eq!(compare_versions("1.0.0-rc.1", "1.0.0"), Ordering::Less);
+        assert_eq!(
+            compare_versions("1.0.0-alpha", "1.0.0-beta"),
+            Ordering::Less
+        );
+        assert_eq!(compare_versions("1.2.3.4", "1.2.3.3"), Ordering::Greater);
+        assert_eq!(compare_versions("1.2.3.1", "1.2.3"), Ordering::Greater);
+        assert_eq!(compare_versions("1.2.3", "1.2.3"), Ordering::Equal);
+    }
+
+    #[test]
+    fn esm_vsix_derives_node_backend() {
+        for (label, manifest, entry_name) in [
+            (
+                "type-module",
+                br#"{"name":"esm-mod","publisher":"acme","version":"1.0.0","type":"module","main":"./extension.js"}"#.as_slice(),
+                "extension/extension.js",
+            ),
+            (
+                "mjs-main",
+                br#"{"name":"esm-mjs","publisher":"acme","version":"1.0.0","main":"./extension.mjs"}"#.as_slice(),
+                "extension/extension.mjs",
+            ),
+        ] {
+            let tmp = tempfile::tempdir().unwrap();
+            let exts = tmp.path().join("extensions");
+            std::fs::create_dir_all(&exts).unwrap();
+            let vsix = tmp.path().join(format!("{label}.vsix"));
+            let file = std::fs::File::create(&vsix).unwrap();
+            let mut zip = zip::ZipWriter::new(file);
+            let options = zip::write::SimpleFileOptions::default();
+            zip.start_file("extension/package.json", options).unwrap();
+            zip.write_all(manifest).unwrap();
+            zip.start_file(entry_name, options).unwrap();
+            zip.write_all(b"export function activate() {}").unwrap();
+            zip.finish().unwrap();
+
+            let info = install_from_vsix_into(&exts, &vsix, false).unwrap();
+            let backend = info
+                .capabilities
+                .as_ref()
+                .unwrap()
+                .backend
+                .as_ref()
+                .unwrap_or_else(|| panic!("{label} should derive a node backend"));
+            assert_eq!(backend.kind, "node");
+        }
     }
 }

@@ -67,7 +67,7 @@ export function mountWebviewCopy(container: HTMLElement, stream: string, extId?:
 	const host = container.ownerDocument.createElement('div');
 	host.className = 'webview-copy';
 	container.appendChild(host);
-	const touch = typeof matchMedia === 'function' && matchMedia('(pointer: coarse)').matches;
+	const touch = typeof matchMedia === 'function' && (matchMedia('(pointer: coarse)').matches || matchMedia('(any-pointer: coarse)').matches);
 	const send = (message: UpPayload) => {
 		transport.emit(MIRROR_UP, { ...message, from, w: stream }, { kind: 'AnyLabel', label: 'main' });
 		// Real input — everything but the hello/bye/resnap housekeeping and a bare hover,
@@ -101,15 +101,55 @@ export function mountWebviewCopy(container: HTMLElement, stream: string, extId?:
 		}
 		viewer.receive(message);
 	});
-	const hello = () => send({ k: 'hello', vw: host.clientWidth, vh: host.clientHeight, touch, device: document.documentElement.dataset['device'] });
+	let visible = typeof document === 'undefined' || document.visibilityState === 'visible';
+	let inView = true;
+	let lastVw = -1;
+	let lastVh = -1;
+	let resizeTimer: ReturnType<typeof setTimeout> | null = null;
+	const active = () => visible && inView;
+	const hello = () => {
+		if (!active()) return;
+		lastVw = host.clientWidth;
+		lastVh = host.clientHeight;
+		send({ k: 'hello', vw: lastVw, vh: lastVh, touch, device: document.documentElement.dataset['device'] });
+	};
 	hello();
 	const timer = setInterval(hello, HELLO_EVERY_MS);
 	const onVisible = () => {
-		if (document.visibilityState === 'visible') hello();
+		visible = document.visibilityState === 'visible';
+		if (active()) hello();
+		else send({ k: 'bye' });
 	};
 	document.addEventListener('visibilitychange', onVisible);
+	const resizeObserver = typeof ResizeObserver !== 'undefined'
+		? new ResizeObserver(() => {
+			if (!active()) return;
+			const w = host.clientWidth;
+			const h = host.clientHeight;
+			if (w === lastVw && h === lastVh) return;
+			if (resizeTimer !== null) clearTimeout(resizeTimer);
+			resizeTimer = setTimeout(() => {
+				resizeTimer = null;
+				hello();
+			}, 150);
+		})
+		: null;
+	resizeObserver?.observe(host);
+	const intersectionObserver = typeof IntersectionObserver !== 'undefined'
+		? new IntersectionObserver((entries) => {
+			const next = entries.some((e) => e.isIntersecting);
+			if (next === inView) return;
+			inView = next;
+			if (active()) hello();
+			else send({ k: 'bye' });
+		})
+		: null;
+	intersectionObserver?.observe(host);
 	return () => {
 		clearInterval(timer);
+		if (resizeTimer !== null) clearTimeout(resizeTimer);
+		resizeObserver?.disconnect();
+		intersectionObserver?.disconnect();
 		document.removeEventListener('visibilitychange', onVisible);
 		transport.unlisten(listener);
 		send({ k: 'bye' });

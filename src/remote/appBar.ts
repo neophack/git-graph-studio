@@ -157,10 +157,11 @@ export function gitSheet(): MenuEntry[] {
 
 /** The Files page's actions. No Open Folder — a remote page opens files, not folders (K4). */
 export function filesSheet(): MenuEntry[] {
+	const ios = typeof document !== 'undefined' && document.documentElement.hasAttribute('data-cap-ios');
 	return [
 		commandEntry('workbench.newFile', t('remote.files.newFile')),
 		commandEntry('remote.uploadFiles', t('transfer.upload')),
-		commandEntry('remote.uploadFolder', t('transfer.uploadFolder')),
+		...(ios ? [] : [commandEntry('remote.uploadFolder', t('transfer.uploadFolder'))]),
 		'separator',
 		commandEntry('workbench.quickOpen', t('remote.appbar.quickOpen'))
 	];

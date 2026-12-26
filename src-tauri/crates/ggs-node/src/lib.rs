@@ -1552,7 +1552,6 @@ fn handle_request(
                 if let Some(path) = params.get("extensionPath").and_then(Value::as_str) {
                     let path = PathBuf::from(path);
                     if path.is_dir() {
-                        let _ = std::env::set_current_dir(&path);
                         state.package_root = path;
                     }
                 }

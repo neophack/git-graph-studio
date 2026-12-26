@@ -14,7 +14,7 @@ import { createAppBar } from '../../appBar';
 import { createBottomTabs } from '../../bottomTabs';
 import { createEditorAccessory } from '../../editorAccessory';
 import { createEditorEmptyState, openEditorActions, openEditorsSheet } from '../../editorSwitcher';
-import { editorTabs, type PageId } from '../../pages';
+import { editorTabs, launcherForTab, type PageId } from '../../pages';
 import { createNavRail } from '../../navRail';
 import { createTerminalKeys } from '../../terminalKeys';
 import { openWorkbenchDrawer } from '../../navDrawer';
@@ -51,7 +51,7 @@ export function collectLayoutParts(): LayoutParts {
 	// when there is something to choose.
 	const editorChooser = (page: PageId): void => {
 		if (page !== 'editor') return;
-		if (editorTabs().length > 0) openEditorsSheet();
+		if (editorTabs().some((tab) => !launcherForTab(tab))) openEditorsSheet();
 	};
 	return {
 		titlebar: document.getElementById('titlebar')!,

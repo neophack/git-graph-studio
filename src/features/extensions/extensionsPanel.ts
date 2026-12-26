@@ -31,7 +31,7 @@ import { extensionSettingDefs } from './contributions';
 import { extIconRelPath as iconRelPath, extTitle } from './host';
 import { renderMarkdown } from '../../platform/markdown';
 import { t, tf } from '../../platform/i18n';
-import { actionButton, confirmDialog, el, formatBytes, icon, liveSidebarTitle, notify, progressToast } from '../../platform/ui/index';
+import { actionButton, applyBusyState, BusyTracker, confirmDialog, el, formatBytes, icon, liveSidebarTitle, notify, progressToast, ViewProgressBar } from '../../platform/ui/index';
 
 /** One featured id's marketplace half: in flight, its entry, or why there is none. */
 type MarketState = { status: 'loading' } | { status: 'ok'; entry: GalleryEntry } | { status: 'error'; error: string };
@@ -41,6 +41,9 @@ function isRemoteSession(): boolean {
 }
 
 export class ExtensionsPanel {
+	private readonly container: HTMLElement;
+	private readonly progress = new ViewProgressBar();
+	private readonly busy: BusyTracker;
 	private readonly body: HTMLElement;
 	private readonly list: HTMLElement;
 	private extensions: ExtInfo[] = [];
@@ -65,14 +68,21 @@ export class ExtensionsPanel {
 	onOpenDetail: ((ext: ExtInfo) => void) | null = null;
 
 	constructor(container: HTMLElement, host: ExtensionHost) {
+		this.container = container;
+		this.busy = new BusyTracker(() => this.busy.syncContainer(this.container));
 		this.host = host;
 		container.appendChild(liveSidebarTitle('extensions.title'));
+		container.appendChild(this.progress.el);
 		const pane = el('div', 'view-pane');
 		const header = el('div', 'pane-header');
 		header.appendChild(el('span', 'label', [t('extensions.featured')]));
-		header.appendChild(actionButton('refresh', t('extensions.checkForUpdates'), () => void this.checkForUpdates()));
+		const checkBtn = actionButton('refresh', t('extensions.checkForUpdates'), () => this.checkForUpdates());
+		checkBtn.dataset.busyKey = 'check-updates';
+		header.appendChild(checkBtn);
 		if (!isRemoteSession()) {
-			header.appendChild(actionButton('package', t('extensions.installFromVsix'), () => void this.pickVsix()));
+			const vsixBtn = actionButton('package', t('extensions.installFromVsix'), () => this.pickVsix());
+			vsixBtn.dataset.busyKey = 'install-vsix';
+			header.appendChild(vsixBtn);
 		}
 		this.body = el('div', 'pane-body list');
 		this.body.tabIndex = 0;
@@ -100,6 +110,7 @@ export class ExtensionsPanel {
 	/** Re-list the installed packages and the backends' state; the first refresh also asks
 	 *  the marketplace (later ones reuse its answer — `checkForUpdates` asks again). */
 	async refresh(): Promise<void> {
+		await this.progress.track(async () => {
 		try {
 			this.extensions = await this.host.list();
 		} catch (error) {
@@ -123,14 +134,17 @@ export class ExtensionsPanel {
 		// The marketplace answers asynchronously: the rows are already up (installed state,
 		// the bundled offer), each fills in as its lookup lands.
 		if (this.market.size === 0) void this.loadMarket();
+		});
 	}
 
 	/** Ask the marketplace for every featured id again (the header's refresh action and the
 	 *  palette's Check for Extension Updates), then re-render with the answers. */
 	async checkForUpdates(): Promise<void> {
-		this.market.clear();
-		await this.refresh();
-		await this.marketPass;
+		await this.busy.track(['check-updates'], () => this.progress.track(async () => {
+			this.market.clear();
+			await this.refresh();
+			await this.marketPass;
+		}));
 	}
 
 	/** Look every featured id up, in parallel; each answer re-renders on its own. */
@@ -175,6 +189,7 @@ export class ExtensionsPanel {
 		if (featured.length === 0 && others.length === 0) {
 			this.list.appendChild(el('p', 'empty', [t('extensions.empty')]));
 		}
+		this.busy.syncContainer(this.container);
 	}
 
 	/** One featured id's row. Installed: the installed row, with an Update offer when the
@@ -233,9 +248,27 @@ export class ExtensionsPanel {
 			// package's backend dies with it — the Rust side stops it before removing the
 			// directory).
 			ext.format === 'bundled'
-				? (isRemoteSession() ? null : actionButton('package', t(ext.builtin ? 'extensions.installBundled' : 'extensions.installSample'), () => void this.installBundled(ext)))
-				: ext.builtin || isRemoteSession() ? null : actionButton('trash', tf('extensions.uninstall', ext.id), () => void this.uninstall(ext)),
-			isProcessPackage ? actionButton('refresh', this.restartLabel(ext), () => void this.restart(ext)) : null
+				? (isRemoteSession() ? null : (() => {
+					const k = `install:${ext.id}`;
+					const btn = actionButton('package', t(ext.builtin ? 'extensions.installBundled' : 'extensions.installSample'), () => this.installBundled(ext));
+					btn.dataset.busyKey = k;
+					if (this.busy.isBusy(k)) applyBusyState(btn, true);
+					return btn;
+				})())
+				: ext.builtin || isRemoteSession() ? null : (() => {
+					const k = `uninstall:${ext.id}`;
+					const btn = actionButton('trash', tf('extensions.uninstall', ext.id), () => this.uninstall(ext));
+					btn.dataset.busyKey = k;
+					if (this.busy.isBusy(k)) applyBusyState(btn, true);
+					return btn;
+				})(),
+			isProcessPackage ? (() => {
+				const k = `restart:${ext.id}`;
+				const btn = actionButton('refresh', this.restartLabel(ext), () => this.restart(ext));
+				btn.dataset.busyKey = k;
+				if (this.busy.isBusy(k)) applyBusyState(btn, true);
+				return btn;
+			})() : null
 		]);
 		row.title = ext.builtin
 			? tf('extensions.builtInTooltip', ext.id, ext.version)
@@ -528,23 +561,27 @@ export class ExtensionsPanel {
 			notify('error', t('extensions.remoteInstallForbidden'));
 			return;
 		}
-		try {
-			const info = await this.host.installBundled(ext.id);
-			notify('info', tf('extensions.installedOk', info.id, info.version));
-			this.onChanged?.();
-		} catch (error) {
-			notify('error', String(error));
-		}
-		await this.refresh();
+		await this.busy.track([`install:${ext.id}`], () => this.progress.track(async () => {
+			try {
+				const info = await this.host.installBundled(ext.id);
+				notify('info', tf('extensions.installedOk', info.id, info.version));
+				this.onChanged?.();
+			} catch (error) {
+				notify('error', String(error));
+			}
+			await this.refresh();
+		}));
 	}
 
 	private async restart(ext: ExtInfo): Promise<void> {
-		try {
-			await this.host.restartProcess(ext.id);
-		} catch (error) {
-			notify('error', tf('extensions.restartFailed', ext.id, String(error)));
-		}
-		await this.refresh();
+		await this.busy.track([`restart:${ext.id}`], () => this.progress.track(async () => {
+			try {
+				await this.host.restartProcess(ext.id);
+			} catch (error) {
+				notify('error', tf('extensions.restartFailed', ext.id, String(error)));
+			}
+			await this.refresh();
+		}));
 	}
 
 	private async uninstall(ext: ExtInfo): Promise<void> {
@@ -553,13 +590,15 @@ export class ExtensionsPanel {
 			return;
 		}
 		if (!(await confirmDialog(tf('extensions.uninstallConfirm', ext.id, ext.version), t('extensions.uninstallAction')))) return;
-		try {
-			await this.host.uninstall(ext.id);
-			this.onChanged?.();
-		} catch (error) {
-			notify('error', String(error));
-		}
-		await this.refresh();
+		await this.busy.track([`uninstall:${ext.id}`], () => this.progress.track(async () => {
+			try {
+				await this.host.uninstall(ext.id);
+				this.onChanged?.();
+			} catch (error) {
+				notify('error', String(error));
+			}
+			await this.refresh();
+		}));
 	}
 }
 
@@ -575,14 +614,42 @@ function formatEta(secs: number): string {
 	return `${Math.floor(minutes / 60)}h ${minutes % 60}m`;
 }
 
-/** Numeric x.y.z comparison (the backend's install rule): anything unparseable sorts below. */
+/** Semver comparison supporting arbitrary numeric segments and prerelease ordering. */
 function compareVersions(a: string, b: string): number {
-	const tuple = (v: string): [number, number, number] => {
-		const parts = v.split(/[-+]/)[0]!.split('.');
-		const at = (i: number) => Number(parts[i]) || 0;
-		return [at(0), at(1), at(2)];
+	const parse = (v: string): { nums: number[]; pre: string[] | null } => {
+		const noBuild = v.split('+')[0] ?? '';
+		const dash = noBuild.indexOf('-');
+		const core = dash >= 0 ? noBuild.slice(0, dash) : noBuild;
+		const pre = dash >= 0 ? noBuild.slice(dash + 1).split('.') : null;
+		return { nums: core.split('.').map((p) => Number(p) || 0), pre };
 	};
-	const [a1, a2, a3] = tuple(a);
-	const [b1, b2, b3] = tuple(b);
-	return a1 !== b1 ? a1 - b1 : a2 !== b2 ? a2 - b2 : a3 - b3;
+	const pa = parse(a);
+	const pb = parse(b);
+	const len = Math.max(pa.nums.length, pb.nums.length);
+	for (let i = 0; i < len; i++) {
+		const diff = (pa.nums[i] ?? 0) - (pb.nums[i] ?? 0);
+		if (diff !== 0) return diff;
+	}
+	if (pa.pre === null && pb.pre === null) return 0;
+	if (pa.pre === null) return 1;
+	if (pb.pre === null) return -1;
+	const plen = Math.max(pa.pre.length, pb.pre.length);
+	for (let i = 0; i < plen; i++) {
+		const x = pa.pre[i];
+		const y = pb.pre[i];
+		if (x === undefined) return -1;
+		if (y === undefined) return 1;
+		const xn = /^\d+$/.test(x) ? Number(x) : null;
+		const yn = /^\d+$/.test(y) ? Number(y) : null;
+		if (xn !== null && yn !== null) {
+			if (xn !== yn) return xn - yn;
+		} else if (xn !== null) {
+			return -1;
+		} else if (yn !== null) {
+			return 1;
+		} else if (x !== y) {
+			return x < y ? -1 : 1;
+		}
+	}
+	return 0;
 }

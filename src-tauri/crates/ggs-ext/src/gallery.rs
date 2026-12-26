@@ -557,7 +557,12 @@ pub fn download_to_temp(
     name: &str,
     report: &mut dyn FnMut(GalleryProgress) -> bool,
 ) -> Result<PathBuf, String> {
-    let path = std::env::temp_dir().join(format!("ggs-gallery-{}-{name}", std::process::id()));
+    static TEMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let seq = TEMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let path = std::env::temp_dir().join(format!(
+        "ggs-gallery-{}-{seq}-{name}",
+        std::process::id()
+    ));
     let mut response = download_agent()
         .get(url)
         .call()

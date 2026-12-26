@@ -10,8 +10,8 @@ use std::path::Path;
 use ggs_base::workspace::WorkspaceRoots;
 use ggs_git::diff::{self, DiffOptions, LineDiff};
 use ggs_git::ops;
-use ggs_git::revision::revision_file_bytes;
-use ggs_git::runner::{has_undecodable_name, run_chunked, Git};
+use ggs_git::revision::{revision_entry, working_submodule_text, RevisionContent};
+use ggs_git::runner::{has_undecodable_name, run_chunked, run_pathspec_stdin, Git};
 use serde::Deserialize;
 use tauri::State;
 
@@ -74,7 +74,7 @@ fn diff_side_text(side: &DiffSideSpec, repo_path: &str) -> Result<(String, bool)
     if let Some(text) = &side.text {
         return Ok((text.clone(), false));
     }
-    let bytes = if side.revision == "*" {
+    if side.revision == "*" {
         let rel = Path::new(&side.path);
         if rel.is_absolute()
             || rel
@@ -83,17 +83,44 @@ fn diff_side_text(side: &DiffSideSpec, repo_path: &str) -> Result<(String, bool)
         {
             return Err(format!("{}: invalid repository-relative path", side.path));
         }
-        match std::fs::read(Path::new(repo_path).join(rel)) {
-            Ok(bytes) => bytes,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+        let full = Path::new(repo_path).join(rel);
+        let meta = match std::fs::metadata(&full) {
+            Ok(meta) => meta,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                return Ok((String::new(), false));
+            }
             Err(error) => return Err(format!("{}: {error}", side.path)),
+        };
+        if meta.is_dir() {
+            return match working_submodule_text(repo_path, &side.path)? {
+                Some(text) => Ok((text, false)),
+                None => Err(format!("{}: is a directory", side.path)),
+            };
         }
-    } else {
-        let git = Git::new(repo_path);
-        revision_file_bytes(&git, &side.revision, &side.path)?.unwrap_or_default()
-    };
-    let contents = ggs_fs::decode(bytes, None);
-    Ok((contents.contents.unwrap_or_default(), contents.binary))
+        if let Ok(probe) = ggs_text::probe::probe(&full.display().to_string()) {
+            if probe.binary {
+                return Ok((String::new(), true));
+            }
+        }
+        let bytes = match std::fs::read(&full) {
+            Ok(bytes) => bytes,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                return Ok((String::new(), false));
+            }
+            Err(error) => return Err(format!("{}: {error}", side.path)),
+        };
+        let contents = ggs_fs::decode(bytes, None);
+        return Ok((contents.contents.unwrap_or_default(), contents.binary));
+    }
+    let git = Git::new(repo_path);
+    match revision_entry(&git, &side.revision, &side.path)? {
+        RevisionContent::Missing => Ok((String::new(), false)),
+        RevisionContent::Submodule(text) => Ok((text, false)),
+        RevisionContent::Blob(bytes) => {
+            let contents = ggs_fs::decode(bytes, None);
+            Ok((contents.contents.unwrap_or_default(), contents.binary))
+        }
+    }
 }
 
 /// The line diff the diff editors render, computed backend-side by the gix engine
@@ -164,6 +191,8 @@ struct OpenDiffSideMeta {
     size: u64,
     encoding: String,
     eol: String,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    submodule: bool,
 }
 
 #[derive(serde::Serialize, Debug)]
@@ -176,18 +205,32 @@ struct OpenDiffHeader {
     diff: LineDiff,
 }
 
+fn empty_file_contents() -> ggs_fs::FileContents {
+    ggs_fs::FileContents {
+        contents: Some(String::new()),
+        binary: false,
+        size: 0,
+        encoding: "utf8".to_owned(),
+        eol: "lf".to_owned(),
+    }
+}
+
+fn text_file_contents(text: String) -> ggs_fs::FileContents {
+    ggs_fs::FileContents {
+        size: text.len() as u64,
+        contents: Some(text),
+        binary: false,
+        encoding: "utf8".to_owned(),
+        eol: "lf".to_owned(),
+    }
+}
+
 fn read_open_diff_side(
     side: &OpenDiffSideSpec,
     repo_path: &str,
-) -> Result<ggs_fs::FileContents, String> {
+) -> Result<(ggs_fs::FileContents, bool), String> {
     if !side.exists {
-        return Ok(ggs_fs::FileContents {
-            contents: Some(String::new()),
-            binary: false,
-            size: 0,
-            encoding: "utf8".to_owned(),
-            eol: "lf".to_owned(),
-        });
+        return Ok((empty_file_contents(), false));
     }
     if side.revision == "*" {
         let rel = Path::new(&side.path);
@@ -198,23 +241,47 @@ fn read_open_diff_side(
         {
             return Err(format!("{}: invalid repository-relative path", side.path));
         }
-        let bytes = match std::fs::read(Path::new(repo_path).join(rel)) {
+        let full = Path::new(repo_path).join(rel);
+        let meta = match std::fs::metadata(&full) {
+            Ok(meta) => meta,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                return Ok((empty_file_contents(), false));
+            }
+            Err(error) => return Err(format!("{}: {error}", side.path)),
+        };
+        if meta.is_dir() {
+            return match working_submodule_text(repo_path, &side.path)? {
+                Some(text) => Ok((text_file_contents(text), true)),
+                None => Err(format!("{}: is a directory", side.path)),
+            };
+        }
+        // Sniff the first 8 KiB before reading a large binary file whole into RAM.
+        if let Ok(probe) = ggs_text::probe::probe(&full.display().to_string()) {
+            if probe.binary {
+                return Ok((
+                    ggs_fs::FileContents {
+                        contents: None,
+                        binary: true,
+                        size: probe.size,
+                        encoding: "utf8".to_owned(),
+                        eol: "lf".to_owned(),
+                    },
+                    false,
+                ));
+            }
+        }
+        let bytes = match std::fs::read(&full) {
             Ok(bytes) => bytes,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => Vec::new(),
             Err(error) => return Err(format!("{}: {error}", side.path)),
         };
-        return Ok(ggs_fs::decode(bytes, None));
+        return Ok((ggs_fs::decode(bytes, None), false));
     }
     let git = Git::new(repo_path);
-    match revision_file_bytes(&git, &side.revision, &side.path)? {
-        None => Ok(ggs_fs::FileContents {
-            contents: Some(String::new()),
-            binary: false,
-            size: 0,
-            encoding: "utf8".to_owned(),
-            eol: "lf".to_owned(),
-        }),
-        Some(bytes) => Ok(ggs_fs::decode(bytes, None)),
+    match revision_entry(&git, &side.revision, &side.path)? {
+        RevisionContent::Missing => Ok((empty_file_contents(), false)),
+        RevisionContent::Submodule(text) => Ok((text_file_contents(text), true)),
+        RevisionContent::Blob(bytes) => Ok((ggs_fs::decode(bytes, None), false)),
     }
 }
 
@@ -233,8 +300,8 @@ pub(crate) fn scm_open_diff_impl(
             .map_err(|_| "left side diff read panicked".to_owned())?;
         Ok::<_, String>((left_res, right_res))
     })?;
-    let left_file = left_res?;
-    let right_file = right_res?;
+    let (left_file, left_submodule) = left_res?;
+    let (right_file, right_submodule) = right_res?;
 
     let is_binary = left_file.binary || right_file.binary;
     let left_text = if is_binary {
@@ -262,12 +329,14 @@ pub(crate) fn scm_open_diff_impl(
             size: left_file.size,
             encoding: left_file.encoding,
             eol: left_file.eol,
+            submodule: left_submodule,
         },
         right: OpenDiffSideMeta {
             binary: right_file.binary,
             size: right_file.size,
             encoding: right_file.encoding,
             eol: right_file.eol,
+            submodule: right_submodule,
         },
         left_len: left_text.len(),
         right_len: right_text.len(),
@@ -556,7 +625,7 @@ fn refuse_undecodable(action: &str, paths: &[String]) -> Result<(), String> {
 pub(crate) fn stage_paths(git: &ggs_git::runner::Git, paths: &[String]) -> Result<(), String> {
     refuse_undecodable("Stage", paths)?;
     let refs: Vec<&str> = paths.iter().map(String::as_str).collect();
-    run_chunked(git, &["add", "--all", "--"], &refs)
+    run_pathspec_stdin(git, &["add"], &["add", "--all", "--"], &refs)
 }
 
 #[tauri::command]
@@ -603,14 +672,17 @@ pub async fn git_stage_all_untracked(
 pub(crate) fn unstage_paths(git: &ggs_git::runner::Git, paths: &[String]) -> Result<(), String> {
     refuse_undecodable("Unstage", paths)?;
     let refs: Vec<&str> = paths.iter().map(String::as_str).collect();
-    // On an unborn HEAD `git reset HEAD` fails: the first commit does not exist yet, so the
-    // staged blob can only be removed from the index directly. Both shapes are incremental,
-    // so the batch rides the byte-bounded chunks ([`ggs_git::runner::run_chunked`]) —
-    // hundreds of paths never overflow the Windows command-line ceiling.
-    if git.run(&["rev-parse", "-q", "--verify", "HEAD"]).is_err() {
-        run_chunked(git, &["rm", "-q", "--cached", "--"], &refs)
-    } else {
-        run_chunked(git, &["reset", "-q", "HEAD", "--"], &refs)
+    // Try `git reset -q HEAD` first so the normal case avoids an extra `rev-parse` spawn.
+    // On an unborn HEAD, fall back to `git rm -q --cached`.
+    match run_pathspec_stdin(git, &["reset", "-q", "HEAD"], &["reset", "-q", "HEAD", "--"], &refs) {
+        Ok(()) => Ok(()),
+        Err(error) => {
+            if git.run(&["rev-parse", "-q", "--verify", "HEAD"]).is_err() {
+                run_chunked(git, &["rm", "-q", "--cached", "--"], &refs)
+            } else {
+                Err(error)
+            }
+        }
     }
 }
 
@@ -630,11 +702,14 @@ pub async fn git_unstage_all(
     repo: Option<String>,
 ) -> Result<(), String> {
     let git = git(&roots, repo)?;
-    run_blocking(move || {
-        if git.run(&["rev-parse", "-q", "--verify", "HEAD"]).is_err() {
-            git.run(&["rm", "-q", "--cached", "-r", "--", "."])
-        } else {
-            git.run(&["reset", "-q", "HEAD"])
+    run_blocking(move || match git.run(&["reset", "-q", "HEAD"]) {
+        Ok(()) => Ok(()),
+        Err(error) => {
+            if git.run(&["rev-parse", "-q", "--verify", "HEAD"]).is_err() {
+                git.run(&["rm", "-q", "--cached", "-r", "--", "."])
+            } else {
+                Err(error)
+            }
         }
     })
     .await
@@ -1548,6 +1623,171 @@ mod tests {
             exists: true,
         };
         assert!(scm_open_diff_impl(&repo, &left, &escaped, DiffOptions::default()).is_err());
+    }
+
+    #[test]
+    fn scm_open_diff_handles_binary_and_submodule_without_error() {
+        let scratch = Scratch::new("scm-open-diff-bin-sub");
+        let sub_src = scratch.repo("subsrc");
+        let oid1 = commit(&sub_src, "f.txt", "v1\n", "sub v1");
+        let git = scratch.repo("repo");
+        std::fs::write(git.repo.join("data.bin"), b"\x00\x01\x02\x03").unwrap();
+        git.run(&["add", "--", "data.bin"]).unwrap();
+        git.run(&[
+            "-c",
+            "protocol.file.allow=always",
+            "submodule",
+            "add",
+            &sub_src.repo.display().to_string(),
+            "deps/sub",
+        ])
+        .unwrap();
+        git.run(&["commit", "-q", "-m", "bin and sub"]).unwrap();
+
+        // Modify binary file.
+        std::fs::write(git.repo.join("data.bin"), b"\x00\xff\x02\x03").unwrap();
+        let repo = git.repo.display().to_string();
+        let bin_bytes = scm_open_diff_impl(
+            &repo,
+            &OpenDiffSideSpec {
+                revision: "HEAD".to_owned(),
+                path: "data.bin".to_owned(),
+                exists: true,
+            },
+            &OpenDiffSideSpec {
+                revision: "*".to_owned(),
+                path: "data.bin".to_owned(),
+                exists: true,
+            },
+            DiffOptions::default(),
+        )
+        .unwrap();
+        let hlen = u64::from_le_bytes(bin_bytes[0..8].try_into().unwrap()) as usize;
+        let header: serde_json::Value = serde_json::from_slice(&bin_bytes[8..8 + hlen]).unwrap();
+        assert_eq!(header["left"]["binary"], true);
+        assert_eq!(header["right"]["binary"], true);
+        assert_eq!(header["diff"]["binary"], true);
+
+        // Advance submodule commit in working tree.
+        let sub_work = ggs_git::runner::Git::new(git.repo.join("deps/sub"));
+        let oid2 = commit(&sub_work, "f.txt", "v2\n", "sub v2");
+        let sub_bytes = scm_open_diff_impl(
+            &repo,
+            &OpenDiffSideSpec {
+                revision: "HEAD".to_owned(),
+                path: "deps/sub".to_owned(),
+                exists: true,
+            },
+            &OpenDiffSideSpec {
+                revision: "*".to_owned(),
+                path: "deps/sub".to_owned(),
+                exists: true,
+            },
+            DiffOptions::default(),
+        )
+        .unwrap();
+        let shlen = u64::from_le_bytes(sub_bytes[0..8].try_into().unwrap()) as usize;
+        let sheader: serde_json::Value = serde_json::from_slice(&sub_bytes[8..8 + shlen]).unwrap();
+        assert_eq!(sheader["left"]["submodule"], true);
+        assert_eq!(sheader["right"]["submodule"], true);
+        let llen = sheader["leftLen"].as_u64().unwrap() as usize;
+        let rlen = sheader["rightLen"].as_u64().unwrap() as usize;
+        let ltxt = std::str::from_utf8(&sub_bytes[8 + shlen..8 + shlen + llen]).unwrap();
+        let rtxt = std::str::from_utf8(&sub_bytes[8 + shlen + llen..8 + shlen + llen + rlen]).unwrap();
+        assert_eq!(ltxt, format!("Subproject commit {oid1}\n"));
+        assert_eq!(rtxt, format!("Subproject commit {oid2}\n"));
+
+        // `scm_diff_impl` also handles submodules cleanly.
+        let sub_diff = scm_diff_impl(
+            &repo,
+            &DiffSideSpec {
+                revision: "HEAD".to_owned(),
+                path: "deps/sub".to_owned(),
+                text: None,
+            },
+            &DiffSideSpec {
+                revision: "*".to_owned(),
+                path: "deps/sub".to_owned(),
+                text: None,
+            },
+            DiffOptions::default(),
+        )
+        .unwrap();
+        assert!(!sub_diff.binary);
+        assert_eq!((sub_diff.additions, sub_diff.deletions), (1, 1));
+    }
+
+    #[test]
+    fn stage_and_unstage_many_paths_including_deleted_and_unborn_head() {
+        use super::{stage_paths, unstage_paths};
+
+        // Unborn HEAD: stage & unstage 30 untracked files cleanly.
+        let unborn_scratch = Scratch::new("scm-unborn-batch");
+        let unborn = unborn_scratch.path("repo");
+        std::fs::create_dir_all(&unborn).unwrap();
+        let ug = ggs_git::runner::Git::new(&unborn);
+        ug.run(&["init", "-q", "-b", "main"]).unwrap();
+        ug.run(&["config", "user.email", "t@example.com"]).unwrap();
+        ug.run(&["config", "user.name", "Test"]).unwrap();
+        let unborn_names: Vec<String> = (0..30).map(|i| format!("u{i}.txt")).collect();
+        for name in &unborn_names {
+            write(&ug, name, "hello\n");
+        }
+        stage_paths(&ug, &unborn_names).unwrap();
+        assert_eq!(
+            ug.output(&["diff", "--cached", "--name-only"])
+                .unwrap()
+                .lines()
+                .count(),
+            30
+        );
+        unstage_paths(&ug, &unborn_names).unwrap();
+        assert!(ug
+            .output(&["diff", "--cached", "--name-only"])
+            .unwrap()
+            .trim()
+            .is_empty());
+
+        // Normal HEAD: stage 30 paths mixing modified, untracked, and deleted files.
+        let scratch = Scratch::new("scm-pathspec-batch");
+        let git = scratch.repo("repo");
+        for i in 0..15 {
+            commit(&git, &format!("m{i}.txt"), "v1\n", "init");
+        }
+        for i in 0..5 {
+            commit(&git, &format!("d{i}.txt"), "gone\n", "init");
+        }
+        let mut paths = Vec::new();
+        for i in 0..15 {
+            let name = format!("m{i}.txt");
+            write(&git, &name, "v2\n");
+            paths.push(name);
+        }
+        for i in 0..5 {
+            let name = format!("d{i}.txt");
+            std::fs::remove_file(git.repo.join(&name)).unwrap();
+            paths.push(name);
+        }
+        for i in 0..10 {
+            let name = format!("n{i}.txt");
+            write(&git, &name, "new\n");
+            paths.push(name);
+        }
+        assert_eq!(paths.len(), 30);
+        stage_paths(&git, &paths).unwrap();
+        assert_eq!(
+            git.output(&["diff", "--cached", "--name-only"])
+                .unwrap()
+                .lines()
+                .count(),
+            30
+        );
+        unstage_paths(&git, &paths).unwrap();
+        assert!(git
+            .output(&["diff", "--cached", "--name-only"])
+            .unwrap()
+            .trim()
+            .is_empty());
     }
 }
 

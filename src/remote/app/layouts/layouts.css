@@ -141,9 +141,43 @@
 .ggs-layout[data-layout="phone-landscape"] .ggs-appbar-heading .title { font-size: 15px; line-height: 19px; }
 
 /* ---------- Tablet portrait (§5.3) ----------
-   A page-stack shell (remote.css's block, through <html data-page-stack>) beside the 72 px
-   rail. The tablet drawer's shadow does not belong on a full-screen page. */
-.ggs-layout[data-layout="tablet-portrait"] #sidebar:not([hidden]) { box-shadow: none; }
+   A page-stack shell (remote.css's block, through <html data-page-stack>) beside the 56 px
+   rail. The rail already absorbs safe-area-inset-left; zero duplicate left insets inside. */
+.ggs-layout[data-layout="tablet-portrait"] #sidebar:not([hidden]) {
+	box-shadow: none;
+	padding-top: env(safe-area-inset-top);
+	padding-left: 0;
+}
+.ggs-layout[data-layout="tablet-portrait"] #panel:not([hidden]) {
+	padding-top: env(safe-area-inset-top);
+	padding-left: 0;
+}
+.ggs-layout[data-layout="tablet-portrait"] #editorPart {
+	padding-top: env(safe-area-inset-top);
+	padding-right: env(safe-area-inset-right);
+}
+.ggs-layout[data-layout="phone-landscape"] .ggs-appbar,
+.ggs-layout[data-layout="phone-landscape"] #sidebar:not([hidden]),
+.ggs-layout[data-layout="phone-landscape"] #panel:not([hidden]),
+.ggs-layout[data-layout="phone-landscape"] .ggs-editor-accessory,
+.ggs-layout[data-layout="phone-landscape"] .ggs-terminal-keys,
+.ggs-layout[data-layout="phone-landscape"] .ggs-path-bar,
+.ggs-layout[data-layout="phone-landscape"] .ggs-files-toolbar,
+.ggs-layout[data-layout="phone-landscape"] .ggs-file-row,
+.ggs-layout[data-layout="tablet-portrait"] .ggs-editor-accessory,
+.ggs-layout[data-layout="tablet-portrait"] .ggs-terminal-keys,
+.ggs-layout[data-layout="tablet-portrait"] .ggs-path-bar,
+.ggs-layout[data-layout="tablet-portrait"] .ggs-files-toolbar,
+.ggs-layout[data-layout="tablet-portrait"] .ggs-file-row {
+	padding-left: 8px;
+}
+.ggs-layout[data-layout="phone-landscape"] #editorPart,
+.ggs-layout[data-layout="phone-landscape"] #panel,
+.ggs-layout[data-layout="phone-landscape"] .ggs-files-scroll,
+.ggs-layout[data-layout="phone-landscape"] .ggs-scm-scroll {
+	padding-right: env(safe-area-inset-right);
+	padding-bottom: env(safe-area-inset-bottom);
+}
 
 /* ---------- Tablet landscape (§5.4) ----------
    The workbench's own frame in three columns: the activity bar in its own icon-only shape
@@ -156,11 +190,19 @@
 .ggs-layout[data-layout="tablet-landscape"] #titlebar { display: none !important; }
 /* The landscape tablet's activity bar carries ☰ plus every built-in and extension icon
    (Explorer, Search, SCM, Code Analysis, Symbols, Sandbox, Extensions, plugins, Terminal):
-   allow vertical scrolling when the height is tight, and respect safe-area insets on iPads. */
+   allow vertical scrolling when the height is tight, and widen for left safe-area insets. */
 .ggs-layout[data-layout="tablet-landscape"] #activitybar {
+	width: calc(var(--activity-size) + env(safe-area-inset-left));
 	overflow-y: auto; scrollbar-width: none;
 	padding-top: env(safe-area-inset-top); padding-left: env(safe-area-inset-left);
 	box-sizing: border-box;
+}
+.ggs-layout[data-layout="tablet-landscape"] #sidebar:not([hidden]) {
+	padding-top: env(safe-area-inset-top);
+}
+.ggs-layout[data-layout="tablet-landscape"] #editorPart {
+	padding-top: env(safe-area-inset-top);
+	padding-right: env(safe-area-inset-right);
 }
 .ggs-layout[data-layout="tablet-landscape"] #activitybar::-webkit-scrollbar { display: none; }
 .ggs-layout[data-layout="tablet-landscape"] #activitybar .activity-item { flex: none; }
@@ -379,8 +421,10 @@
 	border-top: 1px solid var(--ggs-sep, rgba(128, 128, 128, 0.25));
 	background: var(--vscode-editorWidget-background, var(--vscode-sideBar-background));
 }
+.ggs-select-bar[hidden],
+.ggs-select-actions[hidden] { display: none !important; }
 .ggs-select-actions::-webkit-scrollbar { display: none; }
-.ggs-select-actions:not(:empty) { display: flex; }
+:root[data-page-stack] .ggs-select-actions:not(:empty):not([hidden]) { display: flex; }
 .ggs-select-btn {
 	flex: 1 0 auto; min-height: 44px; padding: 0 12px; border-radius: 10px; cursor: pointer; white-space: nowrap;
 	border: 1px solid var(--vscode-input-border, transparent);

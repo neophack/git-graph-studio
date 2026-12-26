@@ -326,10 +326,19 @@ pub fn bundled_offer(package: &BundledPackage) -> ExtInfo {
 /// alone cannot tell.
 fn package_stamp(path: &Path) -> Option<String> {
     use std::hash::{Hash, Hasher};
-    let bytes = std::fs::read(path).ok()?;
+    use std::io::Read;
+    let mut file = std::fs::File::open(path).ok()?;
+    let len = file.metadata().ok()?.len();
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
-    bytes.hash(&mut hasher);
-    Some(format!("{}-{:016x}", bytes.len(), hasher.finish()))
+    let mut buf = [0u8; 64 * 1024];
+    loop {
+        let n = file.read(&mut buf).ok()?;
+        if n == 0 {
+            break;
+        }
+        buf[..n].hash(&mut hasher);
+    }
+    Some(format!("{len}-{:016x}", hasher.finish()))
 }
 
 /// Note in an install's `studio-ext.json` which bundled build it was unpacked from — the
@@ -760,8 +769,20 @@ pub fn list_installed(dir: &Path) -> Result<Vec<ExtInfo>, String> {
             .with_docs(&path),
         );
     }
-    out.sort_by(|a, b| a.id.cmp(&b.id));
-    Ok(out)
+    // Deduplicate same-id entries (e.g. a leftover older version dir alongside an upgrade),
+    // keeping the highest semver build.
+    let mut by_id: std::collections::BTreeMap<String, ExtInfo> = std::collections::BTreeMap::new();
+    for info in out {
+        match by_id.get(&info.id) {
+            Some(existing)
+                if compare_versions(&existing.version, &info.version)
+                    != std::cmp::Ordering::Less => {}
+            _ => {
+                by_id.insert(info.id.clone(), info);
+            }
+        }
+    }
+    Ok(by_id.into_values().collect())
 }
 
 /// Install a `.vsix` into `dir`: the same forward-only upgrade rules as the retired custom
@@ -969,9 +990,12 @@ fn unmark_husk(install: &Path) {
 /// The boot pass's leftover sweep: the renamed-aside copies past uninstalls and
 /// upgrades (`.retired-*` — a holder's delete always lost to it, never to time) and
 /// the husks whose manifest an uninstall gutted while a cwd kept the directory itself.
-/// Whatever a holder still keeps waits whole for the next boot; dot-named scratch
-/// directories of a concurrent install (`.refresh-*`) are its own process's cleanup.
+/// Whatever a holder still keeps waits whole for the next boot; stale scratch
+/// directories from crashed refreshes (`.refresh-*` older than 10 minutes) are swept
+/// while fresh ones owned by a concurrent install are left untouched.
 /// Best-effort and silent.
+const STALE_REFRESH_AGE: std::time::Duration = std::time::Duration::from_secs(600);
+
 pub fn sweep_remnants(dir: &Path) {
     let Ok(entries) = std::fs::read_dir(dir) else {
         return;
@@ -986,6 +1010,16 @@ pub fn sweep_remnants(dir: &Path) {
         };
         if name.starts_with(".retired-") {
             let _ = remove_dir_all_retrying(&path);
+        } else if name.starts_with(".refresh-") {
+            let is_stale = path
+                .metadata()
+                .and_then(|m| m.modified())
+                .ok()
+                .and_then(|mtime| mtime.elapsed().ok())
+                .is_some_and(|age| age > STALE_REFRESH_AGE);
+            if is_stale {
+                let _ = remove_dir_all_retrying(&path);
+            }
         } else if !name.starts_with('.') && install_meta(&path).is_none() {
             // A named directory that no longer reads as an extension: an uninstall's
             // husk or a partial install's remains — the extension home keeps no other

@@ -222,6 +222,14 @@ function settingRowFor(def: SettingDef): HTMLButtonElement {
 				choices: def.options ?? [], onPick: (value) => applyEnumSetting(def, value) });
 		case 'number':
 			return numberRow(def);
+		case 'string':
+			return settingRow({
+				label,
+				description,
+				modified: isSettingModified(def.key),
+				control: valueControl(String(settings[def.key] ?? '') || '—'),
+				run: () => stringSettingSheet(label, description, String(settings[def.key] ?? ''), (next) => updateSetting(def.key, next as never))
+			});
 		default:
 			return fileAssociationsRow();
 	}
@@ -278,6 +286,27 @@ function textSheet(def: ExtensionSettingDef): void {
 	});
 	body.appendChild(save);
 	openSheet({ title: def.id, subtitle: def.extId, body });
+	input.focus();
+}
+
+/** Built-in string setting editor in an action sheet. */
+function stringSettingSheet(title: string, subtitle: string, initial: string, onSave: (next: string) => void): void {
+	const input = document.createElement('input');
+	input.type = 'text';
+	input.value = initial;
+	const body = document.createElement('div');
+	body.className = 'ggs-text-sheet';
+	body.appendChild(input);
+	const save = document.createElement('button');
+	save.className = 'row save';
+	save.textContent = t('remote.editorToolbar.save');
+	save.addEventListener('click', () => {
+		onSave(input.value);
+		closeActionSheet();
+		rerender();
+	});
+	body.appendChild(save);
+	openSheet({ title, subtitle, body });
 	input.focus();
 }
 

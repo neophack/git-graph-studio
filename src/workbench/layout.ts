@@ -104,20 +104,26 @@ export const layoutMethods: ThisType<Workbench> = {
 	},
 
 	installSash(sash: HTMLElement, axis: 'horizontal' | 'vertical', onMove: (delta: number, start: number) => void, startValue: () => number): void {
-		sash.addEventListener('mousedown', (event) => {
+		let dragging = false;
+		const startDrag = (event: MouseEvent | PointerEvent) => {
+			if (dragging || event.button !== 0) return;
+			dragging = true;
 			event.preventDefault();
+			const isPointer = typeof PointerEvent !== 'undefined' && event instanceof PointerEvent;
+			const pointerId = isPointer ? event.pointerId : null;
+			if (isPointer && pointerId !== null) {
+				try { sash.setPointerCapture?.(pointerId); } catch { /* ignore */ }
+			}
 			const origin = axis === 'horizontal' ? event.clientX : event.clientY;
 			const start = startValue();
 			sash.classList.add('active');
 			document.body.classList.add('resizing');
 			document.body.style.cursor = axis === 'horizontal' ? 'ew-resize' : 'ns-resize';
-			// Each applied delta forces a layout of the whole workbench (the graph iframe and
-			// the editors re-measure), so the moves are coalesced to one per animation frame -
-			// a high-resolution mouse otherwise fires far more `mousemove`s than frames.
 			let latest = origin;
 			let pending = 0;
 			const raf = window.requestAnimationFrame?.bind(window) ?? ((callback: () => void) => window.setTimeout(callback, 16));
-			const move = (e: MouseEvent) => {
+			const move = (e: MouseEvent | PointerEvent) => {
+				if (isPointer && pointerId !== null && (e as PointerEvent).pointerId !== pointerId) return;
 				latest = axis === 'horizontal' ? e.clientX : e.clientY;
 				if (pending) return;
 				pending = raf(() => {
@@ -126,18 +132,39 @@ export const layoutMethods: ThisType<Workbench> = {
 				});
 			};
 			const up = () => {
+				dragging = false;
 				if (pending) { window.cancelAnimationFrame?.(pending); pending = 0; }
 				onMove(latest - origin, start);
-				document.removeEventListener('mousemove', move);
-				document.removeEventListener('mouseup', up);
+				if (isPointer) {
+					document.removeEventListener('pointermove', move);
+					document.removeEventListener('pointerup', up);
+					document.removeEventListener('pointercancel', up);
+					if (pointerId !== null) {
+						try { sash.releasePointerCapture?.(pointerId); } catch { /* ignore */ }
+					}
+				} else {
+					document.removeEventListener('mousemove', move);
+					document.removeEventListener('mouseup', up);
+				}
 				sash.classList.remove('active');
 				document.body.classList.remove('resizing');
 				document.body.style.cursor = '';
 				state.saveLayout();
 			};
-			document.addEventListener('mousemove', move);
-			document.addEventListener('mouseup', up);
-		});
+			if (isPointer) {
+				document.addEventListener('pointermove', move);
+				document.addEventListener('pointerup', up);
+				document.addEventListener('pointercancel', up);
+			} else {
+				document.addEventListener('mousemove', move);
+				document.addEventListener('mouseup', up);
+			}
+		};
+		if (typeof PointerEvent !== 'undefined') {
+			sash.addEventListener('pointerdown', startDrag as EventListener);
+		}
+		// Keep mousedown fallback for mouse-only environments and synthetic mouse drags.
+		sash.addEventListener('mousedown', startDrag as EventListener);
 	},
 
 	isExtensionView(view: string): boolean {

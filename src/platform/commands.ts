@@ -119,7 +119,14 @@ export function matchesKeybinding(event: KeyboardEvent, keybinding: string): boo
 
 export class CommandRegistry {
 	private readonly commands = new Map<string, Command>();
+	private readonly executeListeners = new Set<(id: string, args: readonly unknown[]) => void>();
 	private profile: CommandProfile = 'desktop';
+
+	/** Subscribe to successfully settled command executions (used by cross-frontend sync). */
+	onDidExecute(listener: (id: string, args: readonly unknown[]) => void): () => void {
+		this.executeListeners.add(listener);
+		return () => this.executeListeners.delete(listener);
+	}
 
 	/** The shell this frontend runs as (the desktop app's default stays 'desktop'; the
 	 *  remote composition root switches before the workbench registers anything). */
@@ -164,6 +171,13 @@ export class CommandRegistry {
 		// becomes "recently used". Every entry point (palette, menus, keys, extensions)
 		// executes here, so one line covers them all.
 		rememberCommand(id);
+		for (const listener of this.executeListeners) {
+			try {
+				listener(id, args);
+			} catch {
+				// Observer errors must never break command callers.
+			}
+		}
 		return true;
 	}
 

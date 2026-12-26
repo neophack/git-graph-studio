@@ -142,7 +142,20 @@ export function buildWorkspace(s: ShimState) {
 		}
 	};
 
+	const localFsProviders = new Map<string, {
+		readFile?: (uri: unknown) => unknown;
+		writeFile?: (uri: unknown, content: Uint8Array, options?: unknown) => unknown;
+		readDirectory?: (uri: unknown) => unknown;
+		createDirectory?: (uri: unknown) => unknown;
+		delete?: (uri: unknown, options?: unknown) => unknown;
+		rename?: (uri: unknown, to: unknown, options?: unknown) => unknown;
+		copy?: (uri: unknown, to: unknown, options?: unknown) => unknown;
+		stat?: (uri: unknown) => unknown;
+	}>();
 	const isLocalFileUri = (uri: Uri | string): boolean => typeof uri === 'string' || uri.scheme === 'file';
+	const schemeOf = (uri: Uri | string): string => (typeof uri === 'string' ? 'file' : uri.scheme);
+	const toUriObj = (uri: Uri | string): Uri => (typeof uri === 'string' ? Uri.file(uri) : uri);
+	const fsProviderFor = (uri: Uri | string) => (isLocalFileUri(uri) ? undefined : localFsProviders.get(schemeOf(uri)));
 	const runNativeFs = async <T>(name: string, uri: Uri | string, fn: () => Promise<T>): Promise<T> => {
 		try {
 			return await fn();
@@ -154,6 +167,11 @@ export function buildWorkspace(s: ShimState) {
 	};
 	const fileSystem = {
 		readFile: async (uri: Uri | string) => {
+			const provider = fsProviderFor(uri);
+			if (provider?.readFile) {
+				const raw = await Promise.resolve(provider.readFile(toUriObj(uri)));
+				return raw instanceof Uint8Array ? raw : new Uint8Array((raw as ArrayLike<number>) ?? []);
+			}
 			if (s.bridge.nativeFs && isLocalFileUri(uri)) {
 				return runNativeFs('read', uri, () => s.bridge.nativeFs!.readFile(s.hostPathOf(uri)));
 			}
@@ -161,6 +179,11 @@ export function buildWorkspace(s: ShimState) {
 		},
 		writeFile: async (uri: Uri | string, content: Uint8Array) => {
 			const bytes = content instanceof Uint8Array ? content : new Uint8Array(content ?? []);
+			const provider = fsProviderFor(uri);
+			if (provider?.writeFile) {
+				await Promise.resolve(provider.writeFile(toUriObj(uri), bytes, { create: true, overwrite: true }));
+				return;
+			}
 			if (s.bridge.nativeFs && isLocalFileUri(uri)) {
 				await runNativeFs('write', uri, () => s.bridge.nativeFs!.writeFile(s.hostPathOf(uri), bytes));
 				return;
@@ -169,6 +192,11 @@ export function buildWorkspace(s: ShimState) {
 		},
 		// `access`: F_OK semantics — a readable stat answers, a missing path rejects.
 		access: async (uri: Uri | string) => {
+			const provider = fsProviderFor(uri);
+			if (provider?.stat) {
+				await Promise.resolve(provider.stat(toUriObj(uri)));
+				return undefined;
+			}
 			if (s.bridge.nativeFs && isLocalFileUri(uri)) {
 				await runNativeFs('stat', uri, () => s.bridge.nativeFs!.stat(s.hostPathOf(uri)));
 				return undefined;
@@ -177,39 +205,64 @@ export function buildWorkspace(s: ShimState) {
 			return undefined;
 		},
 		readDirectory: async (uri: Uri | string) => {
+			const provider = fsProviderFor(uri);
+			if (provider?.readDirectory) {
+				return (await Promise.resolve(provider.readDirectory(toUriObj(uri)))) as [string, number][];
+			}
 			if (s.bridge.nativeFs && isLocalFileUri(uri)) {
 				return runNativeFs('list', uri, () => s.bridge.nativeFs!.readDirectory(s.hostPathOf(uri)));
 			}
-			return (((await fsOp('list', uri)) as { name: string; kind: number }[]).map((entry) => [entry.name, entry.kind])) as [string, number][];
+			return (((await fsOp('list', uri)) as { name: string; type?: number; kind?: number }[]).map((entry) => [entry.name, entry.type ?? entry.kind ?? 0])) as [string, number][];
 		},
 		createDirectory: (uri: Uri | string) => {
+			const provider = fsProviderFor(uri);
+			if (provider?.createDirectory) {
+				return Promise.resolve(provider.createDirectory(toUriObj(uri))).then(() => undefined);
+			}
 			if (s.bridge.nativeFs && isLocalFileUri(uri)) {
 				return runNativeFs('mkdir', uri, () => s.bridge.nativeFs!.createDirectory(s.hostPathOf(uri)));
 			}
 			return fsOp('mkdir', uri).then(() => undefined);
 		},
 		delete: (uri: Uri | string, options?: { recursive?: boolean; useTrash?: boolean }) => {
+			const provider = fsProviderFor(uri);
+			if (provider?.delete) {
+				return Promise.resolve(provider.delete(toUriObj(uri), options ?? { recursive: false })).then(() => undefined);
+			}
 			if (s.bridge.nativeFs && isLocalFileUri(uri)) {
 				return runNativeFs('delete', uri, () => s.bridge.nativeFs!.delete(s.hostPathOf(uri), options));
 			}
 			return fsOp('delete', uri).then(() => undefined);
 		},
 		rename: (uri: Uri | string, to: Uri | string, options?: { overwrite?: boolean }) => {
+			const provider = fsProviderFor(uri);
+			if (provider?.rename && !isLocalFileUri(to) && schemeOf(to) === schemeOf(uri)) {
+				return Promise.resolve(provider.rename(toUriObj(uri), toUriObj(to), options ?? { overwrite: false })).then(() => undefined);
+			}
 			if (s.bridge.nativeFs && isLocalFileUri(uri) && isLocalFileUri(to)) {
 				return runNativeFs('rename', uri, () => s.bridge.nativeFs!.rename(s.hostPathOf(uri), s.hostPathOf(to), options));
 			}
 			return fsOp('rename', uri, to).then(() => undefined);
 		},
 		copy: async (uri: Uri | string, to: Uri | string, options?: { overwrite?: boolean }) => {
+			const provider = fsProviderFor(uri);
+			if (provider?.copy && !isLocalFileUri(to) && schemeOf(to) === schemeOf(uri)) {
+				await Promise.resolve(provider.copy(toUriObj(uri), toUriObj(to), options ?? { overwrite: false }));
+				return;
+			}
 			if (s.bridge.nativeFs && isLocalFileUri(uri) && isLocalFileUri(to)) {
 				await runNativeFs('copy', uri, () => s.bridge.nativeFs!.copy(s.hostPathOf(uri), s.hostPathOf(to), options));
 				return;
 			}
-			const data = (await fsOp('read', uri)) as { data: string };
-			await fsOp('write', to, undefined, data.data);
+			const data = await fileSystem.readFile(uri);
+			await fileSystem.writeFile(to, data);
 		},
-		isWritableFileSystem: (scheme: string) => scheme === 'file',
+		isWritableFileSystem: (scheme: string) => scheme === 'file' || Boolean(localFsProviders.get(scheme)?.writeFile),
 		stat: async (uri: Uri | string) => {
+			const provider = fsProviderFor(uri);
+			if (provider?.stat) {
+				return await Promise.resolve(provider.stat(toUriObj(uri)));
+			}
 			if (s.bridge.nativeFs && isLocalFileUri(uri)) {
 				return runNativeFs('stat', uri, () => s.bridge.nativeFs!.stat(s.hostPathOf(uri)));
 			}
@@ -383,9 +436,11 @@ export function buildWorkspace(s: ShimState) {
 			 *  stay the extension's own — the host never enumerates a package's VFS. */
 			registerFileSystemProvider: (scheme: string, provider: unknown, _options?: unknown) => {
 				const readable = (provider ?? {}) as { readFile?: (uri: unknown) => unknown };
+				localFsProviders.set(scheme, readable as never);
 				s.bridge.registerFsProvider?.(scheme, readable);
 				s.send('fsProvider.register', [scheme]);
 				return new Disposable(() => {
+					if (localFsProviders.get(scheme) === readable) localFsProviders.delete(scheme);
 					s.bridge.unregisterFsProvider?.(scheme);
 					s.send('fsProvider.unregister', [scheme]);
 				});
@@ -539,7 +594,7 @@ export function buildWorkspace(s: ShimState) {
 				// events, each carrying its own kind). A `.git/` change fires the
 				// pattern-matched HEAD event.
 				const fsSub = s.fsChanged.event((batch) => {
-					if (ignoreChange) return;
+					if (ignoreCreate && ignoreDelete && ignoreChange) return;
 					const root = documentKey(batch.root).replace(/\/+$/, '').toLowerCase();
 					if (!base.startsWith(root) && !root.startsWith(base)) return;
 					const createdSet = new Set(batch.created ?? []);
@@ -551,12 +606,18 @@ export function buildWorkspace(s: ShimState) {
 						const rest = full.slice(base === '' ? root.length + 1 : base.length + 1);
 						if (!watcherGlobMatches(glob, rest)) continue;
 						const absolute = `${batch.root.replace(/[\\/]+$/, '')}/${relative}`;
-						if (createdSet.has(relative)) fire(created, absolute);
-						else if (deletedSet.has(relative)) fire(deleted, absolute);
-						else plain.push(absolute);
+						if (createdSet.has(relative)) {
+							if (!ignoreCreate) fire(created, absolute);
+						} else if (deletedSet.has(relative)) {
+							if (!ignoreDelete) fire(deleted, absolute);
+						} else if (!ignoreChange) {
+							plain.push(absolute);
+						}
 					}
-					for (const absolute of plain) fire(changed, absolute);
-					if (batch.gitChanged && watcherGlobMatches(glob, '.git/HEAD')) fire(changed, `${batch.root.replace(/[\\/]+$/, '')}/.git/HEAD`);
+					if (!ignoreChange) {
+						for (const absolute of plain) fire(changed, absolute);
+						if (batch.gitChanged && watcherGlobMatches(glob, '.git/HEAD')) fire(changed, `${batch.root.replace(/[\\/]+$/, '')}/.git/HEAD`);
+					}
 				});
 				return {
 					ignoreCreateEvents: ignoreCreate,

@@ -7071,7 +7071,7 @@ for (const name of ['dispose', 'asyncDispose']) {
 		class Worker extends EventEmitter {
 			constructor(filename, options = {}) {
 				super();
-				const script = filename instanceof URL ? fileURLToPath(filename) : String(filename);
+				const script = filename instanceof URL ? url.fileURLToPath(filename) : String(filename);
 				const info = __ggsWorkerSpawn({
 					script,
 					eval: Boolean(options?.eval),

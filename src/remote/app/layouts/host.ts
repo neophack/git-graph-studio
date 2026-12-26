@@ -16,34 +16,44 @@
 // chords (Ctrl+P, Ctrl+S, …) — a phone's modifiers belong to the browser (Ctrl+T, native
 // share) and the editor keeps its own in-editor keys. The tablet and desktop forms keep
 // VS Code's shortcuts.
+import { closeContextMenu, dismissQuickInput } from '../../../platform/ui';
 import { closeActionSheet } from '../../actionSheet';
 import { currentPage, goTo } from '../../pages';
 import { closeDrawer } from '../../navDrawer';
 import { closeSettingsPage } from '../../settingsPage';
+import { closeTrafficPage } from '../../trafficPage';
 import { currentDeviceClass, onDeviceClassChange } from '../../responsive';
-import type { DeviceClass } from '../deviceClass';
-import { buildDesktop } from './desktop';
-import { buildPhoneLandscape } from './phoneLandscape';
-import { buildPhonePortrait } from './phonePortrait';
-import { buildTabletLandscape } from './tabletLandscape';
-import { buildTabletPortrait } from './tabletPortrait';
+import { formFactorOfClass, pageStackOfClass, type DeviceClass } from '../deviceClass';
+import { unlockAllEditLocks } from '../../editLock';
+import { onLocaleChange, t } from '../../../platform/i18n';
+import { codicon } from '../../widgets';
+import { openWorkbenchDrawer } from '../../navDrawer';
 import { collectLayoutParts, refreshLayoutParts } from './parts';
-import type { LayoutInstance, LayoutParts } from './shared';
 
-const BUILDERS: Record<DeviceClass, (parts: LayoutParts) => LayoutInstance> = {
-	'phone-portrait': buildPhonePortrait,
-	'phone-landscape': buildPhoneLandscape,
-	'tablet-portrait': buildTabletPortrait,
-	'tablet-landscape': buildTabletLandscape,
-	desktop: buildDesktop
-};
+/** Move a node without resetting iframes when the browser supports atomic moveBefore. */
+function atomicInsert(parent: Node, node: Node, before: Node | null): void {
+	const movable = parent as Node & { moveBefore?: (n: Node, ref: Node | null) => void };
+	if (node.parentNode === parent) {
+		if (node.nextSibling === before) return;
+		if (typeof movable.moveBefore === 'function') {
+			movable.moveBefore(node, before);
+			return;
+		}
+	} else if (typeof movable.moveBefore === 'function' && node.isConnected) {
+		movable.moveBefore(node, before);
+		return;
+	}
+	parent.insertBefore(node, before);
+}
 
-/** The temporary overlays §4.2 closes before a switch: menus and quick input close on
- *  their own outside interactions; these three outlive a click elsewhere. */
+/** The temporary overlays §4.2 closes before a switch. */
 function closeOverlays(): void {
 	closeDrawer();
 	closeActionSheet();
 	closeSettingsPage();
+	closeTrafficPage();
+	closeContextMenu();
+	dismissQuickInput();
 }
 
 /** §5.7: on the phone forms the workbench's global key dispatch stands down. Keys aimed at
@@ -61,30 +71,144 @@ function gatePhoneKeys(): (event: KeyboardEvent) => void {
 }
 
 /** Install the host against a booted workbench (its skeleton elements exist). The returned
- *  stop detaches the watch (tests). */
+ *  stop detaches the watch (tests). Keeps a single `.ggs-arrange` root mounted so
+ *  `#workbench` (and any live extension webview iframes inside it) never disconnects when
+ *  rotating or resizing across layouts. */
 export function installLayoutHost(): () => void {
 	const parts = collectLayoutParts();
 	const frame = document.createElement('div');
 	frame.className = 'ggs-layout';
+	const arrange = document.createElement('div');
+	arrange.className = 'ggs-arrange';
+	const mainCol = document.createElement('div');
+	mainCol.className = 'ggs-arrange-main';
+	const park = document.createElement('div');
+	park.className = 'ggs-arrange-park';
+	park.hidden = true;
+	frame.appendChild(arrange);
 	document.body.insertBefore(frame, document.getElementById('notifications') ?? null);
-	let current: LayoutInstance | null = null;
+
+	let prevDevice: DeviceClass | null = null;
+	let disposeChrome: (() => void) | null = null;
+
+	const place = (device: DeviceClass): void => {
+		disposeChrome?.();
+		disposeChrome = null;
+		const allParts = [
+			parts.titlebar,
+			parts.appBar,
+			parts.navRail,
+			parts.workbench,
+			parts.editorAccessory,
+			parts.bottomTabs,
+			parts.statusbar
+		];
+		const isRow = device === 'phone-landscape' || device === 'tablet-portrait';
+		arrange.className = isRow ? 'ggs-arrange ggs-arrange-row' : 'ggs-arrange';
+		arrange.dataset.layout = device;
+
+		const parkUnused = (used: Set<HTMLElement>): void => {
+			for (const p of allParts) {
+				if (!used.has(p)) park.appendChild(p);
+			}
+			atomicInsert(arrange, park, null);
+		};
+
+		if (device === 'phone-portrait') {
+			const used = new Set([parts.appBar, parts.workbench, parts.editorAccessory, parts.bottomTabs]);
+			if (mainCol.parentNode) mainCol.remove();
+			atomicInsert(arrange, parts.workbench, null);
+			atomicInsert(arrange, parts.appBar, parts.workbench);
+			atomicInsert(arrange, parts.editorAccessory, parts.workbench.nextSibling);
+			atomicInsert(arrange, parts.bottomTabs, parts.editorAccessory.nextSibling);
+			parkUnused(used);
+		} else if (device === 'phone-landscape') {
+			const used = new Set([parts.navRail, parts.appBar, parts.workbench, parts.editorAccessory]);
+			atomicInsert(arrange, parts.navRail, arrange.firstChild);
+			atomicInsert(arrange, mainCol, parts.navRail.nextSibling);
+			atomicInsert(mainCol, parts.workbench, null);
+			atomicInsert(mainCol, parts.appBar, parts.workbench);
+			atomicInsert(mainCol, parts.editorAccessory, parts.workbench.nextSibling);
+			parkUnused(used);
+		} else if (device === 'tablet-portrait') {
+			const used = new Set([parts.navRail, parts.workbench, parts.editorAccessory]);
+			if (mainCol.parentNode) mainCol.remove();
+			atomicInsert(arrange, parts.workbench, null);
+			atomicInsert(arrange, parts.navRail, parts.workbench);
+			atomicInsert(arrange, parts.editorAccessory, parts.workbench.nextSibling);
+			parkUnused(used);
+		} else {
+			// tablet-landscape & desktop share the workbench's three-column frame.
+			const used = new Set([parts.titlebar, parts.workbench, parts.statusbar]);
+			if (mainCol.parentNode) mainCol.remove();
+			atomicInsert(arrange, parts.workbench, null);
+			atomicInsert(arrange, parts.titlebar, parts.workbench);
+			atomicInsert(arrange, parts.statusbar, parts.workbench.nextSibling);
+			parkUnused(used);
+			if (device === 'tablet-landscape') {
+				const activitybar = parts.workbench.querySelector<HTMLElement>('#activitybar');
+				if (activitybar) {
+					const item = document.createElement('button');
+					item.type = 'button';
+					item.className = 'activity-item ggs-activity-menu';
+					const syncLabel = () => {
+						const text = t('remote.menu');
+						item.title = text;
+						item.setAttribute('aria-label', text);
+					};
+					syncLabel();
+					item.appendChild(codicon('menu'));
+					item.addEventListener('click', () => openWorkbenchDrawer());
+					activitybar.prepend(item);
+					const offLocale = onLocaleChange(syncLabel);
+					disposeChrome = () => {
+						offLocale();
+						item.remove();
+					};
+				}
+			} else {
+				const left = parts.statusbar.querySelector<HTMLElement>('.status-left');
+				left?.prepend(parts.remoteIndicator);
+				disposeChrome = () => {
+					parts.remoteIndicator.remove();
+				};
+			}
+		}
+	};
+
 	const apply = (device: DeviceClass): void => {
 		closeOverlays();
 		const page = currentPage();
-		current?.dispose();
-		current?.root.remove();
-		current = BUILDERS[device](parts);
-		frame.replaceChildren(current.root);
+		const wasPageStack = prevDevice !== null ? pageStackOfClass(prevDevice) : null;
+		const isPageStack = pageStackOfClass(device);
+		const hadActiveTab = document.querySelector('#editorPart .tab.active') !== null;
+		place(device);
 		frame.dataset.layout = device;
-		// The root-level stamp mirrors the frame's (remote.css keys page-stack behaviour on
-		// <html>; a rule that must reach outside the frame keys on this).
+		arrange.dataset.layout = device;
 		document.documentElement.dataset['layout'] = device;
 		refreshLayoutParts(parts);
-		// §5.6's mapping is goTo itself: the same page id shows as a full-screen page on
-		// the page-stack shells and as a side view beside the editor on the wide forms.
-		void goTo(page).catch(() => undefined);
-		// The re-measure pass (§4.2): CodeMirror listens through ResizeObserver, the
-		// terminals through the window resize — this nudge covers both.
+
+		// View-state mapping across wide ↔ page-stack boundaries:
+		const sidebar = document.getElementById('sidebar');
+		const panel = document.getElementById('panel');
+		let nextPage = page;
+		if (wasPageStack === false && isPageStack && page === 'explorer' && hadActiveTab) {
+			// Rotating from a wide layout where an editor was actively open alongside Explorer:
+			// keep the active editor visible instead of covering it with full-screen Files.
+			nextPage = 'editor';
+		} else if (wasPageStack === true && isPageStack === false) {
+			// Returning to a wide layout: restore the 3-column sidebar and hide any stale panel
+			// that was buried underneath a full-screen side view.
+			if (sidebar && page === 'editor') sidebar.hidden = false;
+			if (panel && page !== 'panel') panel.hidden = true;
+		}
+		if (prevDevice && formFactorOfClass(prevDevice) === 'phone' && formFactorOfClass(device) !== 'phone') {
+			// The phone app bar's lock button leaves with the phone form factor: unlock any
+			// phone-locked editors so unfolding to a tablet/desktop never traps them read-only.
+			unlockAllEditLocks();
+		}
+		prevDevice = device;
+		void goTo(nextPage).catch(() => undefined);
 		window.dispatchEvent(new Event('resize'));
 	};
 	const initial = currentDeviceClass();
@@ -95,9 +219,9 @@ export function installLayoutHost(): () => void {
 	return () => {
 		offDevice();
 		document.removeEventListener('keydown', keyGate, true);
-		current?.dispose();
-		current?.root.remove();
-		current = null;
+		disposeChrome?.();
+		disposeChrome = null;
 		frame.remove();
+		delete document.documentElement.dataset['layout'];
 	};
 }

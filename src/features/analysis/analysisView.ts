@@ -7,7 +7,7 @@ import { Channel } from '../../platform/ipc/core';
 
 import { onLocaleChange, t, tf } from '../../platform/i18n';
 import { ANALYSIS_TOOLS, type AnalysisToolId } from './analysisTools';
-import { actionButton, el, icon, notify } from '../../platform/ui/index';
+import { actionButton, el, icon, notify, ViewProgressBar } from '../../platform/ui/index';
 
 /** The `analysis_status` answer (cmd_analysis). */
 export type { AnalysisStatus } from '../../platform/ipc/analysis';
@@ -21,6 +21,7 @@ export class AnalysisView {
 	private readonly clearCacheButton: HTMLButtonElement;
 	private readonly toolsBody: HTMLElement;
 	private readonly statusLine: HTMLElement;
+	private readonly progress = new ViewProgressBar();
 	private status: AnalysisStatus | null = null;
 
 	/** A tool row was clicked: the workbench opens the page in the editor area. */
@@ -32,10 +33,11 @@ export class AnalysisView {
 		this.titleLabel = el('span', 'label', [t('analysis.title')]);
 		this.toolsLabel = el('span', 'label', [t('analysis.tools')]);
 		this.indexLabel = el('span', 'label', [t('analysis.index')]);
-		this.rebuildButton = actionButton('refresh', t('analysis.rebuild'), () => void this.rebuild());
-		this.clearCacheButton = actionButton('trash', t('analysis.clearCache'), () => void this.clearCache());
+		this.rebuildButton = actionButton('refresh', t('analysis.rebuild'), () => this.rebuild());
+		this.clearCacheButton = actionButton('trash', t('analysis.clearCache'), () => this.clearCache());
 		container.append(
 			el('div', 'sidebar-title', [this.titleLabel]),
+			this.progress.el,
 			el('div', 'view-pane', [
 				el('div', 'pane-header', [this.toolsLabel]),
 				this.toolsBody = el('div', 'pane-body list')
@@ -120,24 +122,28 @@ export class AnalysisView {
 	}
 
 	private async rebuild(): Promise<void> {
-		const onEvent = new Channel<AnalysisIndexEvent>();
-		onEvent.onmessage = () => void this.refresh();
-		try {
-			await analysisRebuild(onEvent);
-		} catch {
-			// A cancelled rebuild: the state line stands as it is.
-		}
-		await this.refresh();
+		await this.progress.track(async () => {
+			const onEvent = new Channel<AnalysisIndexEvent>();
+			onEvent.onmessage = () => void this.refresh();
+			try {
+				await analysisRebuild(onEvent);
+			} catch {
+				// A cancelled rebuild: the state line stands as it is.
+			}
+			await this.refresh();
+		});
 	}
 
 	private async clearCache(): Promise<void> {
-		try {
-			const status = await analysisClearCache();
-			if (status) this.noteStatus(status);
-			else await this.refresh();
-			notify('info', t('analysis.clearCacheDone'));
-		} catch (error) {
-			notify('error', String(error));
-		}
+		await this.progress.track(async () => {
+			try {
+				const status = await analysisClearCache();
+				if (status) this.noteStatus(status);
+				else await this.refresh();
+				notify('info', t('analysis.clearCacheDone'));
+			} catch (error) {
+				notify('error', String(error));
+			}
+		});
 	}
 }

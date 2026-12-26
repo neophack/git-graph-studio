@@ -19,7 +19,7 @@ export function makeProcess(host: ShimHost): Record<string, unknown> {
 			TMP: env.tmpdir,
 			COMPUTERNAME: env.hostname,
 			HOSTNAME: env.hostname,
-			OS: 'Windows_NT',
+			...(env.platform === 'win32' ? { OS: 'Windows_NT' } : {}),
 			APPDATA: env.platform === 'win32' ? env.homedir.replace(/[\\/]+$/, '') + '/AppData/Roaming' : env.homedir,
 			VSCODE_PID: '0',
 			VSCODE_CWD: host.extensionPath,

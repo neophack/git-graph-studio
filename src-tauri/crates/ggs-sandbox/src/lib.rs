@@ -983,15 +983,51 @@ fn lenient_canonical(path: &Path) -> PathBuf {
     base
 }
 
+/// Return true when `path` is a materialized revision temp blob created by this
+/// process (`<temp_dir>/git-graph-studio-hex-<pid>-<seq>/<file>`). Only read-only
+/// access is ever permitted via this carve-out so HexCompareView can inspect binary
+/// diffs while Global Sandbox is enabled.
+fn is_own_studio_temp_blob(path: &Path) -> bool {
+    use std::path::Component;
+    if path.components().any(|c| matches!(c, Component::ParentDir)) {
+        return false;
+    }
+    if path.file_name().is_none() {
+        return false;
+    }
+    let Some(parent) = path.parent() else {
+        return false;
+    };
+    let Some(dir_name) = parent.file_name().and_then(|n| n.to_str()) else {
+        return false;
+    };
+    let prefix = format!("git-graph-studio-hex-{}-", std::process::id());
+    if !dir_name.starts_with(&prefix) {
+        return false;
+    }
+    let Some(grandparent) = parent.parent() else {
+        return false;
+    };
+    let temp = std::env::temp_dir();
+    if grandparent == temp {
+        return true;
+    }
+    lenient_canonical(grandparent) == lenient_canonical(&temp)
+}
+
 /// Enforce Global Sandbox directory confinement when `global_sandbox` is enabled.
 /// Returns `Ok(())` when global sandbox is off or `path` is inside the currently open
-/// workspace, the currently open standalone file, or a manually added allowed directory.
+/// workspace, the currently open standalone file, a manually added allowed directory,
+/// or (read-only) one of this process's own materialized hex-diff temp blobs.
 pub fn check_global_sandbox_path(ggs_home: &Path, path: &Path, write: bool) -> Result<(), String> {
     let cfg = read_sandbox_plugin_config(ggs_home);
     if !cfg.global_sandbox {
         return Ok(());
     }
     let candidate = lenient_canonical(path);
+    if !write && is_own_studio_temp_blob(&candidate) {
+        return Ok(());
+    }
     if let Some(single) = current_single_file() {
         let single_canon = lenient_canonical(Path::new(&single));
         if candidate == single_canon {
@@ -1271,5 +1307,41 @@ mod tests {
                 cfg.allowed_paths
             );
         }
+    }
+
+    #[test]
+    fn global_sandbox_allows_read_only_own_temp_blobs_only() {
+        let _roots = ROOTS_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let tmp = tempfile::tempdir().unwrap();
+        let ggs_home = tmp.path().join("ggs_home");
+        let allowed = tmp.path().join("allowed");
+        std::fs::create_dir_all(&ggs_home).unwrap();
+        std::fs::create_dir_all(&allowed).unwrap();
+        let cfg = SandboxPluginConfig {
+            allowed_paths: vec![allowed.to_string_lossy().into_owned()],
+            global_sandbox: true,
+            ..SandboxPluginConfig::default()
+        };
+        write_sandbox_plugin_config(&ggs_home, &cfg).unwrap();
+
+        let own_dir = std::env::temp_dir().join(format!(
+            "git-graph-studio-hex-{}-testblob",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&own_dir);
+        std::fs::create_dir_all(&own_dir).unwrap();
+        let own_blob = own_dir.join("archive.bin");
+        std::fs::write(&own_blob, b"\x00\x01").unwrap();
+
+        let other_pid_blob = std::env::temp_dir()
+            .join("git-graph-studio-hex-99999999-0")
+            .join("archive.bin");
+        let random_temp = std::env::temp_dir().join("unrelated-ggs-secret.txt");
+
+        assert!(check_global_sandbox_path(&ggs_home, &own_blob, false).is_ok());
+        assert!(check_global_sandbox_path(&ggs_home, &own_blob, true).is_err());
+        assert!(check_global_sandbox_path(&ggs_home, &other_pid_blob, false).is_err());
+        assert!(check_global_sandbox_path(&ggs_home, &random_temp, false).is_err());
+        let _ = std::fs::remove_dir_all(&own_dir);
     }
 }

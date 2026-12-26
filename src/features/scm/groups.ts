@@ -3,20 +3,36 @@
 
 import type { ScmChange } from '../../platform/ipc/scm';
 import { t, trText } from '../../platform/i18n';
-import { actionButton, basename, el, icon, showMenuBelow } from '../../platform/ui/index';
+import { actionButton, applyBusyState, basename, el, icon, showMenuBelow } from '../../platform/ui/index';
 import { ScmRow, SubRepoState, buildChangeTree, sortChanges } from './view';
 import type { ScmGroup, SourceControlView, TreeNode } from './view';
 
 /** The groups concern of SourceControlView — assigned onto the prototype by the module facade. */
 export const groupsMethods: ThisType<SourceControlView> = {
 	groupActions(key: ScmGroup, files: ScmChange[]): HTMLElement[] {
+		const bindBusy = (button: HTMLButtonElement, busyKey: string): HTMLButtonElement => {
+			button.dataset.busyKey = busyKey;
+			if (this.busy.isBusy(busyKey)) applyBusyState(button, true);
+			return button;
+		};
 		switch (key) {
-			case 'merge': return [actionButton('add', 'Stage All Merge Changes', () => void this.run('git_stage', { paths: files.map((c) => c.path) }))];
-			case 'staged': return [actionButton('remove', 'Unstage All Changes', () => void this.run('git_unstage_all'))];
-			default: return [
-				actionButton('discard', 'Discard All Changes', () => void this.discardAll()),
-				actionButton('add', 'Stage All Changes', () => void this.run('git_stage_all'))
-			];
+			case 'merge': {
+				const busyKey = 'group:merge:stage-all';
+				return [bindBusy(actionButton('add', 'Stage All Merge Changes', () => this.run('git_stage', { paths: files.map((c) => c.path) }, [busyKey, ...files.map((c) => `row:merge:${c.path}`)])), busyKey)];
+			}
+			case 'staged': {
+				const busyKey = 'group:staged:unstage-all';
+				return [bindBusy(actionButton('remove', 'Unstage All Changes', () => this.run('git_unstage_all', {}, [busyKey, ...this.changes.filter((c) => !c.conflicted && c.staged !== null).map((c) => `row:staged:${c.path}`)])), busyKey)];
+			}
+			default: {
+				const discardKey = 'group:changes:discard-all';
+				const stageKey = 'group:changes:stage-all';
+				const unstagedKeys = this.changes.filter((c) => !c.conflicted && (c.unstaged !== null || c.untracked)).map((c) => `row:changes:${c.path}`);
+				return [
+					bindBusy(actionButton('discard', 'Discard All Changes', () => this.discardAll([discardKey, ...unstagedKeys])), discardKey),
+					bindBusy(actionButton('add', 'Stage All Changes', () => this.run('git_stage_all', {}, [stageKey, ...unstagedKeys])), stageKey)
+				];
+			}
 		}
 	},
 
@@ -88,8 +104,12 @@ export const groupsMethods: ThisType<SourceControlView> = {
 		}
 		// Same placement rule as the main repository's own title bar (render()).
 		const headerActions: HTMLElement[] = this.extensionTitleButtons(sub.repoPath);
+		const refreshKey = `sub:${sub.repoPath}:refresh`;
+		const refreshBtn = actionButton('refresh', 'Refresh', () => this.busy.track([refreshKey], () => this.refresh()));
+		refreshBtn.dataset.busyKey = refreshKey;
+		if (this.busy.isBusy(refreshKey)) applyBusyState(refreshBtn, true);
 		headerActions.push(
-			actionButton('refresh', 'Refresh', () => void this.refresh()),
+			refreshBtn,
 			actionButton('ellipsis', 'More Actions...', (event) => showMenuBelow(event.currentTarget as HTMLElement, this.subMoreMenu(sub), 220))
 		);
 		header.appendChild(el('div', 'actions', headerActions));
@@ -114,14 +134,30 @@ export const groupsMethods: ThisType<SourceControlView> = {
 
 	subGroupSection(sub: SubRepoState, group: { key: ScmGroup; label: string; files: ScmChange[] }): HTMLElement {
 		const files = sortChanges(group.files, this.sort, group.key);
+		const bindBusy = (button: HTMLButtonElement, busyKey: string): HTMLButtonElement => {
+			button.dataset.busyKey = busyKey;
+			if (this.busy.isBusy(busyKey)) applyBusyState(button, true);
+			return button;
+		};
+		const rowKeys = files.map((c) => `sub:${sub.repoPath}:row:${group.key}:${c.path}`);
 		const groupActions = group.key === 'merge'
-			? [actionButton('add', 'Stage All Merge Changes', () => void this.subRun(sub, 'git_stage', { paths: files.map((c) => c.path) }))]
+			? (() => {
+				const k = `sub:${sub.repoPath}:group:merge:stage-all`;
+				return [bindBusy(actionButton('add', 'Stage All Merge Changes', () => this.subRun(sub, 'git_stage', { paths: files.map((c) => c.path) }, [k, ...rowKeys])), k)];
+			})()
 			: group.key === 'staged'
-			? [actionButton('remove', 'Unstage All Changes', () => void this.subRun(sub, 'git_unstage_all'))]
-			: [
-				actionButton('discard', 'Discard All Changes', () => void this.subDiscardAll(sub)),
-				actionButton('add', 'Stage All Changes', () => void this.subRun(sub, 'git_stage_all'))
-			];
+			? (() => {
+				const k = `sub:${sub.repoPath}:group:staged:unstage-all`;
+				return [bindBusy(actionButton('remove', 'Unstage All Changes', () => this.subRun(sub, 'git_unstage_all', {}, [k, ...rowKeys])), k)];
+			})()
+			: (() => {
+				const dk = `sub:${sub.repoPath}:group:changes:discard-all`;
+				const sk = `sub:${sub.repoPath}:group:changes:stage-all`;
+				return [
+					bindBusy(actionButton('discard', 'Discard All Changes', () => this.subDiscardAll(sub, [dk, ...rowKeys])), dk),
+					bindBusy(actionButton('add', 'Stage All Changes', () => this.subRun(sub, 'git_stage_all', {}, [sk, ...rowKeys])), sk)
+				];
+			})();
 		const header = el('div', 'pane-header', [
 			icon(sub.collapsed[group.key] ? 'chevron-right' : 'chevron-down', 'twistie'),
 			el('span', 'label', [trText(group.label)]),

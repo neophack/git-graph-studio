@@ -160,9 +160,10 @@ export function openDrawer(menus: () => MenuDefinition[]): void {
 				]
 			: [])
 	];
+	const ios = typeof document !== 'undefined' && document.documentElement.hasAttribute('data-cap-ios');
 	const transferRows = [
 		commandRow('cloud-upload', t('transfer.upload'), 'remote.uploadFiles'),
-		commandRow('file-directory-create', t('transfer.uploadFolder'), 'remote.uploadFolder'),
+		...(ios ? [] : [commandRow('file-directory-create', t('transfer.uploadFolder'), 'remote.uploadFolder')]),
 		commandRow('cloud-download', t('remote.editor.download'), 'remote.download')
 	];
 	const menuRows = menus().map((menu) =>
@@ -184,7 +185,7 @@ export function openDrawer(menus: () => MenuDefinition[]): void {
 	// setting itself lives there.
 	const settingsRows = [...(env ? [saverRow] : []), row(codicon('settings-gear'), t('remote.drawer.settings'), () => {
 		closeDrawer();
-		if (document.documentElement.hasAttribute('data-remote-shell')) openSettingsPage();
+		if (document.documentElement.hasAttribute('data-remote-shell') && document.documentElement.hasAttribute('data-page-stack')) openSettingsPage();
 		else void commands.execute('workbench.openSettings');
 	}), ...(env ? [row(codicon('pulse'), t('remote.traffic.page'), () => {
 		closeDrawer();

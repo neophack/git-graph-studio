@@ -43,7 +43,7 @@ export function bootMirrorViewer(transport: Transport, attached: Attached, baseP
 	stage.setAttribute('aria-label', t('remote.mirror.live'));
 	document.body.appendChild(stage);
 	const from = attached.frontendId;
-	const touch = typeof matchMedia === 'function' && matchMedia('(pointer: coarse)').matches;
+	const touch = typeof matchMedia === 'function' && (matchMedia('(pointer: coarse)').matches || matchMedia('(any-pointer: coarse)').matches);
 	const send = (message: UpPayload) => {
 		transport.emit(MIRROR_UP, { ...message, from }, { kind: 'AnyLabel', label: 'main' });
 	};
@@ -76,7 +76,7 @@ export function bootMirrorViewer(transport: Transport, attached: Attached, baseP
 	};
 
 	const bar = el('div', 'mirror-bar');
-	const keyboard = el('button', 'mirror-bar-button', t('remote.mirror.keyboard'));
+	const keyboard = el('button', 'mirror-bar-button mirror-bar-kbd', t('remote.mirror.keyboard'));
 	keyboard.type = 'button';
 	keyboard.addEventListener('click', () => input?.focusKeyboard());
 	const own = el('button', 'mirror-bar-button', t('remote.mirror.ownUi'));

@@ -49,7 +49,7 @@ function reducedMotion(): boolean {
  *  scrollable strip. */
 function claimsTarget(target: EventTarget | null): boolean {
 	let node: Element | null = target instanceof Element ? target : target instanceof Node ? target.parentElement : null;
-	if (node?.closest('.ggs-swipe-row, .ggs-swipe-actions, input[type="range"], [role="slider"], [data-owns-gestures]')) return false;
+	if (node?.closest('.ggs-swipe-row, .ggs-swipe-actions, .cm-editor, input[type="range"], [role="slider"], [data-owns-gestures]')) return false;
 	for (; node; node = node.parentElement) {
 		// A wider child scrolls sideways on its own; the workbench column itself never does.
 		if (node.scrollWidth > node.clientWidth + 4) return false;

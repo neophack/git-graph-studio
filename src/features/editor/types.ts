@@ -70,6 +70,12 @@ export interface DiffRequest {
 	 *  whose binary sides show as placeholders - so a binary pair opens the shell's diff
 	 *  editor with the same notice instead of substituting the hex comparison. */
 	binaryNotice?: boolean;
+	/** Force the diff pane read-only (e.g. gitlink submodule diffs). */
+	readOnly?: boolean;
+	/** Open directly as a byte-level hex comparison (skip text/binary probing). */
+	hex?: boolean;
+	/** Revision viewer identifier (when left/right represent a single read-only revision). */
+	revision?: string;
 	left: DiffSide;
 	right: DiffSide;
 }

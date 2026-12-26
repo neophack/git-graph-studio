@@ -182,8 +182,8 @@ export function makeFs(host: ShimHost) {
 			}
 			void host.bridge.request('fs.op', ['list', path]).then(
 				(answer) => {
-					const entries = (answer as { name: string; kind: number }[]) ?? [];
-					cb(null, options.withFileTypes ? entries.map((entry) => makeDirent(entry.name, entry.kind === 2, path)) : entries.map((entry) => entry.name));
+					const entries = (answer as { name: string; type?: number; kind?: number }[]) ?? [];
+					cb(null, options.withFileTypes ? entries.map((entry) => makeDirent(entry.name, (entry.type ?? entry.kind) === 2, path)) : entries.map((entry) => entry.name));
 				},
 				(error) => cb(fsError('ENOENT', String(error)))
 			);

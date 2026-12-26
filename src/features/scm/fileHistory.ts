@@ -7,7 +7,7 @@ import { writeText } from '@tauri-apps/plugin-clipboard-manager';
 
 import type { DiffRequest } from '../editor/types';
 import type { BlameLine } from './types';
-import { basename, el, icon, notify, toPosix } from '../../platform/ui/index';
+import { basename, el, icon, notify, toPosix, ViewProgressBar, withBusyButton } from '../../platform/ui/index';
 
 
 /** The commits that touched `relativePath` (repo-relative, posix), newest first. A null
@@ -31,6 +31,7 @@ export class FileHistoryView {
 	private readonly list: HTMLElement;
 	private readonly countBadge: HTMLElement;
 	private readonly compareBanner: HTMLElement;
+	private readonly progress = new ViewProgressBar();
 	private entries: HistoryEntry[] = [];
 	private filter = '';
 	private pinnedBase: HistoryEntry | null = null;
@@ -54,7 +55,7 @@ export class FileHistoryView {
 		searchInput.addEventListener('keydown', (e) => e.stopPropagation());
 		const refreshBtn = el('button', 'action-btn', [icon('refresh')]) as HTMLButtonElement;
 		refreshBtn.title = 'Refresh history';
-		refreshBtn.addEventListener('click', () => void this.load());
+		refreshBtn.addEventListener('click', () => void withBusyButton(refreshBtn, () => this.load()));
 		container.appendChild(el('div', 'file-history-header', [
 			icon('history'),
 			el('span', 'label', [basename(relative)]),
@@ -62,6 +63,7 @@ export class FileHistoryView {
 			this.countBadge,
 			refreshBtn
 		]));
+		container.appendChild(this.progress.el);
 		const filterBar = el('div', 'file-history-header', [searchInput]);
 		container.appendChild(filterBar);
 		this.compareBanner = el('div', 'file-history-header');
@@ -74,15 +76,17 @@ export class FileHistoryView {
 	}
 
 	async load(): Promise<void> {
-		let entries: HistoryEntry[];
-		try {
-			entries = await loadFileHistory(this.repo, toPosix(this.path));
-		} catch (error) {
-			this.list.replaceChildren(el('div', 'file-history-empty', [String(error)]));
-			return;
-		}
-		this.entries = entries;
-		this.render();
+		await this.progress.track(async () => {
+			let entries: HistoryEntry[];
+			try {
+				entries = await loadFileHistory(this.repo, toPosix(this.path));
+			} catch (error) {
+				this.list.replaceChildren(el('div', 'file-history-empty', [String(error)]));
+				return;
+			}
+			this.entries = entries;
+			this.render();
+		});
 	}
 
 	private renderCompareBanner(): void {

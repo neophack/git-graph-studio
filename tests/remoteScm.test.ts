@@ -101,7 +101,7 @@ describe('the phone Source Control page (§6.4)', () => {
 		// card and the scroll.
 		expect(branch.closest('.ggs-scm-commitrow')).not.toBeNull();
 		const pageChildren = [...document.querySelector('.ggs-scm-page')!.children];
-		expect(pageChildren.map((child) => child.className)).toEqual(['ggs-scm-commit', 'ggs-scm-scroll']);
+		expect(pageChildren.map((child) => child.className)).toEqual(['view-progress', 'ggs-scm-commit', 'ggs-scm-scroll']);
 		// The groups: the staged change under "Staged Changes", the unstaged under "Changes".
 		expect(groupSection(t('remote.scm.group.staged'))).not.toBeNull();
 		expect(groupSection(t('remote.scm.group.changes'))).not.toBeNull();

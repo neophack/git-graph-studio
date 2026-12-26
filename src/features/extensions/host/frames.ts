@@ -36,7 +36,7 @@ function recoveryStateFor(host: ExtensionHost, extId: string): { attempts: numbe
 export const framesMethods: ThisType<ExtensionHost> = {
 	backendHosted(extId: string): boolean {
 		const ext = this.installedExts.find((candidate) => candidate.id === extId);
-		return ext?.capabilities?.backend?.kind === 'node' || (this.nodeHostExe !== null && this.extHasMain.has(extId));
+		return ext?.capabilities?.backend?.kind === 'node' || (this.nodeHostExe !== null && this.extHasMain.get(extId) === true);
 	},
 
 	remoteHandle(extId: string): FrameHandle {
@@ -235,7 +235,13 @@ export const framesMethods: ThisType<ExtensionHost> = {
 					reject(error);
 				};
 				handle.pendingCalls.add(cancel);
-				void handle.call!(method, args).then(resolve, (error) => cancel(error instanceof Error ? error : new Error(String(error))));
+				void handle.call!(method, args).then(
+					(value) => {
+						handle.pendingCalls.delete(cancel);
+						resolve(value);
+					},
+					(error) => cancel(error instanceof Error ? error : new Error(String(error)))
+				);
 			});
 		}
 		return new Promise((resolve, reject) => {

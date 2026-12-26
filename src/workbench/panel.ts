@@ -41,13 +41,15 @@ export class OutputView {
 			this.picker,
 			actionButton('clear-all', 'Clear Output', () => void this.clear())
 		]);
-		void listen<string>('studio://git-output', (event) => this.append(event.payload)).catch(() => undefined);
+		// Subscribe to `studio://git-output` lazily on first `shown()` so clients that never
+		// open Output (especially mobile remotes) do not stream raw git CLI logs.
 	}
 
-	/** The log kept before the view was first shown is fetched once. */
+	/** The log kept before the view was first shown is fetched once, and live streaming starts then. */
 	async shown(): Promise<void> {
 		if (this.loaded) return;
 		this.loaded = true;
+		void listen<string>('studio://git-output', (event) => this.append(event.payload)).catch(() => undefined);
 		try {
 			const lines = await gitOutputLog();
 			this.channels.set(GIT_CHANNEL, lines);

@@ -231,14 +231,8 @@ async fn respond(
         builder = builder.header(header::CONTENT_ENCODING, "br");
         entry.body
     } else if entry.br {
-        // The decompress matches the compress on the pool (2026-10-16): a cached asset
-        // served to a browser without brotli once inflated up to 64 MB inline, on the one
-        // runtime thread every listener shares. A stream that fails to inflate is a
-        // CORRUPT entry, not an empty asset: evict it from both cache layers (a reload
-        // refetches from the instance) — the old path handed back the partial prefix as
-        // a 200 under a year-long immutable banner.
         let packed = entry.body;
-        match tokio::task::spawn_blocking(move || unbrotli(&packed)).await {
+        let inflated = match tokio::task::spawn_blocking(move || unbrotli(&packed)).await {
             Ok(Some(body)) => body,
             _ => {
                 daemon.cache.evict(key).await;
@@ -247,6 +241,17 @@ async fn respond(
                     "a cached asset failed to decompress — reload",
                 );
             }
+        };
+        if accepts_gzip(headers) && inflated.len() >= 512 {
+            let raw = inflated.clone();
+            if let Ok(Some(gz)) = tokio::task::spawn_blocking(move || gzip_encode(&raw)).await {
+                builder = builder.header(header::CONTENT_ENCODING, "gzip");
+                gz
+            } else {
+                inflated
+            }
+        } else {
+            inflated
         }
     } else {
         entry.body
@@ -256,11 +261,56 @@ async fn respond(
         .expect("valid asset response")
 }
 
+fn accepts_gzip(headers: &HeaderMap) -> bool {
+    headers
+        .get(header::ACCEPT_ENCODING)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|v| v.split(',').any(|p| p.trim().starts_with("gzip")))
+}
+
+fn gzip_encode(bytes: &[u8]) -> Option<Vec<u8>> {
+    use std::io::Write;
+    let mut enc = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::new(5));
+    enc.write_all(bytes).ok()?;
+    let out = enc.finish().ok()?;
+    (out.len() < bytes.len()).then_some(out)
+}
+
+fn etag_matches(headers: &HeaderMap, etag: &str) -> bool {
+    !etag.is_empty()
+        && headers
+            .get(header::IF_NONE_MATCH)
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|tag| tag == etag)
+}
+
+/// Apply `br` or `gzip` compression based on `Accept-Encoding`.
+async fn encode_body(
+    headers: &HeaderMap,
+    content_type: &str,
+    body: Vec<u8>,
+) -> (Vec<u8>, Option<&'static str>) {
+    if !compressible(content_type) || body.len() < 512 {
+        return (body, None);
+    }
+    if accepts_br(headers) {
+        let raw = body.clone();
+        if let Ok(packed) = tokio::task::spawn_blocking(move || brotli(&raw)).await {
+            if packed.len() < body.len() {
+                return (packed, Some("br"));
+            }
+        }
+    } else if accepts_gzip(headers) {
+        let raw = body.clone();
+        if let Ok(Some(packed)) = tokio::task::spawn_blocking(move || gzip_encode(&raw)).await {
+            return (packed, Some("gzip"));
+        }
+    }
+    (body, None)
+}
+
 /// `/sw.js` (§10.2): the Service Worker comes from the remote build of whichever instance is
-/// up; served at the root so its scope covers the base path. Session-gated (audit F2,
-/// 2026-10-13): the fetch buffers and compresses instance output, which no unauthenticated
-/// LAN peer should be able to make the daemon do — and the workbench's own pages, the only
-/// things a service worker can serve, all carry a session cookie anyway.
+/// up; served at the root so its scope covers the base path. Session-gated.
 pub async fn service_worker(State(daemon): State<Arc<Daemon>>, headers: HeaderMap) -> Response {
     if super::session_of(&daemon, &headers).is_none() {
         return super::error(StatusCode::UNAUTHORIZED, "session required");
@@ -270,13 +320,28 @@ pub async fn service_worker(State(daemon): State<Arc<Daemon>>, headers: HeaderMa
     };
     match fetch_from_instance(&daemon, &first.id, AssetKind::App, "sw.js").await {
         Ok(f) if f.status == 200 => {
+            if etag_matches(&headers, &f.etag) {
+                return Response::builder()
+                    .status(StatusCode::NOT_MODIFIED)
+                    .header(header::ETAG, &f.etag)
+                    .header(header::CACHE_CONTROL, "no-cache")
+                    .body(Body::empty())
+                    .expect("valid sw 304");
+            }
             let base = super::base_path(&headers);
-            Response::builder()
+            let (body, enc) = encode_body(&headers, "text/javascript; charset=utf-8", f.body).await;
+            let mut builder = Response::builder()
                 .header(header::CONTENT_TYPE, "text/javascript; charset=utf-8")
                 .header(header::CACHE_CONTROL, "no-cache")
-                .header("service-worker-allowed", base)
-                .body(Body::from(f.body))
-                .expect("valid sw response")
+                .header(header::VARY, "accept-encoding")
+                .header("service-worker-allowed", base);
+            if !f.etag.is_empty() {
+                builder = builder.header(header::ETAG, &f.etag);
+            }
+            if let Some(encoding) = enc {
+                builder = builder.header(header::CONTENT_ENCODING, encoding);
+            }
+            builder.body(Body::from(body)).expect("valid sw response")
         }
         Ok(f) => super::error(
             StatusCode::from_u16(f.status).unwrap_or(StatusCode::NOT_FOUND),
@@ -315,6 +380,7 @@ fn normalize_ext_rel_path(path: &str) -> Option<String> {
 pub async fn ext_asset(
     State(daemon): State<Arc<Daemon>>,
     Path((inst, tok, path)): Path<(String, String, String)>,
+    headers: HeaderMap,
 ) -> Response {
     if !daemon.check_resource_token(&tok, &inst) {
         return super::error(StatusCode::NOT_FOUND, "not found");
@@ -326,18 +392,34 @@ pub async fn ext_asset(
         Ok(f) => f,
         Err(status) => return super::error(status, "the window did not answer in time"),
     };
-    let base = format!("/w/{inst}/ggs/{tok}/");
-    let mut body = fetched.body;
-    if fetched.content_type.starts_with("text/html") {
-        body = rewrite_ggs_urls(&String::from_utf8_lossy(&body), &base).into_bytes();
+    if fetched.status == 200 && etag_matches(&headers, &fetched.etag) {
+        return Response::builder()
+            .status(StatusCode::NOT_MODIFIED)
+            .header(header::ETAG, &fetched.etag)
+            .header(header::ACCESS_CONTROL_ALLOW_ORIGIN, "*")
+            .header(header::CACHE_CONTROL, "private, max-age=300")
+            .body(Body::empty())
+            .expect("valid ext 304");
     }
-    Response::builder()
+    let base = format!("/w/{inst}/ggs/{tok}/");
+    let mut raw_body = fetched.body;
+    if fetched.content_type.starts_with("text/html") {
+        raw_body = rewrite_ggs_urls(&String::from_utf8_lossy(&raw_body), &base).into_bytes();
+    }
+    let (body, enc) = encode_body(&headers, &fetched.content_type, raw_body).await;
+    let mut builder = Response::builder()
         .status(StatusCode::from_u16(fetched.status).unwrap_or(StatusCode::OK))
         .header(header::CONTENT_TYPE, fetched.content_type)
         .header(header::ACCESS_CONTROL_ALLOW_ORIGIN, "*")
-        .header(header::CACHE_CONTROL, "private, max-age=300")
-        .body(Body::from(body))
-        .expect("valid ext response")
+        .header(header::VARY, "accept-encoding")
+        .header(header::CACHE_CONTROL, "private, max-age=300");
+    if !fetched.etag.is_empty() {
+        builder = builder.header(header::ETAG, &fetched.etag);
+    }
+    if let Some(encoding) = enc {
+        builder = builder.header(header::CONTENT_ENCODING, encoding);
+    }
+    builder.body(Body::from(body)).expect("valid ext response")
 }
 
 /// The pages a package serves address their own files as `ggs://localhost/…` and allow the

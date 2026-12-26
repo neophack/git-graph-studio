@@ -107,6 +107,7 @@ export function makeChildProcess(host: ShimHost, Buffer: BufferFactory): Record<
 				return;
 			}
 			if (message.event === 'exit') {
+				if (boundHandle !== null) subscribers.delete(boundHandle);
 				child.exitCode = message.code ?? null;
 				child.emit('exit', message.code ?? null, message.code === null ? 'SIGTERM' : null);
 				// Node closes each stdio stream after the data: 'end' for the readers, then
@@ -155,8 +156,10 @@ export function makeChildProcess(host: ShimHost, Buffer: BufferFactory): Record<
 		const callback = [third, fourth].find((value) => typeof value === 'function') as ((error: Error | null, stdout: unknown, stderr: unknown) => void) | undefined;
 		const maxBuffer = typeof options.maxBuffer === 'number' ? options.maxBuffer : 1024 * 1024;
 		const asString = options.encoding !== 'buffer';
-		let stdout: Buffer = Buffer.alloc(0);
-		let stderr: Buffer = Buffer.alloc(0);
+		const stdoutChunks: Buffer[] = [];
+		const stderrChunks: Buffer[] = [];
+		let stdoutBytes = 0;
+		let stderrBytes = 0;
 		let killedForMaxBuffer = false;
 		const child = spawn(file, args, { ...options, shell: false });
 		// The streams are their own emitters beside the child's; the collection taps them
@@ -166,14 +169,23 @@ export function makeChildProcess(host: ShimHost, Buffer: BufferFactory): Record<
 		function attachCollector(stream: EventEmitter, which: 'stdout' | 'stderr'): void {
 			stream.on('data', (...args: unknown[]) => {
 				const chunk = args[0] as Buffer;
-				const target = which === 'stdout' ? { get: () => stdout, set: (v: Buffer) => { stdout = v; } } : { get: () => stderr, set: (v: Buffer) => { stderr = v; } };
-				const grown = Buffer.concat([target.get(), chunk]);
-				if (grown.length > maxBuffer) {
-					killedForMaxBuffer = true;
-					child.kill();
-					return;
+				if (which === 'stdout') {
+					if (stdoutBytes + chunk.length > maxBuffer) {
+						killedForMaxBuffer = true;
+						child.kill();
+						return;
+					}
+					stdoutChunks.push(chunk);
+					stdoutBytes += chunk.length;
+				} else {
+					if (stderrBytes + chunk.length > maxBuffer) {
+						killedForMaxBuffer = true;
+						child.kill();
+						return;
+					}
+					stderrChunks.push(chunk);
+					stderrBytes += chunk.length;
 				}
-				target.set(grown);
 			});
 		}
 		if (callback) {
@@ -187,6 +199,8 @@ export function makeChildProcess(host: ShimHost, Buffer: BufferFactory): Record<
 			};
 			child.on('close', (...args: unknown[]) => {
 				const code = args[0] as number | null;
+				const stdout = stdoutChunks.length === 1 ? stdoutChunks[0]! : Buffer.concat(stdoutChunks);
+				const stderr = stderrChunks.length === 1 ? stderrChunks[0]! : Buffer.concat(stderrChunks);
 				const decode = (buffer: Buffer) => (asString ? buffer.toString('utf8') : buffer);
 				if (code === 0 && !killedForMaxBuffer) {
 					answer(null, decode(stdout), decode(stderr));

@@ -12,13 +12,21 @@ import { showActionSheet } from '../../actionSheet';
 import { copyTextWithFallback } from '../../widgets';
 import type { MenuEntry } from '../../../platform/ui';
 
+function normPath(path: string): string {
+	const p = path.replace(/\\/g, '/').replace(/\/+$/, '');
+	return /^[A-Za-z]:(\/|$)/.test(p) ? p[0]!.toLowerCase() + p.slice(1) : p;
+}
+
 function segments(dir: string, root: string): { name: string; path: string }[] {
 	const out: { name: string; path: string }[] = [];
-	if (dir === root || !dir.startsWith(root)) return out;
-	const rest = dir.slice(root.length).replace(/^[/\\]+/, '');
+	const nd = normPath(dir);
+	const nr = normPath(root);
+	if (!nr || nd === nr || !nd.startsWith(nr + '/')) return out;
+	const rest = nd.slice(nr.length + 1);
 	let path = root.replace(/[\\/]+$/, '');
-	for (const name of rest.split(/[/\\]+/).filter(Boolean)) {
-		path = `${path}/${name}`;
+	const sep = root.includes('\\') ? '\\' : '/';
+	for (const name of rest.split('/').filter(Boolean)) {
+		path = `${path}${sep}${name}`;
 		out.push({ name, path });
 	}
 	return out;

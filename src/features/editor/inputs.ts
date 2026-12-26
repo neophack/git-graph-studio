@@ -55,7 +55,7 @@ export const EXT_PAGE_WEBVIEW_VIEW = 'webview-view';
 
 export type EditorInput =
 	| { kind: 'file'; path: string }
-	| { kind: 'diff'; id: string; title: string; repo?: string; binaryNotice?: boolean; left: DiffSide; right: DiffSide }
+	| { kind: 'diff'; id: string; title: string; repo?: string; binaryNotice?: boolean; readOnly?: boolean; hex?: boolean; revision?: string; left: DiffSide; right: DiffSide }
 	| { kind: 'content'; id: string; title: string; path: string; text: string }
 	| { kind: 'folders'; id: string; left: string; right: string }
 	| { kind: 'calltree'; id: string; symbol: WsSymbol }

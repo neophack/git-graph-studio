@@ -36,7 +36,7 @@ const loadSettingsPanel = () => import('./settingsPanel');
 const loadAppUpdate = () => import('./appUpdate');
 import { settings, updateSetting } from '../platform/settings';
 import * as state from '../platform/state';
-import { basename, notify, relativeTo, toPosix } from '../platform/ui/index';
+import { basename, notify, progressToast, relativeTo, toPosix } from '../platform/ui/index';
 import { FS_CHANGED_EVENT, FsChange, OPEN_PATHS_EVENT, OpenedPaths, joinRepo, whenIdle } from './workbench';
 
 /** The close decision's pure half (§17.2, G13): the window hides instead of the instance
@@ -567,7 +567,19 @@ export const bootMethods: ThisType<Workbench> = {
 			openFolder: (path) => this.openFolder(path),
 			showOutput: () => this.panel.show('output'),
 			commit: (options) => this.scm.commit(options),
-			undoCommit: () => this.scm.undoCommit()
+			undoCommit: () => this.scm.undoCommit(),
+			withGitActivity: async (label, fn, options) => {
+				const endProgress = this.scm.progress.begin();
+				const endGit = this.statusBar.beginGitBusy(label);
+				const toast = options?.toast ? progressToast(label) : null;
+				try {
+					return await fn();
+				} finally {
+					toast?.done();
+					endGit();
+					endProgress();
+				}
+			}
 		});
 	},
 
@@ -649,7 +661,10 @@ export const bootMethods: ThisType<Workbench> = {
 		);
 		this.scm.onCount = (count) => this.setScmBadge(count);
 		this.scm.onConflicts = (count) => this.statusBar.setConflicts(count);
+		this.scm.onGitBusy = (label) => this.statusBar.beginGitBusy(label);
 		this.scm.onChanged = () => {
+			// Stamp lastRefreshAt so the watcher's .git/index echo doesn't fire a redundant second SCM refresh.
+			this.lastRefreshAt = performance.now();
 			void this.explorer.refresh();
 		};
 		// The Analysis sidebar's tool rows open their result pages in the editor area.

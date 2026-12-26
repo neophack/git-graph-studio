@@ -627,6 +627,40 @@ pub fn run_chunked(git: &Git, prefix: &[&str], paths: &[&str]) -> Result<(), Str
     Ok(())
 }
 
+/// Run `prefix` with `--pathspec-from-file=- --pathspec-file-nul` over stdin so hundreds
+/// or thousands of paths execute in a single git subprocess without hitting Windows'
+/// command-line length ceiling. An empty batch spawns nothing. Falls back to `run_chunked`
+/// with `fallback_prefix` if the installed git predates `--pathspec-from-file` (Git 2.25).
+pub fn run_pathspec_stdin(
+    git: &Git,
+    prefix: &[&str],
+    fallback_prefix: &[&str],
+    paths: &[&str],
+) -> Result<(), String> {
+    if paths.is_empty() {
+        return Ok(());
+    }
+    if paths.len() <= 24 {
+        return run_chunked(git, fallback_prefix, paths);
+    }
+    let mut input = Vec::with_capacity(paths.iter().map(|p| p.len() + 1).sum());
+    for path in paths {
+        input.extend_from_slice(path.as_bytes());
+        input.push(0);
+    }
+    let mut args: Vec<&str> = Vec::with_capacity(prefix.len() + 2);
+    args.extend_from_slice(prefix);
+    args.push("--pathspec-from-file=-");
+    args.push("--pathspec-file-nul");
+    match git.run_input(&args, &input) {
+        Ok(()) => Ok(()),
+        Err(error) if error.contains("unknown option") => {
+            run_chunked(git, fallback_prefix, paths)
+        }
+        Err(error) => Err(error),
+    }
+}
+
 /* ---------- The decode-replacement guard (the C-2 finding's defensive half) ---------- */
 
 /// U+FFFD REPLACEMENT CHARACTER — what a lossy decode leaves where bytes it could not
