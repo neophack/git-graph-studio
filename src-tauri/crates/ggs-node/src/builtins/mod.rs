@@ -595,6 +595,15 @@ pub fn register_natives(context: &mut Context) -> JsResult<()> {
 
 /* ---------- buffer / timers: thin module builders over the prelude's globals ---------- */
 
+/// The largest `Buffer` this runtime reports (bytes) — `buffer.kMaxLength` and
+/// `buffer.constants.MAX_LENGTH` are one number in Node, and one here.
+const K_MAX_LENGTH: f64 = 2_147_483_647.0;
+
+/// `buffer.constants.MAX_STRING_LENGTH`: Node's 64-bit figure (2^29 − 24 code units).
+/// Bundles are written against it as a string ceiling; this engine's own limit is only
+/// memory, so Node's figure is the lower bound every consumer can trust.
+const K_MAX_STRING_LENGTH: f64 = 536_870_888.0;
+
 fn buffer_module(context: &mut Context) -> JsResult<JsValue> {
     let module = JsObject::with_object_proto(context.intrinsics());
     let buffer = global_object(context, "Buffer")?;
@@ -614,10 +623,31 @@ fn buffer_module(context: &mut Context) -> JsResult<JsValue> {
     }
     module.set(
         key("kMaxLength"),
-        JsValue::from(2_147_483_647.0),
+        JsValue::from(K_MAX_LENGTH),
         false,
         context,
     )?;
+    // GGS-patch: `constants` (Node 8.2+) — Kimi Code 0.11.4's entry opens with
+    // `import { constants } from "node:buffer"` and reads `MAX_STRING_LENGTH` as the
+    // ceiling of an MCP server's stdio message. A named ESM import is an export check
+    // over the builtin's own keys, so without this one the whole graph failed to link
+    // — "could not find export `constants`" — and the activation died before a command
+    // registered (the plugin would not open, 2026-12-28). The members must be real
+    // numbers: the bundle hands `MAX_STRING_LENGTH` to a schema's `.max()`.
+    let constants = JsObject::with_object_proto(context.intrinsics());
+    constants.set(
+        key("MAX_LENGTH"),
+        JsValue::from(K_MAX_LENGTH),
+        false,
+        context,
+    )?;
+    constants.set(
+        key("MAX_STRING_LENGTH"),
+        JsValue::from(K_MAX_STRING_LENGTH),
+        false,
+        context,
+    )?;
+    module.set(key("constants"), constants, false, context)?;
     Ok(module.into())
 }
 

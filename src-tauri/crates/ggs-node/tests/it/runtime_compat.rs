@@ -276,6 +276,74 @@ export async function dispatch() {
     assert_eq!(result["text"], json!("one\ntwo\n"));
 }
 
+/// Kimi Code 0.11.4's entry opens with `import { constants as constants$1 } from
+/// "node:buffer"` and reads `constants$1.MAX_STRING_LENGTH` as the ceiling of an MCP
+/// server's stdio message — the config schema's `.max()` and the read buffer's range
+/// check. A named ESM import is an export check over the builtin's own keys, so before
+/// `constants` was one the whole graph failed to link — "could not find export
+/// `constants`" — and every start died in activation before a command registered (the
+/// plugin would not open, 2026-12-28). The members have to be real numbers too: an
+/// `undefined` ceiling is a schema that refuses every setting.
+#[test]
+fn esm_buffer_import_binds_kimis_constants() {
+    let tmp = tempfile::tempdir().unwrap();
+    let package = tmp.path().join("pkg");
+    std::fs::create_dir_all(&package).unwrap();
+    std::fs::write(
+        package.join("package.json"),
+        r#"{"name":"esmbuffer","publisher":"acme","version":"1.0.0","type":"module","main":"main.js"}"#,
+    )
+    .unwrap();
+    std::fs::write(
+        package.join("main.js"),
+        r#"
+import { constants, kMaxLength } from 'node:buffer';
+import { createRequire } from 'node:module';
+import buffer from 'node:buffer';
+const require = createRequire(import.meta.url);
+export async function dispatch() {
+    const DEFAULT_MAX_STDIO_MESSAGE_BYTES = 33554432;
+    const MAX_STDIO_MESSAGE_BYTES = constants.MAX_STRING_LENGTH;
+    // the bundle's own range check (StdioReadBuffer's constructor)
+    const accepts = (limit) => Number.isSafeInteger(limit) && limit >= 1 && limit <= MAX_STDIO_MESSAGE_BYTES;
+    return {
+        linked: typeof constants === 'object' && constants !== null,
+        buffer: typeof buffer.Buffer === 'function' && buffer.Buffer === Buffer,
+        maxLength: constants.MAX_LENGTH,
+        maxStringLength: constants.MAX_STRING_LENGTH,
+        sharesKMaxLength: constants.MAX_LENGTH === kMaxLength && kMaxLength === buffer.kMaxLength,
+        stringUnderBuffer: constants.MAX_STRING_LENGTH < constants.MAX_LENGTH,
+        sameObject: buffer.constants === constants && require('node:buffer').constants === constants,
+        ownEnumerable: Object.keys(buffer).includes('constants'),
+        acceptsDefault: accepts(DEFAULT_MAX_STDIO_MESSAGE_BYTES),
+        refusesZero: !accepts(0),
+        refusesFraction: !accepts(33554432.5),
+    };
+}
+"#,
+    )
+    .unwrap();
+    let answers = serve(package.join("main.js"));
+    let result = answers[1]
+        .clone()
+        .expect("the ESM graph links and dispatch answers");
+    assert_eq!(result["linked"], json!(true), "{result}");
+    assert_eq!(result["buffer"], json!(true), "{result}");
+    assert_eq!(result["maxLength"], json!(2_147_483_647u64), "{result}");
+    assert_eq!(result["maxStringLength"], json!(536_870_888u64), "{result}");
+    for fact in [
+        "sharesKMaxLength",
+        "stringUnderBuffer",
+        "sameObject",
+        "ownEnumerable",
+        "acceptsDefault",
+        "refusesZero",
+        "refusesFraction",
+    ] {
+        assert_eq!(result[fact], json!(true), "{fact}: {result}");
+    }
+}
+
 /// Kimi Code's minidb re-verifies every `db.lock` holder through
 /// `process.kill(pid, 0)` — alive answers true, a dead pid answers an ESRCH-coded
 /// error — and treats an unanswerable probe as "alive". Before `process.kill`
